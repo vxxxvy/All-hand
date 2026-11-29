@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from datetime import date
 
-VERSION = "3"  # shown in /health, so a deploy can be verified by content
+VERSION = "4"  # shown in /health, so a deploy can be verified by content
 USABLE = ("direct", "supporting")
 LABEL_AR = {"direct": "ذات صلة مباشرة", "supporting": "ذات صلة مساندة", "weak": "ضعيفة الصلة",
             "irrelevant": "غير ذات صلة", "insufficient": "غير كافية لإثبات المعلومة"}
@@ -40,6 +40,28 @@ def norm(s: str) -> str:
 
 def _rx(words) -> re.Pattern:
     return re.compile("|".join(re.escape(norm(w)) for w in words if w), re.I)
+
+
+_AR = "\u0621-\u064A"
+
+
+def _place_rx(words) -> re.Pattern:
+    """Whole words only: «جده» is Jeddah, not the «تجده» (you find it) inside a Vietnamese article; «الخبر» is
+    Khobar, not «الخبراء». Arabic allows the proclitics و/ب/ل/ف and the nisba endings (السعودي/السعوديين), not «ه»: «الخبره» is
+    expertise."""
+    alts = []
+    for w in words:
+        n = norm(w).strip()
+        if not n:
+            continue
+        if re.search(f"[{_AR}]", n):
+            stem = re.escape(n)
+            if n.startswith("ال"):  # «للسعوديين»: ل + ال drops the alef
+                stem = f"(?:{stem}|(?<=ل)ل{re.escape(n[2:])})"
+            alts.append(f"(?<![{_AR}])(?:[وبلف]{{1,2}})?{stem}(?:ي|يه|ين|يون|يين)?(?![{_AR}])")
+        else:
+            alts.append(f"(?<![a-z]){re.escape(n)}(?![a-z])")
+    return re.compile("|".join(alts), re.I)
 
 
 # Product categories: a page about the category supports a study of a product in it.
@@ -129,7 +151,7 @@ TARGET_TLD = {"SAU": "sa", "ARE": "ae", "EGY": "eg", "KWT": "kw", "QAT": "qa", "
 FOREIGN = {
     "vn": ["فيتنام", "vietnam", "هانوي", "hanoi", "dong"], "us": ["الولايات المتحدة", "أمريكا", "united states", "u.s.",
     "america", "american", "دولار امريكي"], "gb": ["بريطانيا", "المملكة المتحدة", "united kingdom", "britain", "uk "],
-    "eg": ["مصر", "egypt", "جنيه مصري"], "sy": ["سوريا", "syria", "ليره سوريه"], "ng": ["نيجيريا", "nigeria", "naira"],
+    "eg": ["مصر", "egypt", "جنيه", "egp"], "sy": ["سوريا", "syria", "ليره سوريه"], "ng": ["نيجيريا", "nigeria", "naira"],
     "in": ["الهند", "india", "rupee"], "cn": ["الصين", "china", "yuan"], "ru": ["روسيا", "russia", "ruble"],
     "tr": ["تركيا", "turkey", "turkiye", "lira"], "ir": ["إيران", "iran"], "pk": ["باكستان", "pakistan"],
     "id": ["إندونيسيا", "indonesia"], "jp": ["اليابان", "japan"], "de": ["ألمانيا", "germany"], "fr": ["فرنسا", "france"],
@@ -139,6 +161,14 @@ FOREIGN = {
     "ph": ["الفلبين", "philippines"], "th": ["تايلاند", "thailand"], "my": ["ماليزيا", "malaysia"], "kr": ["كوريا", "korea"],
     "ae": ["الإمارات", "uae", "dubai", "دبي"], "kw": ["الكويت", "kuwait"], "qa": ["قطر", "qatar"], "jo": ["الأردن", "jordan"],
     "bh": ["البحرين", "bahrain"], "om": ["سلطنة عمان", "oman"], "sa": ["السعودية", "saudi", "ksa", "الرياض", "riyadh"],
+}
+# Local currencies: a price in Egyptian pounds is a price in Egypt, whatever the page says about coffee. The US
+# dollar is left out on purpose: Saudi stores show USD to foreign visitors (geo-pricing), so it proves no country.
+CURRENCIES = {
+    "SAU": ["ريال", "ر.س", "﷼", "sar", "sr"], "ARE": ["درهم", "aed"], "EGY": ["جنيه", "egp"],
+    "KWT": ["دينار كويتي", "kwd", "د.ك"], "QAT": ["ريال قطري", "qar"], "JOR": ["دينار اردني", "jod"],
+    "OMN": ["ريال عماني", "omr"], "BHR": ["دينار بحريني", "bhd"], "_other": ["دينار", "ليره", "lira", "روبيه", "rupee",
+    "دونغ", "vnd", "naira", "yuan", "يوان", "ruble", "روبل", "€", "eur", "يورو", "£", "gbp", "استرليني"],
 }
 _ISO2 = {"SAU": "sa", "ARE": "ae", "EGY": "eg", "KWT": "kw", "QAT": "qa", "JOR": "jo", "OMN": "om", "BHR": "bh"}
 _NUM_UNIT = re.compile(r"(\d[\d,.]*)\s*(?:%|٪|ريال|ر\.س|﷼|sar|sr\b|دولار|usd|\$|مليون|مليار|billion|million)", re.I)
@@ -167,8 +197,12 @@ class Topic:
         self.country = country or None
         iso = (country or {}).get("iso")
         self.iso2 = _ISO2.get(iso or "", "")
-        self.target_rx = _rx(TARGET_PLACES.get(iso, [])) if iso else None
-        self.foreign = {k: _rx(v) for k, v in FOREIGN.items() if k != self.iso2}
+        self.target_rx = _place_rx(TARGET_PLACES.get(iso, [])) if iso else None
+        self.foreign = {k: _place_rx(v) for k, v in FOREIGN.items() if k != self.iso2}
+        cur = CURRENCIES.get(iso or "")
+        self.cur_rx = _place_rx(cur) if cur else None
+        self.cur_foreign_rx = _place_rx([w for k, ws in CURRENCIES.items() if k != iso for w in ws
+                                         if not cur or norm(w) not in {norm(c) for c in cur}]) if cur else None
         self.facets = list(facets or [])
         self.today = today or date.today()
 
@@ -199,7 +233,8 @@ def signals(topic: Topic, url: str, title: str, text: str, figures=(), offers=()
     tld = host.rsplit(".", 1)[-1] if "." in host else ""
     head_title = sum(1 for w in topic.head if w in t)
     head_n = sum(hay.count(w) for w in topic.head)
-    mod_n = sum(hay.count(w) for w in topic.mods)
+    mod_each = {w: hay.count(w) for w in topic.mods}
+    mod_n = sum(mod_each.values())
     cat_title = _count(topic.cat_rx, t)
     cat_n = _count(topic.cat_rx, hay)
     target = _count(topic.target_rx, hay) + (3 if topic.iso2 and (tld == topic.iso2 or f".{topic.iso2}/" in (url or ""))
@@ -213,7 +248,11 @@ def signals(topic: Topic, url: str, title: str, text: str, figures=(), offers=()
     title_nums = [m.group(1).rstrip(".,") for m in _NUM_UNIT.finditer(t)]
     body_flat = body.replace(",", "")
     title_unproven = [n for n in title_nums if n.replace(",", "") not in body_flat]
-    return {"head_title": head_title, "head": head_n, "mods": mod_n, "cat_title": cat_title, "category": cat_n,
+    price_text = " ".join([norm(x) for x in (figures or []) if isinstance(x, str)]
+                          + [norm(f"{o.get('price', '')} {o.get('currency', '')}") for o in (offers or [])
+                             if isinstance(o, dict)])
+    currency = {"target": _count(topic.cur_rx, price_text), "foreign": _count(topic.cur_foreign_rx, price_text)}
+    return {"currency": currency, "head_title": head_title, "head": head_n, "mods": mod_n, "mod_each": mod_each, "cat_title": cat_title, "category": cat_n,
             "target": target, "foreign": foreign, "figures": len(figures or []), "offers": len(offers or []),
             "tables": len(tables or []), "title_unproven": title_unproven, "chars": len(text or ""),
             "matchable": (topic.has_ar if arabic_page else topic.has_en) or cat_n > 0}
@@ -261,16 +300,21 @@ def assess(topic: Topic, facet: str | None, url: str, title: str, text: str, *, 
         why = "لا منتج محدد في الطلب" if not topic.known else "لا اسم للمنتج بلغة الصفحة"
         if (foreign_dom and market_dep) or (tgt == 0 and fgn and topic.country):
             return _out("irrelevant", [f"عن سوق آخر ({where}) ولا تذكر السوق المستهدف"], [], [], sg)
-        if market_dep and tgt == 0:
+        if (market_dep or f in NUMERIC) and tgt == 0 and topic.country:
             return _out("weak", [f"{why}، ولا تذكر السوق المستهدف"], [], [], sg)
         if f in SUPPORT and support_n < 2:
             return _out("weak", [f"{why}، ولا معلومة فيها عن المحور"], [], [], sg)
         reasons.append(f"{why}: حُكم عليها بالسوق والمحور فقط")
         label = "supporting"
-        return _finish(label, reasons, usable, unproven, sg, f, content, published, topic)
+        return _finish(label, reasons, usable, unproven, sg, f, content, published, topic, figures, tables, hay)
 
     if foreign_dom and market_dep and not (topical and f in GLOBAL_OK):
         return _out("irrelevant", [f"عن سوق آخر ({where}) ولا تذكر السوق المستهدف"], [], [], sg)
+    cur = sg["currency"]
+    if f == "prices" and topic.country and cur["foreign"] and cur["foreign"] > 2 * cur["target"]:
+        # «أسعار المشروبات الباردة» in Egyptian pounds is not a Saudi price, even if the page is about cold drinks.
+        return _out("irrelevant", ["أسعارها بعملة بلد آخر، فهي ليست أسعار السوق المستهدف"], [],
+                    ["لا تثبت سعرًا في السوق المستهدف"], sg)
     if not topical and support_n < 2:
         if passing:
             return _out("weak", ["تذكر المنتج أو فئته ذكرًا عابرًا دون أن تكون عنه"], [], [], sg)
@@ -294,14 +338,40 @@ def assess(topic: Topic, facet: str | None, url: str, title: str, text: str, *, 
             return _out("irrelevant", [f"لا تخص المنتج، وهي عن سوق آخر ({where})"], [], [], sg)
         if market_dep and tgt == 0 and f not in GLOBAL_OK:
             return _out("irrelevant", ["لا تخص المنتج ولا السوق المستهدف"], [], [], sg)
+        if f in NUMERIC and tgt == 0 and topic.country:
+            # Dollar swings and food prices with no country named: no figure in it can be a cost in the target market.
+            return _out("weak", ["لا تخص المنتج ولا تذكر السوق المستهدف، فأرقامها لا تُنسب إليه"], [], [], sg)
         else:
             label, why = "supporting", "موضوع يحتاجه المحور (" + (facet or "الدراسة") + ") دون ذكر المنتج"
     reasons.append(why)
-    return _finish(label, reasons, usable, unproven, sg, f, content, published, topic)
+    return _finish(label, reasons, usable, unproven, sg, f, content, published, topic, figures, tables, hay)
 
 
-def _finish(label, reasons, usable, unproven, sg, f, content, published, topic) -> dict:
+def _facet_figures(f, figures, tables, hay: str) -> int:
+    rx = SUPPORT_RX.get(f)
+    if rx is None:
+        return 0
+    n = 0
+    for x in list(figures or []) + [str(t) for t in tables or []]:
+        if not isinstance(x, str):
+            continue
+        fx = norm(x)
+        i = hay.find(fx[:60]) if fx else -1
+        ctx = hay[max(0, i - 150): i + len(fx) + 150] if i >= 0 else fx
+        n += bool(rx.search(ctx))
+    return n
+
+
+def _finish(label, reasons, usable, unproven, sg, f, content, published, topic, figures=(), tables=(), hay="") -> dict:
     """Checks that apply to every relevant page: does its text prove figures, and is it fresh enough."""
+    if f in NUMERIC and content and not (sg["offers"] and f == "prices"):
+        # Only figures about this facet count: price offers are not demand, a café menu's prices are not demand,
+        # the world coffee harvest is not a Saudi cost. A figure counts when it, or the text around it, names the facet.
+        own = _facet_figures(f, figures, tables, hay)
+        sg["facet_figures"] = own
+        if own == 0:
+            return _out("insufficient", reasons + ["أرقامها ليست عن هذا المحور"], [],
+                        unproven + ["لا رقم في الصفحة عن المحور المطلوب"], sg)
     if sg["figures"] or sg["offers"]:
         usable.append(f"أرقام في نص الصفحة: {sg['figures']}، عروض أسعار منظمة: {sg['offers']}")
     if sg["tables"]:
