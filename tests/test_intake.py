@@ -35,6 +35,19 @@ def test_named_product_and_budget_do_not_block():
         assert intake.brief(g)["blocking"] == [], g
 
 
+OFFICIAL = ("ادرس لي فرصة إطلاق منتج جديد في السوق السعودي، وابحث عن المنافسين، وحلل الأسعار والطلب، واكتب خطة تنفيذ "
+            "وتقريرًا ماليًا، وأعد ملفًا نهائيًا. المنتج المستخدم في الاختبار: قهوة باردة معلبة، والميزانية 200 ألف ريال "
+            "(أي ما يعادل 75 ألف دولار بسعر صرف 3.75).")
+
+
+def test_the_official_scenario_names_its_product():
+    # Production runs 755e194ad2fd and f33279c76e41 stopped to ask «ما المنتج؟» although the request names it.
+    assert intake.brief(OFFICIAL)["blocking"] == []
+    assert intake.brief(VAGUE + ". المنتج الذي أقصده بالتحديد: عطر")["blocking"] == ["budget"]
+    # A label with no value is still a placeholder.
+    assert "subject" in intake.brief(VAGUE + " بميزانية 200 ألف ريال. المنتج المستخدم في الاختبار:")["blocking"]
+
+
 def test_ordinary_requests_are_never_held():
     for g in ["مرحبا", "ما عاصمة فرنسا؟", "اكتب دالة بايثون لفرز قائمة",
               "أملك مقهى مختصًا في جدة، تكاليفه الثابتة 35 ألف ريال شهريًا. ادرس وضعه",

@@ -32,7 +32,9 @@ _GENERIC = re.compile(r"(?:منتج|منتجًا|منتجا|مشروع|مشرو�
 # What follows a placeholder and names it: «منتج جديد (قهوة باردة)», «منتج جديد: عطر», «منتج جديد وهو ...».
 _NAMED_AFTER = re.compile(r"^\s*(?:[(:\-–—«\"]|وهو|هو|وهي|هي|عبارة\s+عن|اسمه|من\s+نوع|في\s+مجال|لبيع|يقدم|"
                           r"called|named|namely|[:(\-–—])", re.I)
-_LABELLED = re.compile(r"(?:^|[\s،,.؛])(?:المنتج|المشروع|الخدمة|الفكرة|النشاط|التطبيق|product|business|service)\s*[:：]\s*\S", re.I)
+# «المنتج: قهوة» and «المنتج المستخدم في الاختبار: قهوة» (the official scenario: up to four words before the colon).
+_LABELLED = re.compile(r"(?:^|[\s،,.؛])(?:المنتج|المشروع|الخدمة|الفكرة|النشاط|التطبيق|product|business|service)"
+                       r"(?:\s+[^\s:：،,.؛]+){0,4}\s*[:：]\s*\S", re.I)
 _MARKET = re.compile(r"السعودي|السعودية|المملكة|الرياض|جدة|مكة|المدينة|الدمام|الخبر|الخليج|الإمارات|دبي|أبوظبي|الكويت|قطر|"
                      r"البحرين|عُمان|عمان|مصر|الأردن|المغرب|العراق|Saudi|KSA|Riyadh|Jeddah|GCC|UAE|Dubai|Egypt|Kuwait|Qatar", re.I)
 _HORIZON = re.compile(r"خلال\s+\S+\s+(?:شهر|أشهر|شهرًا|شهرا|سنة|سنوات|أسابيع)|\d+\s*(?:شهر|أشهر|شهرًا|شهرا|سنة|سنوات|أسابيع)|"
