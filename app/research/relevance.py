@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from datetime import date
 
-VERSION = "2"  # shown in /health, so a deploy can be verified by content
+VERSION = "3"  # shown in /health, so a deploy can be verified by content
 USABLE = ("direct", "supporting")
 LABEL_AR = {"direct": "ذات صلة مباشرة", "supporting": "ذات صلة مساندة", "weak": "ضعيفة الصلة",
             "irrelevant": "غير ذات صلة", "insufficient": "غير كافية لإثبات المعلومة"}
@@ -115,7 +115,7 @@ MAX_AGE = 3
 
 TARGET_PLACES = {
     "SAU": ["السعوديه", "السعودي", "المملكه العربيه السعوديه", "saudi", "ksa", "الرياض", "جده", "الدمام", "مكه",
-            "المدينه المنوره", "الخبر", "riyadh", "jeddah", "dammam", "mecca", "makkah", "ريال", "sar", "ر.س"],
+            "المدينه المنوره", "الخبر", "الطائف", "تبوك", "بريده", "القصيم", "ابها", "حائل", "جازان", "نجران", "الاحساء", "ينبع", "riyadh", "jeddah", "dammam", "mecca", "makkah", "ريال", "sar", "ر.س"],
     "ARE": ["الامارات", "اماراتي", "uae", "emirates", "دبي", "ابوظبي", "dubai", "abu dhabi", "درهم", "aed"],
     "EGY": ["مصر", "مصري", "egypt", "القاهره", "cairo", "جنيه", "egp"],
     "KWT": ["الكويت", "kuwait", "دينار كويتي", "kwd"],
@@ -141,7 +141,7 @@ FOREIGN = {
     "bh": ["البحرين", "bahrain"], "om": ["سلطنة عمان", "oman"], "sa": ["السعودية", "saudi", "ksa", "الرياض", "riyadh"],
 }
 _ISO2 = {"SAU": "sa", "ARE": "ae", "EGY": "eg", "KWT": "kw", "QAT": "qa", "JOR": "jo", "OMN": "om", "BHR": "bh"}
-_NUM_UNIT = re.compile(r"(\d[\d,.]*)\s*(?:%|٪|ريال|ر\.س|sar|sr\b|دولار|usd|\$|مليون|مليار|billion|million)", re.I)
+_NUM_UNIT = re.compile(r"(\d[\d,.]*)\s*(?:%|٪|ريال|ر\.س|﷼|sar|sr\b|دولار|usd|\$|مليون|مليار|billion|million)", re.I)
 _STOPW = set(norm(w) for w in """منتج منتجات جديد جديده السوق سوق في من الى على مع جاهز جاهزه فرصه اطلاق دراسه مشروع خدمه
 المنافسين منافسين والطلب الطلب طلب اسعار الاسعار السعودي السعوديه المملكه the a an of in for and to ready new product
 products market markets saudi arabia opportunity launch launching study project service competitors demand prices""".split())

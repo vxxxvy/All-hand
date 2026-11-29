@@ -1,0 +1,70 @@
+"""Prices on Saudi store listings (production run 755e194ad2fd, E11 shubra.online).
+
+The store draws the riyal sign as an SVG, so the page text had bare numbers: no figure, no offer, no Saudi signal.
+The page was labelled «supporting» for prices with nothing usable, and the reviewer rightly rejected the prices the
+agent copied from it. These tests replay a trimmed copy of that page."""
+import asyncio
+from pathlib import Path
+
+from app import tools
+from app.research import extract as rx
+from app.research import manager as M
+from app.research import relevance as rel
+
+HTML = (Path(__file__).parent / "fixtures_shubra_cold_coffee_listing.html").read_text(encoding="utf-8")
+URL = "https://shubra.online/%D8%A7%D9%84%D9%82%D9%87%D9%88%D8%A9-%D8%A7%D9%84%D8%A8%D8%A7%D8%B1%D8%AF%D8%A9"
+TOPIC = rel.Topic({"ar": "قهوة باردة معلبة", "en": ""}, {"ar": "السعودية", "en": "Saudi Arabia", "iso": "SAU"},
+                  ["competitors", "prices", "demand"])
+
+
+def read(html=HTML):
+    async def fake(url, timeout=20.0):
+        return {"ok": True, "error": None, "status": 200, "url": url, "ctype": "text/html; charset=utf-8",
+                "charset": "utf-8", "body": html.encode(), "truncated": False, "headers": {}}
+    orig = tools.fetch_raw
+    tools.fetch_raw = fake
+    try:
+        return asyncio.run(tools.read_url(URL, main_text=False))
+    finally:
+        tools.fetch_raw = orig
+
+
+def test_the_riyal_icon_is_text_and_the_listing_has_offers():
+    rd = read()
+    assert "10.50 ر.س" in rd["text"]
+    names = {(o["name"], o["price"]) for o in rd["offers"]}
+    assert ("ستاربكس كراميل قزاز 250 مل", "10.50") in names and ("آيس كوفي لونا كابتشينو 240 مل", "4.51") in names
+    assert all(o["currency"] == "SAR" and o["from"] == "listing" for o in rd["offers"])
+
+
+def test_the_listing_is_direct_price_evidence_for_the_saudi_study():
+    rd = read()
+    v = rel.assess(TOPIC, "prices", URL, rd["title"], rd["text"], offers=rd["offers"], figures=M.figures(rd["text"], ["قهوة"]))
+    assert v["label"] == "direct", v
+    assert v["signals"]["target"] > 0 and v["signals"]["offers"] >= 4
+
+
+def test_without_the_fix_the_same_page_has_nothing_usable():
+    bare = HTML.replace('<svg class="riyal-svg"', '<svg class="x"').replace("#riyal-symbol", "#x")
+    rd = read(bare)
+    assert rd["offers"] == [] and "ر.س" not in rd["text"]
+    v = rel.assess(TOPIC, "prices", URL, rd["title"], rd["text"], offers=rd["offers"])
+    assert v["label"] not in rel.USABLE or v["signals"]["offers"] == 0
+
+
+def test_numbers_without_a_currency_are_not_offers():
+    assert rx.listing_offers("ستاربكس كراميل قزاز 250 مل\n10.50\nإضافة للسلة") == []
+    assert rx.listing_offers("إضافة للسلة\n10.50 ر.س") == []  # a button is not a product name
+    assert rx.listing_offers("عبوة 250 مل\nالسعر: 7 ريال")[0]["price"] == "7"
+
+
+def test_an_icon_that_wraps_the_price_keeps_the_price():
+    html = '<span class="riyal-price">12.00</span><i class="icon-sar"></i>'
+    out = rx.currency_marks(html)
+    assert "12.00" in out and out.count("ر.س") == 1
+    assert rx.currency_marks("السعر 9 \u20c1") == "السعر 9  ر.س "
+
+
+def test_a_city_names_the_market():
+    t = rel.signals(TOPIC, "https://shop.example.com/x", "قهوة", "متجر شبرا الطائف")
+    assert t["target"] >= 1

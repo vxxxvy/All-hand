@@ -216,7 +216,7 @@ def domain_of(url: str) -> str:
 
 # ---------------------------------------------------------------- extraction
 _NUM = r"\d[\d,٬.]*(?:\.\d+)?"
-_UNIT = (r"(?:%|٪|ريال|ر\.س|SAR|SR\b|دولار|USD|US\$|\$|مليون|مليار|ألف|billion|million|bn|mn|طن|tons?|لتر|liters?|كجم|kg|"
+_UNIT = (r"(?:%|٪|ريال|ر\.س|﷼|\u20c1|SAR|SR\b|دولار|USD|US\$|\$|مليون|مليار|ألف|billion|million|bn|mn|طن|tons?|لتر|liters?|كجم|kg|"
          r"سنويًا|سنويا|annually|CAGR)")
 _FIGURE = re.compile(rf"[^.\n؟!]{{0,160}}?(?:{_NUM}\s*{_UNIT}|{_UNIT}\s*{_NUM})[^.\n؟!]{{0,120}}", re.I)
 
@@ -537,7 +537,7 @@ class ResearchManager:
         figs = figures(text, terms)
         tabs = relevant_tables(rd.get("tables") or [], terms)
         offers = [{"name": str(o.get("name", ""))[:80], "price": o.get("price"), "currency": o.get("currency", "")}
-                  for o in (rd.get("offers") or [])[:8]]
+                  for o in (rd.get("offers") or [])[:12]]
         readable = bool(not rd.get("failure") and (len(ex) >= 60 or figs or tabs or offers))
         k = normalize_url(url)
         prev = self.state["readings"].get(k) or {}
@@ -956,7 +956,7 @@ class ResearchManager:
             if r.get("figures"):
                 block.append("   أرقام كما وردت: " + " ؛ ".join(r["figures"][:5]))
             if r.get("offers"):
-                block.append("   عروض منظمة: " + " ؛ ".join(f"{o['name']} = {o['price']} {o['currency']}" for o in r["offers"][:5]))
+                block.append("   عروض منظمة: " + " ؛ ".join(f"{o['name']} = {o['price']} {o['currency']}" for o in r["offers"][:8]))
             if r.get("excerpt"):
                 block.append("   مقتطف: " + re.sub(r"\s*\n\s*", " / ", r["excerpt"])[:700])
             if r.get("tables"):
@@ -1021,7 +1021,7 @@ class ResearchManager:
             if r.get("figures"):
                 b += "\n  أرقام كما وردت: " + " ؛ ".join(r["figures"][:4])
             if r.get("offers"):
-                b += "\n  عروض: " + " ؛ ".join(f"{o['name']} = {o['price']} {o['currency']}" for o in r["offers"][:3])
+                b += "\n  عروض: " + " ؛ ".join(f"{o['name']} = {o['price']} {o['currency']}" for o in r["offers"][:6])
             if r.get("excerpt"):
                 b += "\n  مقتطف: " + re.sub(r"\s+", " ", r["excerpt"])[:220]
             if r in cited:

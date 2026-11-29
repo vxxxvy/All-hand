@@ -219,9 +219,15 @@ async def read_url(url: str, max_chars: int = 120_000, main_text: bool = True) -
     if s["kind"] in ("html", "text", "json", "xml"):
         txt = body.decode(raw["charset"] or "utf-8", errors="replace")
         if s["kind"] == "html" or "html" in ctype:
+            charset = raw["charset"] or "utf-8"
+            marked = rx.currency_marks(txt)  # a riyal sign drawn as an icon is text «ر.س», or prices are bare numbers
+            if marked != txt:
+                txt, body, charset = marked, marked.encode("utf-8"), "utf-8"
             info = rx.extract(txt)
             full = _html_to_text(txt)
-            main = await documents.main_text(body, raw["charset"] or "utf-8") if main_text else None
+            if not info["offers"]:
+                info["offers"] = rx.listing_offers(full)
+            main = await documents.main_text(body, charset) if main_text else None
             use_main = bool(main) and len(main) >= 200
             rd.update(kind="html", text=(main if use_main else full)[:max_chars], tables=info["tables"],
                       offers=info["offers"], title=info["title"], publisher=info["publisher"],

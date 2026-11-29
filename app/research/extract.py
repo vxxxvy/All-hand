@@ -4,7 +4,9 @@
 - title, language, publisher (og:site_name / JSON-LD publisher), author;
 - published / modified dates from meta tags, JSON-LD or <time datetime>;
 - JSON-LD objects (Schema.org) and product offers (name, price, currency) found in them;
-- tables as rows of cell text (header row first when the page marks one), capped in count and size.
+- tables as rows of cell text (header row first when the page marks one), capped in count and size;
+- currency icons (the Saudi riyal sign drawn as an SVG or icon font) turned into the text «ر.س» (`currency_marks`),
+  and the name/price pairs of a plain product listing (`listing_offers`).
 
 Arabic and English pages work the same way: text is kept as written, with right-to-left content untouched.
 """
@@ -190,3 +192,57 @@ def summary_line(info: dict) -> str:
         if info.get(k):
             bits.append(f"{label}: {info[k]}")
     return " | ".join(bits)
+
+
+# ------------------------------------------------------------------ currency icons and product listings
+# Saudi stores draw the new riyal sign as an image: «10.50 <svg class="riyal-svg"><use href="#riyal-symbol"/></svg>».
+# Converted to text that is a bare «10.50»: not a price, and nothing on the page says Saudi (production run
+# 755e194ad2fd, shubra.online: 16 cold-coffee prices read as no figures at all).
+_ICON = r"(?:riyal|ryal|sar[-_]?(?:symbol|sign|icon|logo|svg)|icon[-_]sar|currency[-_]sar|saudi[-_]?riyal)"
+_ICON_SVG = re.compile(r"(?is)<svg\b(?:(?!</svg>).)*?" + _ICON + r"(?:(?!</svg>).)*?</svg>")
+_ICON_TAG = re.compile(r"(?is)<img\b[^>]*" + _ICON + r"[^>]*>|<(i|span|em)\b[^>]*" + _ICON + r"[^>]*>\s*</\1>")
+RIYAL_SIGN = "\u20c1"  # SAUDI RIYAL SIGN (Unicode 17)
+
+
+def currency_marks(raw_html: str) -> str:
+    """The page with each currency icon (an SVG, an image or an empty icon-font element) replaced by «ر.س»."""
+    if not raw_html:
+        return raw_html
+    out = _ICON_SVG.sub(" ر.س ", raw_html)
+    out = _ICON_TAG.sub(" ر.س ", out)  # only an empty icon element: one that wraps text is the price itself
+    return out.replace(RIYAL_SIGN, " ر.س ").replace("\ufdfc", " ر.س ")
+
+
+_PRICE_LINE = re.compile(r"^\s*(?:(?:السعر|سعر|price)\s*[:：]?\s*)?(?:(ر\.س|ريال|SAR|SR)\s*)?(\d{1,6}(?:[.,٫]\d{1,2})?)\s*"
+                         r"(ر\.س|ريال|SAR|SR)?\s*$", re.I)
+_UI = re.compile(r"إضافة|اضافة|للسلة|السلة|شراء|عرض|نظرة|cart|buy|add to|quick view|wishlist|مقارنة|ترتيب", re.I)
+
+
+def listing_offers(text: str, limit: int = 30) -> list[dict]:
+    """Name/price pairs of a product listing written as text: a line that is only a price with its currency, right
+    after a line that names a product. Verbatim from the page; prices without a currency are not offers."""
+    lines = [ln.strip() for ln in (text or "").splitlines()]
+    out, seen = [], set()
+    for i, ln in enumerate(lines):
+        m = _PRICE_LINE.match(ln)
+        if not m or not (m.group(1) or m.group(3)):
+            continue
+        j = i - 1
+        while j >= 0 and not re.sub(r"[.…\s]", "", lines[j]):  # blank, or a «..» left by a cut description
+            j -= 1
+        if j < 0:
+            continue
+        name = re.sub(r"[.…]+$", "", lines[j]).strip()
+        if (len(re.findall(r"[\u0621-\u064Aa-zA-Z]", name)) < 3 or len(name) > 160 or _PRICE_LINE.match(name)
+                or _UI.search(name)):
+            continue
+        cur = (m.group(1) or m.group(3)).upper()
+        key = (name, m.group(2))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": name, "price": m.group(2).replace("٫", ".").replace(",", "."),
+                    "currency": "SAR" if cur in ("ر.س", "ريال", "SAR", "SR") else cur, "availability": "", "from": "listing"})
+        if len(out) >= limit:
+            break
+    return out
