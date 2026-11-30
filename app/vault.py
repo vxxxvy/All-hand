@@ -27,6 +27,8 @@ KNOWN = {
     "WHATSAPP_TOKEN": "whatsapp", "WHATSAPP_ALLOW_PAID": "whatsapp", "WHATSAPP_ACCESS_TOKEN": "whatsapp", "WHATSAPP_PHONE_NUMBER_ID": "whatsapp", "WHATSAPP_APP_SECRET": "whatsapp",
     "WHATSAPP_VERIFY_TOKEN": "whatsapp", "BRAVE_API_KEY": "search", "TAVILY_API_KEY": "search",
     "GITHUB_TOKEN": "github", "OPENALEX_API_KEY": "research",
+    "TELEGRAM_BOT_TOKEN": "telegram", "TELEGRAM_WEBHOOK_SECRET": "telegram", "TELEGRAM_LINK": "telegram",
+    "OPENROUTER_API_KEY": "models", "GEMINI_API_KEY": "models", "GROQ_API_KEY": "models",
 }
 MAX_VALUE = 8192
 _LOCK = threading.Lock()

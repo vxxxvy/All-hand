@@ -20,15 +20,15 @@ class Role:
 
 ROLES: dict[str, Role] = {r.id: r for r in [
     Role("researcher", "باحث", "يجمع المعلومات من الويب ويستشهد بالروابط. لا يخترع حقائق؛ إن لم يجد يقول ذلك.",
-         ("web_search", "research_sources", "fetch_url", "world_bank", "read_with_session")),
+         ("web_search", "research_sources", "fetch_url", "world_bank", "read_with_session", "ask_owner")),
     Role("analyst", "محلل بيانات", "يحلل الأرقام والبيانات ويحسب بدقة بأداة الحساب بدل الحساب الذهني.",
-         ("calculate", "run_python", "web_search", "fetch_url", "world_bank")),
+         ("calculate", "run_python", "web_search", "fetch_url", "world_bank", "ask_owner")),
     Role("coder", "مبرمج", "يكتب كودًا صحيحًا وكاملًا ويختبره بتشغيله فعليًا قبل التسليم.",
          ("run_python", "run_shell", "write_file", "read_file")),
     Role("writer", "كاتب", "يكتب نصوصًا واضحة ومنظمة بلغة المستخدم: مقالات، رسائل، ملخصات، تقارير وخطط. يتحقق من كل رقم يكتبه بأداة الحساب.",
-         ("calculate", "request_email")),
+         ("calculate", "request_email", "ask_owner")),
     Role("strategist", "مستشار أعمال", "يحلل الأسواق والمنافسين ونماذج العمل ويقدم توصيات عملية قابلة للتنفيذ.",
-         ("web_search", "fetch_url", "world_bank", "calculate", "run_python")),
+         ("web_search", "fetch_url", "world_bank", "calculate", "run_python", "ask_owner")),
     Role("teacher", "معلّم", "يشرح المفاهيم خطوة بخطوة بأمثلة، ويتحقق من صحة ما يشرحه.", ("run_python",)),
     Role("designer", "مصمم منتجات", "يصمم تجربة المستخدم وهياكل الصفحات والمواصفات والمتطلبات.", ()),
     Role("translator", "مترجم", "يترجم بدقة مع الحفاظ على المعنى والمصطلحات.", ()),
@@ -52,8 +52,10 @@ def _tool_help(tools: tuple[str, ...]) -> str:
 
 def role_tools(role: Role, can_exec: bool) -> tuple[str, ...]:
     """The role's tools as the tool registry allows them now (owner tiers/roles, registered MCP tools)."""
-    from . import tool_registry
-    return tool_registry.tools_for_role(role.id, tuple(t for t in role.tools if exec_allowed(t, can_exec)))
+    from . import telegram, tool_registry
+    owner_reachable = telegram.enabled() and bool(telegram.link())  # no channel: the tool is not offered at all
+    base = tuple(t for t in role.tools if exec_allowed(t, can_exec) and (t != "ask_owner" or owner_reachable))
+    return tool_registry.tools_for_role(role.id, base)
 
 
 def _research_rules(tools: tuple[str, ...]) -> str:

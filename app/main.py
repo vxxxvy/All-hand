@@ -79,6 +79,8 @@ from . import tool_admin  # noqa: E402
 app.include_router(tool_admin.router)  # owner API: tool tiers and MCP servers (app/tool_admin.py)
 app.include_router(exec_guard.router)  # owner API for code-execution tokens; 404 unless ALLOW_CODE_EXEC=1
 from . import whatsapp as whatsapp_api  # noqa: E402
+from . import telegram as telegram_api  # noqa: E402
+app.include_router(telegram_api.router)  # the owner's Telegram bot: tasks, progress, questions, approvals (app/telegram.py)
 app.include_router(whatsapp_api.router)  # WhatsApp Cloud API webhook + owner inbox (app/whatsapp.py)
 RUNS: "OrderedDict[str, Run]" = OrderedDict()
 TASKS: dict[str, asyncio.Task] = {}
@@ -211,6 +213,7 @@ async def health():
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
                          "browser_worker": browser.status()},
             "sandbox": await _sandbox_status(), "vault": vault.status(), "approvals": approvals.status(),
+            "telegram": telegram_api.status(),
             "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
             "exec_guard": exec_guard.status()}
@@ -354,7 +357,8 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
     return run
 
 
-LAUNCH_HOOKS: list = []  # callables(run, source) told about every new run (Telegram progress, for example)
+LAUNCH_HOOKS: list = [telegram_api.on_launch]  # callables(run, source) told about every new run
+approvals.HOOKS.append(telegram_api.on_request)
 
 
 async def _mark_resumed(prior: dict, new_id: str) -> None:
@@ -466,6 +470,24 @@ async def clarify_run(run_id: str, c: Clarification, x_client_key: str | None = 
         raise HTTPException(400, "أجب عن: " + "، ".join(intake.LABEL[k] for k in missing) + "، أو اختر المتابعة بافتراضات.")
     run.clarification = {"action": "answer", "answers": answers, "assume": c.assume, "at": time.time()}
     run._decision.set()
+    return {"ok": True}
+
+
+class OwnerAnswer(BaseModel):
+    qid: str = Field(min_length=4, max_length=16)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@app.post("/api/runs/{run_id}/answer")
+async def answer_run(run_id: str, a: OwnerAnswer, x_client_key: str | None = Header(default=None)):
+    """The owner answers an agent's question (ask_owner) from the web page instead of Telegram."""
+    _live(run_id, _owner(x_client_key))
+    q = telegram_api._ASKS.get(a.qid)
+    if not q or q["run"] != run_id or q["future"].done():
+        raise HTTPException(409, "لا يوجد سؤال ينتظر إجابتك بهذا المعرف.")
+    if q.get("sensitive"):
+        raise HTTPException(400, "هذا سؤال عن قيمة حساسة؛ أرسلها عبر Telegram لتُحفظ في الخزنة.")
+    telegram_api._answer_ask(a.qid, a.text.strip())
     return {"ok": True}
 
 
