@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from .llm import LLM, LLMError, ModelPaused
+from .llm import LLM, LLMError, ModelPaused, looks_truncated
 from .tools import EXEC_TOOLS, READ_MARK, TOOLS, call_tool, exec_allowed, fetch_meta, search_meta
 
 
@@ -94,12 +94,39 @@ def _looks_like_call(text: str) -> bool:
 EmitFn = Callable[[str, dict], Awaitable[None]]
 
 
+CONTINUE_TEXT = ("توقف ردك قبل اكتماله. أكمل نص الناتج من الحرف الذي توقفت عنده بالضبط، بنص Markdown عادي "
+                 "بلا JSON ولا مقدمة ولا تكرار.")
+
+
+async def _complete(llm, messages: list[dict], out: str, parts: int = 2, cut: bool = False) -> str:
+    """A handed-in answer that stops mid-sentence or mid-table (or is known to be cut) is continued, not delivered cut."""
+    for i in range(parts):
+        if not (cut and i == 0) and not looks_truncated(out):
+            break
+        more = await llm.chat(messages + [{"role": "assistant", "content": out[-6000:]},
+                                          {"role": "user", "content": CONTINUE_TEXT}], max_tokens=2500)
+        if not (more or "").strip():
+            break
+        if out.rstrip().endswith("|") and more.lstrip().startswith("|"):  # a finished row, the next row follows
+            out = out.rstrip() + "\n" + more.lstrip()
+        else:  # the continuation starts at the exact character: keep whatever spacing each side has
+            out = out + more
+    return out
+
+
 def _unwrap_final(raw: str) -> str:
     """A final answer the JSON parser could not read (often a very long or cut-off reply) is still the answer:
     hand in its "output" text, not the protocol wrapper around it (found on production run 175d80c5e175)."""
+    return _scan_final(raw)[0]
+
+
+def _scan_final(raw: str) -> tuple[str, bool | None]:
+    """-> (output text, closed). closed: the output string ended with its closing quote (False: the reply was cut
+    inside it; None: not a final wrapper at all)."""
     m = re.search(r'^\s*(?:```(?:json)?\s*)?\{\s*"action"\s*:\s*"final"\s*,\s*"output"\s*:\s*"', raw or "")
     if not m:
-        return raw
+        return raw, None
+    closed = False
     body, i, out = raw[m.end():], 0, []
     while i < len(body):
         c = body[i]
@@ -112,11 +139,12 @@ def _unwrap_final(raw: str) -> str:
             i += len(seg)
             continue
         if c == '"':
+            closed = True
             break
         out.append(c)
         i += 1
     text = "".join(out).strip()
-    return text or raw
+    return (text, closed) if text else (raw, None)
 
 
 # An answer that admits missing data («غير متاح في الأدلة») from an agent that has not searched at all.
@@ -148,13 +176,17 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
         try:
             msg = await llm.chat_json(messages, temperature=0.3, max_tokens=2500)
         except ValueError:
-            raw = await llm.chat(messages)
+            # The text chat_json already received, its continuations included. Production b6634b2bb202 (t5): a new
+            # plain request (smaller limit, no continuation) was handed in cut mid-sentence instead.
+            raw = getattr(llm, "last_text", "") or await llm.chat(messages, max_tokens=2500)
             if _looks_like_call(raw):  # a cut-off tool call is not an answer (found on production: it was handed in)
                 messages += [{"role": "assistant", "content": raw[:1500]},
                              {"role": "user", "content": "ردك السابق استدعاء أداة غير مكتمل أو غير صالح. أرسل JSON صالحًا وأقصر "
                                                          "(قسّم الحساب الطويل على أكثر من استدعاء)، أو سلّم النتيجة بالشكل final."}]
                 continue
-            return {"output": _unwrap_final(raw), "confidence": 0.3, "sources": sources([]), "read": list(read), "steps": steps}
+            text, closed = _scan_final(raw)
+            out = await _complete(llm, messages, text, cut=closed is False or getattr(llm, "last_finish", None) == "length")
+            return {"output": out, "confidence": 0.3, "sources": sources([]), "read": list(read), "steps": steps}
         action = msg.get("action")
         if action == "tool" and steps < MAX_STEPS:
             name, args = msg.get("tool", ""), msg.get("input", {})

@@ -52,3 +52,49 @@ def test_follow_up_of_a_draft_says_it_is_unverified():
     ctx = follow_up_context({"id": "x", "goal": "g", "status": "failed", "result": "مسودة",
                              "verdict": {"draft": True}})
     assert "لم يتحقق منها المدقق" in ctx
+
+
+def test_unparsable_final_uses_the_received_text_and_completes_it():
+    """Production b6634b2bb202 (t5): chat_json could not parse a long final answer; the fallback sent a new plain
+    request with a smaller limit and handed in its text cut at «لذلك لا»."""
+    sent = []
+    cut = '{"action":"final","output":"## الخطة المالية\\n\\nلا توجد أسعار فعلية؛ لذلك لا'
+
+    class L:
+        last_text = ""
+
+        async def chat_json(self, messages, **k):
+            self.last_text = cut  # what the provider really sent (continuations included)
+            raise ValueError("not json")
+
+        async def chat(self, messages, **k):
+            sent.append(messages[-1]["content"])
+            return " يمكن حساب الربحية قبل عروض التصنيع."
+
+    async def emit(*a):
+        pass
+
+    res = asyncio.run(run_agent(L(), ROLES["writer"], "t", "", emit, False))
+    assert res["output"] == "## الخطة المالية\n\nلا توجد أسعار فعلية؛ لذلك لا يمكن حساب الربحية قبل عروض التصنيع."
+    assert len(sent) == 1 and "أكمل نص الناتج" in sent[0]  # one continuation, no fresh re-ask
+
+
+def test_cut_table_is_continued_on_a_new_row():
+    from app.agents import _complete
+
+    class L:
+        async def chat(self, messages, **k):
+            return "| امتثال | 10,000 |\n| الإجمالي | 200,000 |"
+
+    out = asyncio.run(_complete(L(), [], "| البند | المبلغ |\n|---|---|\n| تسويق | 20,000 |", cut=True))
+    assert out.endswith("| تسويق | 20,000 |\n| امتثال | 10,000 |\n| الإجمالي | 200,000 |")
+
+
+def test_complete_answer_is_not_continued():
+    from app.agents import _complete
+
+    class L:
+        async def chat(self, messages, **k):
+            raise AssertionError("must not be called")
+
+    assert asyncio.run(_complete(L(), [], "نص كامل.")) == "نص كامل."
