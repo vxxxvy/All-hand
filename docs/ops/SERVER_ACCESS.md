@@ -11,7 +11,7 @@
 
 ## النشر الآمن (مختصر)
 1. `/health` → `runs_live` = 0.
-2. `pg_dump` إلى `backups/agos_predeploy_<ts>.sql`، ونسخة من `.env`، وحفظ الـcommit الحالي في `backups/prev_commit_<ts>`.
+2. `pg_dump` إلى `backups/agos_predeploy_<ts>.sql` **مع `umask 077`** (أو `chmod 600` بعده؛ النسخ السابقة خرجت بصلاحية 664)، ونسخة من `.env` (`install -m 600`)، وحفظ الـcommit الحالي في `backups/prev_commit_<ts>`.
 3. `git pull --ff-only origin main` في `app-src`، ثم `sudo docker compose -p agos build app && sudo docker compose -p agos up -d app`.
 4. تحقق: `/health` و`/api/formats` والواجهة.
 5. التراجع: `git checkout <prev_commit>` ثم build/up.
@@ -23,3 +23,4 @@
 | 2026-11-30 08:50 | `a19933cb` (#475) → `d766d4ae` (#476 واجهة v3، #477 حظر الحصة الدائم) | `agos_predeploy_20261130T085027Z.sql` | `/health` ok، الحظر قُرئ من القاعدة بعد إعادة التشغيل (free_hold_until=1796084809) ولم يُستأنف شيء مبكرًا، الواجهة الجديدة تعمل على الموقع العام بلا أخطاء JS ولا تجاوز عرض عند 390px |
 | 2026-11-30 09:53 | `8b4a0035` (#478) → `6b8132e8` (#479 واجهة v4 بـshadcn/ui + دخول المالك برمز Telegram) | `agos_predeploy_20261130T095353Z.sql` | `/health` ok، `/api/auth/state` enabled=true وبوت agos_a_bot، `/api/runs` يرجع 401 بلا جلسة (محليًا وعلنًا)، `/classic` 200، طلب رمز لمعرّف المالك أُرسل فعلًا (sent=true) ومعرّف آخر رُفض |
 | 2026-11-30 10:00 | `6b8132e8` (#479) → `68a976e1` (#481 مسار الطوارئ X-Admin-Code) | `agos_predeploy_20261130T100053Z.sql` | `/health` ok، `X-Admin-Code` يفتح `/api/admin/session` (200) و`/api/runs` بلا جلسة 401 |
+| 2026-11-30 21:00 | `68a976e1` (#481) → `5cdf0792` (#482 عمليات AGOS، الحسابات، استقبال الأسرار من Telegram) | `agos_predeploy_20261130T210002Z.sql` (نُقلت إلى `backups/quarantine/` لأنها تحوي بيانات حادثة 40ba70b3b0e5) | `/health` ok، `/api/accounts` و`/api/runs` يرجعان 401 بلا جلسة، الواجهة الجديدة تُقدَّم علنًا، الكاشف يعمل داخل الحاوية. لم يُجرَّب استقبال سر حقيقي من Telegram |
