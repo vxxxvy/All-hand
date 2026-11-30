@@ -79,3 +79,15 @@ def effective_status(data: dict, live: bool, now: float | None = None) -> str:
         return status
     beat = data.get("heartbeat_at") or data.get("created_at") or 0
     return "interrupted" if (now or time.time()) - float(beat) > STALE else "running"
+
+
+async def ping() -> bool:
+    """True when the history database answers a one-row read (used by the monitor)."""
+    if not enabled():
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"select": "id", "limit": "1"})
+        return r.status_code == 200
+    except httpx.HTTPError:
+        return False

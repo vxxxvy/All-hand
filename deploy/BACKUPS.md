@@ -22,8 +22,11 @@ The vault copy can only be decrypted with `AGOS_BYOK_KEK` from `/opt/agos-projec
       - ./app-src/deploy/db-backup.sh:/script/db-backup.sh:ro
       - ./backups:/backups
       - ./data/vault:/vault:ro
+      - ./data/backup-status:/status   # STATUS copy only, read by the app monitor
     networks: [agos_net]
 ```
+
+The app mounts `./data/backup-status:/backup-status:ro` and sets `BACKUP_STATUS_PATH=/backup-status/STATUS`, so the monitor alerts when a backup fails or is older than 30 hours.
 
 ## Restore (needs the owner's approval: it replaces production data)
 

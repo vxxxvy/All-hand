@@ -34,7 +34,12 @@ one() {
 }
 
 until pg_isready -q; do sleep 5; done
+publish() {  # a world-readable copy of STATUS only (no dumps) for the app's monitor
+  if [ -d /status ]; then cp "$OUT/STATUS" /status/STATUS.tmp && chmod 644 /status/STATUS.tmp && mv /status/STATUS.tmp /status/STATUS; fi
+}
+
 while :; do
   one || cat "$OUT/STATUS"
+  publish
   sleep "$INTERVAL"
 done

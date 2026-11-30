@@ -43,7 +43,11 @@ MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "4"))
 
 @asynccontextmanager
 async def lifespan(_app):
+    from . import monitor
+    mon = asyncio.create_task(monitor.loop()) if os.environ.get("AGOS_MONITOR") == "1" else None
     yield
+    if mon:
+        mon.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
     # finishes a run before it is killed, the final save overwrites this snapshot.
     await shutdown_runs()
@@ -196,7 +200,13 @@ async def health():
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
                          "browser_worker": browser.status()},
             "sandbox": await _sandbox_status(), "vault": vault.status(), "approvals": approvals.status(),
-            "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16}
+            "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16}
+
+
+def _monitor_status() -> dict:
+    from . import monitor
+    st = monitor.status()
+    return {"enabled": os.environ.get("AGOS_MONITOR") == "1", **st}
 
 
 async def _sandbox_status() -> dict:
