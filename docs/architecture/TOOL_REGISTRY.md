@@ -1,0 +1,169 @@
+# Tool registry, permission tiers and MCP
+
+Status: built and tested locally (unit + integration tests against a real MCP server over stdio and HTTP).
+Needs a production test after deploy (see "Production test plan"). No money needed, no DB migration.
+
+## What it is
+
+`app/tool_registry.py` is the single list of every tool an agent can call. `app/tools.py::call_tool(name, args,
+allowed)` keeps its signature and now delegates to `tool_registry.call`, which decides by tier before anything runs.
+The research engine registry (`app/research/registry.py`) is a different thing (search engines) and is unchanged.
+
+Each entry (`ToolSpec`) declares:
+
+| field | meaning |
+|---|---|
+| `name` | `web_search`, … for builtins; `mcp:<server>.<tool>` for MCP tools |
+| `description`, `schema` | shown to the model; JSON Schema of the arguments |
+| `source` | `builtin` or `mcp:<server>` |
+| `tier` | `auto` (runs directly), `approval` (files an AGOS Request), `forbidden` (always refused) |
+| `side_effect` | `read`, `compute`, `write_external`, `money`, `message` |
+| `roles` | agent roles that may use it |
+
+Defaults: every existing builtin is `auto` with the roles it had in `app/agents.py`, so behaviour is unchanged.
+`request_email` is `message`/`approval` but marked native-approval: calling it only files an `email.send` request (as
+before), so it runs directly. Every MCP tool defaults to `approval`.
+
+## Tier enforcement (`tool_registry.call`)
+
+1. Unknown name → refused (audit `unknown`). The role check (`allowed`) is kept.
+2. `forbidden` → refused with an audit entry. There is no argument, role or override that executes it; forbidden tools
+   are also hidden from the agent prompt.
+3. `approval` → `approvals.create("tool.call", …)` stores tool name, exact arguments, their sha256, run id, workspace and
+   side effect. The agent gets "بانتظار موافقة المالك (pending owner approval)" plus the request id, not a result. A
+   duplicate pending request (same run + tool + args sha) returns the existing one.
+4. `auto` → runs (`call_builtin` or MCP `call_tool`).
+
+Approval round trip: the owner approves in Settings → طلبات AGOS. `admin.requests_approve` refuses (409, stays pending)
+if the tool became forbidden, then claims the request (pending → approved under the existing lock, so it runs at most
+once) and `tool_registry.execute_approved` re-checks that the tool still exists, is not forbidden and that the stored
+args still match their sha, then executes exactly those arguments once and records done/failed. The result is shown to
+the owner; it is not fed back into the (already finished) run.
+
+## Owner overrides
+
+Stored in `tool_policy.json` next to the vault (`AGOS_TOOLS_DIR`, default `dirname(AGOS_VAULT_PATH)` = `/data/vault`),
+mode 600, no DB. Rules:
+
+- Tightening (auto → approval → forbidden) is always allowed.
+- Loosening to `auto` is blocked for side-effect classes `money` and `message`. `effective()` re-applies this when
+  reading, so a hand-edited file cannot make them auto either.
+- `side_effect` can only be overridden for MCP tools. A name/description heuristic sets a floor (`money`/`message`
+  words) that cannot be reclassified downward.
+- Builtin role overrides may only remove roles, never add.
+- Reset = `DELETE …/policy`. Removing an MCP server drops its overrides.
+
+Audit: `tool_audit.json` (last 1000 entries: time, tool, tier, decision, run, request id, args sha256 — never the raw
+arguments). Visible in the UI and via `GET /api/admin/tools/audit`.
+
+## MCP client (`app/mcp_client.py`)
+
+### Options compared
+
+| option | verdict |
+|---|---|
+| Official `mcp` Python SDK as runtime client | Works, but pulls in httpx-sse/starlette/sse-starlette, pydantic-settings, pyjwt, jsonschema, opentelemetry into the app image; its stdio client spawns processes in the app container, which we must not do. |
+| Minimal JSON-RPC client (chosen) | ~600 lines on `httpx` (already a dependency) + stdlib. Implements only what we need: `initialize`, `notifications/initialized`, `tools/list` (with pagination), `tools/call`, `ping` replies, JSON and SSE responses, `Mcp-Session-Id`, `MCP-Protocol-Version`, session DELETE. |
+| SDK in tests only (chosen) | `mcp==2.3.0` in `requirements-dev.txt`; `tests/mcp_fixtures/server.py` is a real SDK server, so the client is tested against the reference implementation, not a mock. |
+
+Protocol: the client offers `2025-11-25` and accepts any version the server answers from 2024-11-05 … 2025-11-25.
+The stateless 2026-07-28 revision is not implemented (future work). Each operation is one short session (initialize →
+op → DELETE), so there is no long-lived state to leak between runs; cost is one extra round trip per call.
+
+### Transports and the secrets rule
+
+- Streamable HTTP: runs in the app. URL rules: link-local/metadata (169.254.0.0/16, fe80::/10, fd00:ec2::/32,
+  100.100.100.200) always blocked; private and loopback addresses only with `AGOS_MCP_ALLOW_PRIVATE=1`; public servers
+  must be `https`. DNS is resolved once and the connection is pinned to that IP (Host header + SNI), no redirects,
+  2 MB response cap, 30 s timeout.
+- stdio: never spawned by the app. The app sends the session script to the sandbox worker's new endpoint
+  `POST /mcp/stdio` (HMAC-signed like the other sandbox calls). The worker runs the command in its own sandbox workspace
+  `mcp-<server>` (the sandbox's per-workspace uid) with no network, a clean environment (no app secrets exist in that container anyway), CPU/memory/time
+  limits, and kills the uid afterwards (`sandbox_worker/mcp_stdio.py`). Without a configured sandbox, adding a stdio
+  server returns 409 `stdio_needs_sandbox`. Env vars whose names look like secrets are rejected; stdio servers get no
+  headers. Limitation: the server program must already exist in the sandbox image (python3/bash today; no npx, no
+  network to fetch packages).
+
+Server configs: `mcp_servers.json` next to the vault (mode 600) holds names, URLs, commands and header *names*. Header
+values (tokens) go into the vault as `MCP_<SERVER>_H<n>` and are read only when the request is sent.
+
+### Tool import checks
+
+On add/refresh, tools are listed and validated: ≤100 tools per server, name `[A-Za-z0-9_.-]{1,64}`, description ≤2000
+chars, schema must be an object, ≤16 KB serialized, depth ≤12, ≤600 nodes, no remote `$ref`. Invalid tools are skipped
+and reported. Registered names are `mcp:<server>.<tool>`; the `mcp:` prefix means an MCP tool can never shadow a builtin
+name, and `register()` refuses any collision. Arguments are checked against the stored schema (types, required) before a
+call. Tool results are wrapped with an "untrusted external content" marker before reaching the model.
+
+Classification: name/description heuristic (`pay`, `transfer`, `invoice`, `send`, `email`, `sms`, …) → `money` /
+`message`; annotations only lower the class to `read` when `readOnlyHint: true` and `openWorldHint: false`; otherwise
+`write_external`. Default tier stays `approval` regardless.
+
+## Admin API (owner code, `X-Admin-Code`)
+
+```
+GET    /api/admin/tools                       list: name, source, default and effective tier, side effect, roles
+GET    /api/admin/tools/audit?limit=100       audit entries
+PUT    /api/admin/tools/{name}/policy         {"tier"?, "side_effect"? (MCP only), "roles"?}
+DELETE /api/admin/tools/{name}/policy         reset to defaults
+GET    /api/admin/mcp/servers                 servers (header names only)
+POST   /api/admin/mcp/servers                 {"name","transport":"http"|"stdio","url"|"command","env"?,"headers"?,"roles"?}
+POST   /api/admin/mcp/servers/{name}/refresh  re-list tools
+DELETE /api/admin/mcp/servers/{name}          remove server, its vault headers and overrides
+```
+
+UI: Settings → حساب AGOS → «الأدوات والصلاحيات»: tool list with a tier selector per tool, MCP server list with
+refresh/remove, add-server form, and the audit list. `tool.call` requests show tool, side effect and exact arguments in
+طلبات AGOS with «موافقة وتشغيل» / «رفض».
+
+## Tests
+
+- `tests/test_tool_registry.py`: tier enforcement, forbidden refusal + audit, overrides (tighten, blocked loosening for
+  money/message, hand-edited file, role subset), approval round trip (pending → approve → executes stored args once,
+  second approve refused, sha mismatch refused, forbidden-after-filing refused), email flow unchanged.
+- `tests/test_mcp.py`: real SDK server over streamable HTTP (JSON and SSE modes) and stdio (direct and through a mock
+  sandbox transport), list/register/call, default tier approval, no shadowing of builtins, oversized/deep/remote-ref
+  schemas rejected, URL rules (metadata, private, http), secret headers go to the vault, admin endpoints.
+- Full suite: run `python -m pytest -q`.
+
+## What the owner must do
+
+Nothing to keep current behaviour. Optional: choose tiers per tool in the UI; add an MCP server (an owner decision:
+which server and which token to trust). Any MCP tool stays «بموافقة المالك» until the owner changes it.
+
+## Costs
+
+None. No new production dependency, no paid service. MCP servers the owner adds may have their own costs.
+
+## Production deploy
+
+1. Rebuild and restart the `app` and `sandbox` images (sandbox Dockerfile now copies `mcp_stdio.py`). No migration,
+   no compose change required.
+2. Optional env on the app: `AGOS_TOOLS_DIR` (default = vault dir), `AGOS_MCP_ALLOW_PRIVATE=1` only if an MCP server
+   runs on the internal compose network. stdio needs the existing `SANDBOX_SOCKET` and `SANDBOX_SECRET`.
+
+## Production test plan
+
+```
+export BASE=https://agos.waslareev.dpdns.org ADMIN=<owner code>
+curl -s $BASE/health
+curl -s -H "X-Admin-Code: $ADMIN" $BASE/api/admin/tools | head -c 600     # builtins, all "auto" except request_email
+curl -s -X PUT -H "X-Admin-Code: $ADMIN" -H 'Content-Type: application/json' \
+     -d '{"tier":"approval"}' $BASE/api/admin/tools/calculate/policy        # tighten one tool
+# run a task that uses calculate → a «تشغيل أداة» request appears in طلبات AGOS; approve it → result shown once
+curl -s -X DELETE -H "X-Admin-Code: $ADMIN" $BASE/api/admin/tools/calculate/policy
+curl -s -H "X-Admin-Code: $ADMIN" "$BASE/api/admin/tools/audit?limit=5"
+# optional, owner decision: add a public https MCP server
+curl -s -X POST -H "X-Admin-Code: $ADMIN" -H 'Content-Type: application/json' \
+     -d '{"name":"docs","transport":"http","url":"https://<server>/mcp"}' $BASE/api/admin/mcp/servers
+```
+
+Not yet tested in production: the sandbox `/mcp/stdio` endpoint under the real uid/jail setup (tested locally through
+the session script and a mock sandbox transport only).
+
+## Remaining risks
+
+- Classification is heuristic; a money tool with an innocuous name is `write_external` (still `approval` by default).
+- MCP descriptions and results are untrusted; they are marked, but prompt injection is not prevented.
+- Approved results are not returned to the waiting run.
+- 2026-07-28 stateless protocol not supported; per-call session adds latency.

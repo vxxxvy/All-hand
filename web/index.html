@@ -160,6 +160,24 @@
         <div class="actions"><button id="mailRefresh" type="button" class="ghost sm">تحديث الوارد</button>
           <button id="mailTest" type="button" class="ghost sm">رسالة اختبار إلى نفس الحساب</button></div>
         <ul id="mailList" class="mail"></ul>
+        <h4 id="toolsTitle">الأدوات والصلاحيات</h4>
+        <p class="muted small">لكل أداة مستوى: «تلقائي» تعمل مباشرة، «بموافقة المالك» تُسجَّل طلبًا في «طلبات AGOS» ولا تعمل إلا بموافقتك، «محظور» لا تعمل أبدًا. أدوات المال والمراسلة لا تكون تلقائية أبدًا.</p>
+        <div class="actions"><button id="toolsRefresh" type="button" class="ghost sm">تحديث الأدوات</button></div>
+        <ul id="toolList" class="tools-list"></ul>
+        <h4>خوادم MCP</h4>
+        <p class="muted small">أدوات خوادم MCP تُسجَّل باسم <code dir="ltr">mcp:&lt;server&gt;.&lt;tool&gt;</code> وتحتاج موافقتك افتراضيًا. الترويسات السرية تُحفظ في الخزنة. خوادم stdio تعمل في بيئة التنفيذ المعزولة فقط (بلا شبكة ولا أسرار).</p>
+        <ul id="mcpList" class="mcp-list"></ul>
+        <div class="grid">
+          <label>الاسم<input id="mcpName" dir="ltr" placeholder="docs" autocomplete="off"></label>
+          <label>النقل<select id="mcpTransport" dir="ltr"><option value="http">http</option><option value="stdio">stdio</option></select></label>
+          <label id="mcpUrlWrap">الرابط<input id="mcpUrl" dir="ltr" placeholder="https://example.com/mcp" autocomplete="off"></label>
+          <label id="mcpCmdWrap" class="hidden">الأمر (وسيط في كل سطر)<textarea id="mcpCmd" dir="ltr" rows="2"></textarea></label>
+          <label id="mcpHdrWrap">ترويسة سرية (اختياري)<input id="mcpHdrName" dir="ltr" placeholder="Authorization" autocomplete="off"></label>
+          <label id="mcpHdrValWrap">قيمتها<input id="mcpHdrValue" type="password" dir="ltr" autocomplete="new-password"></label>
+          <label>الأدوار (مفصولة بفواصل)<input id="mcpRoles" dir="ltr" placeholder="researcher, analyst" autocomplete="off"></label>
+        </div>
+        <div class="actions"><button id="mcpAdd" type="button" class="sm">إضافة خادم</button></div>
+        <details><summary class="small">سجل الأدوات</summary><ul id="toolAudit" class="small muted"></ul></details>
         <h4>WhatsApp</h4>
         <div id="waState" class="small"></div>
         <p class="muted small">الواجهة الرسمية WhatsApp Cloud API فقط. الرد الحر مسموح داخل نافذة 24 ساعة من آخر رسالة للعميل، وكل إرسال يمر عبر «طلبات AGOS» بموافقتك. رسائل القوالب مدفوعة ومحجوبة ما لم تحفظ <code dir="ltr">WHATSAPP_ALLOW_PAID</code> بالقيمة 1.</p>

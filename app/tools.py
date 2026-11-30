@@ -1045,8 +1045,14 @@ TOOLS = {
 
 
 async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
-    if name not in TOOLS or name not in allowed:
-        return f"خطأ: الأداة '{name}' غير متاحة لهذا الوكيل. المتاح: {sorted(allowed)}"
+    """Every agent tool call: the tool registry checks the name, the role and the tier (auto / owner approval /
+    forbidden) before anything runs (app/tool_registry.py)."""
+    from . import tool_registry
+    return await tool_registry.call(name, args, allowed)
+
+
+async def call_builtin(name: str, args) -> str:
+    """Runs a builtin tool with no permission check; only the tool registry calls this."""
     spec = TOOLS[name]
     val = args.get(spec["arg"]) if isinstance(args, dict) else args
     if val is None and isinstance(args, dict) and len(args) == 1:

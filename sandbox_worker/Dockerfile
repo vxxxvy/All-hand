@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash coreutils 
 WORKDIR /srv
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY server.py jail.py ./
+COPY server.py jail.py mcp_stdio.py ./
 # Runs as root only to switch each workspace to its own uid; compose drops every capability except SETUID/SETGID/
 # CHOWN/KILL/DAC_OVERRIDE/FOWNER, sets no-new-privileges and network_mode: none.
 ENV SANDBOX_WORK_ROOT=/work

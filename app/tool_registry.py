@@ -1,0 +1,463 @@
+"""AGOS tool registry: every tool an agent can call, its permission tier, and the one gate all calls go through.
+
+Each tool declares: name, description, JSON schema of its input, source (`builtin` or `mcp:<server>`), tier, side-effect
+class and the roles that may use it. `call()` (reached through `tools.call_tool`) enforces the tier:
+
+- auto      runs directly.
+- approval  files an AGOS Request (`approvals.py`, kind `tool.call`) with the exact arguments and returns «pending
+            owner approval». When the owner approves, those stored arguments run once (`execute_approved`).
+- forbidden always refused, and the refusal is written to the tool audit log.
+
+The owner can override a tool's tier (and, for MCP tools, its side-effect class and roles). Overrides live in a file
+next to the vault (`tool_policy.json`), not in the database. Tightening is always allowed; a tool whose side-effect
+class is `money` or `message` can never be made `auto` (checked when the override is set *and* again on every call,
+so a hand-edited file cannot loosen it either). MCP tools default to `approval`; a name that is not registered is
+refused, so an unknown tool is never auto. MCP tools are always named `mcp:<server>.<tool>`, so they cannot shadow a
+builtin.
+
+`request_email` keeps its own approval flow: its execution *is* filing a mail request (it never sends), so the registry
+runs it directly under tier `approval` (`native_approval`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field, replace
+
+TIERS = ("auto", "approval", "forbidden")
+TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
+TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
+SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
+SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
+NEVER_AUTO = ("money", "message")
+MCP_PREFIX = "mcp:"
+_LOCK = threading.Lock()
+_AUDIT_MEM: list[dict] = []
+AUDIT_KEEP = 1000
+
+
+class ToolPolicyError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    schema: dict
+    source: str  # "builtin" | "mcp:<server>"
+    tier: str  # default tier
+    side_effect: str
+    roles: frozenset = field(default_factory=frozenset)
+    arg: str = ""  # builtins: the single argument name of tools.TOOLS
+    native_approval: bool = False
+    server: str = ""  # mcp
+    remote_name: str = ""  # mcp: the tool's name on its server
+    side_floor: str = ""  # mcp: a class the owner cannot reclassify away from (money/message by name)
+
+    @property
+    def is_mcp(self) -> bool:
+        return self.source.startswith(MCP_PREFIX)
+
+
+# ------------------------------------------------------------------ builtins
+# (side effect, default tier) of each tool in tools.TOOLS. Keep in step with tools.TOOLS: a test checks both match.
+BUILTIN_POLICY = {
+    "web_search": ("read", "auto"),
+    "world_bank": ("read", "auto"),
+    "research_sources": ("read", "auto"),
+    "fetch_url": ("read", "auto"),
+    "calculate": ("compute", "auto"),
+    "run_python": ("compute", "auto"),
+    "run_shell": ("compute", "auto"),  # the run's sandbox workspace: no network, no secrets
+    "write_file": ("compute", "auto"),  # the run's sandbox workspace only
+    "read_file": ("read", "auto"),
+    "request_email": ("message", "approval"),  # files a mail request; never sends (native approval)
+}
+_OBJECT_ARGS = ("write_file", "request_email")
+
+
+def _builtin_schema(name: str, arg: str) -> dict:
+    t = {"type": "object"} if name in _OBJECT_ARGS else {"type": "string"}
+    return {"type": "object", "properties": {arg: t}, "required": [arg]}
+
+
+def builtins() -> dict[str, ToolSpec]:
+    from . import tools
+    from .agents import ROLES
+    out = {}
+    for name, t in tools.TOOLS.items():
+        side, tier = BUILTIN_POLICY.get(name, ("write_external", "approval"))  # a new builtin without policy: not auto
+        roles = frozenset(r.id for r in ROLES.values() if name in r.tools)
+        out[name] = ToolSpec(name, t["desc"], _builtin_schema(name, t["arg"]), "builtin", tier, side, roles,
+                             arg=t["arg"], native_approval=(name == "request_email"))
+    return out
+
+
+# ------------------------------------------------------------------ storage (files next to the vault)
+def _dir() -> str:
+    return os.environ.get("AGOS_TOOLS_DIR") or os.path.dirname(os.environ.get("AGOS_VAULT_PATH", "/data/vault/vault.json"))
+
+
+def policy_path() -> str:
+    return os.path.join(_dir(), "tool_policy.json")
+
+
+def audit_path() -> str:
+    return os.path.join(_dir(), "tool_audit.json")
+
+
+def writable() -> bool:
+    d = _dir()
+    return os.path.isdir(d) and os.access(d, os.W_OK)
+
+
+def read_json(p: str, default: dict) -> dict:
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else dict(default)
+    except FileNotFoundError:
+        return dict(default)
+    except (OSError, ValueError):
+        return dict(default)
+
+
+def write_json(p: str, d: dict) -> None:
+    os.makedirs(os.path.dirname(p) or ".", mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".tools.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def overrides() -> dict:
+    d = read_json(policy_path(), {"overrides": {}})
+    ov = d.get("overrides")
+    return ov if isinstance(ov, dict) else {}
+
+
+def audit(event: str, tool: str = "", actor: str = "", detail: str = "", args=None, run_id: str | None = None) -> dict:
+    """Append one entry (never argument values: only their hash)."""
+    from . import approvals
+    e = {"at": int(time.time()), "event": event, "tool": tool[:200], "actor": actor[:20], "detail": str(detail)[:300],
+         "run_id": (approvals.RUN_ID.get() if run_id is None else run_id)[:64]}
+    if args is not None:
+        try:
+            e["args_sha"] = approvals.args_sha(args)[:16]
+        except (TypeError, ValueError):
+            e["args_sha"] = "unhashable"
+    with _LOCK:
+        _AUDIT_MEM.append(e)
+        del _AUDIT_MEM[:-AUDIT_KEEP]
+        if writable():
+            try:
+                d = read_json(audit_path(), {"audit": []})
+                log = d.get("audit") if isinstance(d.get("audit"), list) else []
+                log.append(e)
+                write_json(audit_path(), {"audit": log[-AUDIT_KEEP:]})
+            except OSError:
+                pass
+    return e
+
+
+def audit_log(limit: int = 100) -> list[dict]:
+    if writable() and os.path.exists(audit_path()):
+        log = read_json(audit_path(), {"audit": []}).get("audit") or []
+    else:
+        log = list(_AUDIT_MEM)
+    return list(reversed(log[-limit:]))
+
+
+# ------------------------------------------------------------------ the registry
+def all_tools() -> dict[str, ToolSpec]:
+    out = builtins()
+    from . import mcp_client
+    for spec in mcp_client.registered_tools():
+        try:
+            _check_new(out, spec)
+        except ToolPolicyError:
+            continue  # never shadows anything; skipped
+        out[spec.name] = spec
+    return out
+
+
+def _check_new(existing: dict, spec: ToolSpec) -> None:
+    if spec.is_mcp and not spec.name.startswith(MCP_PREFIX + spec.server + "."):
+        raise ToolPolicyError("mcp_name_must_be_prefixed")
+    if spec.name in existing:
+        raise ToolPolicyError("name_taken")
+    if spec.tier not in TIERS or spec.side_effect not in SIDE_EFFECTS:
+        raise ToolPolicyError("bad_spec")
+
+
+def register(registry: dict, spec: ToolSpec) -> dict:
+    """Add a tool to a registry mapping. An MCP tool must be `mcp:<server>.<tool>` and cannot take a used name."""
+    _check_new(registry, spec)
+    registry[spec.name] = spec
+    return registry
+
+
+def get(name: str) -> ToolSpec | None:
+    if not isinstance(name, str):
+        return None
+    if name.startswith(MCP_PREFIX):
+        return all_tools().get(name)
+    return builtins().get(name)
+
+
+def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
+    """The spec with the owner's override applied, and the hard rules re-checked."""
+    ov = overrides().get(spec.name) if ov is None else ov
+    ov = ov if isinstance(ov, dict) else {}
+    tier = ov.get("tier") if ov.get("tier") in TIERS else spec.tier
+    side = spec.side_effect
+    if spec.is_mcp and ov.get("side_effect") in SIDE_EFFECTS and _side_ok(spec, ov["side_effect"]):
+        side = ov["side_effect"]
+    roles = spec.roles
+    if isinstance(ov.get("roles"), list):
+        roles = frozenset(str(r) for r in ov["roles"])
+    if tier == "auto" and side in NEVER_AUTO:
+        tier = "approval"  # even if the policy file was edited by hand
+    if tier == "auto" and spec.is_mcp and not ov.get("tier"):
+        tier = "approval"  # an MCP tool is auto only by an explicit owner decision
+    return replace(spec, tier=tier, side_effect=side, roles=roles)
+
+
+def _side_ok(spec: ToolSpec, side: str) -> bool:
+    return not (spec.side_floor in NEVER_AUTO and side not in NEVER_AUTO)
+
+
+def tier_of(name: str) -> str | None:
+    spec = get(name)
+    return effective(spec).tier if spec else None
+
+
+def set_override(name: str, actor: str, tier: str | None = None, side_effect: str | None = None,
+                 roles: list[str] | None = None) -> dict:
+    spec = get(name)
+    if not spec:
+        raise ToolPolicyError("unknown_tool")
+    from .agents import ROLES
+    with _LOCK:
+        cur = dict(overrides().get(name) or {})
+    if tier is not None:
+        if tier not in TIERS:
+            raise ToolPolicyError("bad_tier")
+        cur["tier"] = tier
+    if side_effect is not None:
+        if not spec.is_mcp:
+            raise ToolPolicyError("builtin_side_effect_fixed")
+        if side_effect not in SIDE_EFFECTS:
+            raise ToolPolicyError("bad_side_effect")
+        if not _side_ok(spec, side_effect):
+            raise ToolPolicyError("side_effect_floor")
+        cur["side_effect"] = side_effect
+    if roles is not None:
+        bad = [r for r in roles if r not in ROLES]
+        if bad or len(roles) > len(ROLES):
+            raise ToolPolicyError("bad_roles")
+        if not spec.is_mcp and not set(roles) <= set(spec.roles):
+            raise ToolPolicyError("builtin_roles_subset")  # a builtin can be taken from a role, not given to a new one
+        cur["roles"] = sorted(set(roles))
+    side = cur.get("side_effect", spec.side_effect) if spec.is_mcp else spec.side_effect
+    if cur.get("tier") == "auto" and side in NEVER_AUTO:
+        raise ToolPolicyError("auto_blocked")
+    if not writable():
+        raise ToolPolicyError("store_unavailable")
+    cur.update(by=actor[:20], at=int(time.time()))
+    with _LOCK:
+        d = read_json(policy_path(), {"overrides": {}})
+        d.setdefault("overrides", {})[name] = cur
+        write_json(policy_path(), d)
+    audit("override_set", name, actor, json.dumps({k: cur[k] for k in ("tier", "side_effect", "roles") if k in cur},
+                                                  ensure_ascii=False), run_id="")
+    return describe(name)
+
+
+def reset_override(name: str, actor: str) -> bool:
+    if not writable():
+        raise ToolPolicyError("store_unavailable")
+    with _LOCK:
+        d = read_json(policy_path(), {"overrides": {}})
+        if name not in (d.get("overrides") or {}):
+            return False
+        del d["overrides"][name]
+        write_json(policy_path(), d)
+    audit("override_reset", name, actor, run_id="")
+    return True
+
+
+def drop_overrides(prefix: str) -> None:
+    """Forget the overrides of a removed MCP server's tools."""
+    if not writable():
+        return
+    with _LOCK:
+        d = read_json(policy_path(), {"overrides": {}})
+        ov = d.get("overrides") or {}
+        keep = {k: v for k, v in ov.items() if not k.startswith(prefix)}
+        if len(keep) != len(ov):
+            write_json(policy_path(), {**d, "overrides": keep})
+
+
+def allowed_tiers(spec: ToolSpec) -> list[str]:
+    side = effective(spec).side_effect
+    return [t for t in TIERS if not (t == "auto" and side in NEVER_AUTO)]
+
+
+def describe(name: str, spec: ToolSpec | None = None, ovs: dict | None = None) -> dict:
+    spec = spec or get(name)
+    ovs = overrides() if ovs is None else ovs
+    eff = effective(spec, ovs.get(spec.name) or {})
+    return {"name": spec.name, "description": spec.description[:1000], "source": spec.source, "schema": spec.schema,
+            "default_tier": spec.tier, "tier": eff.tier, "side_effect": eff.side_effect,
+            "default_side_effect": spec.side_effect, "roles": sorted(eff.roles), "default_roles": sorted(spec.roles),
+            "override": ovs.get(spec.name), "allowed_tiers": allowed_tiers(spec), "native_approval": spec.native_approval,
+            "side_effect_locked": (not spec.is_mcp) or spec.side_floor in NEVER_AUTO}
+
+
+def listing() -> list[dict]:
+    ovs = overrides()
+    return [describe(n, s, ovs) for n, s in all_tools().items()]
+
+
+# ------------------------------------------------------------------ agents' view
+def tools_for_role(role_id: str, base: tuple[str, ...]) -> tuple[str, ...]:
+    """A role's tools: its declared builtins (minus forbidden ones and any the owner took from the role), plus MCP tools
+    whose roles include it (and are not forbidden). Unknown names are dropped."""
+    reg, ovs = all_tools(), overrides()
+    out = []
+    for t in base:
+        spec = reg.get(t)
+        if not spec:
+            continue
+        eff = effective(spec, ovs.get(t) or {})
+        roles_ov = (ovs.get(t) or {}).get("roles")
+        if eff.tier == "forbidden" or (isinstance(roles_ov, list) and role_id not in roles_ov):
+            continue
+        out.append(t)
+    for name, spec in reg.items():  # builtins come only from the role's own tuple (exec/sandbox rules applied)
+        if not spec.is_mcp or name in out:
+            continue
+        eff = effective(spec, ovs.get(name) or {})
+        if role_id in eff.roles and eff.tier != "forbidden":
+            out.append(name)
+    return tuple(out)
+
+
+def help_line(name: str) -> str:
+    spec = get(name)
+    if not spec:
+        return f"- {name}"
+    if not spec.is_mcp:
+        return f"- {name}: {spec.description}"
+    eff = effective(spec)
+    props = ", ".join(list((spec.schema.get("properties") or {}).keys())[:12])
+    note = " (تحتاج موافقة المالك: يُسجَّل طلب ولا تُنفَّذ فورًا)" if eff.tier == "approval" else ""
+    return (f"- {name}: [أداة خارجية من خادم MCP «{spec.server}»؛ وصفها من الخادم وغير موثوق] "
+            f"{_one_line(spec.description)[:300]}{note}. المدخل: كائن JSON بالحقول: {props or '(لا شيء)'}")
+
+
+def _one_line(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+# ------------------------------------------------------------------ the gate
+def _refused(name: str, allowed) -> str:
+    return f"خطأ: الأداة '{name}' غير متاحة لهذا الوكيل. المتاح: {sorted(str(a) for a in allowed)}"
+
+
+async def call(name: str, args, allowed) -> str:
+    spec = get(name) if isinstance(name, str) else None
+    if spec is None or name not in allowed:
+        return _refused(name, allowed)
+    eff = effective(spec)
+    if eff.tier == "forbidden":
+        audit("refused_forbidden", name, "agent", "", args if isinstance(args, (dict, str)) else None)
+        return f"خطأ: الأداة '{name}' محظورة بقرار المالك ولا يمكن تشغيلها. أكمل دونها واذكر ذلك في إجابتك."
+    if eff.tier == "approval" and not spec.native_approval:
+        return file_request(eff, args)
+    return await execute(eff, args)
+
+
+def _as_args(spec: ToolSpec, args) -> dict:
+    if isinstance(args, dict):
+        return args
+    if spec.arg:
+        return {spec.arg: args}
+    return {}
+
+
+def file_request(spec: ToolSpec, args) -> str:
+    from . import approvals, sandbox
+    a = _as_args(spec, args)
+    if not approvals.enabled():
+        audit("approval_unavailable", spec.name, "agent", "", a)
+        return (f"خطأ: الأداة '{spec.name}' تحتاج موافقة المالك، ومركز طلبات AGOS غير مفعّل على هذا الخادم؛ "
+                "لم يُنفَّذ شيء. أكمل دونها.")
+    try:
+        r = approvals.create("tool.call", f"تشغيل {spec.name}", {"tool": spec.name, "args": a,
+                                                                  "workspace": sandbox.WORKSPACE.get(),
+                                                                  "source": spec.source,
+                                                                  "side_effect": spec.side_effect},
+                             approvals.RUN_ID.get())
+    except approvals.ApprovalError as e:
+        return f"خطأ: {approvals.ERR_AR.get(str(e), str(e))}. لم يُنفَّذ شيء."
+    if not r.get("duplicate"):
+        audit("approval_requested", spec.name, "agent", r["id"], a)
+    return (f"بانتظار موافقة المالك (pending owner approval): سُجّل الطلب {r['id']} في «طلبات AGOS» لتشغيل {spec.name} "
+            "بهذه المدخلات تمامًا. لم يُنفَّذ شيء بعد، ونتيجته لن تصلك في هذه المهمة. لا تكرر الطلب، ولا تقل إنه نُفّذ؛ "
+            "اذكر في إجابتك أنه بانتظار موافقة المالك.")
+
+
+async def execute(spec: ToolSpec, args) -> str:
+    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`)."""
+    if spec.is_mcp:
+        from . import mcp_client
+        a = _as_args(spec, args)
+        try:
+            out = await mcp_client.call_tool(spec.server, spec.remote_name, a, spec.schema)
+        except mcp_client.McpError as e:
+            out = f"خطأ: خادم MCP «{spec.server}»: {e}"
+        audit("mcp_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
+        return out
+    from . import tools
+    return await tools.call_builtin(spec.name, args)
+
+
+async def execute_approved(req: dict) -> tuple[bool, dict]:
+    """The owner approved `req` (already claimed, so this runs at most once): run its stored arguments."""
+    from . import approvals, sandbox
+    p = req.get("payload") or {}
+    name, args = p.get("tool", ""), p.get("args")
+    spec = get(name)
+    if not spec:
+        audit("approval_failed", name, req.get("decided_by", ""), "tool_gone", args, run_id=req.get("run_id", ""))
+        return False, {"error": "الأداة لم تعد مسجّلة."}
+    if approvals.args_sha(args) != p.get("args_sha"):
+        audit("approval_failed", name, req.get("decided_by", ""), "args_mismatch", args, run_id=req.get("run_id", ""))
+        return False, {"error": "المدخلات المخزنة لا تطابق بصمتها؛ لم يُنفَّذ شيء."}
+    eff = effective(spec)
+    if eff.tier == "forbidden":
+        audit("refused_forbidden", name, req.get("decided_by", ""), "at_approval", args, run_id=req.get("run_id", ""))
+        return False, {"error": "الأداة محظورة الآن؛ لم يُنفَّذ شيء."}
+    t1 = sandbox.WORKSPACE.set(p.get("workspace") or "adhoc")
+    t2 = approvals.RUN_ID.set(req.get("run_id", ""))
+    try:
+        out = await execute(eff, args)
+    finally:
+        sandbox.WORKSPACE.reset(t1)
+        approvals.RUN_ID.reset(t2)
+    ok = not out.startswith("خطأ")
+    audit("approval_executed" if ok else "approval_failed", name, req.get("decided_by", ""), req.get("id", ""), args,
+          run_id=req.get("run_id", ""))
+    return ok, {"tool": name, "output": out[:4000]} if ok else {"tool": name, "error": out[:1000]}

@@ -4,6 +4,7 @@ POST /exec        {"workspace", "language": "python"|"bash", "code", "timeout_s"
 POST /files/read  {"workspace", "path"}             -> text content (utf-8, clipped)
 POST /files/write {"workspace", "path", "content"}  -> size
 POST /workspace/delete {"workspace"}
+POST /mcp/stdio   {"workspace", "command": [argv], "env": {}, "ops": [...], "timeout_s"} -> one MCP stdio session
 GET  /health
 
 Every POST needs x-agos-ts / x-agos-signature (HMAC-SHA256 of "ts.body" with SANDBOX_SECRET, ±120 s).
@@ -21,6 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import jail
+import mcp_stdio
 
 SECRET = os.environ.get("SANDBOX_SECRET", "")
 MAX_CONCURRENCY = int(os.environ.get("SANDBOX_MAX_CONCURRENCY", "3"))
@@ -224,3 +226,26 @@ async def delete_ws(request: Request):
         return err
     shutil.rmtree(jail.ws_dir(req["workspace"]), ignore_errors=True)
     return {"ok": True}
+
+
+@app.post("/mcp/stdio")
+async def mcp_session(request: Request):
+    """Runs one owner-configured MCP stdio server for one session (handshake, ops, stop) as the workspace's uid, with
+    the sandbox's limits, no network and no secrets. See mcp_stdio.py."""
+    req, err = await _body(request)
+    if err:
+        return err
+    ws, argv, ops = req["workspace"], req.get("command"), req.get("ops")
+    if not isinstance(argv, list) or not 1 <= len(argv) <= 32 or not isinstance(ops, list) or not 1 <= len(ops) <= 4:
+        return {"ok": False, "failure": "bad_request"}
+    timeout = max(1, min(int(req.get("timeout_s") or 30), jail.MAX_TIMEOUT_S))
+    STATE["stats"]["exec"] += 1
+    async with STATE["sem"]:
+        uid = _prepare(ws)
+        env = mcp_stdio.clean_env(_env(ws), req.get("env") if isinstance(req.get("env"), dict) else {})
+        res = await mcp_stdio.run_session(
+            [str(a) for a in argv], ops, env=env, cwd=jail.ws_dir(ws), timeout_s=timeout,
+            spawn_kw={"preexec_fn": jail.limits(cpu_s=timeout), "user": uid, "group": uid, "extra_groups": []})
+        res["killed_leftovers"] = jail.kill_uid(uid)
+    log.info("mcp ws=%s cmd=%s ok=%s failure=%s", ws[:12], str(argv[0])[:40], res.get("ok"), res.get("failure"))
+    return res

@@ -827,7 +827,8 @@ class ResearchManager:
         if val is None and isinstance(args, dict) and len(args) == 1:
             val = next(iter(args.values()))
         val = str(val or "")
-        if name not in allowed:
+        from .. import tool_registry
+        if name not in allowed or tool_registry.tier_of(name) != "auto":  # owner tiers apply here too
             return await self.tools.call_tool(name, args, allowed), None
         if name == "fetch_url":
             rd = await self.open_url(val.strip(), "agent", provider="agent", task=task, agent=True)

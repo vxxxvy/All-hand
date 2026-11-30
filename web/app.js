@@ -756,7 +756,7 @@ async function adminLoad() {
     const sel = $("#secretName");
     sel.innerHTML = Object.keys(s.known).filter((n) => n !== "GOOGLE_REFRESH_TOKEN")
       .map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
-    await Promise.all([loadSecrets(), loadGoogle(), loadRequests(), loadWhatsApp()]);
+    await Promise.all([loadSecrets(), loadGoogle(), loadRequests(), loadTools(), loadWhatsApp()]);
   } catch (e) {
     adminShow(false);
     if (e.status === 401 || e.status === 429) { try { sessionStorage.removeItem(ADMIN_KEY); } catch { /* */ } }
@@ -791,19 +791,25 @@ async function loadGoogle() {
 const REQ_ST = {pending: "بانتظارك", approved: "قيد التنفيذ", done: "نُفّذ", failed: "فشل التنفيذ", rejected: "مرفوض"};
 function reqItem(r, actions) {
   const p = r.payload || {};
-  const res = r.result ? (r.status === "done" ? `أُرسل من ${esc(r.result.from || "")}` : esc(r.result.error || r.result.reason || "")) : "";
+  const res = r.result ? (r.status === "done" ? (r.kind === "tool.call" ? `نُفّذت: ${esc(String(r.result.output || "").slice(0, 300))}`
+    : `أُرسل من ${esc(r.result.from || "")}`) : esc(r.result.error || r.result.reason || "")) : "";
   return `<li class="req ${esc(r.status)}"><div class="req-head"><b>${esc(KIND_AR[r.kind] || r.kind)}</b>
     <span class="muted small">${esc(REQ_ST[r.status] || r.status)} · ${esc(fmtT(r.created))}${r.run_id ? ` · المهمة <code dir="ltr">${esc(r.run_id)}</code>` : ""}</span></div>
     ${r.kind === "mail.send" ? `<dl class="small"><dt>إلى</dt><dd dir="ltr">${esc(p.to)}</dd><dt>الموضوع</dt><dd dir="auto">${esc(p.subject)}</dd></dl>
       <pre class="req-body" dir="auto">${esc(p.body)}</pre>` : ""}
+    ${r.kind === "tool.call" ? `<dl class="small"><dt>الأداة</dt><dd dir="ltr"><code>${esc(p.tool)}</code></dd>
+      <dt>الأثر</dt><dd>${esc(SIDE_AR[p.side_effect] || p.side_effect || "")}</dd></dl>
+      <pre class="req-body" dir="ltr">${esc(JSON.stringify(p.args, null, 2))}</pre>` : ""}
     ${r.kind === "whatsapp.send" ? `<dl class="small"><dt>إلى</dt><dd dir="ltr">+${esc(p.to)}</dd><dt>التكلفة</dt><dd>${esc((p.cost || {}).label_ar || "")}</dd>
       ${p.type === "template" ? `<dt>القالب</dt><dd dir="ltr">${esc(p.template)} (${esc(p.language)})</dd>` : ""}</dl>
       ${p.type === "text" ? `<pre class="req-body" dir="auto">${esc(p.text)}</pre>` : ""}` : ""}
     ${res ? `<p class="small muted">${res}</p>` : ""}
-    ${actions ? `<div class="actions"><button type="button" class="sm" data-approve="${esc(r.id)}">موافقة وإرسال</button>
+    ${actions ? `<div class="actions"><button type="button" class="sm" data-approve="${esc(r.id)}" data-kind="${esc(r.kind)}">${r.kind === "tool.call" ? "موافقة وتشغيل" : "موافقة وإرسال"}</button>
       <button type="button" class="ghost sm danger" data-reject="${esc(r.id)}">رفض</button></div>` : ""}</li>`;
 }
-const KIND_AR = {"mail.send": "إرسال بريد", "whatsapp.send": "رسالة واتساب"};
+const KIND_AR = {"mail.send": "إرسال بريد", "tool.call": "تشغيل أداة", "whatsapp.send": "رسالة واتساب"};
+const SIDE_AR = {read: "قراءة", compute: "حساب", write_external: "كتابة خارجية", money: "مال", message: "مراسلة"};
+const TIER_AR = {auto: "تلقائي", approval: "بموافقة المالك", forbidden: "محظور"};
 async function loadRequests() {
   let d;
   try { d = await adminApi("/api/admin/requests"); }
@@ -821,9 +827,10 @@ $("#reqList").addEventListener("click", async (e) => {
   e.target.disabled = true;
   try {
     if (a) {
-      if (!confirm("إرسال هذه الرسالة كما هي من حساب AGOS؟")) { e.target.disabled = false; return; }
+      const isTool = e.target.dataset.kind === "tool.call";
+      if (!confirm(isTool ? "تشغيل هذه الأداة بهذه المدخلات تمامًا، مرة واحدة؟" : "إرسال هذه الرسالة كما هي من حساب AGOS؟")) { e.target.disabled = false; return; }
       const r = await adminApi(`/api/admin/requests/${encodeURIComponent(a)}/approve`, {method: "POST"});
-      adminMsg(`أُرسلت الرسالة إلى ${r.request.payload.to}.`);
+      adminMsg(isTool ? `نُفّذت الأداة ${r.request.payload.tool} مرة واحدة.` : `أُرسلت الرسالة إلى ${r.request.payload.to}.`);
     } else {
       const reason = prompt("سبب الرفض (اختياري):", "") ?? null;
       if (reason === null) { e.target.disabled = false; return; }
@@ -912,3 +919,73 @@ $("#mailTest").onclick = async () => {
   }
   adminLoad();
 })();
+
+// ---------- Tools and permissions (tool registry tiers, MCP servers) ----------
+async function loadTools() {
+  let d, m;
+  try { [d, m] = await Promise.all([adminApi("/api/admin/tools"), adminApi("/api/admin/mcp/servers")]); }
+  catch (e) { $("#toolList").innerHTML = `<li class="muted small">${esc(e.message)}</li>`; return; }
+  $("#toolList").innerHTML = d.tools.map((t) => `<li class="tool-row"><div class="req-head"><code dir="ltr">${esc(t.name)}</code>
+    <span class="muted small">${esc(t.source === "builtin" ? "مدمجة" : t.source)} · ${esc(SIDE_AR[t.side_effect] || t.side_effect)}${t.roles.length ? " · " + esc(t.roles.join("، ")) : ""}</span></div>
+    <div class="actions"><label class="small">المستوى <select data-tier="${esc(t.name)}" aria-label="مستوى ${esc(t.name)}">${t.allowed_tiers.map((x) =>
+      `<option value="${esc(x)}"${x === t.tier ? " selected" : ""}>${esc(TIER_AR[x] || x)}</option>`).join("")}</select></label>
+      ${t.override ? `<button type="button" class="ghost sm" data-reset="${esc(t.name)}">الافتراضي (${esc(TIER_AR[t.default_tier] || t.default_tier)})</button>` : ""}</div></li>`).join("");
+  $("#mcpList").innerHTML = m.servers.length ? m.servers.map((s) => `<li class="req"><div class="req-head"><b dir="ltr">${esc(s.name)}</b>
+    <span class="muted small">${esc(s.transport)} · ${fmtN(s.tools.length)} أداة${s.refreshed ? " · " + esc(fmtT(s.refreshed)) : ""}</span></div>
+    <p class="small muted" dir="ltr">${esc(s.url || (s.command || []).join(" "))}</p>
+    ${s.last_error ? `<p class="small" style="color:var(--bad)">${esc(s.last_error)}</p>` : ""}
+    ${(s.rejected || []).length ? `<p class="small muted">رُفضت ${fmtN(s.rejected.length)} أداة لمخالفتها القيود.</p>` : ""}
+    <div class="actions"><button type="button" class="ghost sm" data-mcp-refresh="${esc(s.name)}">تحديث القائمة</button>
+      <button type="button" class="ghost sm danger" data-mcp-del="${esc(s.name)}">حذف</button></div></li>`).join("")
+    : `<li class="muted small">لا توجد خوادم MCP.${m.stdio_available ? "" : " (stdio غير متاح: بيئة التنفيذ غير مفعّلة)"}</li>`;
+  try {
+    const a = await adminApi("/api/admin/tools/audit?limit=40");
+    $("#toolAudit").innerHTML = a.audit.map((x) => `<li>${esc(fmtT(x.at))} — ${esc(x.event)} <code dir="ltr">${esc(x.tool)}</code> ${esc(x.detail || "")}</li>`).join("");
+  } catch { /* the list above already shows the error */ }
+}
+$("#toolsRefresh").onclick = loadTools;
+$("#toolList").addEventListener("change", async (e) => {
+  const n = e.target.dataset?.tier; if (!n) return;
+  try { await adminApi(`/api/admin/tools/${encodeURIComponent(n)}/policy`, {method: "PUT", body: JSON.stringify({tier: e.target.value})});
+    adminMsg(`صار مستوى ${n}: ${TIER_AR[e.target.value]}.`); } catch (err) { adminMsg(err.message, true); }
+  await loadTools();
+});
+$("#toolList").addEventListener("click", async (e) => {
+  const n = e.target.dataset?.reset; if (!n) return;
+  try { await adminApi(`/api/admin/tools/${encodeURIComponent(n)}/policy`, {method: "DELETE"}); adminMsg(`أُعيد ${n} إلى الافتراضي.`); }
+  catch (err) { adminMsg(err.message, true); }
+  await loadTools();
+});
+$("#mcpTransport").onchange = () => {
+  const stdio = $("#mcpTransport").value === "stdio";
+  for (const id of ["#mcpUrlWrap", "#mcpHdrWrap", "#mcpHdrValWrap"]) $(id).classList.toggle("hidden", stdio);
+  $("#mcpCmdWrap").classList.toggle("hidden", !stdio);
+};
+$("#mcpAdd").onclick = async () => {
+  const transport = $("#mcpTransport").value;
+  const body = {name: $("#mcpName").value.trim(), transport,
+    roles: $("#mcpRoles").value.split(/[,،]/).map((x) => x.trim()).filter(Boolean)};
+  if (transport === "http") {
+    body.url = $("#mcpUrl").value.trim();
+    const hn = $("#mcpHdrName").value.trim(), hv = $("#mcpHdrValue").value;
+    if (hn && hv) body.headers = {[hn]: hv};
+  } else body.command = $("#mcpCmd").value.split("\n").map((x) => x.trim()).filter(Boolean);
+  $("#mcpAdd").disabled = true;
+  try { const r = await adminApi("/api/admin/mcp/servers", {method: "POST", body: JSON.stringify(body)});
+    $("#mcpHdrValue").value = "";
+    adminMsg(r.server.last_error ? `أُضيف ${r.server.name} وتعذّر جلب أدواته: ${r.server.last_error}` : `أُضيف ${r.server.name} مع ${r.server.tools.length} أداة (بموافقتك افتراضيًا).`, !!r.server.last_error);
+  } catch (err) { adminMsg(err.message, true); }
+  $("#mcpAdd").disabled = false;
+  await loadTools();
+};
+$("#mcpList").addEventListener("click", async (e) => {
+  const rf = e.target.dataset?.mcpRefresh, del = e.target.dataset?.mcpDel;
+  if (!rf && !del) return;
+  if (del && !confirm(`حذف خادم MCP ${del} وأدواته وأسراره؟`)) return;
+  e.target.disabled = true;
+  try {
+    if (rf) { const r = await adminApi(`/api/admin/mcp/servers/${encodeURIComponent(rf)}/refresh`, {method: "POST"}); adminMsg(`${rf}: ${r.server.tools.length} أداة.`); }
+    else { await adminApi(`/api/admin/mcp/servers/${encodeURIComponent(del)}`, {method: "DELETE"}); adminMsg(`حُذف ${del}.`); }
+  } catch (err) { adminMsg(err.message, true); }
+  await loadTools();
+});

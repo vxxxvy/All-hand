@@ -70,6 +70,8 @@ async def shutdown_runs(wait: float = 10):
 
 app = FastAPI(title="All-hand", version="3.1.0", lifespan=lifespan)
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
+from . import tool_admin  # noqa: E402
+app.include_router(tool_admin.router)  # owner API: tool tiers and MCP servers (app/tool_admin.py)
 app.include_router(exec_guard.router)  # owner API for code-execution tokens; 404 unless ALLOW_CODE_EXEC=1
 from . import whatsapp as whatsapp_api  # noqa: E402
 app.include_router(whatsapp_api.router)  # WhatsApp Cloud API webhook + owner inbox (app/whatsapp.py)

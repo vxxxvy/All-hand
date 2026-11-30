@@ -46,7 +46,14 @@ TAG_RULE = ("وسم كل رقم مهم بمصدره بجانبه: (المصدر:
 def _tool_help(tools: tuple[str, ...]) -> str:
     if not tools:
         return "لا توجد أدوات لهذا الدور؛ أجب من معرفتك وحدد ما لست متأكدًا منه."
-    return "\n".join(f"- {t}: {TOOLS[t]['desc']}" for t in tools)
+    from . import tool_registry
+    return "\n".join(f"- {t}: {TOOLS[t]['desc']}" if t in TOOLS else tool_registry.help_line(t) for t in tools)
+
+
+def role_tools(role: Role, can_exec: bool) -> tuple[str, ...]:
+    """The role's tools as the tool registry allows them now (owner tiers/roles, registered MCP tools)."""
+    from . import tool_registry
+    return tool_registry.tools_for_role(role.id, tuple(t for t in role.tools if exec_allowed(t, can_exec)))
 
 
 def _research_rules(tools: tuple[str, ...]) -> str:
@@ -70,7 +77,7 @@ def _research_rules(tools: tuple[str, ...]) -> str:
 
 
 def system_prompt(role: Role, can_exec: bool) -> str:
-    tools = tuple(t for t in role.tools if exec_allowed(t, can_exec))
+    tools = role_tools(role, can_exec)
     return f"""أنت وكيل متخصص ضمن فريق يديره منسق. دورك: {role.name}.
 مهمتك: {role.mission}
 
@@ -160,7 +167,7 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
     """Tool-using loop. Returns {"output", "confidence", "sources", "steps"}."""
     searched, nudged = False, False
     can_search = bool({"web_search", "fetch_url"} & set(role.tools))
-    allowed = {t for t in role.tools if exec_allowed(t, can_exec)}
+    allowed = set(role_tools(role, can_exec))
     messages = [{"role": "system", "content": system_prompt(role, can_exec)},
                 {"role": "user", "content": f"المهمة:\n{task}\n\nسياق من المنسق ونتائج زملائك:\n{context or '(لا يوجد)'}"}]
     steps, read = 0, []  # read: pages fetch_url actually returned (HTTP 2xx), kept as sources whatever the model claims

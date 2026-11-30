@@ -8,6 +8,10 @@ pending → approved → done | failed, or pending → rejected, under a lock, s
 Storage: one JSON file next to the vault (`AGOS_REQUESTS_PATH`, default /data/vault/requests.json, mode 600). It is a
 file, not a DB table, so it needs no production migration. Limits: 50 pending requests overall and 3 per run, so a
 public visitor's tasks cannot flood the owner's queue.
+
+Kinds: `email.send` (the original mail flow) and `tool.call` (a tool in the approval tier, see app/tool_registry.py).
+A `tool.call` request stores the tool name, the exact arguments and their sha256; approval executes exactly those
+arguments once, after re-checking that the tool still exists and is not forbidden.
 """
 from __future__ import annotations
 
@@ -21,7 +25,8 @@ import threading
 import time
 
 RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("approvals_run_id", default="")
-KINDS = {"mail.send": "إرسال بريد", "whatsapp.send": "رسالة واتساب"}
+KINDS = {"mail.send": "إرسال بريد", "tool.call": "تشغيل أداة", "whatsapp.send": "رسالة واتساب"}
+MAX_TOOL_ARGS = 20_000
 MAX_PENDING, MAX_PER_RUN, KEEP = 50, 3, 500
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
 _LOCK = threading.Lock()
@@ -81,11 +86,36 @@ def validate_mail(payload: dict) -> dict:
     return {"to": to, "subject": subject, "body": body}
 
 
+def args_sha(args) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def validate_tool_call(payload: dict) -> dict:
+    """A tool call waiting for the owner (app/tool_registry.py): the exact arguments that will run, and their hash."""
+    tool = str(payload.get("tool") or "")
+    args = payload.get("args")
+    if not tool or len(tool) > 200:
+        raise ApprovalError("bad_tool")
+    if not isinstance(args, dict):
+        raise ApprovalError("bad_args")
+    try:
+        size = len(json.dumps(args, ensure_ascii=False))
+    except (TypeError, ValueError) as e:
+        raise ApprovalError("bad_args") from e
+    if size > MAX_TOOL_ARGS:
+        raise ApprovalError("args_too_large")
+    return {"tool": tool, "args": args, "args_sha": args_sha(args), "workspace": str(payload.get("workspace") or "")[:64],
+            "source": str(payload.get("source") or "")[:80], "side_effect": str(payload.get("side_effect") or "")[:20]}
+
+
 def create(kind: str, title: str, payload: dict, run_id: str = "", source: str = "agent") -> dict:
     if kind not in KINDS:
         raise ApprovalError("bad_kind")
     if kind == "mail.send":
         payload = validate_mail(payload)
+    elif kind == "tool.call":
+        payload = validate_tool_call(payload)
     elif kind == "whatsapp.send":  # cost guard runs before anything is queued (app/whatsapp.py)
         from . import whatsapp
         payload = whatsapp.validate_request(payload)
@@ -93,6 +123,12 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
     with _LOCK:
         d = _load()
         pending = [r for r in d["requests"] if r["status"] == "pending"]
+        if kind == "tool.call":  # the same call asked again by the same run is the same request
+            same = next((r for r in pending if r["kind"] == kind and r.get("run_id") == run_id[:64]
+                         and r["payload"].get("tool") == payload["tool"]
+                         and r["payload"].get("args_sha") == payload["args_sha"]), None)
+            if same:
+                return dict(same, duplicate=True)
         if len(pending) >= MAX_PENDING:
             raise ApprovalError("queue_full")
         if run_id and sum(1 for r in pending if r.get("run_id") == run_id) >= MAX_PER_RUN:
@@ -170,7 +206,9 @@ def status() -> dict:
 
 ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing_subject_or_body": "الموضوع أو النص فارغ",
           "body_too_long": "النص أطول من 20 ألف حرف", "queue_full": "قائمة الطلبات ممتلئة (50 طلبًا بانتظار المالك)",
-          "run_limit": "بلغت هذه المهمة حد 3 طلبات بانتظار الموافقة", "store_unreadable": "تعذّرت قراءة سجل الطلبات"}
+          "run_limit": "بلغت هذه المهمة حد 3 طلبات بانتظار الموافقة", "store_unreadable": "تعذّرت قراءة سجل الطلبات",
+          "bad_tool": "اسم الأداة غير صالح", "bad_args": "مدخلات الأداة يجب أن تكون كائن JSON",
+          "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف"}
 
 
 async def request_email(spec) -> str:
