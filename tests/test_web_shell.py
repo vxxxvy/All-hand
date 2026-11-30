@@ -37,3 +37,16 @@ def test_shell_loaded_and_mobile_ready():
     assert "/static/shell.js" in html and "viewport-fit=cover" in html
     for needle in ('class="tabbar', 'id="palette"', 'id="memSheet"', 'data-stab="owner"', 'data-otab="telegram"'):
         assert needle in html, needle
+
+
+def test_v4_build_present_and_served():
+    """The React interface is committed as built files so the server image needs no node."""
+    html = (WEB / "v4" / "index.html").read_text(encoding="utf-8")
+    assert 'lang="ar"' in html and 'dir="rtl"' in html and "All-hand AGOS" in html
+    for ref in re.findall(r'(?:src|href)="(/static/v4/[^"]+)"', html):
+        assert (WEB / ref.removeprefix("/static/")).exists(), ref
+    from fastapi.testclient import TestClient
+    from app.main import app
+    c = TestClient(app)
+    assert "/static/v4/assets/" in c.get("/").text
+    assert c.get("/classic").status_code == 200 and 'id="' in c.get("/classic").text

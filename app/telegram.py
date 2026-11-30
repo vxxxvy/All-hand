@@ -308,6 +308,17 @@ async def _on_message(m: dict) -> None:
         return
     lk = link()
     if not _is_owner(lk, chat, user):
+        from . import auth
+        oid = auth.owner_id()
+        if oid and str(user.get("id")) == oid and chat.get("id") == user.get("id"):  # the configured owner pressed Start
+            p = auth.profile()
+            auth._link_telegram(int(oid), p)
+            lk2 = link() or {}
+            lk2["username"] = user.get("username") or user.get("first_name", "")
+            _save_link(lk2)
+            await send(chat["id"], "أهلًا بك. هذا البوت مربوط بحسابك في AGOS.\n"
+                                   "ستصلك هنا رموز الدخول، وتقدّم المهام، والأسئلة، وطلبات الموافقة.\n\n" + HELP)
+            return
         code = text[len("/start"):].strip().upper() if text.startswith("/start") else ""
         if code and _PAIR and time.time() < _PAIR["until"] and \
                 hmac.compare_digest(hashlib.sha256(code.encode()).hexdigest(), _PAIR["sha"]):
