@@ -317,6 +317,9 @@ async def requests_approve(req_id: str, request: Request, x_admin_code: str | No
         if r["kind"] == "mail.send":
             p = r["payload"]
             out = await gmail_send(p["to"], p["subject"], p["body"], {"X-AGOS-Request": r["id"]})
+        elif r["kind"] == "browser.session_read":  # one read-only render with the owner's authorized session
+            from . import browser_sessions
+            out = await browser_sessions.execute_request(r, actor)
         elif r["kind"] == "tool.call":  # the stored arguments, once (claim() above is the once)
             from . import tool_registry
             ok, out = await tool_registry.execute_approved(r)

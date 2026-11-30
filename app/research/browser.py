@@ -104,9 +104,13 @@ class BrowserClient:
         self.secret = secret or os.environ.get("BROWSER_WORKER_SECRET", "")
         self.transport = transport  # httpx transport (tests use a mock worker)
 
-    async def render(self, req: BrowserRequest) -> BrowserResult:
+    async def render(self, req: BrowserRequest, session: dict | None = None) -> BrowserResult:
+        """`session` (server-side only, from app/browser_sessions.py) is the decrypted authorized session; it is
+        added to the signed body for this one request and never stored on the request object or logged."""
         if not (self.url and self.secret):
             return BrowserResult(False, req.url, failure="worker_unavailable")
+        if session is not None and not req.use_authorized_session:
+            return BrowserResult(False, req.url, failure="needs_human_approval", needs_human="login")
         bad = req.validate()
         if bad:
             return BrowserResult(False, req.url, failure=bad, needs_human="login" if bad == "needs_human_approval" else None)
@@ -116,7 +120,11 @@ class BrowserClient:
         if not await asyncio.to_thread(tools._resolve_public, urlparse(req.url).hostname):
             return BrowserResult(False, req.url, failure="unsafe_address")
         import httpx
-        body = json.dumps(asdict(req), ensure_ascii=False).encode()
+        payload = asdict(req)
+        if session is not None:
+            payload["session"] = session
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        del payload
         ts = int(time.time())
         headers = {"content-type": "application/json", "x-agos-ts": str(ts), "x-agos-signature": sign(self.secret, body, ts)}
         try:

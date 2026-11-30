@@ -20,3 +20,13 @@ networks:
 
 No `ports:` for `browser`: only the app can reach it. Check it with
 `docker compose exec app python -c "from app.research import browser; print(browser.status())"`.
+
+## Authorized browser sessions
+
+No new env vars are required. Optional worker limits: `BROWSER_MAX_LOGINS` (default 2),
+`BROWSER_LOGIN_IDLE_S` (600), `BROWSER_LOGIN_MAX_S` (1800). Encrypted sessions live next to the
+vault (`/data/vault/browser_sessions/`, override `AGOS_BROWSER_SESSIONS_DIR`) on the existing volume.
+
+Never set `BROWSER_TEST_ALLOW_HOSTS` in production (test-only, `*.test` names). Verify with
+`docker compose exec browser curl -s localhost:8000/health` → `"test_allow_hosts": []`.
+See `docs/research/BROWSER_SESSIONS.md`.

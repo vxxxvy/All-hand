@@ -3,7 +3,7 @@ FROM mcr.microsoft.com/playwright/python:v1.49.1-noble
 WORKDIR /srv
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY worker.py safety.py ./
+COPY worker.py safety.py domains.py sessions.py ./
 # pwuser ships with the Playwright image (non-root)
 USER pwuser
 ENV PYTHONUNBUFFERED=1

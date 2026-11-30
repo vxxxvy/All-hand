@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import admin as admin_api
+from . import browser_sessions as browser_sessions_api
 from . import approvals
 from . import assumptions, exec_guard, export, intake, memory, store, tools, vault
 from . import report as report_mod
@@ -70,6 +71,7 @@ async def shutdown_runs(wait: float = 10):
 
 app = FastAPI(title="All-hand", version="3.1.0", lifespan=lifespan)
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
+app.include_router(browser_sessions_api.router)  # owner API: authorized browser sessions (app/browser_sessions.py)
 from . import tool_admin  # noqa: E402
 app.include_router(tool_admin.router)  # owner API: tool tiers and MCP servers (app/tool_admin.py)
 app.include_router(exec_guard.router)  # owner API for code-execution tokens; 404 unless ALLOW_CODE_EXEC=1

@@ -53,6 +53,17 @@ def _key() -> bytes:
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=b"agos-vault-v1").derive(kek.encode())
 
 
+def subkey(info: bytes) -> bytes:
+    """A separate AES-256 key for another encrypted store (e.g. browser sessions), derived from the same KEK with
+    its own HKDF info, so a ciphertext from one store can never be decrypted as the other."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    kek = os.environ.get("AGOS_BYOK_KEK", "")
+    if len(kek) < 32 or info == b"agos-vault-v1":
+        raise VaultError("vault_not_configured")
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=info).derive(kek.encode())
+
+
 def _load() -> dict:
     try:
         with open(path(), encoding="utf-8") as f:

@@ -160,6 +160,36 @@
         <div class="actions"><button id="mailRefresh" type="button" class="ghost sm">تحديث الوارد</button>
           <button id="mailTest" type="button" class="ghost sm">رسالة اختبار إلى نفس الحساب</button></div>
         <ul id="mailList" class="mail"></ul>
+        <section id="bsSection" aria-labelledby="bsTitle">
+          <h4 id="bsTitle">جلسات المتصفح المصرّح بها</h4>
+          <p class="muted small">تسجّل الدخول بنفسك داخل متصفح AGOS، ثم تصرّح باستخدام هذه الجلسة لنطاق محدد. لا يرى AGOS كلمة مرورك ولا يحفظها، وأنت من يحل أي CAPTCHA أو رمز تحقق. الاستخدام قراءة فقط، وكل قراءة تحتاج موافقتك في «طلبات AGOS»، ويمكنك إلغاء الجلسة فورًا.</p>
+          <p id="bsState" class="small muted"></p>
+          <div id="bsStart">
+            <div class="grid">
+              <label>رابط صفحة الدخول<input id="bsUrl" type="url" dir="ltr" placeholder="https://example.com/login" autocomplete="off"></label>
+              <label>اسم الجلسة<input id="bsLabel" type="text" maxlength="80" autocomplete="off"></label>
+              <label>النطاقات المسموحة <small class="muted">(فارغ = نطاق الرابط)</small><input id="bsDomains" type="text" dir="ltr" placeholder="example.com" autocomplete="off"></label>
+              <label>الصلاحية بالأيام<input id="bsTtl" type="number" min="1" max="30" value="7"></label>
+            </div>
+            <div class="actions"><button id="bsLoginStart" type="button" class="sm">بدء تسجيل الدخول</button></div>
+          </div>
+          <div id="bsLive" class="bs-live hidden">
+            <p class="small"><span id="bsLiveUrl" dir="ltr" class="muted"></span></p>
+            <div id="bsScreen" class="bs-screen" tabindex="0" role="application" aria-label="العرض المباشر لصفحة الدخول: انقر ثم اكتب">
+              <img id="bsFrame" alt="العرض المباشر لصفحة الدخول">
+            </div>
+            <p class="muted small">انقر داخل الصورة ثم اكتب مباشرة؛ تُمرَّر النقرات والمفاتيح إلى الموقع ولا تُسجَّل. يمكنك اللصق أيضًا.</p>
+            <div class="actions">
+              <input id="bsGoto" type="url" dir="ltr" placeholder="https://..." autocomplete="off" aria-label="فتح رابط">
+              <button id="bsGoBtn" type="button" class="ghost sm">فتح</button>
+              <button id="bsBack" type="button" class="ghost sm">رجوع</button>
+              <button id="bsSave" type="button" class="sm">حفظ وتصريح</button>
+              <button id="bsCancel" type="button" class="ghost sm danger">إلغاء</button>
+            </div>
+          </div>
+          <ul id="bsList" class="secrets"></ul>
+          <details><summary class="small">سجل استخدام الجلسات</summary><ul id="bsAudit" class="small muted"></ul></details>
+        </section>
         <h4 id="toolsTitle">الأدوات والصلاحيات</h4>
         <p class="muted small">لكل أداة مستوى: «تلقائي» تعمل مباشرة، «بموافقة المالك» تُسجَّل طلبًا في «طلبات AGOS» ولا تعمل إلا بموافقتك، «محظور» لا تعمل أبدًا. أدوات المال والمراسلة لا تكون تلقائية أبدًا.</p>
         <div class="actions"><button id="toolsRefresh" type="button" class="ghost sm">تحديث الأدوات</button></div>

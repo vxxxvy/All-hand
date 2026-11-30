@@ -1,3 +1,4 @@
 playwright==1.49.1
 fastapi==0.115.6
 uvicorn==0.34.0
+publicsuffixlist==1.1.2.20261129

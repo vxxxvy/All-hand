@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import os
 import socket
 import time
 from urllib.parse import urlparse
@@ -12,6 +13,11 @@ from urllib.parse import urlparse
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _BLOCKED_V6 = (ipaddress.ip_network("2002::/16"), ipaddress.ip_network("2001::/32"), ipaddress.ip_network("64:ff9b:1::/48"))
 _host_cache: dict[str, tuple[float, bool]] = {}
+# Test-only escape hatch for the local end-to-end test (docker network with fake sites). It accepts ONLY names under
+# the reserved ".test" TLD (RFC 6761), which can never be real public sites, so it cannot open a path to db, gateway,
+# metadata or LAN addresses even if it were set by mistake; /health reports it. Never set in production.
+TEST_ALLOW_HOSTS = frozenset(h.strip().lower() for h in os.environ.get("BROWSER_TEST_ALLOW_HOSTS", "").split(",")
+                             if h.strip().lower().endswith(".test") and h.strip().count(".") >= 1)
 
 
 def ip_is_public(ip) -> bool:
@@ -31,6 +37,8 @@ def host_is_public(host: str | None) -> bool:
     if not host:
         return False
     host = host.strip("[]").lower()
+    if host in TEST_ALLOW_HOSTS:
+        return True
     now = time.monotonic()
     hit = _host_cache.get(host)
     if hit and now - hit[0] < 60:

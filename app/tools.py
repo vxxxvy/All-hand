@@ -918,6 +918,11 @@ async def request_email(spec) -> str:
     return await approvals.request_email(spec)
 
 
+async def read_with_session(spec) -> str:
+    from . import browser_sessions
+    return await browser_sessions.read_with_session(spec)
+
+
 EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
 SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
 
@@ -926,6 +931,9 @@ def exec_allowed(tool: str, can_exec: bool) -> bool:
     if tool == "request_email":  # only where the owner's approvals center exists
         from . import approvals
         return approvals.enabled()
+    if tool == "read_with_session":  # only where the owner has an active authorized browser session
+        from . import approvals, browser_sessions
+        return approvals.enabled() and bool(browser_sessions.status().get("active"))
     if tool not in EXEC_TOOLS:
         return True
     return can_exec and (tool not in SANDBOX_ONLY or sandbox_on())
@@ -1041,6 +1049,8 @@ TOOLS = {
     "read_file": {"fn": read_file, "arg": "path", "desc": "قراءة ملف نصي من مساحة عمل المهمة. المدخل: {\"path\": \"data/a.csv\"}"},
     "request_email": {"fn": request_email, "arg": "spec",
                       "desc": "اقتراح رسالة بريد على المالك. لا تُرسل شيئًا: تُسجَّل في «طلبات AGOS» ولا تُرسل إلا بعد موافقته. استخدمها فقط إذا طلب المستخدم صراحةً إرسال بريد. المدخل: {\"spec\": {\"to\": \"name@example.com\", \"subject\": \"...\", \"body\": \"...\"}}"},
+    "read_with_session": {"fn": read_with_session, "arg": "url",
+                          "desc": "قراءة صفحة تحتاج تسجيل دخول، بجلسة متصفح صرّح بها المالك لهذا النطاق. قراءة فقط، وكل قراءة تحتاج موافقة المالك في «طلبات AGOS»؛ بعد موافقته استدعِها مرة أخرى بالرابط نفسه لتحصل على النص. المدخل: {\"url\": \"https://...\"}"},
 }
 
 

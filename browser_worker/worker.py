@@ -16,6 +16,8 @@ What it never does (enforced here, whatever the caller asks):
 - No CAPTCHA solving, no MFA bypass, no login or paywall circumvention. A challenge, CAPTCHA or login wall is
   detected and returned as `needs_human` (captcha | login | mfa) for the owner to handle.
 - No form filling, no clicks on consent/login/purchase controls (read-only actions only in this version).
+- Logged-in pages only through an authorized session the owner created by logging in himself (sessions.py,
+  docs/research/BROWSER_SESSIONS.md): read-only (GET/HEAD), bound to its registrable domains, revocable at once.
 - No secrets in logs: only host, status, timing and failure class are logged.
 """
 from __future__ import annotations
@@ -27,7 +29,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -47,6 +49,8 @@ UA = os.environ.get("BROWSER_UA", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/5
 LOCALE = os.environ.get("BROWSER_LOCALE", "ar-SA")
 # "chromium" = Chromium's own (new) headless mode, the same browser a person runs; no stealth patches are applied.
 CHANNEL = os.environ.get("BROWSER_CHANNEL", "chromium")
+LAUNCH_ARGS = ["--disable-dev-shm-usage", "--disable-extensions", "--disable-background-networking", "--disable-sync",
+               "--no-first-run", "--disable-features=Translate,MediaRouter"]
 
 log = logging.getLogger("agos.browser")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -54,17 +58,21 @@ app = FastAPI(title="AGOS Browser Worker", docs_url=None, redoc_url=None, openap
 STATE: dict = {"pw": None, "browser": None, "sem": None, "started": time.time(),
                "stats": {"requests": 0, "ok": 0, "failed": 0, "needs_human": 0, "blocked_subrequests": 0}}
 
-from safety import detect_gate, host_is_public, soft_block, url_is_allowed, verify_signature  # noqa: E402
+from safety import TEST_ALLOW_HOSTS, detect_gate, host_is_public, soft_block, url_is_allowed, verify_signature  # noqa: E402
+import domains  # noqa: E402
+import sessions  # noqa: E402
+
+app.include_router(sessions.router)
+if TEST_ALLOW_HOSTS:
+    log.warning("TEST MODE: BROWSER_TEST_ALLOW_HOSTS=%s (only *.test names; never set this in production)",
+                ",".join(sorted(TEST_ALLOW_HOSTS)))
 
 # ------------------------------------------------------------------ lifecycle
 @app.on_event("startup")
 async def _startup():
     STATE["sem"] = asyncio.Semaphore(MAX_CONCURRENCY)
     STATE["pw"] = await async_playwright().start()
-    STATE["browser"] = await STATE["pw"].chromium.launch(
-        channel=CHANNEL or None, headless=True,
-        args=["--disable-dev-shm-usage", "--disable-extensions", "--disable-background-networking",
-              "--disable-sync", "--no-first-run", "--disable-features=Translate,MediaRouter"])
+    STATE["browser"] = await STATE["pw"].chromium.launch(channel=CHANNEL or None, headless=True, args=LAUNCH_ARGS)
     log.info("browser ready: chromium %s, concurrency %s", STATE["browser"].version, MAX_CONCURRENCY)
 
 
@@ -81,8 +89,7 @@ async def _ensure_browser():
     b = STATE.get("browser")
     if b is None or not b.is_connected():
         log.warning("browser disconnected; relaunching")
-        STATE["browser"] = await STATE["pw"].chromium.launch(channel=CHANNEL or None, headless=True,
-                                                              args=["--disable-dev-shm-usage"])
+        STATE["browser"] = await STATE["pw"].chromium.launch(channel=CHANNEL or None, headless=True, args=LAUNCH_ARGS)
     return STATE["browser"]
 
 
@@ -91,7 +98,8 @@ async def health():
     b = STATE.get("browser")
     return {"status": "ok" if b is not None and b.is_connected() else "degraded",
             "chromium": b.version if b is not None else None, "uptime_s": round(time.time() - STATE["started"]),
-            "concurrency": MAX_CONCURRENCY, "actions": list(ACTIONS), "stats": STATE["stats"]}
+            "concurrency": MAX_CONCURRENCY, "actions": list(ACTIONS), "stats": STATE["stats"],
+            "sessions": sessions.health(), "test_allow_hosts": sorted(TEST_ALLOW_HOSTS)}
 
 
 def _fail(url: str, failure: str, status: int | None = None, needs_human: str | None = None, notes=None, **extra):
@@ -126,27 +134,45 @@ async def render(request: Request):
         return _fail(url, "action_not_allowed")
     if not 0 < wait_s <= MAX_WAIT_S:
         return _fail(url, "bad_wait")
+    session = None
     if req.get("use_authorized_session"):
-        # authorized (owner-logged-in) sessions are not stored by this version: hand it to the owner
-        return _fail(url, "authorized_sessions_not_enabled", needs_human="login")
+        # only a session the owner created by logging in himself, sent by the app for this exact domain
+        session = req.get("session")
+        why = sessions.check_session(session, url, action)
+        if why:
+            return _fail(url, why, needs_human="login" if why in ("session_missing", "session_expired") else None)
     if not await asyncio.to_thread(host_is_public, p.hostname):
         return _fail(url, "unsafe_address")
     async with STATE["sem"]:
         t0 = time.monotonic()
-        res = await _render(url, action, wait_s)
+        res = await _render(url, action, wait_s, session)
         res["elapsed_s"] = round(time.monotonic() - t0, 2)
-    log.info("render host=%s ok=%s status=%s failure=%s human=%s %.1fs", p.hostname, res.get("ok"), res.get("status"),
-             res.get("failure"), res.get("needs_human"), res["elapsed_s"])
+    log.info("render host=%s ok=%s status=%s failure=%s human=%s session=%s %.1fs", p.hostname, res.get("ok"),
+             res.get("status"), res.get("failure"), res.get("needs_human"), "yes" if session else "no", res["elapsed_s"])
     return res
 
 
-async def _render(url: str, action: str, wait_s: float) -> dict:
+# headers never forwarded to a third party from a session page (cookies there are filtered out anyway)
+THIRD_PARTY_DROP = frozenset({"referer", "origin", "cookie", "host", "content-length"})
+THIRD_PARTY_MAX_HOPS = 5
+
+
+async def _render(url: str, action: str, wait_s: float, session: dict | None = None) -> dict:
     browser = await _ensure_browser()
+    sid = str(session["id"]) if session else ""
+    allowed = domains.normalize_allowed(session["allowed_domains"]) if session else []
+    extra = {}
+    if session:  # the owner's session, re-filtered here so nothing for another domain can be loaded into the context
+        extra["storage_state"] = domains.filter_storage_state(session.get("storage_state"), allowed)
     ctx = await browser.new_context(user_agent=UA, locale=LOCALE, timezone_id="Asia/Riyadh",
                                     viewport={"width": 1366, "height": 900}, java_script_enabled=True,
                                     accept_downloads=False, service_workers="block",
-                                    extra_http_headers={"Accept-Language": f"{LOCALE},ar;q=0.9,en;q=0.8"})
+                                    extra_http_headers={"Accept-Language": f"{LOCALE},ar;q=0.9,en;q=0.8"}, **extra)
+    if session:
+        sessions.register(sid, ctx)  # revoke closes it immediately
+        sessions.STATS["session_renders"] += 1
     blocked = {"n": 0}
+    flags = {"cross_domain": False, "writes": 0}
     want_images = action == "screenshot_text"
 
     async def guard(route):
@@ -155,9 +181,50 @@ async def _render(url: str, action: str, wait_s: float) -> dict:
             blocked["n"] += 1
             STATE["stats"]["blocked_subrequests"] += 1
             return await route.abort("blockedbyclient")
+        if session:
+            if r.method.upper() not in sessions.READ_METHODS:  # read-only: no form posts, purchases or posting
+                flags["writes"] += 1
+                sessions.STATS["blocked_writes"] += 1
+                return await route.abort("blockedbyclient")
+            same = domains.url_allowed(r.url, allowed)
+            if not same and r.is_navigation_request() and r.frame.parent_frame is None:
+                flags["cross_domain"] = True  # the logged-in tab never leaves the session's domains
+                sessions.STATS["blocked_cross_domain"] += 1
+                return await route.abort("blockedbyclient")
+            if not same:  # third-party sub-request: no session cookie, no Referer/Origin pointing at the private page
+                if not want_images and r.resource_type in ("image", "media", "font"):
+                    return await route.abort()
+                return await _third_party(route)
         if not want_images and r.resource_type in ("image", "media", "font"):
             return await route.abort()
         return await route.continue_()
+
+    async def _third_party(route):
+        # route.continue_(headers=...) cannot remove Referer/Origin reliably: depending on the Chromium build, an
+        # emptied or omitted header is re-added after interception (seen with Playwright 1.65). So the request is
+        # re-issued by Playwright's own HTTP client with an explicit header set and the response handed to the page.
+        # max_redirects=0: a 3xx goes back to the page, so the next hop passes through this guard (SSRF + domain).
+        # Redirects are followed here, hop by hop, because Chromium follows a fulfilled 3xx without calling the
+        # route handler again: each hop must be a public address and must not lead back into the session's
+        # domains (route.fetch would attach the session cookies regardless of SameSite).
+        r = route.request
+        hdrs = {k: v for k, v in (await r.all_headers()).items()
+                if k.lower() not in THIRD_PARTY_DROP and not k.startswith(":")}
+        target = r.url
+        try:
+            for _hop in range(THIRD_PARTY_MAX_HOPS + 1):
+                resp = await route.fetch(url=target, headers=hdrs, max_redirects=0, timeout=15_000)
+                loc = resp.headers.get("location") if 300 <= resp.status < 400 else None
+                if not loc:
+                    return await route.fulfill(response=resp)
+                target = urljoin(target, loc)
+                if domains.url_allowed(target, allowed) or not await asyncio.to_thread(url_is_allowed, target):
+                    blocked["n"] += 1
+                    STATE["stats"]["blocked_subrequests"] += 1
+                    return await route.abort("blockedbyclient")
+        except Exception:  # noqa: BLE001 - a failed third-party asset must not fail the page
+            return await route.abort()
+        return await route.abort()  # too many hops
 
     await ctx.route("**/*", guard)
     page = await ctx.new_page()
@@ -166,7 +233,14 @@ async def _render(url: str, action: str, wait_s: float) -> dict:
     # ctx.route does not see redirect hops (Playwright calls it for the first URL only), so every redirect target
     # is collected here and re-checked; a page reached through an internal address is discarded, not returned.
     redirects: list[str] = []
-    page.on("request", lambda r: redirects.append(r.url) if r.redirected_from is not None else None)
+    nav_hops: list[str] = []
+
+    def on_request(r):
+        if r.redirected_from is not None:
+            redirects.append(r.url)
+            if r.is_navigation_request() and r.frame.parent_frame is None:
+                nav_hops.append(r.url)
+    page.on("request", on_request)
     notes: list[str] = []
     status = None
     try:
@@ -206,9 +280,20 @@ async def _render(url: str, action: str, wait_s: float) -> dict:
             if not await asyncio.to_thread(url_is_allowed, hop):
                 STATE["stats"]["blocked_subrequests"] += 1
                 return _fail(url, "unsafe_redirect", notes=notes + ["redirect to a non-public address"])
+        if session:
+            if sessions.is_revoked(sid):
+                return _fail(url, "session_revoked")
+            if flags["cross_domain"] or any(not domains.url_allowed(h, allowed) for h in nav_hops + [final_url]):
+                sessions.STATS["blocked_cross_domain"] += 1
+                return _fail(url, "session_cross_domain_redirect", notes=notes + ["page left the session's domains"])
+            if flags["writes"]:
+                notes.append(f"blocked_writes:{flags['writes']}")
         title = await page.title()
         gate = detect_gate(final_url, html, text, has_password)
         read_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if gate and session and gate == "login":
+            return _fail(final_url, "session_logged_out", status=status, needs_human="login", notes=notes, title=title,
+                         read_at=read_at)
         if gate:
             shot = await _shot(page) if action == "screenshot_text" else None
             return _fail(final_url, f"{gate}_required", status=status, needs_human=gate, notes=notes,
@@ -221,6 +306,8 @@ async def _render(url: str, action: str, wait_s: float) -> dict:
                          text=text[:4000])
         if len(text.strip()) < 40:
             return _fail(final_url, "empty_render", status=status, notes=notes, title=title, read_at=read_at)
+        if session and sessions.is_revoked(sid):
+            return _fail(url, "session_revoked")
         STATE["stats"]["ok"] += 1
         out = {"ok": True, "url": final_url, "status": status or 200, "html": html[:MAX_HTML], "text": text[:MAX_TEXT],
                "failure": None, "needs_human": None, "title": title, "read_at": read_at, "notes": notes,
@@ -229,13 +316,22 @@ async def _render(url: str, action: str, wait_s: float) -> dict:
             out["screenshot_jpeg_b64"] = await _shot(page)
         return out
     except PWError as e:
+        if session and sessions.is_revoked(sid):
+            return _fail(url, "session_revoked")  # revoke closed this context mid-render
+        if session and flags["cross_domain"]:
+            return _fail(url, "session_cross_domain_redirect", notes=notes + ["page left the session's domains"])
         msg = str(e).split("\n")[0][:200]
         kind = "timeout" if "Timeout" in msg else ("network_error" if "net::" in msg else "browser_error")
         if "ERR_HTTP2_PROTOCOL_ERROR" in msg or "ERR_CONNECTION_RESET" in msg:
             kind = "blocked_by_site"  # the site's edge refuses automated clients; reported, not worked around
         return _fail(url, kind, status=status, notes=notes + [msg])
     finally:
-        await ctx.close()
+        if session:
+            sessions.unregister(sid, ctx)
+        try:
+            await ctx.close()
+        except PWError:
+            pass
 
 
 async def _shot(page) -> str | None:

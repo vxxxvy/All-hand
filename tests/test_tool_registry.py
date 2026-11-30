@@ -52,7 +52,8 @@ def test_every_builtin_is_registered_with_a_policy():
         assert spec.schema["type"] == "object" and spec.arg in spec.schema["properties"]
         assert spec.roles == frozenset(r.id for r in agents.ROLES.values() if name in r.tools)
     assert b["request_email"].side_effect == "message" and b["request_email"].tier == "approval"
-    assert all(s.tier == "auto" for n, s in b.items() if n != "request_email")  # no behaviour change
+    assert b["read_with_session"].tier == "approval" and b["read_with_session"].native_approval
+    assert all(s.tier == "auto" for n, s in b.items() if n not in reg.NATIVE_APPROVAL)  # no behaviour change
 
 
 def test_auto_runs_directly_and_role_gate_holds(env, counted):

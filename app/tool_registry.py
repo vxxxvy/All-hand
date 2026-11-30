@@ -77,7 +77,10 @@ BUILTIN_POLICY = {
     "write_file": ("compute", "auto"),  # the run's sandbox workspace only
     "read_file": ("read", "auto"),
     "request_email": ("message", "approval"),  # files a mail request; never sends (native approval)
+    # files a browser.session_read request; reads nothing before the owner approves (native approval)
+    "read_with_session": ("read", "approval"),
 }
+NATIVE_APPROVAL = ("request_email", "read_with_session")
 _OBJECT_ARGS = ("write_file", "request_email")
 
 
@@ -94,7 +97,7 @@ def builtins() -> dict[str, ToolSpec]:
         side, tier = BUILTIN_POLICY.get(name, ("write_external", "approval"))  # a new builtin without policy: not auto
         roles = frozenset(r.id for r in ROLES.values() if name in r.tools)
         out[name] = ToolSpec(name, t["desc"], _builtin_schema(name, t["arg"]), "builtin", tier, side, roles,
-                             arg=t["arg"], native_approval=(name == "request_email"))
+                             arg=t["arg"], native_approval=(name in NATIVE_APPROVAL))
     return out
 
 
