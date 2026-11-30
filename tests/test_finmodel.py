@@ -208,3 +208,44 @@ def test_ranges_words_and_negatives_are_still_refused(bad):
     info = finmodel.apply({"output": "x", "model": {**MODEL, "units_per_month": {"low": bad, "base": 5000, "high": 9000}}},
                           chk(), None)
     assert info["errors"] and info["model"] is None
+
+
+# production b6634b2bb202 (t4): the inputs had no fixed or startup costs (read as 0, break-even 0) while the text
+# built break-even and profit on 80,000 a year of fixed costs, so the report carried two contradictory models
+B663_TEXT = """- المصاريف الثابتة المفترضة للسنة الأولى: **80,000 ريال** (افتراض: تطوير المنتج، تجهيز الإطلاق والتسويق).
+- هامش المساهمة للعبوة: **3.50 ريالات** (محسوب: 8 − 4.50).
+- نقطة التعادل: نحو **22,858 عبوة سنويًا**، أو نحو **1,905 عبوات شهريًا** (محسوب: 80,000 ÷ (8 − 4.50)).
+- إذا انخفض السعر إلى **7 ريالات**، تصبح نقطة التعادل **32,000 عبوة سنويًا** (محسوب: 80,000 ÷ 2.50).
+
+{{النموذج_المالي}}"""
+B663_MODEL = {"currency": "ريال", "months": 12, "price": {"value": 8, "tag": "افتراض: تسعيري"},
+              "unit_cost": {"value": 4.5, "tag": "افتراض: المكونات والعبوة"},
+              "units_per_month": {"low": 3000, "base": 5000, "high": 8000, "tag": "افتراض: سيناريوهات"}}
+
+
+def test_absent_cost_fields_are_an_error_not_zero():
+    m, errs = finmodel.normalize(B663_MODEL, chk())
+    assert m is None and any("fixed_monthly" in e for e in errs) and any("startup" in e for e in errs)
+    m, errs = finmodel.normalize({**B663_MODEL, "fixed_monthly": [], "startup": []}, chk())
+    assert m is not None and not errs  # an explicit "none" is the agent's claim, judged by the reviewer
+
+
+def test_text_contradicting_the_computed_model_fails_with_exact_feedback():
+    res = {"output": B663_TEXT, "model": {**B663_MODEL, "fixed_monthly": [], "startup": []}}
+    info = finmodel.apply(res, chk())
+    assert info["computed"]["fixed_monthly"] == 0
+    assert any("التكاليف الثابتة 80,000" in e and "يضعها 0" in e for e in info["errors"])
+    assert any("نقطة التعادل 22,858" in e for e in info["errors"])
+    assert not any("32,000" in e for e in info["errors"])  # a sensitivity case is not the base model
+    v = finmodel.verdict({"pass": True, "score": 9, "issues": []}, info)
+    assert not v["pass"] and v["score"] <= 4 and "model" in v["fix"]
+
+
+def test_text_that_agrees_with_the_model_passes():
+    fixed = [{"name": "تشغيل وتسويق", "value": 6667, "tag": "افتراض: 80,000 سنويًا ÷ 12"}]
+    text = ("- المصاريف الثابتة: **6,667 ريال شهريًا**، أي **80,004 ريال** في السنة.\n"
+            "- نقطة التعادل: **1,905 عبوة شهريًا**.\n- التكاليف الثابتة تمثل 20% من الإيرادات تقريبًا.\n\n{{النموذج_المالي}}")
+    info = finmodel.apply({"output": text, "model": {**B663_MODEL, "fixed_monthly": fixed, "startup": []}}, chk())
+    assert info["computed"]["breakeven_units"] == 1905
+    assert info["errors"] == [], info["errors"]
+    assert "| التكاليف الثابتة | 6,667 | 6,667 | 6,667 |" in info["output"]

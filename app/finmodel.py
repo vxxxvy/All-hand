@@ -34,6 +34,7 @@ INSTRUCTIONS = """
  "units_per_month": {"low": 5000, "base": 10000, "high": 18000, "tag": "افتراض: ..."},
  "fixed_monthly": [{"name": "إيجار مستودع", "value": 6000, "tag": "افتراض: ..."}],
  "startup": [{"name": "معدات وتعبئة أولية", "value": 60000, "tag": "افتراض: ..."}]}
+- الحقلان fixed_monthly وstartup إلزاميان ولو كانا [] (ويُبرَّر غيابهما في النص). كل رقم تكاليف ثابتة أو تأسيس أو نقطة تعادل تكتبه في النص يجب أن يطابق النموذج المحسوب، فضع التكاليف في الحقل model لا في النص وحده؛ النص الذي يناقض النموذج يُرفض.
 - tag لكل رقم إلزامي، وهو واحد من ثلاثة: رقم دليل قرأه النظام مثل "[E3]" (والرقم موجود فعلًا في ذلك الدليل)، أو "من المستخدم"، أو "افتراض: سبب قصير ومنهجه".
 - لا تنسب رقمًا إلى دليل لم يرد فيه. إن لم تجد الرقم في الأدلة فاكتبه افتراضًا معقولًا وبرّره. الافتراض الموسوم بصدق مقبول.
 - في "output" اكتب التحليل والتبرير، وضع السطر {{النموذج_المالي}} حيث يجب أن تظهر الجداول؛ سيستبدله النظام بجداول محسوبة.
@@ -189,6 +190,9 @@ def normalize(raw: dict, chk: Checker) -> tuple[dict | None, list[str]]:
     months = int(_num(raw.get("months")) or 12)
     if not 1 <= months <= 60:
         errs.append("المدة يجب أن تكون بين 1 و60 شهرًا")
+    for key, what in (("fixed_monthly", "التكاليف الثابتة الشهرية"), ("startup", "تكاليف التأسيس")):
+        if key not in raw:  # production b6634b2bb202: both absent, read as 0, while the text used 80,000 a year
+            errs.append(f"الحقل {key} ({what}) غير موجود: اذكر بنوده بقيمها ووسومها، أو أرسل [] إن لم توجد فعلًا وبرّر ذلك في النص")
     if price and cost and price["value"] <= cost["value"]:
         errs.append("سعر البيع لا يتجاوز التكلفة المتغيرة؛ لا توجد نقطة تعادل")
     if errs or not price or not cost:
@@ -287,6 +291,43 @@ def _no_model(out: str, errs: list[str]) -> str:
     return PLACEHOLDER.sub(lambda _m: note, out)
 
 
+_NARR = {
+    "fixed": re.compile(r"(?:المصاريف|المصروفات|التكاليف|تكاليف|مصاريف|مصروفات)\s+(?:التشغيل(?:ية)?\s+)?ال?ثابتة"),
+    "startup": re.compile(r"(?:تكاليف|مصاريف|مصروفات)\s+(?:ال)?تأسيس|(?:ال)?تكاليف\s+(?:ال)?رأسمالية"),
+    "breakeven": re.compile(r"نقطة\s+(?:ال)?تعادل|break[- ]?even", re.I),
+}
+_WHAT_IF = re.compile(r"(?:^|[\s(«])(?:إذا|إن|لو|عند(?:ما)?|في\s+حال|انخفض|ارتفع|زاد|نقص|if|when)\s", re.I)
+_PCT_AFTER = re.compile(r"^\s*[\d٠-٩][\d٠-٩,\u066c.٫\s]*\s*(?:%|٪|في\s*المئة|بالمئة)")
+
+
+def narrative_conflicts(text: str, c: dict, months: int) -> list[str]:
+    """Figures the agent wrote in its own text for fixed costs, startup costs or break-even that match none of the
+    computed values (production b6634b2bb202: the text built break-even on 80,000 a year of fixed costs, the inputs
+    it sent had none, so the report carried two models). The text must use the computed model or fix its inputs."""
+    fixed, startup, be = c["fixed_monthly"], c["startup"], c["breakeven_units"]
+    ok = {"fixed": [fixed, fixed * months, fixed * 12],
+          "startup": [startup],
+          "breakeven": [be, be * months, be * 12, math.ceil(fixed * 12 / c["margin"]) if c["margin"] else 0]}
+    shown = {"fixed": fixed, "startup": startup, "breakeven": be}
+    label = {"fixed": "التكاليف الثابتة", "startup": "تكاليف التأسيس", "breakeven": "نقطة التعادل"}
+    out = []
+    for ln in (text or "").splitlines():
+        if ln.lstrip().startswith("|"):
+            continue  # tables are audited elsewhere; the agent's prose is what can contradict the model
+        if _WHAT_IF.search(ln):
+            continue  # a sensitivity case ("if the price drops to 7...") is not the base model; its arithmetic is audited
+        for k, rx in _NARR.items():
+            for m in rx.finditer(ln):
+                win = ln[m.end():m.end() + 90]
+                if _PCT_AFTER.match(re.sub(r"^[^\d٠-٩]*", "", win)):
+                    continue
+                vals = [v for v in quality.values_in(win) if v >= 1][:1]
+                if vals and not any(quality._near(vals[0], x) for x in ok[k]):
+                    out.append(f"النص يذكر {label[k]} {_f(vals[0])} والنموذج المحسوب يضعها {_f(shown[k])}: "
+                               f"إن كان {_f(vals[0])} صحيحًا فأرسله في الحقل model، وإلا فاحذفه من النص")
+    return list(dict.fromkeys(out))[:4]
+
+
 def apply(res: dict, chk: Checker, budget: float | None = None) -> dict:
     """-> {"output", "model"|None, "computed"|None, "errors"}. Never raises: a bad block becomes review feedback."""
     out = res.get("output") or ""
@@ -305,10 +346,11 @@ def apply(res: dict, chk: Checker, budget: float | None = None) -> dict:
         return {"output": _no_model(out, errs), "model": None, "computed": None, "errors": errs,
                 "raw": json.dumps(raw, ensure_ascii=False)[:600]}
     c = compute(m, budget)
+    clash = narrative_conflicts(PLACEHOLDER.sub("", out), c, m["months"])
     table = render(m, c)
     out = re.sub(r"```(?:agos-model|json)?\s*\{[\s\S]*?\"units_per_month\"[\s\S]*?\}\s*```", "", out)
     out = PLACEHOLDER.sub(lambda _m: table, out) if PLACEHOLDER.search(out) else out.rstrip() + "\n\n" + table
-    return {"output": out, "model": m, "computed": c, "errors": []}
+    return {"output": out, "model": m, "computed": c, "errors": clash}
 
 
 def verdict(v: dict, info: dict) -> dict:
