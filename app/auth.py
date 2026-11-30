@@ -163,6 +163,8 @@ def gate(request: Request) -> JSONResponse | None:
         return None
     if not enabled() or session_ok(request):
         return None
+    if path.startswith("/api/admin/") and request.headers.get("x-admin-code"):
+        return None  # emergency CLI access; admin.require_admin checks the code (constant time, rate-limited)
     return JSONResponse({"detail": "سجّل الدخول أولًا.", "auth": "required"}, status_code=401)
 
 

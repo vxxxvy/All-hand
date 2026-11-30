@@ -43,6 +43,14 @@ def test_gate_closes_api_until_signed_in(env):
     assert c.get("/health").status_code == 200 and c.get("/").status_code == 200
 
 
+def test_admin_code_is_emergency_fallback(env):
+    c, sent = env
+    assert c.get("/api/admin/session", headers={"X-Admin-Code": "admin-code-123456789"}).status_code == 200
+    assert c.get("/api/admin/session", headers={"X-Admin-Code": "wrong-code-000000000"}).status_code in (401, 403)
+    # the header opens admin routes only, not the rest of the API
+    assert c.get("/api/runs", headers={"X-Admin-Code": "admin-code-123456789"}).status_code == 401
+
+
 def test_wrong_id_gets_no_code(env):
     c, sent = env
     assert c.post("/api/auth/request", json={"telegram_id": "12345"}).status_code == 403
