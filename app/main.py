@@ -20,7 +20,8 @@ from fastapi.responses import Response, FileResponse, JSONResponse, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assumptions, export, intake, memory, store, tools
+from . import admin as admin_api
+from . import assumptions, export, intake, memory, store, tools, vault
 from . import report as report_mod
 from .research import browser, documents, evidence
 from .research import manager as research_manager
@@ -63,6 +64,7 @@ async def shutdown_runs(wait: float = 10):
 
 
 app = FastAPI(title="All-hand", version="3.1.0", lifespan=lifespan)
+app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
 RUNS: "OrderedDict[str, Run]" = OrderedDict()
 TASKS: dict[str, asyncio.Task] = {}
 STARTED = time.time()
@@ -192,7 +194,8 @@ async def health():
             "research": {"manager": research_manager.ENABLED, "relevance_gate": research_relevance.VERSION, "documents": documents.available(),
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
                          "browser_worker": browser.status()},
-            "sandbox": await _sandbox_status()}
+            "sandbox": await _sandbox_status(), "vault": vault.status(),
+            "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16}
 
 
 async def _sandbox_status() -> dict:

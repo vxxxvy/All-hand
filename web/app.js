@@ -725,3 +725,118 @@ const hashRun = () => (location.hash.match(/run=([A-Za-z0-9_-]{6,64})/) || [])[1
 if (hashRun()) openRun(hashRun());
 window.addEventListener("hashchange", () => { const id = hashRun(); if (id && id !== current) openRun(id); });
 setInterval(() => { if (current && lastRun?.status === "running") scheduleRefresh(); }, 15000);
+
+
+// ---------- AGOS account (owner-only: vault, Google OAuth, AGOS Mail) ----------
+const ADMIN_KEY = "agos_admin_code";
+const adminCode = () => { try { return sessionStorage.getItem(ADMIN_KEY) || ""; } catch { return ""; } };
+const adminMsg = (t, bad = false) => { const el = $("#adminMsg"); el.textContent = t; el.style.color = bad ? "var(--bad)" : ""; };
+async function adminApi(path, opts = {}) {
+  const r = await fetch(path, {...opts, headers: {"content-type": "application/json", "x-admin-code": adminCode(), ...(opts.headers || {})}});
+  let j = {}; try { j = await r.json(); } catch { /* empty */ }
+  if (!r.ok) {
+    const e = new Error(typeof j.detail === "string" ? j.detail : `خطأ ${r.status}`); e.status = r.status; throw e;
+  }
+  return j;
+}
+const fmtT = (t) => t ? new Date(t * 1000).toLocaleString("ar-SA") : "";
+function adminShow(on) {
+  $("#adminBody").classList.toggle("hidden", !on);
+  $("#adminLogout").classList.toggle("hidden", !on);
+  $("#adminLogin").classList.toggle("hidden", on);
+  $("#adminCode").closest("label").classList.toggle("hidden", on);
+}
+async function adminLoad() {
+  if (!adminCode()) { adminShow(false); return; }
+  try {
+    const s = await adminApi("/api/admin/session");
+    adminShow(true);
+    if (!s.vault.enabled) adminMsg("الخزنة غير مفعّلة على الخادم: " + (s.vault.note || ""), true); else adminMsg("");
+    const sel = $("#secretName");
+    sel.innerHTML = Object.keys(s.known).filter((n) => n !== "GOOGLE_REFRESH_TOKEN")
+      .map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    await Promise.all([loadSecrets(), loadGoogle()]);
+  } catch (e) {
+    adminShow(false);
+    if (e.status === 401 || e.status === 429) { try { sessionStorage.removeItem(ADMIN_KEY); } catch { /* */ } }
+    adminMsg(e.status === 401 ? "رمز المالك غير صحيح." : e.status === 429 ? "محاولات كثيرة، انتظر 15 دقيقة." :
+      e.status === 503 ? "لوحة المالك غير مفعّلة على الخادم." : e.message, true);
+  }
+}
+async function loadSecrets() {
+  const d = await adminApi("/api/admin/secrets");
+  $("#secretList").innerHTML = d.secrets.length ? d.secrets.map((x) => `<li><code dir="ltr">${esc(x.name)}</code>
+    <span class="muted small">بصمة ${esc(x.fingerprint)} · ${esc(fmtT(x.updated))}</span>
+    ${x.name.startsWith("GOOGLE_REFRESH") || x.name === "GOOGLE_ACCOUNT" ? "" :
+      `<button type="button" class="ghost sm danger" data-del="${esc(x.name)}">حذف</button>`}</li>`).join("")
+    : `<li class="muted small">لا توجد أسرار محفوظة بعد.</li>`;
+  $("#auditList").innerHTML = d.audit.map((a) => `<li>${esc(fmtT(a.at))} — ${esc(a.action)} <code dir="ltr">${esc(a.name)}</code></li>`).join("");
+}
+async function loadGoogle() {
+  const g = await adminApi("/api/admin/google");
+  const st = $("#googleState");
+  if (!g.client_configured) {
+    st.innerHTML = `لم يُضبط OAuth Client بعد. أنشئه في Google Cloud Console (نوع Web application) وأضف عنوان إعادة التوجيه:
+      <code dir="ltr" class="copy">${esc(g.redirect_uri)}</code> ثم احفظ <code dir="ltr">GOOGLE_OAUTH_CLIENT_ID</code> و<code dir="ltr">GOOGLE_OAUTH_CLIENT_SECRET</code> بالأسفل.`;
+  } else if (g.connected) {
+    st.innerHTML = `متصل بالحساب <b dir="ltr">${esc(g.email)}</b> منذ ${esc(fmtT(g.connected_at))}.`;
+  } else {
+    st.textContent = "OAuth Client مضبوط، والحساب غير مربوط بعد.";
+  }
+  $("#googleConnect").classList.toggle("hidden", !g.client_configured || g.connected);
+  $("#googleDisconnect").classList.toggle("hidden", !g.connected);
+  $("#mailRefresh").disabled = $("#mailTest").disabled = !g.connected;
+}
+$("#adminLogin").onclick = () => {
+  const v = $("#adminCode").value.trim(); if (!v) return;
+  try { sessionStorage.setItem(ADMIN_KEY, v); } catch { /* */ }
+  $("#adminCode").value = ""; adminLoad();
+};
+$("#adminCode").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#adminLogin").click(); });
+$("#adminLogout").onclick = () => { try { sessionStorage.removeItem(ADMIN_KEY); } catch { /* */ } adminShow(false); adminMsg("خرجت من لوحة المالك."); };
+$("#secretSave").onclick = async () => {
+  const name = $("#secretName").value, value = $("#secretValue").value;
+  if (!value) return adminMsg("أدخل القيمة أولًا.", true);
+  try { const r = await adminApi(`/api/admin/secrets/${encodeURIComponent(name)}`, {method: "PUT", body: JSON.stringify({value})});
+    $("#secretValue").value = ""; adminMsg(`حُفظ ${name} (بصمة ${r.secret.fingerprint}).`); await loadSecrets(); await loadGoogle();
+  } catch (e) { adminMsg(e.message, true); }
+};
+$("#secretList").addEventListener("click", async (e) => {
+  const n = e.target.dataset?.del; if (!n || !confirm(`حذف السر ${n}؟`)) return;
+  try { await adminApi(`/api/admin/secrets/${encodeURIComponent(n)}`, {method: "DELETE"}); adminMsg(`حُذف ${n}.`); await loadSecrets(); await loadGoogle(); }
+  catch (err) { adminMsg(err.message, true); }
+});
+$("#googleConnect").onclick = async () => {
+  try { const r = await adminApi("/api/admin/google/start", {method: "POST"}); location.href = r.auth_url; }
+  catch (e) { adminMsg(e.message, true); }
+};
+$("#googleDisconnect").onclick = async () => {
+  if (!confirm("فصل حساب Google وإلغاء صلاحية AGOS عليه؟")) return;
+  try { const r = await adminApi("/api/admin/google/disconnect", {method: "POST"});
+    adminMsg(r.revoked_at_google ? "فُصل الحساب وأُلغيت الصلاحية لدى Google." : "فُصل الحساب محليًا؛ تعذّر تأكيد الإلغاء لدى Google."); await loadGoogle(); await loadSecrets();
+  } catch (e) { adminMsg(e.message, true); }
+};
+$("#mailRefresh").onclick = async () => {
+  $("#mailList").innerHTML = `<li class="muted small">جارٍ التحميل…</li>`;
+  try { const d = await adminApi("/api/admin/mail/inbox?limit=10");
+    $("#mailList").innerHTML = d.messages.length ? d.messages.map((m) => `<li class="${m.unread ? "unread" : ""}"><b>${esc(m.subject || "(بلا عنوان)")}</b>
+      <span class="muted small" dir="auto">${esc(m.from)} · ${esc(m.date)}</span><span class="small" dir="auto">${esc(m.snippet)}</span></li>`).join("")
+      : `<li class="muted small">صندوق الوارد فارغ.</li>`;
+  } catch (e) { $("#mailList").innerHTML = ""; adminMsg(e.message, true); }
+};
+$("#mailTest").onclick = async () => {
+  try { const r = await adminApi("/api/admin/mail/test", {method: "POST"}); adminMsg(`أُرسلت رسالة اختبار إلى ${r.to}.`); }
+  catch (e) { adminMsg(e.message, true); }
+};
+(() => {
+  const q = new URLSearchParams(location.search), g = q.get("google");
+  if (g) {
+    history.replaceState(null, "", location.pathname + location.hash);
+    openSettings();
+    const GMSG = {connected: "رُبط حساب Google بنجاح.", denied: "رفضت منح الصلاحية في Google، لم يُربط شيء.",
+      bad_state: "انتهت صلاحية طلب الربط أو استُخدم مسبقًا، ابدأ من جديد.", exchange_failed: "رفضت Google تبادل الرمز، تحقق من OAuth Client.",
+      no_refresh_token: "لم تُرسل Google رمز تجديد، افصل AGOS من حسابك في Google ثم أعد الربط.", error: "حدث خطأ أثناء الربط."};
+    adminMsg(GMSG[g] || GMSG.error, g !== "connected");
+  }
+  adminLoad();
+})();

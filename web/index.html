@@ -135,6 +135,36 @@
     <h3>خصوصية المهام</h3>
     <label class="field">مفتاح مهامك الخاص <small class="muted">(لا يرى مهامك إلا من يملكه)</small><input id="clientKeyField" autocomplete="off" spellcheck="false" dir="ltr"></label>
     <p class="muted small">المفاتيح تُحفظ في متصفحك فقط وتُرسل مع كل طلب، ولا يخزنها الخادم.</p>
+
+    <section id="agosAccount" class="admin" aria-labelledby="agosAccTitle">
+      <h3 id="agosAccTitle">حساب AGOS <small class="muted">(للمالك فقط)</small></h3>
+      <div class="admin-login">
+        <label class="field">رمز المالك<input id="adminCode" type="password" autocomplete="off" dir="ltr"></label>
+        <button id="adminLogin" type="button" class="ghost sm">دخول</button>
+        <button id="adminLogout" type="button" class="ghost sm hidden">خروج</button>
+      </div>
+      <p class="muted small">يُحفظ الرمز في هذه الجلسة فقط، ويُمسح عند إغلاق التبويب.</p>
+      <p id="adminMsg" class="small" role="status" aria-live="polite"></p>
+      <div id="adminBody" class="hidden">
+        <h4>حساب Google</h4>
+        <div id="googleState" class="small"></div>
+        <div class="actions"><button id="googleConnect" type="button" class="sm">ربط حساب Google</button>
+          <button id="googleDisconnect" type="button" class="ghost sm danger hidden">فصل الحساب</button></div>
+        <h4>AGOS Mail</h4>
+        <div class="actions"><button id="mailRefresh" type="button" class="ghost sm">تحديث الوارد</button>
+          <button id="mailTest" type="button" class="ghost sm">رسالة اختبار إلى نفس الحساب</button></div>
+        <ul id="mailList" class="mail"></ul>
+        <h4>الأسرار المحفوظة</h4>
+        <p class="muted small">القيم مشفّرة على الخادم ولا تُعرض أبدًا، يظهر فقط بصمتها للتحقق.</p>
+        <ul id="secretList" class="secrets"></ul>
+        <div class="grid">
+          <label>الاسم<select id="secretName" dir="ltr"></select></label>
+          <label>القيمة<input id="secretValue" type="password" autocomplete="new-password" dir="ltr"></label>
+        </div>
+        <div class="actions"><button id="secretSave" type="button" class="sm">حفظ السر</button></div>
+        <details><summary class="small">سجل التدقيق</summary><ul id="auditList" class="small muted"></ul></details>
+      </div>
+    </section>
   </div>
 </div>
 
