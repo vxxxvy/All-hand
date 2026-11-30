@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import admin as admin_api
 from . import approvals
-from . import assumptions, export, intake, memory, store, tools, vault
+from . import assumptions, exec_guard, export, intake, memory, store, tools, vault
 from . import report as report_mod
 from .research import browser, documents, evidence
 from .research import manager as research_manager
@@ -70,6 +70,7 @@ async def shutdown_runs(wait: float = 10):
 
 app = FastAPI(title="All-hand", version="3.1.0", lifespan=lifespan)
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
+app.include_router(exec_guard.router)  # owner API for code-execution tokens; 404 unless ALLOW_CODE_EXEC=1
 from . import whatsapp as whatsapp_api  # noqa: E402
 app.include_router(whatsapp_api.router)  # WhatsApp Cloud API webhook + owner inbox (app/whatsapp.py)
 RUNS: "OrderedDict[str, Run]" = OrderedDict()
@@ -203,7 +204,8 @@ async def health():
                          "browser_worker": browser.status()},
             "sandbox": await _sandbox_status(), "vault": vault.status(), "approvals": approvals.status(),
             "whatsapp": whatsapp_api.status(),
-            "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16}
+            "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
+            "exec_guard": exec_guard.status()}
 
 
 def _monitor_status() -> dict:
@@ -223,7 +225,8 @@ async def roles():
 
 
 @app.post("/api/runs", status_code=202)
-async def create_run(req: RunRequest, x_client_key: str | None = Header(default=None)):
+async def create_run(req: RunRequest, request: Request, x_client_key: str | None = Header(default=None),
+                     x_exec_token: str | None = Header(default=None), x_admin_code: str | None = Header(default=None)):
     owner = _owner(x_client_key)
     if _running() >= MAX_CONCURRENT_RUNS:
         raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
@@ -239,9 +242,11 @@ async def create_run(req: RunRequest, x_client_key: str | None = Header(default=
     prev = await _own_run(req.follow_up_of, owner) if req.follow_up_of else None
     if prev and prev.get("status") == "running":
         raise HTTPException(409, "انتظر حتى تنتهي المهمة السابقة ثم تابع.")
+    # ALLOW_CODE_EXEC=1 no longer opens code execution to everyone: it needs the owner or an owner-issued token
+    ident = exec_guard.identify(request, cfg.provider, x_exec_token, x_admin_code) if exec_guard.active() else None
     cap = {"free": 25, "platform": 500}.get(cfg.provider, DEFAULT_MAX_AGENTS)
     run = Run(goal=prior["goal"] if prior else req.goal.strip(), llm_public=cfg.public(), max_agents=min(req.max_agents or cap, cap),
-              can_exec=cfg.provider == "platform" or os.environ.get("ALLOW_CODE_EXEC") == "1",
+              can_exec=cfg.provider == "platform" or ident is not None,
               memory_space=req.memory_space, owner=owner, approve_plan=req.approve_plan and not prior, clarify=req.clarify,
               scenario=req.scenario or any(bool(d and d.get("scenario")) for d in (prior, prev)))  # tests stay tests
     if prior:  # resume keeps the conversation it belonged to
@@ -287,6 +292,7 @@ async def create_run(req: RunRequest, x_client_key: str | None = Header(default=
     async def go():
         from . import sandbox
         sandbox.WORKSPACE.set(sandbox.workspace_for(run.id))  # every tool call of this run uses its own workspace
+        exec_guard.IDENTITY.set(ident)  # who the run's code execution is charged to (None: no code tools)
         from . import approvals
         approvals.RUN_ID.set(run.id)  # requests filed by this run's agents carry its id
         llm = LLM(cfg)

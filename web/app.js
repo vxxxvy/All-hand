@@ -58,7 +58,7 @@ $("#themeBtn").onclick = () => {
 };
 
 // ---------- settings ----------
-const fields = ["apiKey", "baseUrl", "model", "accessCode", "maxAgents", "memSpace"];
+const fields = ["apiKey", "baseUrl", "model", "accessCode", "maxAgents", "memSpace", "execToken"];
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(store.get("ah_settings", "{}")) || {}; } catch { s = {}; }
@@ -248,7 +248,8 @@ async function startRun(resumeFrom = null, followUpOf = null, followGoal = null)
     scenario: $("#scenario").checked, approve_plan: $("#approvePlan").checked && !resumeFrom && !followUpOf, resume_from: resumeFrom, follow_up_of: followUpOf};
   $("#runBtn").disabled = true;
   try {
-    const {id} = await api("/api/runs", {method: "POST", body: JSON.stringify(body)});
+    // an owner-issued code-execution token (only used when the server enables guarded code execution)
+    const {id} = await api("/api/runs", {method: "POST", body: JSON.stringify(body), headers: s.execToken ? {"X-Exec-Token": s.execToken} : {}});
     if (!followUpOf && !resumeFrom) store.set("ah_draft", "");
     toast(resumeFrom ? "يُستكمل العمل من حيث توقف" : followUpOf ? "بدأت المتابعة على نتيجة المهمة السابقة" : "بدأ الفريق العمل");
     openRun(id);

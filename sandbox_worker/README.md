@@ -8,6 +8,13 @@ app reaches it only through a Unix socket on a volume shared by the two containe
   read another's files or signal its processes.
 - Limits per command: CPU (= timeout, max 120 s), 1 GB address space, 100 MB files, 64 processes, and wall clock.
   Every process the job leaves behind is killed when it ends. Workspaces older than 48 h are removed.
+- Per-request limits (sent by the app's exec guard, `app/exec_guard.py`; absent fields keep the values above):
+  `mem_mb` (64-1024), `nproc` (8-64), `disk_mb` (workspace quota: a watchdog polls the workspace every 0.25 s and kills
+  the job when it goes over, then the workspace is emptied; each file or directory counts at least 16 KB so empty-file
+  floods are caught; files are also capped at min(100 MB, disk_mb)) and `min_free_mb` (refuse with `disk_low` when the
+  work volume has less free space). `SANDBOX_WORKSPACE_MAX_MB` sets a default quota; 0 (default) = none.
+- Jobs of one workspace run one at a time (the post-job cleanup kills every process of the workspace uid, which used to
+  kill a parallel job of the same run).
 - Installed: Python 3.12 with numpy, pandas, matplotlib, openpyxl and python-docx; bash, coreutils, jq and sqlite3.
   Nothing can be installed at run time because there is no network.
 - The server's environment (which holds the secret) is not readable by jobs. The root filesystem is read-only.

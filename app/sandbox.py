@@ -58,8 +58,9 @@ async def call(path: str, payload: dict, transport=None, timeout: float = MAX_TI
 
 def format_exec(d: dict) -> str:
     if d.get("failure"):
-        return f"خطأ: بيئة التنفيذ: {d['failure']}"
-    head = f"exit={d.get('exit')}" + (" (تجاوز الحد الزمني)" if d.get("timed_out") else "") + f" — {d.get('elapsed_s')}s"
+        return f"خطأ: بيئة التنفيذ: {d['failure']}" + (f" — {d['message']}" if d.get("message") else "")
+    head = (f"exit={d.get('exit')}" + (" (تجاوز الحد الزمني)" if d.get("timed_out") else "") +
+            (" (تجاوز حصة القرص؛ أُفرغت مساحة العمل)" if d.get("disk_exceeded") else "") + f" — {d.get('elapsed_s')}s")
     res = f"{head}\n--- stdout ---\n{d.get('stdout', '')}"
     if d.get("stderr"):
         res += f"\n--- stderr ---\n{d['stderr']}"

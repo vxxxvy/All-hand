@@ -102,3 +102,69 @@ def kill_uid(uid: int) -> int:
         except (OSError, ValueError, StopIteration):
             continue
     return n
+
+
+# ------------------------------------------------------------------ per-request limits (sent by the app's exec guard)
+MAX_MEM_MB, MIN_MEM_MB = 1024, 64
+MAX_NPROC, MIN_NPROC = 64, 8
+MAX_FSIZE_MB = 100
+
+
+def clamp(v, lo: int, hi: int, default: int) -> int:
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(v, hi))
+
+
+def run_limits(req: dict, env_disk_mb: int = 0) -> dict:
+    """Limits of one /exec. Without the new fields every value is what the sandbox always used (1 GB, 64 processes,
+    100 MB files, no workspace quota), so callers that do not send them see no change."""
+    disk = clamp(req.get("disk_mb"), 0, 100_000, env_disk_mb) if req.get("disk_mb") is not None else env_disk_mb
+    fsize = MAX_FSIZE_MB if not disk else max(1, min(MAX_FSIZE_MB, disk))
+    return {"mem_mb": clamp(req.get("mem_mb"), MIN_MEM_MB, MAX_MEM_MB, MAX_MEM_MB),
+            "nproc": clamp(req.get("nproc"), MIN_NPROC, MAX_NPROC, MAX_NPROC),
+            "fsize_mb": fsize, "disk_mb": disk,
+            "min_free_mb": clamp(req.get("min_free_mb"), 0, 1_000_000, 0)}
+
+
+ENTRY_BYTES = 16384  # each file or directory is charged at least this much: 20 000 empty files cost inodes too
+
+
+def dir_size(path: str, cap: int | None = None) -> int:
+    """Bytes charged under `path`: blocks used, with at least ENTRY_BYTES per entry (symlinks not followed, sparse
+    holes free). Stops early once above `cap`."""
+    total = 0
+    for d, dirs, files in os.walk(path):
+        for name in files + dirs:
+            try:
+                total += max(os.lstat(os.path.join(d, name)).st_blocks * 512, ENTRY_BYTES)
+            except OSError:
+                continue
+        if cap is not None and total > cap:
+            return total
+    return total
+
+
+def free_mb(path: str) -> int:
+    import shutil
+    try:
+        return shutil.disk_usage(path).free // 2**20
+    except OSError:
+        return -1
+
+
+def reset_workspace(ws: str) -> None:
+    """Empties a workspace that went over its quota (the directory itself stays, owned by the workspace uid)."""
+    import shutil
+    root = ws_dir(ws)
+    for name in os.listdir(root):
+        p = os.path.join(root, name)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            try:
+                os.remove(p)
+            except OSError:
+                pass

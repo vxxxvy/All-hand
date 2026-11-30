@@ -25,11 +25,16 @@ import jail
 SECRET = os.environ.get("SANDBOX_SECRET", "")
 MAX_CONCURRENCY = int(os.environ.get("SANDBOX_MAX_CONCURRENCY", "3"))
 TTL_H = float(os.environ.get("SANDBOX_WORKSPACE_TTL_H", "48"))
+# Optional workspace disk quota (MB) applied when a request does not send disk_mb; 0 = none (the historic behaviour).
+DISK_MB = int(os.environ.get("SANDBOX_WORKSPACE_MAX_MB", "0"))
+DISK_POLL_S = float(os.environ.get("SANDBOX_DISK_POLL_S", "0.25"))
+LOCKS: dict[str, asyncio.Lock] = {}
 log = logging.getLogger("agos.sandbox")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 app = FastAPI(title="AGOS Sandbox", docs_url=None, redoc_url=None, openapi_url=None)
 STATE = {"sem": asyncio.Semaphore(MAX_CONCURRENCY), "started": time.time(),
-         "stats": {"exec": 0, "ok": 0, "nonzero": 0, "timeout": 0, "rejected": 0}}
+         "stats": {"exec": 0, "ok": 0, "nonzero": 0, "timeout": 0, "rejected": 0, "disk_quota": 0, "disk_low": 0},
+         "active": 0}
 
 
 def _env(ws: str) -> dict:
@@ -50,6 +55,9 @@ def _prepare(ws: str) -> int:
 
 def _sweep():
     now = time.time()
+    if len(LOCKS) > 1000:  # forget idle per-workspace locks
+        for k in [k for k, v in LOCKS.items() if not v.locked()]:
+            LOCKS.pop(k, None)
     try:
         for name in os.listdir(jail.WORK_ROOT):
             p = os.path.join(jail.WORK_ROOT, name)
@@ -80,7 +88,22 @@ async def _body(request: Request):
 @app.get("/health")
 async def health():
     return {"status": "ok", "uptime_s": round(time.time() - STATE["started"]), "languages": list(jail.LANGUAGES),
-            "network": "none", "concurrency": MAX_CONCURRENCY, "stats": STATE["stats"]}
+            "network": "none", "concurrency": MAX_CONCURRENCY, "active": STATE["active"], "stats": STATE["stats"],
+            "disk_free_mb": jail.free_mb(jail.WORK_ROOT)}
+
+
+async def _disk_watch(ws: str, cap_bytes: int, proc, uid: int, hit: list) -> None:
+    """Kills the job as soon as its workspace goes over the quota (RLIMIT_FSIZE only bounds a single file)."""
+    while proc.returncode is None:
+        await asyncio.sleep(DISK_POLL_S)
+        if await asyncio.to_thread(jail.dir_size, jail.ws_dir(ws), cap_bytes) > cap_bytes:
+            hit.append(True)
+            try:
+                os.killpg(proc.pid, 9)
+            except ProcessLookupError:
+                pass
+            jail.kill_uid(uid)
+            return
 
 
 @app.post("/exec")
@@ -94,10 +117,21 @@ async def exec_(request: Request):
     if not code.strip() or len(code) > 200_000:
         return {"ok": False, "failure": "bad_code"}
     timeout = max(1, min(int(req.get("timeout_s") or 30), jail.MAX_TIMEOUT_S))
+    lim = jail.run_limits(req, DISK_MB)
     STATE["stats"]["exec"] += 1
-    async with STATE["sem"]:
+    # one job per workspace at a time: the cleanup after a job kills every process of the workspace uid, which would
+    # also kill a second job of the same run running in parallel
+    lock = LOCKS.setdefault(ws, asyncio.Lock())
+    async with lock, STATE["sem"]:
         _sweep()
+        if lim["min_free_mb"] and 0 <= jail.free_mb(jail.WORK_ROOT) < lim["min_free_mb"]:
+            STATE["stats"]["disk_low"] += 1
+            return {"ok": False, "failure": "disk_low"}
         uid = _prepare(ws)
+        cap = lim["disk_mb"] * 2**20
+        if cap and jail.dir_size(jail.ws_dir(ws), cap) > cap:
+            jail.reset_workspace(ws)
+            _prepare(ws)
         d = jail.ws_dir(ws)
         script = os.path.join(d, ".tmp", "main.py" if lang == "python" else "main.sh")
         with open(script, "w", encoding="utf-8") as f:
@@ -107,8 +141,11 @@ async def exec_(request: Request):
         proc = await asyncio.create_subprocess_exec(
             *jail.LANGUAGES[lang], script, cwd=d, env=_env(ws), stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            preexec_fn=jail.limits(cpu_s=timeout), user=uid, group=uid, extra_groups=[])
-        timed_out = False
+            preexec_fn=jail.limits(cpu_s=timeout, mem_mb=lim["mem_mb"], fsize_mb=lim["fsize_mb"], nproc=lim["nproc"]),
+            user=uid, group=uid, extra_groups=[])
+        STATE["active"] += 1
+        timed_out, disk_hit = False, []
+        watch = asyncio.create_task(_disk_watch(ws, cap, proc, uid, disk_hit)) if cap else None
         try:
             out, er = await asyncio.wait_for(proc.communicate(), timeout=timeout + 2)
         except asyncio.TimeoutError:
@@ -118,7 +155,15 @@ async def exec_(request: Request):
             except ProcessLookupError:
                 pass
             out, er = await proc.communicate()
+        finally:
+            STATE["active"] -= 1
+        if watch:
+            watch.cancel()
         leftover = jail.kill_uid(uid)  # background children, daemons, fork bombs: nothing outlives the call
+        disk_exceeded = bool(disk_hit) or bool(cap and jail.dir_size(jail.ws_dir(ws), cap) > cap)
+        if disk_exceeded:  # over quota: the workspace is emptied so the next call starts within it
+            STATE["stats"]["disk_quota"] += 1
+            jail.reset_workspace(ws)
         if proc.returncode in (-9, -24) and time.monotonic() - t0 >= timeout - 0.5:
             timed_out = True  # killed by the CPU limit
         try:
@@ -126,7 +171,8 @@ async def exec_(request: Request):
         except OSError:
             pass
     STATE["stats"]["timeout" if timed_out else ("ok" if proc.returncode == 0 else "nonzero")] += 1
-    res = {"ok": not timed_out and proc.returncode == 0, "exit": proc.returncode, "timed_out": timed_out,
+    res = {"ok": not timed_out and not disk_exceeded and proc.returncode == 0, "exit": proc.returncode,
+           "timed_out": timed_out, "disk_exceeded": disk_exceeded, "limits": {**lim, "timeout_s": timeout},
            "stdout": jail.clip(out.decode(errors="replace")), "stderr": jail.clip(er.decode(errors="replace")),
            "elapsed_s": round(time.monotonic() - t0, 2), "files": jail.listing(ws), "killed_leftovers": leftover}
     log.info("exec ws=%s lang=%s exit=%s timeout=%s %.1fs", ws[:12], lang, proc.returncode, timed_out, res["elapsed_s"])
@@ -156,6 +202,10 @@ async def write_file(request: Request):
     if len(content.encode()) > jail.MAX_FILE_WRITE:
         return {"ok": False, "failure": "too_large"}
     uid = _prepare(req["workspace"])
+    cap = jail.run_limits(req, DISK_MB)["disk_mb"] * 2**20
+    if cap and jail.dir_size(jail.ws_dir(req["workspace"]), cap) + len(content.encode()) > cap:
+        STATE["stats"]["disk_quota"] += 1
+        return {"ok": False, "failure": "disk_quota"}
     p = jail.safe_path(req["workspace"], str(req.get("path") or ""))
     if not p or p == os.path.realpath(jail.ws_dir(req["workspace"])) or os.path.islink(p):
         return {"ok": False, "failure": "bad_path"}

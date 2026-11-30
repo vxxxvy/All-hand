@@ -820,8 +820,17 @@ SANDBOX_TRANSPORT = None  # tests: sandbox.mock_sandbox(...)
 
 
 async def _sandbox(path: str, payload: dict) -> dict:
-    from . import sandbox
-    return await sandbox.call(path, payload, transport=SANDBOX_TRANSPORT)
+    from . import exec_guard, sandbox
+    if not exec_guard.active():  # ALLOW_CODE_EXEC unset: exactly the previous path
+        return await sandbox.call(path, payload, transport=SANDBOX_TRANSPORT)
+    try:  # identity, quotas, concurrency, host-load breaker and per-run limits (app/exec_guard.py)
+        if path != "/exec":
+            return await sandbox.call(path, exec_guard.files_payload(payload), transport=SANDBOX_TRANSPORT)
+        async with exec_guard.slot(payload, kind=payload.get("language", "python")) as t:
+            t["result"] = await sandbox.call(path, t["payload"], transport=SANDBOX_TRANSPORT)
+        return t["result"]
+    except exec_guard.Denied as e:
+        return e.as_result()
 
 
 def sandbox_on() -> bool:
@@ -837,6 +846,19 @@ async def run_python(code: str) -> str:
     if sandbox_on():
         from . import sandbox
         return _clip(sandbox.format_exec(await _sandbox("/exec", {"language": "python", "code": code, "timeout_s": 60})))
+    from . import exec_guard
+    if exec_guard.active():  # in-process fallback: owner identities only, still under the caps and breaker
+        from . import sandbox
+        try:
+            async with exec_guard.slot({"language": "python", "code": code}, local=True) as t:
+                t["result"] = {"elapsed_s": None}
+                return await _run_local(code)
+        except exec_guard.Denied as e:
+            return sandbox.format_exec(e.as_result())
+    return await _run_local(code)
+
+
+async def _run_local(code: str) -> str:
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "main.py")
         with open(path, "w", encoding="utf-8") as f:
