@@ -51,6 +51,9 @@ function ask({title, text = "", input = null, ok = "تأكيد", danger = false}
   });
 }
 
+// in-page confirmation (native confirm() can be blocked inside embedded views)
+const sure = (text, danger = true) => ask({title: text, ok: "تأكيد", danger});
+
 // ---------- theme ----------
 $("#themeBtn").onclick = () => {
   const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -550,7 +553,7 @@ function renderResult(r) {
   $("#toc").innerHTML = heads.map((h) => `<a href="#${h.id}" class="${failed.has(h.textContent) ? "warn" : ""}">${esc(h.textContent.slice(0, 40))}</a>`).join("");
   $$("#toc a").forEach((a) => (a.onclick = (ev) => { ev.preventDefault(); document.getElementById(a.getAttribute("href").slice(1))?.scrollIntoView({behavior: "smooth"}); }));
   const rb = $("#rerunBtn");
-  if (rb) rb.onclick = () => { $("#goal").value = r.goal; analyze(); startRun(); };
+  if (rb) rb.onclick = () => { window.showHome?.(); $("#goal").value = r.goal; analyze(); startRun(); };
   const sb = $("#resumeBtn");
   if (sb) sb.onclick = () => startRun(r.id);
   const canFollow = !!r.result || Object.values(r.tasks || {}).some((t) => t.status === "done");
@@ -592,7 +595,7 @@ function renderClarify(r) {
     card.dataset.run = "";
     $("#clarifyQs").innerHTML = `<p>${esc(r.result || "")}</p>`;
     $("#clarifyBtn").textContent = "عدّل الطلب وأعد البدء"; $("#assumeBtn").classList.add("hidden");
-    $("#clarifyBtn").onclick = () => { $("#goal").value = r.goal; analyze(); $("#goal").scrollIntoView({behavior: "smooth", block: "center"}); $("#goal").focus(); };
+    $("#clarifyBtn").onclick = () => { window.showHome?.(); $("#goal").value = r.goal; analyze(); $("#goal").scrollIntoView({behavior: "smooth", block: "center"}); $("#goal").focus(); };
     return;
   }
   if (!waiting || card.dataset.run === r.id) return;
@@ -702,7 +705,7 @@ function renderHistory() {
       <span class="badge s-${RUN_CLASS[r.status] || "failed"}">${esc(RUN_SHORT[r.status] || RUN_STATUS[r.status] || r.status)}</span>
       <span class="g">${r.follow_up_of ? "↩ " : ""}${esc((r.goal || "").slice(0, 140))}</span>
       <span class="m">${ago(r.created_at)} · ${r.tasks_done ?? 0}/${r.tasks_total ?? 0} مهام${String(r.status).startsWith("paused") ? " · قابلة للاستكمال" : ""}</span></button></li>`).join("")
-    || (RUNS.length ? '<li class="empty">لا توجد مهام تطابق البحث.</li>' : '<li class="empty"><b>لا مهام بعد</b>اكتب طلبك في الأعلى وسيظهر هنا.</li>');
+    || (RUNS.length ? '<li class="empty">لا توجد مهام تطابق البحث.</li>' : '<li class="empty"><b>لا مهام بعد</b>ابدأ من «مهمة جديدة» وستظهر مهامك هنا.</li>');
   $$("#history li[data-id] button").forEach((b) => (b.onclick = () => openRun(b.parentElement.dataset.id)));
 }
 $("#histSearch").addEventListener("input", renderHistory);
@@ -711,7 +714,8 @@ $$("#histFilter button").forEach((b) => (b.onclick = () => {
 }));
 
 // ---------- start ----------
-$("#examples").innerHTML = EXAMPLES.map((x) => `<button type="button" class="chip" title="${esc(x)}">${esc(x.slice(0, 42))}…</button>`).join("");
+const EXAMPLE_TITLES = ["دراسة فرصة منتج جديد", "سوق المقاهي في جدة", "مقارنة منصات المتاجر", "كود مع اختبارات"];
+$("#examples").innerHTML = EXAMPLES.map((x, i) => `<button type="button" class="ex" title="${esc(x)}"><b>${esc(EXAMPLE_TITLES[i] || "مثال")}</b><span>${esc(x.length > 90 ? x.slice(0, 88) + "…" : x)}</span></button>`).join("");
 $$("#examples button").forEach((b, i) => (b.onclick = () => { $("#goal").value = EXAMPLES[i]; analyze(); $("#goal").focus(); }));
 loadSettings();
 saveSettings();
@@ -737,7 +741,7 @@ setInterval(() => { if (current && lastRun?.status === "running") scheduleRefres
 // ---------- AGOS account (owner-only: vault, Google OAuth, AGOS Mail) ----------
 const ADMIN_KEY = "agos_admin_code";
 const adminCode = () => { try { return sessionStorage.getItem(ADMIN_KEY) || ""; } catch { return ""; } };
-const adminMsg = (t, bad = false) => { const el = $("#adminMsg"); el.textContent = t; el.style.color = bad ? "var(--bad)" : ""; };
+const adminMsg = (t, bad = false) => { const el = $("#adminMsg"); el.textContent = t; el.style.color = bad ? "var(--bad)" : ""; if (t) toast(t, bad ? "bad" : ""); };
 async function adminApi(path, opts = {}) {
   const r = await fetch(path, {...opts, headers: {"content-type": "application/json", "x-admin-code": adminCode(), ...(opts.headers || {})}});
   let j = {}; try { j = await r.json(); } catch { /* empty */ }
@@ -838,11 +842,11 @@ $("#reqList").addEventListener("click", async (e) => {
     if (a) {
       const isRead = e.target.dataset.kind === "browser.session_read";
       const isTool = e.target.dataset.kind === "tool.call";
-      if (!confirm(isRead ? "قراءة هذه الصفحة بجلستك المصرّح بها وتسليم نصها للمهمة؟" : isTool ? "تشغيل هذه الأداة بهذه المدخلات تمامًا، مرة واحدة؟" : "إرسال هذه الرسالة كما هي من حساب AGOS؟")) { e.target.disabled = false; return; }
+      if (!(await sure(isRead ? "قراءة هذه الصفحة بجلستك المصرّح بها وتسليم نصها للمهمة؟" : isTool ? "تشغيل هذه الأداة بهذه المدخلات تمامًا، مرة واحدة؟" : "إرسال هذه الرسالة كما هي من حساب AGOS؟"))) { e.target.disabled = false; return; }
       const r = await adminApi(`/api/admin/requests/${encodeURIComponent(a)}/approve`, {method: "POST"});
       adminMsg(isRead ? `قُرئت الصفحة (${fmtN(r.request.result.chars || 0)} حرفًا).` : isTool ? `نُفّذت الأداة ${r.request.payload.tool} مرة واحدة.` : `أُرسلت الرسالة إلى ${r.request.payload.to}.`);
     } else {
-      const reason = prompt("سبب الرفض (اختياري):", "") ?? null;
+      const reason = await ask({title: "رفض الطلب؟", text: "لن يُنفَّذ شيء. يمكنك كتابة سبب الرفض (اختياري).", input: "", ok: "ارفض", danger: true});
       if (reason === null) { e.target.disabled = false; return; }
       await adminApi(`/api/admin/requests/${encodeURIComponent(j)}/reject`, {method: "POST", body: JSON.stringify({reason})});
       adminMsg("رُفض الطلب، ولم يُرسل شيء.");
@@ -899,7 +903,7 @@ $("#tgModeSave").onclick = async () => {
   } catch (e) { adminMsg(e.message, true); }
 };
 $("#tgDisconnect").onclick = async () => {
-  if (!confirm("فصل البوت؟ سيتوقف عن استقبال المهام، ويُحذف رمزه وربط حسابك.")) return;
+  if (!(await sure("فصل البوت؟ سيتوقف عن استقبال المهام، ويُحذف رمزه وربط حسابك."))) return;
   try { await adminApi("/api/admin/telegram/disconnect", {method: "POST"}); $("#tgPairOut").textContent = ""; adminMsg("فُصل البوت."); await loadTelegram(); await loadSecrets(); }
   catch (e) { adminMsg(e.message, true); }
 };
@@ -927,7 +931,7 @@ $("#secretSave").onclick = async () => {
   } catch (e) { adminMsg(e.message, true); }
 };
 $("#secretList").addEventListener("click", async (e) => {
-  const n = e.target.dataset?.del; if (!n || !confirm(`حذف السر ${n}؟`)) return;
+  const n = e.target.dataset?.del; if (!n || !(await sure(`حذف السر ${n}؟`))) return;
   try { await adminApi(`/api/admin/secrets/${encodeURIComponent(n)}`, {method: "DELETE"}); adminMsg(`حُذف ${n}.`); await loadSecrets(); await loadGoogle(); }
   catch (err) { adminMsg(err.message, true); }
 });
@@ -936,7 +940,7 @@ $("#googleConnect").onclick = async () => {
   catch (e) { adminMsg(e.message, true); }
 };
 $("#googleDisconnect").onclick = async () => {
-  if (!confirm("فصل حساب Google وإلغاء صلاحية AGOS عليه؟")) return;
+  if (!(await sure("فصل حساب Google وإلغاء صلاحية AGOS عليه؟"))) return;
   try { const r = await adminApi("/api/admin/google/disconnect", {method: "POST"});
     adminMsg(r.revoked_at_google ? "فُصل الحساب وأُلغيت الصلاحية لدى Google." : "فُصل الحساب محليًا؛ تعذّر تأكيد الإلغاء لدى Google."); await loadGoogle(); await loadSecrets();
   } catch (e) { adminMsg(e.message, true); }
@@ -1047,7 +1051,7 @@ $("#bsLoginStart").onclick = async () => {
 $("#bsGoBtn").onclick = () => { const u = $("#bsGoto").value.trim(); if (u) { bsSend({t: "goto", url: u}); $("#bsGoto").value = ""; } };
 $("#bsBack").onclick = () => bsSend({t: "back"});
 $("#bsSave").onclick = async () => {
-  if (!bs.login || !confirm("حفظ هذه الجلسة مشفّرة والتصريح لـ AGOS باستخدامها (قراءة فقط، بموافقتك لكل قراءة)؟")) return;
+  if (!bs.login || !(await sure("حفظ هذه الجلسة مشفّرة والتصريح لـ AGOS باستخدامها (قراءة فقط، بموافقتك لكل قراءة)؟"))) return;
   await bsFlush();
   try { const r = await adminApi(`/api/admin/browser-sessions/login/${encodeURIComponent(bs.login)}/save`, {method: "POST"});
     adminMsg(`حُفظت الجلسة «${r.session.label}» مشفّرة لـ ${r.session.allowed_domains.join(", ")} حتى ${fmtT(r.session.expires)}.`);
@@ -1061,7 +1065,7 @@ $("#bsCancel").onclick = async () => {
   bsShowLive(false); adminMsg("أُلغي تسجيل الدخول، ولم يُحفظ شيء."); await loadBrowserSessions();
 };
 $("#bsList").addEventListener("click", async (e) => {
-  const id = e.target.dataset?.bsrevoke; if (!id || !confirm("إلغاء هذه الجلسة الآن؟ تُحذف بياناتها المشفّرة ويُغلق أي استخدام جارٍ لها.")) return;
+  const id = e.target.dataset?.bsrevoke; if (!id || !(await sure("إلغاء هذه الجلسة الآن؟ تُحذف بياناتها المشفّرة ويُغلق أي استخدام جارٍ لها."))) return;
   try { const r = await adminApi(`/api/admin/browser-sessions/${encodeURIComponent(id)}`, {method: "DELETE"});
     adminMsg(r.worker_notified ? `أُلغيت الجلسة وحُذفت بياناتها، وأُغلق ${fmtN(r.closed_contexts)} استخدام جارٍ.` : "أُلغيت الجلسة وحُذفت بياناتها؛ تعذّر الوصول لعامل المتصفح الآن، ولن يُقبل أي استخدام لها.");
   } catch (err) { adminMsg(err.message, true); }
@@ -1141,7 +1145,7 @@ $("#mcpAdd").onclick = async () => {
 $("#mcpList").addEventListener("click", async (e) => {
   const rf = e.target.dataset?.mcpRefresh, del = e.target.dataset?.mcpDel;
   if (!rf && !del) return;
-  if (del && !confirm(`حذف خادم MCP ${del} وأدواته وأسراره؟`)) return;
+  if (del && !(await sure(`حذف خادم MCP ${del} وأدواته وأسراره؟`))) return;
   e.target.disabled = true;
   try {
     if (rf) { const r = await adminApi(`/api/admin/mcp/servers/${encodeURIComponent(rf)}/refresh`, {method: "POST"}); adminMsg(`${rf}: ${r.server.tools.length} أداة.`); }

@@ -2,59 +2,87 @@
 <html lang="ar" dir="rtl" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
 <title>All-hand AGOS — منسق الوكلاء</title>
 <meta name="description" content="منسق يخطط ويوزع العمل على فريق وكلاء متخصصين ويتحقق من نتائجهم ويسلّم تقريرًا موثقًا.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%230d8f74%27/%3E%3Ctext x=%2716%27 y=%2721%27 font-size=%2712%27 font-family=%27sans-serif%27 font-weight=%27700%27 fill=%27white%27 text-anchor=%27middle%27%3EAG%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=3">
 <script>try{const t=localStorage.getItem("ah_theme");if(t)document.documentElement.dataset.theme=t;else if(matchMedia("(prefers-color-scheme: light)").matches)document.documentElement.dataset.theme="light"}catch(e){}</script>
 </head>
 <body>
 <a class="skip" href="#goal">انتقل إلى كتابة المهمة</a>
-<header class="top">
-  <div class="brand">
-    <span class="logo" aria-hidden="true">AG</span>
-    <div><h1>AGOS</h1><p>منسق يخطط ويوزّع العمل على وكلاء متخصصين، ويتحقق من نتائجهم قبل التسليم</p></div>
+<div class="app">
+<aside id="rail" class="rail" aria-label="التنقل والمهام">
+  <div class="rail-top">
+    <div class="brand"><span class="logo" aria-hidden="true">AG</span><div><b>AGOS</b><small>منسق الوكلاء</small></div></div>
+    <button id="railClose" class="icon-btn mobile-only" type="button" aria-label="إغلاق القائمة"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </div>
+  <button id="newTaskBtn" class="primary new-task" type="button"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>مهمة جديدة</span></button>
+  <nav class="rail-nav" aria-label="الأقسام">
+    <button type="button" data-go="palette" id="paletteBtn"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><span>بحث وأوامر</span><kbd dir="ltr">Ctrl K</kbd></button>
+    <button type="button" data-go="memory"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4a3 3 0 0 0-3 3v.2A3 3 0 0 0 4 10a3 3 0 0 0 1 2.2A3 3 0 0 0 6 17a3 3 0 0 0 3 3V4zM15 4a3 3 0 0 1 3 3v.2A3 3 0 0 1 20 10a3 3 0 0 1-1 2.2A3 3 0 0 1 18 17a3 3 0 0 1-3 3V4z"/></svg><span>ذاكرة المنسق</span><small id="memCountNav" class="muted"></small></button>
+    <button type="button" data-go="settings"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>الإعدادات</span></button>
+    <button type="button" data-go="owner"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.4 8.3-8 9-4.6-.7-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg><span>لوحة المالك</span><span class="cnt hidden" id="reqNav"></span></button>
+  </nav>
+  <section class="rail-hist" aria-labelledby="histTitle">
+    <div class="rail-h"><h2 id="histTitle">مهامك</h2><small class="muted">خاصة بهذا المتصفح</small></div>
+    <input id="histSearch" type="search" placeholder="ابحث في مهامك…" aria-label="ابحث في المهام السابقة">
+    <div class="seg wrap" id="histFilter" role="group" aria-label="تصفية حسب الحالة">
+      <button type="button" data-f="all" class="on">الكل</button><button type="button" data-f="done">مكتملة</button><button type="button" data-f="paused">متوقفة</button><button type="button" data-f="running">تعمل</button><button type="button" data-f="bad">لم تكتمل</button></div>
+    <ul id="history" class="history"></ul>
+  </section>
+  <footer class="rail-foot"><div id="sysMini" class="sys-mini" aria-live="polite"></div></footer>
+</aside>
+<div id="scrim" class="scrim hidden"></div>
+
+<div class="stage">
+<header class="top">
+  <button id="railOpen" class="icon-btn mobile-only" type="button" aria-label="فتح القائمة"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <div class="crumb"><span class="logo sm mobile-only" aria-hidden="true">AG</span><span id="crumb">مهمة جديدة</span></div>
   <div class="top-actions">
     <button id="modelPill" class="pill" type="button" title="حالة مصدر الذكاء الاصطناعي"><span class="dot"></span><span id="modelPillText">جارٍ فحص النموذج…</span></button>
-    <button id="themeBtn" class="icon-btn" type="button" aria-label="تبديل المظهر" title="تبديل المظهر">
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
-    </button>
-    <button id="settingsBtn" class="ghost" type="button">الإعدادات</button>
+    <button id="themeBtn" class="icon-btn" type="button" aria-label="تبديل المظهر" title="تبديل المظهر"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+    <button id="settingsBtn" class="icon-btn" type="button" aria-label="الإعدادات" title="الإعدادات"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
 </header>
-
 <div id="banner" class="banner hidden" role="status"></div>
 
-<main class="layout">
-  <div class="main-col">
-    <section class="card composer" aria-labelledby="composerTitle">
-      <div class="composer-head">
-        <h2 id="composerTitle">ماذا تريد أن ينجز الفريق؟</h2>
-        <small class="muted kbd-hint"><span dir="ltr"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span> للبدء</small>
-      </div>
+<main id="main" class="main">
+  <section id="home" class="home" aria-labelledby="greet">
+    <div class="hero">
+      <p class="eyebrow" id="greetSub">فريق وكلاء يعمل لك</p>
+      <h1 id="greet">ماذا ننجز اليوم؟</h1>
+      <p class="muted lead">اكتب هدفك كما تقوله لشخص. يخطط المنسق، ويوزع العمل على وكلاء متخصصين، ويتحقق من كل نتيجة قبل أن يسلّمك تقريرًا موثقًا بملف حقيقي.</p>
+    </div>
+    <section class="composer" aria-label="كتابة المهمة">
+      <label for="goal" class="sr-only" id="composerTitle">ماذا تريد أن ينجز الفريق؟</label>
       <textarea id="goal" rows="4" placeholder="مثال: ادرس سوق المقاهي المختصة في جدة واقترح خطة إطلاق بميزانية 200 ألف ريال، وأعد تقريرًا ماليًا"></textarea>
       <div id="insight" class="insight" aria-live="polite"></div>
-      <div class="examples" id="examples" aria-label="أمثلة"></div>
       <div class="composer-foot">
         <div class="options">
-          <label class="switch" title="يتوقف المنسق بعد إعداد الخطة حتى تعتمدها أو تعدّلها أو ترفضها؛ لا يعمل أي وكيل قبل قرارك"><input type="checkbox" id="approvePlan"><span></span> اعرض الخطة عليّ قبل التنفيذ</label>
-          <label class="switch" title="لن يُنسب إليك أي شيء من هذه المهمة: يُحفظ كسيناريو اختباري ولا يُستخدم في مهامك الحقيقية"><input type="checkbox" id="scenario"><span></span> مهمة تجريبية</label>
+          <label class="toggle" title="يتوقف المنسق بعد إعداد الخطة حتى تعتمدها أو تعدّلها أو ترفضها؛ لا يعمل أي وكيل قبل قرارك"><input type="checkbox" id="approvePlan"><span>اعرض الخطة قبل التنفيذ</span></label>
+          <label class="toggle" title="لن يُنسب إليك أي شيء من هذه المهمة: يُحفظ كسيناريو اختباري ولا يُستخدم في مهامك الحقيقية"><input type="checkbox" id="scenario"><span>مهمة تجريبية</span></label>
         </div>
         <div class="actions">
-          <button id="cancelBtn" class="ghost danger hidden" type="button">إيقاف</button>
-          <button id="runBtn" class="primary" type="button">ابدأ</button>
+          <small class="muted kbd-hint"><span dir="ltr"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span></small>
+          <button id="runBtn" class="primary run" type="button"><span>ابدأ</span><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
         </div>
       </div>
     </section>
+    <div class="examples" id="examples" aria-label="أمثلة جاهزة"></div>
+    <section class="caps" aria-labelledby="capsTitle">
+      <div class="caps-h"><h2 id="capsTitle">حالة النظام الآن</h2><small class="muted" id="capsAt">من فحص الخادم المباشر</small></div>
+      <div id="caps" class="caps-grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
+    </section>
+  </section>
 
-    <section id="live" class="hidden" aria-label="المهمة الحالية">
+  <section id="live" class="hidden" aria-label="المهمة الحالية">
       <div class="run-head card">
-        <div class="run-title"><span id="runStatus" class="badge"></span><h2 id="runGoal"></h2></div>
+        <div class="run-title"><span id="runStatus" class="badge"></span><h2 id="runGoal"></h2><button id="cancelBtn" class="ghost danger sm hidden" type="button">إيقاف المهمة</button></div>
         <ol id="phases" class="phases" aria-label="مراحل المهمة"></ol>
         <div class="stats" id="stats"></div>
       </div>
@@ -98,24 +126,35 @@
         <div id="followHint" class="hint hidden"></div>
         <p class="row-actions"><button id="followBtn" class="primary" type="button">تابع</button></p></div>
     </section>
-  </div>
-
-  <aside class="side-col">
-    <section class="card"><div class="card-head"><h2>مهامك السابقة</h2><small class="muted">خاصة بهذا المتصفح</small></div>
-      <input id="histSearch" type="search" placeholder="ابحث في مهامك…" aria-label="ابحث في المهام السابقة">
-      <div class="seg wrap" id="histFilter" role="group" aria-label="تصفية حسب الحالة">
-        <button type="button" data-f="all" class="on">الكل</button><button type="button" data-f="done">مكتملة</button><button type="button" data-f="paused">متوقفة</button><button type="button" data-f="running">تعمل</button><button type="button" data-f="bad">لم تكتمل</button></div>
-      <ul id="history" class="history"></ul></section>
-
-    <section class="card"><div class="card-head"><h2>ذاكرة المنسق <small class="muted" id="memCount"></small></h2>
-      <span class="actions"><button id="memRefresh" class="ghost sm" type="button">تحديث</button><button id="memClear" class="ghost sm danger" type="button">مسح الكل</button></span></div>
-      <ul id="memList" class="mem"></ul></section>
-  </aside>
 </main>
+</div>
+</div>
+
+<nav class="tabbar mobile-only" aria-label="التنقل السريع">
+  <button type="button" data-go="home"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>جديد</span></button>
+  <button type="button" data-go="tasks"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg><span>المهام</span></button>
+  <button type="button" data-go="memory"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4a3 3 0 0 0-3 3v.2A3 3 0 0 0 4 10a3 3 0 0 0 1 2.2A3 3 0 0 0 6 17a3 3 0 0 0 3 3V4zM15 4a3 3 0 0 1 3 3v.2A3 3 0 0 1 20 10a3 3 0 0 1-1 2.2A3 3 0 0 1 18 17a3 3 0 0 1-3 3V4z"/></svg><span>الذاكرة</span></button>
+  <button type="button" data-go="settings"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>الإعدادات</span></button>
+</nav>
+
+<div id="memSheet" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="memTitle">
+  <div class="drawer-panel">
+    <div class="sheet-head"><h2 id="memTitle">ذاكرة المنسق <small class="muted" id="memCount"></small></h2><button class="icon-btn" type="button" data-close aria-label="إغلاق"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <p class="muted small">ما يتذكره المنسق عنك وعن مشاريعك. عدّل أو احذف أي عنصر، أو اجعله تجريبيًا كي لا يُستخدم في مهامك الحقيقية.</p>
+    <div class="actions"><button id="memRefresh" class="ghost sm" type="button">تحديث</button><button id="memClear" class="ghost sm danger" type="button">مسح الكل</button></div>
+    <ul id="memList" class="mem"></ul>
+  </div>
+</div>
 
 <div id="settings" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
-  <div class="drawer-panel">
-    <div class="card-head"><h2 id="settingsTitle">الإعدادات</h2><button id="settingsClose" class="icon-btn" type="button" aria-label="إغلاق">✕</button></div>
+  <div class="drawer-panel wide">
+    <div class="sheet-head"><h2 id="settingsTitle">الإعدادات</h2><button id="settingsClose" class="icon-btn" type="button" aria-label="إغلاق"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <div class="stabs" role="tablist" aria-label="أقسام الإعدادات">
+      <button type="button" role="tab" data-stab="model" class="on" aria-selected="true">النموذج</button>
+      <button type="button" role="tab" data-stab="privacy" aria-selected="false">الذاكرة والخصوصية</button>
+      <button type="button" role="tab" data-stab="owner" aria-selected="false">حساب AGOS</button>
+    </div>
+    <div class="stab" data-stab="model" role="tabpanel">
     <h3>مصدر الذكاء الاصطناعي</h3>
     <div class="radios">
       <label><input type="radio" name="provider" value="free" checked> <span><b>مجاني تجريبي</b><small>Pollinations: بطيء، ومحدود بنحو 100 رد يوميًا</small></span></label>
@@ -131,6 +170,8 @@
       <label>أقصى عدد وكلاء لكل مهمة<input id="maxAgents" type="number" min="1" max="500" placeholder="تلقائي"></label>
       <label>رمز تشغيل الكود <small class="muted">(اختياري، يصدره مالك AGOS)</small><input id="execToken" type="password" placeholder="agx_..." autocomplete="off" dir="ltr"></label>
     </div>
+    </div>
+    <div class="stab hidden" data-stab="privacy" role="tabpanel">
     <h3>الذاكرة</h3>
     <label class="switch"><input type="checkbox" id="memOn" checked><span></span> استخدم الذاكرة: يتذكر المنسق ما عرفه عنك وعن مشاريعك</label>
     <label class="field">معرّف ذاكرتك السري <small class="muted">(انسخه إلى جهاز آخر لمشاركة الذاكرة)</small><input id="memSpace" autocomplete="off" spellcheck="false" dir="ltr"></label>
@@ -138,6 +179,8 @@
     <label class="field">مفتاح مهامك الخاص <small class="muted">(لا يرى مهامك إلا من يملكه)</small><input id="clientKeyField" autocomplete="off" spellcheck="false" dir="ltr"></label>
     <p class="muted small">المفاتيح تُحفظ في متصفحك فقط وتُرسل مع كل طلب، ولا يخزنها الخادم.</p>
 
+    </div>
+    <div class="stab hidden" data-stab="owner" role="tabpanel">
     <section id="agosAccount" class="admin" aria-labelledby="agosAccTitle">
       <h3 id="agosAccTitle">حساب AGOS <small class="muted">(للمالك فقط)</small></h3>
       <div class="admin-login">
@@ -148,19 +191,55 @@
       <p class="muted small">يُحفظ الرمز في هذه الجلسة فقط، ويُمسح عند إغلاق التبويب.</p>
       <p id="adminMsg" class="small" role="status" aria-live="polite"></p>
       <div id="adminBody" class="hidden">
+        <div class="otabs" role="tablist" aria-label="أقسام لوحة المالك"><button type="button" role="tab" data-otab="requests" class="on" aria-selected="true">الطلبات<span class="cnt" id="reqBadge"></span></button><button type="button" role="tab" data-otab="telegram" aria-selected="false">Telegram</button><button type="button" role="tab" data-otab="tools" aria-selected="false">الأدوات وMCP</button><button type="button" role="tab" data-otab="browser" aria-selected="false">جلسات المتصفح</button><button type="button" role="tab" data-otab="accounts" aria-selected="false">Google والبريد</button><button type="button" role="tab" data-otab="whatsapp" aria-selected="false">WhatsApp</button><button type="button" role="tab" data-otab="secrets" aria-selected="false">الأسرار</button></div>
+        <div class="otab" data-otab="requests" role="tabpanel">
         <h4>طلبات AGOS <small id="reqCount" class="muted"></small></h4>
         <p class="muted small">كل ما له أثر خارجي (مثل إرسال بريد) يقترحه الوكلاء هنا، ولا يُنفَّذ إلا بموافقتك. ما تراه هو بالضبط ما سيُرسل.</p>
         <div class="actions"><button id="reqRefresh" type="button" class="ghost sm">تحديث الطلبات</button></div>
         <ul id="reqList" class="reqs"></ul>
         <details><summary class="small">الطلبات السابقة</summary><ul id="reqDone" class="reqs"></ul></details>
-        <h4>حساب Google</h4>
-        <div id="googleState" class="small"></div>
-        <div class="actions"><button id="googleConnect" type="button" class="sm">ربط حساب Google</button>
-          <button id="googleDisconnect" type="button" class="ghost sm danger hidden">فصل الحساب</button></div>
-        <h4>AGOS Mail</h4>
-        <div class="actions"><button id="mailRefresh" type="button" class="ghost sm">تحديث الوارد</button>
-          <button id="mailTest" type="button" class="ghost sm">رسالة اختبار إلى نفس الحساب</button></div>
-        <ul id="mailList" class="mail"></ul>
+        </div>
+        <div class="otab hidden" data-otab="telegram" role="tabpanel">
+        <h4>Telegram <small class="muted">(قناتك الأساسية مع AGOS)</small></h4>
+        <div id="tgState" class="small"></div>
+        <p class="muted small">أنشئ بوتًا من <span dir="ltr">@BotFather</span> بالأمر <code dir="ltr">/newbot</code>، ثم الصق رمزه هنا. يُحفظ الرمز مشفرًا في الخزنة ولا يظهر بعد الحفظ. بعدها اضغط «ربط حسابي» وافتح الرابط من هاتفك. البوت لا يخدم أحدًا غيرك.</p>
+        <div class="grid" id="tgTokenRow">
+          <label>رمز البوت<input id="tgToken" type="password" autocomplete="off" dir="ltr" placeholder="123456789:AA..."></label>
+        </div>
+        <div class="actions">
+          <button id="tgSave" type="button" class="sm">حفظ الرمز وتفعيل البوت</button>
+          <button id="tgPair" type="button" class="ghost sm">ربط حسابي في Telegram</button>
+          <button id="tgRefresh" type="button" class="ghost sm">تحديث</button>
+          <button id="tgDisconnect" type="button" class="ghost sm danger">فصل البوت</button>
+        </div>
+        <p id="tgPairOut" class="small"></p>
+        <div class="grid hidden" id="tgModeRow">
+          <label>مصدر النماذج لمهام Telegram<select id="tgProvider"><option value="auto">كل المزودين المجانيين (تلقائي)</option><option value="free">Pollinations فقط</option></select></label>
+          <label class="switch"><input id="tgApprove" type="checkbox"><span></span> اعرض الخطة لموافقتي قبل التنفيذ</label>
+        </div>
+        <div class="actions"><button id="tgModeSave" type="button" class="ghost sm hidden">حفظ إعدادات Telegram</button></div>
+        </div>
+        <div class="otab hidden" data-otab="tools" role="tabpanel">
+        <h4 id="toolsTitle">الأدوات والصلاحيات</h4>
+        <p class="muted small">لكل أداة مستوى: «تلقائي» تعمل مباشرة، «بموافقة المالك» تُسجَّل طلبًا في «طلبات AGOS» ولا تعمل إلا بموافقتك، «محظور» لا تعمل أبدًا. أدوات المال والمراسلة لا تكون تلقائية أبدًا.</p>
+        <div class="actions"><button id="toolsRefresh" type="button" class="ghost sm">تحديث الأدوات</button></div>
+        <ul id="toolList" class="tools-list"></ul>
+        <h4>خوادم MCP</h4>
+        <p class="muted small">أدوات خوادم MCP تُسجَّل باسم <code dir="ltr">mcp:&lt;server&gt;.&lt;tool&gt;</code> وتحتاج موافقتك افتراضيًا. الترويسات السرية تُحفظ في الخزنة. خوادم stdio تعمل في بيئة التنفيذ المعزولة فقط (بلا شبكة ولا أسرار).</p>
+        <ul id="mcpList" class="mcp-list"></ul>
+        <div class="grid">
+          <label>الاسم<input id="mcpName" dir="ltr" placeholder="docs" autocomplete="off"></label>
+          <label>النقل<select id="mcpTransport" dir="ltr"><option value="http">http</option><option value="stdio">stdio</option></select></label>
+          <label id="mcpUrlWrap">الرابط<input id="mcpUrl" dir="ltr" placeholder="https://example.com/mcp" autocomplete="off"></label>
+          <label id="mcpCmdWrap" class="hidden">الأمر (وسيط في كل سطر)<textarea id="mcpCmd" dir="ltr" rows="2"></textarea></label>
+          <label id="mcpHdrWrap">ترويسة سرية (اختياري)<input id="mcpHdrName" dir="ltr" placeholder="Authorization" autocomplete="off"></label>
+          <label id="mcpHdrValWrap">قيمتها<input id="mcpHdrValue" type="password" dir="ltr" autocomplete="new-password"></label>
+          <label>الأدوار (مفصولة بفواصل)<input id="mcpRoles" dir="ltr" placeholder="researcher, analyst" autocomplete="off"></label>
+        </div>
+        <div class="actions"><button id="mcpAdd" type="button" class="sm">إضافة خادم</button></div>
+        <details><summary class="small">سجل الأدوات</summary><ul id="toolAudit" class="small muted"></ul></details>
+        </div>
+        <div class="otab hidden" data-otab="browser" role="tabpanel">
         <section id="bsSection" aria-labelledby="bsTitle">
           <h4 id="bsTitle">جلسات المتصفح المصرّح بها</h4>
           <p class="muted small">تسجّل الدخول بنفسك داخل متصفح AGOS، ثم تصرّح باستخدام هذه الجلسة لنطاق محدد. لا يرى AGOS كلمة مرورك ولا يحفظها، وأنت من يحل أي CAPTCHA أو رمز تحقق. الاستخدام قراءة فقط، وكل قراءة تحتاج موافقتك في «طلبات AGOS»، ويمكنك إلغاء الجلسة فورًا.</p>
@@ -191,42 +270,18 @@
           <ul id="bsList" class="secrets"></ul>
           <details><summary class="small">سجل استخدام الجلسات</summary><ul id="bsAudit" class="small muted"></ul></details>
         </section>
-        <h4 id="toolsTitle">الأدوات والصلاحيات</h4>
-        <p class="muted small">لكل أداة مستوى: «تلقائي» تعمل مباشرة، «بموافقة المالك» تُسجَّل طلبًا في «طلبات AGOS» ولا تعمل إلا بموافقتك، «محظور» لا تعمل أبدًا. أدوات المال والمراسلة لا تكون تلقائية أبدًا.</p>
-        <div class="actions"><button id="toolsRefresh" type="button" class="ghost sm">تحديث الأدوات</button></div>
-        <ul id="toolList" class="tools-list"></ul>
-        <h4>خوادم MCP</h4>
-        <p class="muted small">أدوات خوادم MCP تُسجَّل باسم <code dir="ltr">mcp:&lt;server&gt;.&lt;tool&gt;</code> وتحتاج موافقتك افتراضيًا. الترويسات السرية تُحفظ في الخزنة. خوادم stdio تعمل في بيئة التنفيذ المعزولة فقط (بلا شبكة ولا أسرار).</p>
-        <ul id="mcpList" class="mcp-list"></ul>
-        <div class="grid">
-          <label>الاسم<input id="mcpName" dir="ltr" placeholder="docs" autocomplete="off"></label>
-          <label>النقل<select id="mcpTransport" dir="ltr"><option value="http">http</option><option value="stdio">stdio</option></select></label>
-          <label id="mcpUrlWrap">الرابط<input id="mcpUrl" dir="ltr" placeholder="https://example.com/mcp" autocomplete="off"></label>
-          <label id="mcpCmdWrap" class="hidden">الأمر (وسيط في كل سطر)<textarea id="mcpCmd" dir="ltr" rows="2"></textarea></label>
-          <label id="mcpHdrWrap">ترويسة سرية (اختياري)<input id="mcpHdrName" dir="ltr" placeholder="Authorization" autocomplete="off"></label>
-          <label id="mcpHdrValWrap">قيمتها<input id="mcpHdrValue" type="password" dir="ltr" autocomplete="new-password"></label>
-          <label>الأدوار (مفصولة بفواصل)<input id="mcpRoles" dir="ltr" placeholder="researcher, analyst" autocomplete="off"></label>
         </div>
-        <div class="actions"><button id="mcpAdd" type="button" class="sm">إضافة خادم</button></div>
-        <details><summary class="small">سجل الأدوات</summary><ul id="toolAudit" class="small muted"></ul></details>
-        <h4>Telegram <small class="muted">(قناتك الأساسية مع AGOS)</small></h4>
-        <div id="tgState" class="small"></div>
-        <p class="muted small">أنشئ بوتًا من <span dir="ltr">@BotFather</span> بالأمر <code dir="ltr">/newbot</code>، ثم الصق رمزه هنا. يُحفظ الرمز مشفرًا في الخزنة ولا يظهر بعد الحفظ. بعدها اضغط «ربط حسابي» وافتح الرابط من هاتفك. البوت لا يخدم أحدًا غيرك.</p>
-        <div class="grid" id="tgTokenRow">
-          <label>رمز البوت<input id="tgToken" type="password" autocomplete="off" dir="ltr" placeholder="123456789:AA..."></label>
+        <div class="otab hidden" data-otab="accounts" role="tabpanel">
+        <h4>حساب Google</h4>
+        <div id="googleState" class="small"></div>
+        <div class="actions"><button id="googleConnect" type="button" class="sm">ربط حساب Google</button>
+          <button id="googleDisconnect" type="button" class="ghost sm danger hidden">فصل الحساب</button></div>
+        <h4>AGOS Mail</h4>
+        <div class="actions"><button id="mailRefresh" type="button" class="ghost sm">تحديث الوارد</button>
+          <button id="mailTest" type="button" class="ghost sm">رسالة اختبار إلى نفس الحساب</button></div>
+        <ul id="mailList" class="mail"></ul>
         </div>
-        <div class="actions">
-          <button id="tgSave" type="button" class="sm">حفظ الرمز وتفعيل البوت</button>
-          <button id="tgPair" type="button" class="ghost sm">ربط حسابي في Telegram</button>
-          <button id="tgRefresh" type="button" class="ghost sm">تحديث</button>
-          <button id="tgDisconnect" type="button" class="ghost sm danger">فصل البوت</button>
-        </div>
-        <p id="tgPairOut" class="small"></p>
-        <div class="grid hidden" id="tgModeRow">
-          <label>مصدر النماذج لمهام Telegram<select id="tgProvider"><option value="auto">كل المزودين المجانيين (تلقائي)</option><option value="free">Pollinations فقط</option></select></label>
-          <label class="switch"><input id="tgApprove" type="checkbox"><span></span> اعرض الخطة لموافقتي قبل التنفيذ</label>
-        </div>
-        <div class="actions"><button id="tgModeSave" type="button" class="ghost sm hidden">حفظ إعدادات Telegram</button></div>
+        <div class="otab hidden" data-otab="whatsapp" role="tabpanel">
         <h4>WhatsApp</h4>
         <div id="waState" class="small"></div>
         <p class="muted small">الواجهة الرسمية WhatsApp Cloud API فقط. الرد الحر مسموح داخل نافذة 24 ساعة من آخر رسالة للعميل، وكل إرسال يمر عبر «طلبات AGOS» بموافقتك. رسائل القوالب مدفوعة ومحجوبة ما لم تحفظ <code dir="ltr">WHATSAPP_ALLOW_PAID</code> بالقيمة 1.</p>
@@ -237,6 +292,8 @@
           <label>نص الرد<textarea id="waText" rows="2" dir="auto" maxlength="4096"></textarea></label>
         </div>
         <div class="actions"><button id="waRequest" type="button" class="sm">إنشاء طلب رد (يحتاج موافقتك)</button></div>
+        </div>
+        <div class="otab hidden" data-otab="secrets" role="tabpanel">
         <h4>الأسرار المحفوظة</h4>
         <p class="muted small">القيم مشفّرة على الخادم ولا تُعرض أبدًا، يظهر فقط بصمتها للتحقق.</p>
         <ul id="secretList" class="secrets"></ul>
@@ -245,9 +302,18 @@
           <label>القيمة<input id="secretValue" type="password" autocomplete="new-password" dir="ltr"></label>
         </div>
         <div class="actions"><button id="secretSave" type="button" class="sm">حفظ السر</button></div>
-        <details><summary class="small">سجل التدقيق</summary><ul id="auditList" class="small muted"></ul></details>
+        <details><summary class="small">سجل التدقيق</summary><ul id="auditList" class="small muted"></ul></details>        </div>
       </div>
     </section>
+    </div>
+  </div>
+</div>
+
+<div id="palette" class="drawer center top hidden" role="dialog" aria-modal="true" aria-label="بحث وأوامر">
+  <div class="palette-panel">
+    <div class="palette-in"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input id="paletteInput" type="search" placeholder="ابحث في مهامك أو اكتب أمرًا… (مهمة جديدة، الإعدادات، Telegram)" autocomplete="off" aria-controls="paletteList"></div>
+    <ul id="paletteList" class="palette-list" role="listbox"></ul>
+    <p class="palette-foot muted small"><span dir="ltr"><kbd>↑</kbd><kbd>↓</kbd></span> للتنقل · <kbd>Enter</kbd> للتنفيذ · <kbd>Esc</kbd> للإغلاق</p>
   </div>
 </div>
 
@@ -260,6 +326,7 @@
   </div>
 </div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=3"></script>
+<script src="/static/shell.js?v=3"></script>
 </body>
 </html>
