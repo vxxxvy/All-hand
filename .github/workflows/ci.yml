@@ -11,8 +11,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
       - run: docker build -t all-hand .
+      - name: the image can build every report format (PDF needs its Arabic font)
+        run: docker run --rm all-hand python -c "from app import formats; a = formats.available(); print(a); assert all(a.values()); [formats.build(f, '# عنوان\n\n| أ | ب |\n|---|---|\n| 1 | 2 |', 't') for f in ('docx', 'xlsx', 'pptx', 'pdf', 'csv')]"
       - run: docker build -t agos-browser browser_worker
       - run: docker build -t agos-sandbox sandbox_worker

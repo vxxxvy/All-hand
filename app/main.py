@@ -414,9 +414,14 @@ async def get_run(run_id: str, x_client_key: str | None = Header(default=None)):
 
 
 @app.get("/api/runs/{run_id}/export")
-async def export_run(run_id: str, x_client_key: str | None = Header(default=None)):
+async def export_run(run_id: str, format: str = "md", x_client_key: str | None = Header(default=None)):
     """The run's final file (only the owner; same 404 otherwise). The delivered file is served as stored when its
-    checksum still matches; a run without one (stopped before delivery) gets a report rebuilt from its saved data."""
+    checksum still matches; a run without one (stopped before delivery) gets a report rebuilt from its saved data.
+    `format` = md | docx | xlsx | pptx | pdf | csv: the same report converted, and opened again before it is served."""
+    from . import formats
+    fmt = (format or "md").lower()
+    if fmt not in formats.FORMATS:
+        raise HTTPException(400, "صيغة غير مدعومة. المتاح: " + "، ".join(formats.FORMATS))
     data = await _own_run(run_id, _owner(x_client_key))
     data.pop("owner", None)
     rec = next((f for f in data.get("files") or [] if f.get("verified")), None)
@@ -425,9 +430,27 @@ async def export_run(run_id: str, x_client_key: str | None = Header(default=None
         body, source, name = stored, "stored", rec["name"]
     else:
         body, source, name = export.to_markdown(data), "rebuilt", f"all-hand-{run_id}.md"
-    return Response(body, media_type="text/markdown; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{name}"', "X-AGOS-File": source,
-                             "X-AGOS-File-SHA256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+    if fmt == "md":
+        return Response(body, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"', "X-AGOS-File": source,
+                                 "X-AGOS-File-SHA256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+    try:
+        blob, info = await asyncio.to_thread(formats.build, fmt, body, formats.title_of(body, data.get("goal") or run_id))
+    except formats.FormatError as e:
+        msg = {"pdf_font_missing": "صيغة PDF غير متاحة على هذا الخادم (لا يوجد خط عربي مثبت).",
+               "no_tables": "لا توجد جداول في هذا التقرير لتصديرها CSV."}.get(str(e), "تعذر إنشاء الملف بهذه الصيغة.")
+        raise HTTPException(409 if str(e) in ("pdf_font_missing", "no_tables") else 500, msg) from e
+    stem = re.sub(r"\.md$", "", name) or f"all-hand-{run_id}"
+    return Response(blob, media_type=formats.FORMATS[fmt],
+                    headers={"Content-Disposition": f'attachment; filename="{stem}.{fmt}"', "X-AGOS-File": source,
+                             "X-AGOS-File-Check": json.dumps(info, ensure_ascii=True)[:200],
+                             "X-AGOS-File-SHA256": hashlib.sha256(blob).hexdigest()})
+
+
+@app.get("/api/formats")
+async def export_formats():
+    from . import formats
+    return {"formats": formats.available()}
 
 
 @app.get("/api/runs/{run_id}/evidence")

@@ -86,7 +86,7 @@
 
       <div class="card result-card">
         <div class="card-head"><h2>الجواب النهائي <span id="verdict"></span></h2>
-          <div class="actions"><button id="copyBtn" class="ghost hidden" type="button">نسخ</button><button id="exportBtn" class="ghost hidden" type="button">تنزيل التقرير</button></div></div>
+          <div class="actions"><button id="copyBtn" class="ghost hidden" type="button">نسخ</button><select id="exportFmt" class="ghost hidden" aria-label="صيغة التقرير"><option value="md">Markdown</option><option value="docx">Word</option><option value="xlsx">Excel</option><option value="pptx">PowerPoint</option><option value="pdf">PDF</option><option value="csv">CSV (الجداول)</option></select><button id="exportBtn" class="ghost hidden" type="button">تنزيل التقرير</button></div></div>
         <nav id="toc" class="toc hidden" aria-label="أقسام التقرير"></nav>
         <div id="result" class="md muted">قيد العمل...</div>
       </div>

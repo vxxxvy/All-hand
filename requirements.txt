@@ -10,3 +10,7 @@ python-docx==1.2.0
 trafilatura==2.4.0
 cryptography==44.0.0
 publicsuffixlist==1.1.2.20261129
+# Report files (app/formats.py): Word/Excel come from python-docx/openpyxl above
+python-pptx==1.0.2
+fpdf2==2.8.5
+uharfbuzz==0.57.0

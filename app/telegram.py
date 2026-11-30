@@ -555,8 +555,13 @@ async def _send_result(run, cid: int) -> None:
     name = next((f["name"] for f in run.files if f.get("verified")), f"agos-{run.id}.md")
     content = run.deliverable or (export.to_markdown(data) if body else "")
     if content:
-        await call("sendDocument", {"chat_id": cid, "caption": f"تقرير المهمة {run.id}"},
-                   files={"document": (name, content.encode("utf-8"), "text/markdown")})
+        from . import formats
+        try:  # a Word file opens on any phone; the Markdown is the fallback
+            blob, _ = await asyncio.to_thread(formats.build, "docx", content, formats.title_of(content, run.id))
+            doc = (re.sub(r"\.md$", "", name) + ".docx", blob, formats.FORMATS["docx"])
+        except Exception:  # noqa: BLE001
+            doc = (name, content.encode("utf-8"), "text/markdown")
+        await call("sendDocument", {"chat_id": cid, "caption": f"تقرير المهمة {run.id}"}, files={"document": doc})
 
 
 async def _ask_next_clarify(cid: int) -> None:

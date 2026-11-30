@@ -273,7 +273,7 @@ function openRun(id) {
   $("#live").classList.remove("hidden");
   $("#log").innerHTML = ""; $("#board").innerHTML = '<div class="skeleton"></div><div class="skeleton" style="width:70%"></div>'; $("#verdict").textContent = "";
   $("#result").className = "md muted"; $("#result").textContent = "قيد العمل...";
-  ["#followCard", "#exportBtn", "#copyBtn", "#toc", "#deltaCard", "#usageCard"].forEach((s) => $(s).classList.add("hidden"));
+  ["#followCard", "#exportBtn", "#exportFmt", "#copyBtn", "#toc", "#deltaCard", "#usageCard"].forEach((s) => $(s).classList.add("hidden"));
   $$("#history li").forEach((li) => li.classList.toggle("active", li.dataset.id === id));
   refresh();
   es = streamEvents(id, onEvent, () => refresh());
@@ -562,12 +562,14 @@ function renderResult(r) {
   }
   $("#followBtn").onclick = () => { const g = $("#followGoal").value; if (g.trim()) { $("#followGoal").value = ""; followHint(); startRun(null, r.id, g); } else $("#followGoal").focus(); };
   $("#exportBtn").classList.toggle("hidden", !r.result);
+  $("#exportFmt").classList.toggle("hidden", !r.result);
   $("#copyBtn").classList.toggle("hidden", !r.result);
   $("#copyBtn").onclick = () => navigator.clipboard?.writeText(r.result).then(() => toast("نُسخ التقرير"), () => toast("تعذر النسخ", "bad"));
   $("#exportBtn").onclick = async () => {
     try {
-      const res = await fetch(`/api/runs/${r.id}/export`, {headers: {"X-Client-Key": clientKey()}});
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const fmt = $("#exportFmt").value || "md";
+      const res = await fetch(`/api/runs/${r.id}/export?format=${encodeURIComponent(fmt)}`, {headers: {"X-Client-Key": clientKey()}});
+      if (!res.ok) { let d = ""; try { d = (await res.json()).detail; } catch { /* */ } throw new Error(d || `HTTP ${res.status}`); }
       const name = (res.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || `agos-report-${r.id}.md`;
       const url = URL.createObjectURL(await res.blob()), a = document.createElement("a");
       a.href = url; a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
