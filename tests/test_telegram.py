@@ -266,3 +266,16 @@ def test_disconnect_forgets_everything(bot):
     assert c.post("/api/admin/telegram/disconnect", headers=H).status_code == 200
     assert vault.get("TELEGRAM_BOT_TOKEN") is None and telegram.link() is None and not telegram.enabled()
     assert bot.sent("deleteWebhook")
+
+
+def test_access_code_guessing_is_locked_out(monkeypatch):
+    monkeypatch.setenv("APP_ACCESS_CODE", "right-code-0123456789")
+    main._CODE_FAILS.clear()
+    c = TestClient(app)
+    h = {"x-client-key": OWNER_KEY, "cf-connecting-ip": "203.0.113.9"}
+    for _ in range(5):
+        r = c.post("/api/runs", json={"goal": "اختبار", "provider": "auto", "access_code": "wrong"}, headers=h)
+        assert r.status_code == 400
+    r = c.post("/api/runs", json={"goal": "اختبار", "provider": "auto", "access_code": "right-code-0123456789"}, headers=h)
+    assert r.status_code == 429  # even the right code waits out the window
+    main._CODE_FAILS.clear()

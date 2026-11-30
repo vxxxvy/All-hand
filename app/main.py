@@ -240,15 +240,27 @@ async def roles():
     return [{"id": r.id, "name": r.name, "mission": r.mission, "tools": list(r.tools)} for r in ROLES.values()]
 
 
+_CODE_FAILS: dict[str, list[float]] = {}  # ip -> recent wrong access codes
+
+
 @app.post("/api/runs", status_code=202)
 async def create_run(req: RunRequest, request: Request, x_client_key: str | None = Header(default=None),
                      x_exec_token: str | None = Header(default=None), x_admin_code: str | None = Header(default=None)):
     owner = _owner(x_client_key)
     if _running() >= MAX_CONCURRENT_RUNS:
         raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
+    gated = (req.provider or "").lower() in ("platform", "auto")
+    ip, now = admin_api._ip(request), time.time()
+    if gated:  # the access code unlocks the owner's models: a guessing loop is stopped, like the admin code
+        fails = [t for t in _CODE_FAILS.get(ip, []) if now - t < admin_api.FAIL_WINDOW]
+        _CODE_FAILS[ip] = fails
+        if len(fails) >= admin_api.FAIL_MAX:
+            raise HTTPException(429, "محاولات خاطئة كثيرة لرمز الوصول. حاول بعد 15 دقيقة.")
     try:
         cfg = resolve_config(req.provider, req.api_key, req.model, req.base_url, req.access_code)
     except LLMError as e:
+        if gated and "رمز الوصول" in str(e):
+            _CODE_FAILS.setdefault(ip, []).append(now)
         raise HTTPException(400, str(e)) from e
     if req.memory_space is not None and not memory.valid_space(req.memory_space):
         raise HTTPException(400, "معرّف مساحة الذاكرة غير صالح.")
