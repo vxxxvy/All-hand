@@ -890,11 +890,20 @@ async def read_file(path: str) -> str:
     return _clip(r.get("content", "") + ("\n...[قُطع الملف]" if r.get("truncated") else ""))
 
 
+async def request_email(spec) -> str:
+    """Files an outgoing email in AGOS Requests for the owner's approval; never sends anything itself."""
+    from . import approvals
+    return await approvals.request_email(spec)
+
+
 EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
 SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
 
 
 def exec_allowed(tool: str, can_exec: bool) -> bool:
+    if tool == "request_email":  # only where the owner's approvals center exists
+        from . import approvals
+        return approvals.enabled()
     if tool not in EXEC_TOOLS:
         return True
     return can_exec and (tool not in SANDBOX_ONLY or sandbox_on())
@@ -1008,6 +1017,8 @@ TOOLS = {
     "write_file": {"fn": write_file, "arg": "spec",
                    "desc": "كتابة ملف نصي في مساحة عمل المهمة. المدخل: {\"spec\": {\"path\": \"data/a.csv\", \"content\": \"...\"}}"},
     "read_file": {"fn": read_file, "arg": "path", "desc": "قراءة ملف نصي من مساحة عمل المهمة. المدخل: {\"path\": \"data/a.csv\"}"},
+    "request_email": {"fn": request_email, "arg": "spec",
+                      "desc": "اقتراح رسالة بريد على المالك. لا تُرسل شيئًا: تُسجَّل في «طلبات AGOS» ولا تُرسل إلا بعد موافقته. استخدمها فقط إذا طلب المستخدم صراحةً إرسال بريد. المدخل: {\"spec\": {\"to\": \"name@example.com\", \"subject\": \"...\", \"body\": \"...\"}}"},
 }
 
 
@@ -1020,6 +1031,8 @@ async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
         val = next(iter(args.values()))
     if val is None and isinstance(args, dict) and name == "world_bank":
         val = " ".join(str(args.get(k) or "") for k in ("country", "indicator"))
+    if name == "request_email":
+        return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:
             val = args

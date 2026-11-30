@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import admin as admin_api
+from . import approvals
 from . import assumptions, export, intake, memory, store, tools, vault
 from . import report as report_mod
 from .research import browser, documents, evidence
@@ -194,7 +195,7 @@ async def health():
             "research": {"manager": research_manager.ENABLED, "relevance_gate": research_relevance.VERSION, "documents": documents.available(),
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
                          "browser_worker": browser.status()},
-            "sandbox": await _sandbox_status(), "vault": vault.status(),
+            "sandbox": await _sandbox_status(), "vault": vault.status(), "approvals": approvals.status(),
             "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16}
 
 
@@ -273,6 +274,8 @@ async def create_run(req: RunRequest, x_client_key: str | None = Header(default=
     async def go():
         from . import sandbox
         sandbox.WORKSPACE.set(sandbox.workspace_for(run.id))  # every tool call of this run uses its own workspace
+        from . import approvals
+        approvals.RUN_ID.set(run.id)  # requests filed by this run's agents carry its id
         llm = LLM(cfg)
         llm_ref.append(llm)
         if prior and hasattr(getattr(llm, "usage", None), "load"):  # a resumed run continues the count of the run it resumes

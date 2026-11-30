@@ -27,7 +27,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from . import vault
+from . import approvals, vault
 
 router = APIRouter()
 GOOGLE_TRANSPORT = None  # tests: an httpx.MockTransport standing in for Google
@@ -239,6 +239,25 @@ async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_cod
     return {"messages": out}
 
 
+async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None) -> dict:
+    """Sends one message from the connected account. Callers decide who may trigger it (owner-only routes)."""
+    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
+    if not acct.get("email"):
+        raise HTTPException(409, "حساب Google غير مربوط.")
+    tok = await access_token()
+    m = EmailMessage()
+    m["To"], m["From"], m["Subject"] = to, acct["email"], subject
+    for k, v in (extra or {}).items():
+        m[k] = v
+    m.set_content(body)
+    raw = base64.urlsafe_b64encode(m.as_bytes()).decode()
+    async with _http() as c:
+        r = await c.post(f"{GMAIL}/messages/send", json={"raw": raw}, headers={"authorization": f"Bearer {tok}"})
+    if r.status_code != 200:
+        raise HTTPException(502, f"Gmail: {r.status_code}")
+    return {"id": r.json().get("id"), "to": to, "from": acct["email"]}
+
+
 @router.post("/api/admin/mail/test")
 async def mail_test(request: Request, x_admin_code: str | None = Header(None)):
     """Sends one message from the connected account to itself: proves sending works without mailing anyone else."""
@@ -246,15 +265,60 @@ async def mail_test(request: Request, x_admin_code: str | None = Header(None)):
     acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
-    tok = await access_token()
-    m = EmailMessage()
-    m["To"] = m["From"] = acct["email"]
-    m["Subject"] = "AGOS Mail: رسالة اختبار"
-    m.set_content(f"رسالة اختبار من AGOS في {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC.\n"
-                  "لا حاجة للرد.")
-    raw = base64.urlsafe_b64encode(m.as_bytes()).decode()
-    async with _http() as c:
-        r = await c.post(f"{GMAIL}/messages/send", json={"raw": raw}, headers={"authorization": f"Bearer {tok}"})
-    if r.status_code != 200:
-        raise HTTPException(502, f"Gmail: {r.status_code}")
-    return {"ok": True, "id": r.json().get("id"), "to": acct["email"]}
+    r = await gmail_send(acct["email"], "AGOS Mail: رسالة اختبار",
+                         f"رسالة اختبار من AGOS في {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC.\n"
+                         "لا حاجة للرد.")
+    return {"ok": True, "id": r["id"], "to": r["to"]}
+
+
+# ------------------------------------------------------------------ AGOS Requests (owner approvals)
+def _appr(fn, *a):
+    try:
+        return fn(*a)
+    except approvals.ApprovalError as e:
+        code = {"not_found": 404, "not_pending": 409}.get(str(e), 400)
+        raise HTTPException(code, approvals.ERR_AR.get(str(e), str(e))) from e
+
+
+@router.get("/api/admin/requests")
+async def requests_list(request: Request, status: str = "", x_admin_code: str | None = Header(None)):
+    require_admin(request, x_admin_code)
+    if not approvals.enabled():
+        raise HTTPException(503, "مركز الطلبات غير مفعّل على هذا الخادم.")
+    return {"requests": _appr(approvals.listing, status)[:100], "counts": _appr(approvals.counts),
+            "kinds": approvals.KINDS}
+
+
+class RejectIn(BaseModel):
+    reason: str = Field("", max_length=300)
+
+
+@router.post("/api/admin/requests/{req_id}/approve")
+async def requests_approve(req_id: str, request: Request, x_admin_code: str | None = Header(None)):
+    """Executes exactly the stored payload, once. A failed send is recorded and not retried automatically."""
+    actor = require_admin(request, x_admin_code)
+    r = next((x for x in _appr(approvals.listing) if x["id"] == req_id), None)
+    if not r:
+        raise HTTPException(404, "الطلب غير موجود.")
+    if r["kind"] == "mail.send" and not vault.get("GOOGLE_REFRESH_TOKEN"):
+        raise HTTPException(409, "اربط حساب Google أولًا؛ الطلب باقٍ بانتظارك.")
+    r = _appr(approvals.claim, req_id, actor)
+    try:
+        if r["kind"] == "mail.send":
+            p = r["payload"]
+            out = await gmail_send(p["to"], p["subject"], p["body"], {"X-AGOS-Request": r["id"]})
+        else:  # pragma: no cover - KINDS is closed
+            raise HTTPException(400, "نوع طلب غير مدعوم.")
+    except HTTPException as e:
+        approvals.finish(req_id, False, {"error": str(e.detail)})
+        raise
+    except Exception as e:  # network errors etc.: recorded, never silently retried
+        approvals.finish(req_id, False, {"error": type(e).__name__})
+        raise HTTPException(502, "تعذّر التنفيذ؛ سُجّل الطلب كفاشل.") from e
+    return {"request": approvals.finish(req_id, True, out)}
+
+
+@router.post("/api/admin/requests/{req_id}/reject")
+async def requests_reject(req_id: str, body: RejectIn, request: Request, x_admin_code: str | None = Header(None)):
+    actor = require_admin(request, x_admin_code)
+    return {"request": _appr(approvals.reject, req_id, actor, body.reason)}

@@ -146,6 +146,11 @@
       <p class="muted small">يُحفظ الرمز في هذه الجلسة فقط، ويُمسح عند إغلاق التبويب.</p>
       <p id="adminMsg" class="small" role="status" aria-live="polite"></p>
       <div id="adminBody" class="hidden">
+        <h4>طلبات AGOS <small id="reqCount" class="muted"></small></h4>
+        <p class="muted small">كل ما له أثر خارجي (مثل إرسال بريد) يقترحه الوكلاء هنا، ولا يُنفَّذ إلا بموافقتك. ما تراه هو بالضبط ما سيُرسل.</p>
+        <div class="actions"><button id="reqRefresh" type="button" class="ghost sm">تحديث الطلبات</button></div>
+        <ul id="reqList" class="reqs"></ul>
+        <details><summary class="small">الطلبات السابقة</summary><ul id="reqDone" class="reqs"></ul></details>
         <h4>حساب Google</h4>
         <div id="googleState" class="small"></div>
         <div class="actions"><button id="googleConnect" type="button" class="sm">ربط حساب Google</button>

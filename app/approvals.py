@@ -1,0 +1,185 @@
+"""AGOS Requests (طلبات AGOS): actions with outside effects wait here for the owner's explicit approval.
+
+An agent never sends mail itself. The `request_email` tool only files a request: recipient, subject and body exactly as
+they will be sent. The owner sees it in Settings → AGOS Requests and approves or rejects it; only approval executes it,
+and it executes the stored payload, not anything recomputed later. Each request moves one way through
+pending → approved → done | failed, or pending → rejected, under a lock, so one approval sends at most one message.
+
+Storage: one JSON file next to the vault (`AGOS_REQUESTS_PATH`, default /data/vault/requests.json, mode 600). It is a
+file, not a DB table, so it needs no production migration. Limits: 50 pending requests overall and 3 per run, so a
+public visitor's tasks cannot flood the owner's queue.
+"""
+from __future__ import annotations
+
+import contextvars
+import json
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+
+RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("approvals_run_id", default="")
+KINDS = {"mail.send": "إرسال بريد"}
+MAX_PENDING, MAX_PER_RUN, KEEP = 50, 3, 500
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
+_LOCK = threading.Lock()
+
+
+class ApprovalError(Exception):
+    pass
+
+
+def path() -> str:
+    return os.environ.get("AGOS_REQUESTS_PATH") or os.path.join(
+        os.path.dirname(os.environ.get("AGOS_VAULT_PATH", "/data/vault/vault.json")), "requests.json")
+
+
+def enabled() -> bool:
+    d = os.path.dirname(path()) or "."
+    return os.path.isdir(d) and os.access(d, os.W_OK)
+
+
+def _load() -> dict:
+    try:
+        with open(path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and isinstance(d.get("requests"), list) else {"requests": []}
+    except FileNotFoundError:
+        return {"requests": []}
+    except (OSError, ValueError) as e:
+        raise ApprovalError("store_unreadable") from e
+
+
+def _save(d: dict) -> None:
+    p = path()
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".req-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def validate_mail(payload: dict) -> dict:
+    to = str(payload.get("to") or "").strip()
+    subject = " ".join(str(payload.get("subject") or "").split())[:200]
+    body = str(payload.get("body") or "").strip()
+    if not EMAIL_RE.match(to):
+        raise ApprovalError("bad_recipient")
+    if not subject or not body:
+        raise ApprovalError("missing_subject_or_body")
+    if len(body) > 20_000:
+        raise ApprovalError("body_too_long")
+    return {"to": to, "subject": subject, "body": body}
+
+
+def create(kind: str, title: str, payload: dict, run_id: str = "", source: str = "agent") -> dict:
+    if kind not in KINDS:
+        raise ApprovalError("bad_kind")
+    if kind == "mail.send":
+        payload = validate_mail(payload)
+    with _LOCK:
+        d = _load()
+        pending = [r for r in d["requests"] if r["status"] == "pending"]
+        if len(pending) >= MAX_PENDING:
+            raise ApprovalError("queue_full")
+        if run_id and sum(1 for r in pending if r.get("run_id") == run_id) >= MAX_PER_RUN:
+            raise ApprovalError("run_limit")
+        r = {"id": "req_" + secrets.token_hex(6), "kind": kind, "title": " ".join(str(title).split())[:200],
+             "payload": payload, "run_id": run_id[:64], "source": source[:20], "status": "pending",
+             "created": int(time.time()), "decided": None, "decided_by": "", "result": None}
+        d["requests"].append(r)
+        # Keep the newest KEEP entries, but never drop a pending one.
+        if len(d["requests"]) > KEEP:
+            done = [x for x in d["requests"] if x["status"] != "pending"]
+            drop = {x["id"] for x in done[: len(d["requests"]) - KEEP]}
+            d["requests"] = [x for x in d["requests"] if x["id"] not in drop]
+        _save(d)
+        return r
+
+
+def listing(status: str = "") -> list[dict]:
+    rs = _load()["requests"]
+    return [r for r in reversed(rs) if not status or r["status"] == status]
+
+
+def counts() -> dict:
+    out: dict[str, int] = {}
+    for r in _load()["requests"]:
+        out[r["status"]] = out.get(r["status"], 0) + 1
+    return out
+
+
+def claim(req_id: str, actor: str) -> dict:
+    """pending → approved, atomically; the caller then executes and calls finish(). A second claim fails."""
+    with _LOCK:
+        d = _load()
+        r = next((x for x in d["requests"] if x["id"] == req_id), None)
+        if not r:
+            raise ApprovalError("not_found")
+        if r["status"] != "pending":
+            raise ApprovalError("not_pending")
+        r.update(status="approved", decided=int(time.time()), decided_by=actor[:20])
+        _save(d)
+        return dict(r)
+
+
+def finish(req_id: str, ok: bool, result: dict) -> dict:
+    with _LOCK:
+        d = _load()
+        r = next(x for x in d["requests"] if x["id"] == req_id)
+        r.update(status="done" if ok else "failed", result=result, finished=int(time.time()))
+        _save(d)
+        return dict(r)
+
+
+def reject(req_id: str, actor: str, reason: str = "") -> dict:
+    with _LOCK:
+        d = _load()
+        r = next((x for x in d["requests"] if x["id"] == req_id), None)
+        if not r:
+            raise ApprovalError("not_found")
+        if r["status"] != "pending":
+            raise ApprovalError("not_pending")
+        r.update(status="rejected", decided=int(time.time()), decided_by=actor[:20],
+                 result={"reason": " ".join(reason.split())[:300]})
+        _save(d)
+        return dict(r)
+
+
+def status() -> dict:
+    if not enabled():
+        return {"enabled": False}
+    try:
+        return {"enabled": True, "counts": counts()}
+    except ApprovalError as e:
+        return {"enabled": True, "error": str(e)}
+
+
+ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing_subject_or_body": "الموضوع أو النص فارغ",
+          "body_too_long": "النص أطول من 20 ألف حرف", "queue_full": "قائمة الطلبات ممتلئة (50 طلبًا بانتظار المالك)",
+          "run_limit": "بلغت هذه المهمة حد 3 طلبات بانتظار الموافقة", "store_unreadable": "تعذّرت قراءة سجل الطلبات"}
+
+
+async def request_email(spec) -> str:
+    """Agent tool: files a mail.send request. It never sends anything."""
+    try:
+        d = json.loads(spec) if isinstance(spec, str) else dict(spec or {})
+    except (ValueError, TypeError):
+        return 'خطأ: المدخل يجب أن يكون {"to": "...", "subject": "...", "body": "..."}.'
+    if not enabled():
+        return "خطأ: مركز طلبات AGOS غير مفعّل على هذا الخادم؛ اكتب نص الرسالة في إجابتك فقط."
+    try:
+        r = create("mail.send", f"بريد إلى {d.get('to', '')}: {d.get('subject', '')}", d, RUN_ID.get())
+    except ApprovalError as e:
+        return f"خطأ: {ERR_AR.get(str(e), str(e))}."
+    return (f"سُجّل الطلب {r['id']} في «طلبات AGOS» بانتظار موافقة المالك. لم يُرسل شيء بعد، "
+            "ولا يُرسل إلا إذا وافق المالك. اذكر في إجابتك أن الرسالة بانتظار الموافقة، ولا تقل إنها أُرسلت.")

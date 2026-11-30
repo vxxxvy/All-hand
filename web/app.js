@@ -755,7 +755,7 @@ async function adminLoad() {
     const sel = $("#secretName");
     sel.innerHTML = Object.keys(s.known).filter((n) => n !== "GOOGLE_REFRESH_TOKEN")
       .map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
-    await Promise.all([loadSecrets(), loadGoogle()]);
+    await Promise.all([loadSecrets(), loadGoogle(), loadRequests()]);
   } catch (e) {
     adminShow(false);
     if (e.status === 401 || e.status === 429) { try { sessionStorage.removeItem(ADMIN_KEY); } catch { /* */ } }
@@ -787,6 +787,48 @@ async function loadGoogle() {
   $("#googleDisconnect").classList.toggle("hidden", !g.connected);
   $("#mailRefresh").disabled = $("#mailTest").disabled = !g.connected;
 }
+const REQ_ST = {pending: "بانتظارك", approved: "قيد التنفيذ", done: "نُفّذ", failed: "فشل التنفيذ", rejected: "مرفوض"};
+function reqItem(r, actions) {
+  const p = r.payload || {};
+  const res = r.result ? (r.status === "done" ? `أُرسل من ${esc(r.result.from || "")}` : esc(r.result.error || r.result.reason || "")) : "";
+  return `<li class="req ${esc(r.status)}"><div class="req-head"><b>${esc(KIND_AR[r.kind] || r.kind)}</b>
+    <span class="muted small">${esc(REQ_ST[r.status] || r.status)} · ${esc(fmtT(r.created))}${r.run_id ? ` · المهمة <code dir="ltr">${esc(r.run_id)}</code>` : ""}</span></div>
+    ${r.kind === "mail.send" ? `<dl class="small"><dt>إلى</dt><dd dir="ltr">${esc(p.to)}</dd><dt>الموضوع</dt><dd dir="auto">${esc(p.subject)}</dd></dl>
+      <pre class="req-body" dir="auto">${esc(p.body)}</pre>` : ""}
+    ${res ? `<p class="small muted">${res}</p>` : ""}
+    ${actions ? `<div class="actions"><button type="button" class="sm" data-approve="${esc(r.id)}">موافقة وإرسال</button>
+      <button type="button" class="ghost sm danger" data-reject="${esc(r.id)}">رفض</button></div>` : ""}</li>`;
+}
+const KIND_AR = {"mail.send": "إرسال بريد"};
+async function loadRequests() {
+  let d;
+  try { d = await adminApi("/api/admin/requests"); }
+  catch (e) { $("#reqList").innerHTML = `<li class="muted small">${esc(e.message)}</li>`; return; }
+  const pend = d.requests.filter((r) => r.status === "pending");
+  $("#reqCount").textContent = pend.length ? `(${fmtN(pend.length)} بانتظارك)` : "";
+  $("#reqList").innerHTML = pend.length ? pend.map((r) => reqItem(r, true)).join("") : `<li class="muted small">لا توجد طلبات بانتظارك.</li>`;
+  const old = d.requests.filter((r) => r.status !== "pending");
+  $("#reqDone").innerHTML = old.length ? old.map((r) => reqItem(r, false)).join("") : `<li class="muted small">لا شيء بعد.</li>`;
+}
+$("#reqRefresh").onclick = loadRequests;
+$("#reqList").addEventListener("click", async (e) => {
+  const a = e.target.dataset?.approve, j = e.target.dataset?.reject;
+  if (!a && !j) return;
+  e.target.disabled = true;
+  try {
+    if (a) {
+      if (!confirm("إرسال هذه الرسالة كما هي من حساب AGOS؟")) { e.target.disabled = false; return; }
+      const r = await adminApi(`/api/admin/requests/${encodeURIComponent(a)}/approve`, {method: "POST"});
+      adminMsg(`أُرسلت الرسالة إلى ${r.request.payload.to}.`);
+    } else {
+      const reason = prompt("سبب الرفض (اختياري):", "") ?? null;
+      if (reason === null) { e.target.disabled = false; return; }
+      await adminApi(`/api/admin/requests/${encodeURIComponent(j)}/reject`, {method: "POST", body: JSON.stringify({reason})});
+      adminMsg("رُفض الطلب، ولم يُرسل شيء.");
+    }
+  } catch (err) { adminMsg(err.message, true); }
+  await loadRequests();
+});
 $("#adminLogin").onclick = () => {
   const v = $("#adminCode").value.trim(); if (!v) return;
   try { sessionStorage.setItem(ADMIN_KEY, v); } catch { /* */ }
