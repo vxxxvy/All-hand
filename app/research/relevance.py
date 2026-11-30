@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from datetime import date
 
-VERSION = "4"  # shown in /health, so a deploy can be verified by content
+VERSION = "4.1"  # shown in /health, so a deploy can be verified by content
 USABLE = ("direct", "supporting")
 LABEL_AR = {"direct": "ذات صلة مباشرة", "supporting": "ذات صلة مساندة", "weak": "ضعيفة الصلة",
             "irrelevant": "غير ذات صلة", "insufficient": "غير كافية لإثبات المعلومة"}

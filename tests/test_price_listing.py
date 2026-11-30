@@ -68,3 +68,15 @@ def test_an_icon_that_wraps_the_price_keeps_the_price():
 def test_a_city_names_the_market():
     t = rel.signals(TOPIC, "https://shop.example.com/x", "قهوة", "متجر شبرا الطائف")
     assert t["target"] >= 1
+
+
+def test_a_repeated_category_label_is_not_the_product_name():
+    """pricemymeal.com: every item carries its section label («Cold Coffee») between its name and its price."""
+    from app.research.extract import listing_offers
+    text = ("☕ Hot Coffee \n\n ☕ Grande Caffè Latte 🔥 Popular ℹ \n Hot Coffee\n\n ر.س 16.50 \n\n"
+            " ☕ Venti Pike Place ℹ \n Hot Coffee\n\n ر.س 10.44 \n\n ☕ Grande Americano ℹ \n Hot Coffee\n\n ر.س 13.47 \n\n"
+            " 🧊 Cold Coffee \n\n 🧊 Venti Cold Brew 🔥 Popular ℹ \n Cold Coffee\n\n ر.س 15.89 \n\n"
+            " 🧊 Grande Iced Americano ℹ \n Cold Coffee\n\n ر.س 14.38 \n\n 🧊 Grande Iced White Mocha ℹ \n Cold Coffee\n\n ر.س 19.53 \n")
+    got = {o["name"]: o["price"] for o in listing_offers(text)}
+    assert got == {"Grande Caffè Latte": "16.50", "Venti Pike Place": "10.44", "Grande Americano": "13.47",
+                   "Venti Cold Brew": "15.89", "Grande Iced Americano": "14.38", "Grande Iced White Mocha": "19.53"}

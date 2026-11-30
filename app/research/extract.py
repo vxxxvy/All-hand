@@ -218,11 +218,31 @@ _PRICE_LINE = re.compile(r"^\s*(?:(?:السعر|سعر|price)\s*[:：]?\s*)?(?:(
 _UI = re.compile(r"إضافة|اضافة|للسلة|السلة|شراء|عرض|نظرة|cart|buy|add to|quick view|wishlist|مقارنة|ترتيب", re.I)
 
 
+_PICTO = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2139\uFE0F]+")
+_BADGE = re.compile(r"\s+(?:Popular|New|Best ?seller|Hot|الأكثر مبيعًا|جديد)\s*$", re.I)
+
+
+def _clean_name(line: str) -> str:
+    """The product name without trailing dots, pictograms and badges («☕ Venti Cold Brew 🔥 Popular ℹ»)."""
+    n = _PICTO.sub(" ", re.sub(r"[.…]+$", "", line or "")).strip()
+    n = re.sub(r"\s{2,}", " ", n)
+    for _ in range(2):
+        n = _BADGE.sub("", n).strip()
+    return n
+
+
 def listing_offers(text: str, limit: int = 30) -> list[dict]:
     """Name/price pairs of a product listing written as text: a line that is only a price with its currency, right
     after a line that names a product. Verbatim from the page; prices without a currency are not offers."""
     lines = [ln.strip() for ln in (text or "").splitlines()]
     out, seen = [], set()
+    # A label repeated under many items («Hot Coffee», «Cold Coffee» on pricemymeal) is the item's category: the
+    # product's name is the line above it («☕ Venti Cold Brew 🔥 Popular ℹ»).
+    freq: dict[str, int] = {}
+    for ln in lines:
+        k = _clean_name(ln)
+        if k:
+            freq[k] = freq.get(k, 0) + 1
     for i, ln in enumerate(lines):
         m = _PRICE_LINE.match(ln)
         if not m or not (m.group(1) or m.group(3)):
@@ -232,7 +252,14 @@ def listing_offers(text: str, limit: int = 30) -> list[dict]:
             j -= 1
         if j < 0:
             continue
-        name = re.sub(r"[.…]+$", "", lines[j]).strip()
+        name = _clean_name(lines[j])
+        if freq.get(name, 0) >= 3:
+            k = j - 1
+            while k >= 0 and not re.sub(r"[.…\s]", "", lines[k]):
+                k -= 1
+            if k >= 0 and _clean_name(lines[k]) and freq.get(_clean_name(lines[k]), 0) < 3 \
+                    and not _PRICE_LINE.match(lines[k]):
+                name = _clean_name(lines[k])
         if (len(re.findall(r"[\u0621-\u064Aa-zA-Z]", name)) < 3 or len(name) > 160 or _PRICE_LINE.match(name)
                 or _UI.search(name)):
             continue

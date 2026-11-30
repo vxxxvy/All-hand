@@ -1035,7 +1035,10 @@ class ResearchManager:
     def _claim_check(self, output: str, r: dict) -> str:
         """Deterministic help for the reviewer: the names and numbers the output attributes to this source,
         and whether each one appears in the text the system extracted from it."""
-        text = self._texts.get(normalize_url(r["url"])) or r.get("excerpt") or ""
+        # Everything extracted from the page, offers included: a price read from the full page's listing
+        # (pricemymeal, a99c63c14d19) was reported «not in the source» because only the short text was searched.
+        text = self.evidence_text(r["id"]) if r.get("id") else None
+        text = text or self._texts.get(normalize_url(r["url"])) or r.get("excerpt") or ""
         if not text:
             return ""
         lines = [ln for ln in (output or "").splitlines() if r["id"] in ln or r["url"] in ln]

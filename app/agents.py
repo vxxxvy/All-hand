@@ -118,9 +118,19 @@ def _unwrap_final(raw: str) -> str:
     return text or raw
 
 
+# An answer that admits missing data («غير متاح في الأدلة») from an agent that has not searched at all.
+_GAP_ADMITTED = re.compile(r"غير متاح|غير متوفر|لم تتضمن|لا تتضمن|لا تكفي|لا تكفي الأدلة|غير موثق|ليست في الأدلة|"
+                           r"لا يوجد في الأدلة|not available|insufficient evidence")
+SEARCH_FIRST = ("سلّمت دون أي بحث، وناتجك يقول إن بيانات «غير متاحة». مهمتك بحثية وأدوات البحث متاحة لك: "
+                "ابحث أولًا (web_search ثم fetch_url لصفحة مناسبة) عمّا ينقص تحديدًا، مثل صفحات منتجات في متاجر السوق "
+                "المستهدف بأسعارها. ثم سلّم بالشكل final. إن لم تجد شيئًا بعد البحث فاذكر ما بحثت عنه.")
+
+
 async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
                     can_exec: bool, tool=None) -> dict:
     """Tool-using loop. Returns {"output", "confidence", "sources", "steps"}."""
+    searched, nudged = False, False
+    can_search = bool({"web_search", "fetch_url"} & set(role.tools))
     allowed = {t for t in role.tools if can_exec or t != "run_python"}
     messages = [{"role": "system", "content": system_prompt(role, can_exec)},
                 {"role": "user", "content": f"المهمة:\n{task}\n\nسياق من المنسق ونتائج زملائك:\n{context or '(لا يوجد)'}"}]
@@ -147,6 +157,7 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
         action = msg.get("action")
         if action == "tool" and steps < MAX_STEPS:
             name, args = msg.get("tool", ""), msg.get("input", {})
+            searched = True
             await emit("tool_call", {"tool": name, "input": args, "why": msg.get("why", "")})
             via = None
             if tool is not None:  # the run's research manager: same reader, one opening per URL, ledger events
@@ -173,7 +184,16 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
                          {"role": "user", "content": f"نتيجة الأداة {name}:\n{result}\n\nتابع وفق البروتوكول."}]
             continue
         if action == "final" or "output" in msg:
-            return {"output": str(msg.get("output", "")), "confidence": float(msg.get("confidence") or 0.5),
+            out = str(msg.get("output", ""))
+            if can_search and not searched and not nudged and steps < MAX_STEPS - 1 and _GAP_ADMITTED.search(out):
+                # Production a99c63c14d19: the prices researcher handed in «غير متاح» twice without one search,
+                # though the reviewer asked it to search Saudi stores. One push, never more.
+                nudged = True
+                await emit("search_first", {"steps": steps})
+                messages += [{"role": "assistant", "content": json.dumps(msg, ensure_ascii=False)[:1500]},
+                             {"role": "user", "content": SEARCH_FIRST}]
+                continue
+            return {"output": out, "confidence": float(msg.get("confidence") or 0.5),
                     "sources": sources(msg.get("sources")), "read": list(read), "steps": steps,
                     **({"model": msg["model"]} if msg.get("model") else {})}
         messages += [{"role": "assistant", "content": json.dumps(msg, ensure_ascii=False)},

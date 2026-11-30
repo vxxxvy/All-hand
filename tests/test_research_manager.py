@@ -686,3 +686,19 @@ def test_reviewer_is_told_which_gaps_the_system_documented(on):
     run(Orchestrator(r, LLM()).execute())
     assert "نواقص بحث وثّقها النظام نفسه" in reviewed[0] and "الأسعار" in reviewed[0]
     assert r.status == "partial"
+
+
+def test_claim_check_counts_prices_the_system_extracted_as_offers():
+    """Production a99c63c14d19: «15.89» was in the page's listing (an offer the system stored) but not in the short
+    text, and the reviewer was told it was not in the source."""
+    m = mgr()
+    url = "https://pricemymeal.com/starbucks/saudi-arabia/"
+    m.state["readings"][url] = {"id": "E7", "url": url, "domain": "pricemymeal.com", "facets": ["prices"], "useful": True,
+                                "figures": [], "excerpt": "Complete Starbucks menu for Saudi Arabia with prices in SAR.",
+                                "offers": [{"name": "Venti Cold Brew", "price": "15.89", "currency": "SAR"}],
+                                "completeness": "full", "kind": "html"}
+    m._texts[manager.normalize_url(url)] = "Complete Starbucks menu for Saudi Arabia with prices in SAR."
+    out = m.verifier_evidence("| Venti Cold Brew | 15.89 ر.س [E7](%s) |\n| Death Wish | 22.50 [E7](%s) |" % (url, url),
+                              "", 3000)
+    assert "موجود في نص المصدر: Venti Cold Brew، 15.89" in out
+    assert "غير موجود في نص المصدر المستخرج: Death Wish، 22.50" in out
