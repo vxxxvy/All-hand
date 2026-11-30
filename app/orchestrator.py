@@ -16,7 +16,7 @@ from .research import evidence
 from .research import manager as research_manager
 from .research import quality_gate
 from .research import relevance as research_relevance
-from . import assumptions, export, finmodel, intake, memory, quality
+from . import assumptions, export, final_review, finmodel, intake, memory, quality
 from . import report as report_mod
 from .agents import ROLES, run_agent
 from .tools import EXEC_TOOLS
@@ -297,7 +297,7 @@ def anchor(goal: str) -> str:
 
 
 async def verify(llm: LLM, task: dict, output: str, goal: str = "", read: list | None = None,
-                 evidence_text: str = "") -> dict:
+                 evidence_text: str = "", context: str = "") -> dict:
     head = (f"طلب المستخدم الأصلي (ارفض الناتج إن خرج عن موضوعه أو منتجه أو أرقامه، أو أعاد رقمًا ثبت خطؤه في "
             f"التنبيه الحسابي دون تصحيحه):\n{_clip(goal, 4500)}\n\n"
             "تنبيه: هذا ناتج مهمة فرعية واحدة من خطة فيها مهام أخرى. قيّمه مقابل «المهمة» و«معيار القبول» أدناه فقط، "
@@ -312,6 +312,8 @@ async def verify(llm: LLM, task: dict, output: str, goal: str = "", read: list |
                  "سطر «موجود في نص المصدر» فحص آلي: الاسم أو الرقم ورد فعلًا في النص المستخرج من ذلك المصدر فلا تعدّه غير موثق، "
                  "وسطر «غير موجود في نص المصدر المستخرج» يعني أنه لم يرد فيه:\n"
                  + evidence_text + "\n\n")
+    if context:  # how this review relates to the whole (final review in parts: app/final_review.py)
+        head += context.strip() + "\n\n"
     try:
         v = await llm.chat_json([{"role": "system", "content": VERIFIER}, {"role": "user", "content":
                                  head + f"المهمة: {task['instructions'][:3000]}\nمعيار القبول: {task['acceptance'][:800]}\n\nالناتج:\n"
@@ -325,6 +327,14 @@ async def verify(llm: LLM, task: dict, output: str, goal: str = "", read: list |
     score = float(v.get("score") or 0)
     return {"pass": bool(v.get("pass")) and score >= 7, "score": score,
             "issues": [str(x) for x in (v.get("issues") or [])][:6], "fix": str(v.get("fix") or "")}
+
+
+def review_room(task: dict):
+    """How many characters of output one verify() request shows in full, given its extra context (mirrors verify)."""
+    def room(context: str) -> int:
+        return max(3000, min(12000, FREE_PROMPT_CHARS - len(VERIFIER) - (len(context.strip()) + 2 if context else 0)
+                             - min(len(task["instructions"]), 3000) - 1200))
+    return room
 
 
 NUMCHECK = """استخرج من نص المستخدم العلاقات الحسابية الصريحة التي يذكرها هو نفسه: تحويل عملة بسعر صرف مذكور في النص، مجموع أو فرق، نسبة من مبلغ، سعر في كمية.
@@ -1341,7 +1351,8 @@ class Orchestrator:
             return await self.llm.chat_long(msgs, temperature=temperature, max_tokens=4000, parts=5)
         return await self.llm.chat(msgs, temperature=temperature, max_tokens=4000)
 
-    async def final_verdict(self, check: dict, answer: str) -> dict:
+    async def final_verdict(self, check: dict, answer: str, secs: list[dict] | None = None,
+                            read: set[str] | None = None) -> dict:
         self.step = "final_review"
         key = report_mod.fp("final", check, answer, self.reused_rejected(answer))
         hit = self.run.reviews.get(key)
@@ -1351,7 +1362,7 @@ class Orchestrator:
             await self.run.emit("review_reused", {"task": "final", "score": hit.get("score"), "pass": hit.get("pass")})
             return dict(hit)
         with llm_phase("final_review"):
-            v = await self._final_verdict(check, answer)
+            v = await self._final_verdict(check, answer, secs, read)
         if not v.get("unreviewed"):
             self.run.reviews[key] = dict(v)
         return v
@@ -1368,8 +1379,28 @@ class Orchestrator:
                 "issues": [f"ما زال يستخدم الميزانية السابقة {assumptions.fmt(d['old']['value'])} كقيمة حالية: «{bad[0]}»؛ "
                            "أعد حسابه بالميزانية الجديدة أو اذكر أنها السابقة."] + list(v.get("issues") or [])}
 
-    async def _final_verdict(self, check: dict, answer: str) -> dict:
-        v = self.apply_stale(apply_audit(await verify(self.llm, check, answer), answer), answer)
+    async def _model_review(self, check: dict, answer: str, secs: list[dict] | None, read: set[str] | None) -> dict:
+        """One review when the report fits a request; otherwise every part in full, then one integrated verdict."""
+        room = review_room(check)
+        if not secs or len(answer) <= room(""):
+            return await verify(self.llm, check, answer)
+        reviews = self.run.reviews
+
+        async def one(task, output, ctx):
+            return await verify(self.llm, task, output, context=ctx)
+
+        def keep(k, v):
+            reviews[k] = dict(v)
+
+        v = await final_review.review(
+            check, secs, read or set(), room(final_review.part_context(secs, 99, 99)) - 100, one,
+            lambda k: dict(reviews[k]) if k in reviews else None, keep, whole_budget=room(final_review.WHOLE_NOTE) - 200)
+        await self.run.emit("final_review_parts", v.get("sectioned") or {})
+        return v
+
+    async def _final_verdict(self, check: dict, answer: str, secs: list[dict] | None = None,
+                             read: set[str] | None = None) -> dict:
+        v = self.apply_stale(apply_audit(await self._model_review(check, answer, secs, read), answer), answer)
         r = self.run
         mis = quality.false_user_tags(answer, r.goal + "\n" + (r.context or "").split("النتيجة السابقة:", 1)[0])
         if mis:  # production 5e071b86edaa: budget shares the user never gave were labeled «من المستخدم»
@@ -1486,7 +1517,7 @@ class Orchestrator:
             return report_mod.assemble(secs), secs
 
         answer, secs = compose(summary, body)
-        v = await self.final_verdict(check, answer)
+        v = await self.final_verdict(check, answer, secs, read)
         await self.run.emit("final_check", v)
         revised: list[str] = []
         if not v["pass"] and v.get("issues"):
@@ -1500,7 +1531,7 @@ class Orchestrator:
                     body[i] = await self.fix_section(body[i], v["issues"])
                 revised.append(sid)
             answer, secs = compose(summary, body)
-            v = await self.final_verdict(check, answer)
+            v = await self.final_verdict(check, answer, secs, read)
             await self.run.emit("final_check", v)
         r.report = {"sections": secs, "assembled_fp": report_mod.fp(answer), "revised": revised,
                     "verdict": {k: v.get(k) for k in ("pass", "score")}, "built_at": time.time()}

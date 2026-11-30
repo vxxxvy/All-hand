@@ -123,6 +123,8 @@ def locate(issues: list[str], verdict: dict, sections: list[dict]) -> list[str]:
     """Which sections a rejection is about: arithmetic/plausibility findings carry the figures they flag, the
     reviewer's notes may name a section. Anything not located is about the summary (which ties sections together)."""
     hits: list[str] = []
+    ids = {s["id"] for s in sections if s["kind"] == "task"} | {"summary"}
+    hits += [x for x in verdict.get("failed_sections") or [] if x in ids]  # the parts a sectioned review failed
     probes = [str(e.get("stated")) for e in verdict.get("arithmetic") or [] if e.get("stated") is not None]
     for i in verdict.get("plausibility") or []:
         if i.get("severity") == "error":
