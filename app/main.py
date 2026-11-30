@@ -79,6 +79,8 @@ from . import tool_admin  # noqa: E402
 app.include_router(tool_admin.router)  # owner API: tool tiers and MCP servers (app/tool_admin.py)
 app.include_router(exec_guard.router)  # owner API for code-execution tokens; 404 unless ALLOW_CODE_EXEC=1
 from . import whatsapp as whatsapp_api  # noqa: E402
+from . import telegram as telegram_api  # noqa: E402
+app.include_router(telegram_api.router)  # the owner's Telegram bot: tasks, progress, questions, approvals (app/telegram.py)
 app.include_router(whatsapp_api.router)  # WhatsApp Cloud API webhook + owner inbox (app/whatsapp.py)
 RUNS: "OrderedDict[str, Run]" = OrderedDict()
 TASKS: dict[str, asyncio.Task] = {}
@@ -211,6 +213,7 @@ async def health():
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
                          "browser_worker": browser.status()},
             "sandbox": await _sandbox_status(), "vault": vault.status(), "approvals": approvals.status(),
+            "telegram": telegram_api.status(),
             "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
             "exec_guard": exec_guard.status()}
@@ -237,15 +240,27 @@ async def roles():
     return [{"id": r.id, "name": r.name, "mission": r.mission, "tools": list(r.tools)} for r in ROLES.values()]
 
 
+_CODE_FAILS: dict[str, list[float]] = {}  # ip -> recent wrong access codes
+
+
 @app.post("/api/runs", status_code=202)
 async def create_run(req: RunRequest, request: Request, x_client_key: str | None = Header(default=None),
                      x_exec_token: str | None = Header(default=None), x_admin_code: str | None = Header(default=None)):
     owner = _owner(x_client_key)
     if _running() >= MAX_CONCURRENT_RUNS:
         raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
+    gated = (req.provider or "").lower() in ("platform", "auto")
+    ip, now = admin_api._ip(request), time.time()
+    if gated:  # the access code unlocks the owner's models: a guessing loop is stopped, like the admin code
+        fails = [t for t in _CODE_FAILS.get(ip, []) if now - t < admin_api.FAIL_WINDOW]
+        _CODE_FAILS[ip] = fails
+        if len(fails) >= admin_api.FAIL_MAX:
+            raise HTTPException(429, "محاولات خاطئة كثيرة لرمز الوصول. حاول بعد 15 دقيقة.")
     try:
         cfg = resolve_config(req.provider, req.api_key, req.model, req.base_url, req.access_code)
     except LLMError as e:
+        if gated and "رمز الوصول" in str(e):
+            _CODE_FAILS.setdefault(ip, []).append(now)
         raise HTTPException(400, str(e)) from e
     if req.memory_space is not None and not memory.valid_space(req.memory_space):
         raise HTTPException(400, "معرّف مساحة الذاكرة غير صالح.")
@@ -354,7 +369,8 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
     return run
 
 
-LAUNCH_HOOKS: list = []  # callables(run, source) told about every new run (Telegram progress, for example)
+LAUNCH_HOOKS: list = [telegram_api.on_launch]  # callables(run, source) told about every new run
+approvals.HOOKS.append(telegram_api.on_request)
 
 
 async def _mark_resumed(prior: dict, new_id: str) -> None:
@@ -398,9 +414,14 @@ async def get_run(run_id: str, x_client_key: str | None = Header(default=None)):
 
 
 @app.get("/api/runs/{run_id}/export")
-async def export_run(run_id: str, x_client_key: str | None = Header(default=None)):
+async def export_run(run_id: str, format: str = "md", x_client_key: str | None = Header(default=None)):
     """The run's final file (only the owner; same 404 otherwise). The delivered file is served as stored when its
-    checksum still matches; a run without one (stopped before delivery) gets a report rebuilt from its saved data."""
+    checksum still matches; a run without one (stopped before delivery) gets a report rebuilt from its saved data.
+    `format` = md | docx | xlsx | pptx | pdf | csv: the same report converted, and opened again before it is served."""
+    from . import formats
+    fmt = (format or "md").lower()
+    if fmt not in formats.FORMATS:
+        raise HTTPException(400, "صيغة غير مدعومة. المتاح: " + "، ".join(formats.FORMATS))
     data = await _own_run(run_id, _owner(x_client_key))
     data.pop("owner", None)
     rec = next((f for f in data.get("files") or [] if f.get("verified")), None)
@@ -409,9 +430,27 @@ async def export_run(run_id: str, x_client_key: str | None = Header(default=None
         body, source, name = stored, "stored", rec["name"]
     else:
         body, source, name = export.to_markdown(data), "rebuilt", f"all-hand-{run_id}.md"
-    return Response(body, media_type="text/markdown; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{name}"', "X-AGOS-File": source,
-                             "X-AGOS-File-SHA256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+    if fmt == "md":
+        return Response(body, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"', "X-AGOS-File": source,
+                                 "X-AGOS-File-SHA256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+    try:
+        blob, info = await asyncio.to_thread(formats.build, fmt, body, formats.title_of(body, data.get("goal") or run_id))
+    except formats.FormatError as e:
+        msg = {"pdf_font_missing": "صيغة PDF غير متاحة على هذا الخادم (لا يوجد خط عربي مثبت).",
+               "no_tables": "لا توجد جداول في هذا التقرير لتصديرها CSV."}.get(str(e), "تعذر إنشاء الملف بهذه الصيغة.")
+        raise HTTPException(409 if str(e) in ("pdf_font_missing", "no_tables") else 500, msg) from e
+    stem = re.sub(r"\.md$", "", name) or f"all-hand-{run_id}"
+    return Response(blob, media_type=formats.FORMATS[fmt],
+                    headers={"Content-Disposition": f'attachment; filename="{stem}.{fmt}"', "X-AGOS-File": source,
+                             "X-AGOS-File-Check": json.dumps(info, ensure_ascii=True)[:200],
+                             "X-AGOS-File-SHA256": hashlib.sha256(blob).hexdigest()})
+
+
+@app.get("/api/formats")
+async def export_formats():
+    from . import formats
+    return {"formats": formats.available()}
 
 
 @app.get("/api/runs/{run_id}/evidence")
@@ -466,6 +505,24 @@ async def clarify_run(run_id: str, c: Clarification, x_client_key: str | None = 
         raise HTTPException(400, "أجب عن: " + "، ".join(intake.LABEL[k] for k in missing) + "، أو اختر المتابعة بافتراضات.")
     run.clarification = {"action": "answer", "answers": answers, "assume": c.assume, "at": time.time()}
     run._decision.set()
+    return {"ok": True}
+
+
+class OwnerAnswer(BaseModel):
+    qid: str = Field(min_length=4, max_length=16)
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@app.post("/api/runs/{run_id}/answer")
+async def answer_run(run_id: str, a: OwnerAnswer, x_client_key: str | None = Header(default=None)):
+    """The owner answers an agent's question (ask_owner) from the web page instead of Telegram."""
+    _live(run_id, _owner(x_client_key))
+    q = telegram_api._ASKS.get(a.qid)
+    if not q or q["run"] != run_id or q["future"].done():
+        raise HTTPException(409, "لا يوجد سؤال ينتظر إجابتك بهذا المعرف.")
+    if q.get("sensitive"):
+        raise HTTPException(400, "هذا سؤال عن قيمة حساسة؛ أرسلها عبر Telegram لتُحفظ في الخزنة.")
+    telegram_api._answer_ask(a.qid, a.text.strip())
     return {"ok": True}
 
 

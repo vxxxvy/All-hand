@@ -1031,7 +1031,22 @@ async def research_sources(spec: str) -> str:
     return _clip("\n".join(lines), 6000)
 
 
+async def ask_owner(spec) -> str:
+    """A question to the owner mid-run (Telegram). Sensitive values go to the vault; the agent gets only their name."""
+    from . import approvals, telegram
+    d = spec if isinstance(spec, dict) else {"question": str(spec or "")}
+    q = " ".join(str(d.get("question") or "").split())[:600]
+    if len(q) < 5:
+        return "اكتب السؤال كاملًا في question."
+    name = str(d.get("secret_name") or "").strip().upper() or None
+    if name and (not telegram.SECRET_NAME.match(name) or name in telegram.PROTECTED):
+        return "secret_name يجب أن يكون بالأحرف الإنجليزية الكبيرة، مثل SUPPLIER_PORTAL_PASSWORD."
+    return await telegram.ask(approvals.RUN_ID.get(), q, name)
+
+
 TOOLS = {
+    "ask_owner": {"fn": ask_owner, "arg": "spec",
+                  "desc": "سؤال المالك أثناء العمل عبر Telegram وانتظار رده (حتى 20 دقيقة، و3 أسئلة كحد أقصى للمهمة). استخدمه فقط لمعلومة لا تُعرف إلا منه وتغيّر النتيجة. لكلمة مرور أو رمز تحقق أضف secret_name: تُحفظ القيمة في الخزنة ولا تصلك. المدخل: {\"spec\": {\"question\": \"...\"}} أو {\"spec\": {\"question\": \"...\", \"secret_name\": \"OTP_CODE\"}}"},
     "web_search": {"fn": web_search, "arg": "query", "desc": "بحث في الويب. المدخل: {\"query\": \"...\"}"},
     "world_bank": {"fn": world_bank, "arg": "query",
                    "desc": "بيانات رسمية من البنك الدولي (سكان، دخل، تضخم...). المدخل: {\"query\": \"SAU SP.POP.TOTL\"}. رموز مفيدة: SP.POP.TOTL السكان، SP.URB.TOTL سكان المدن، NY.GDP.PCAP.CD نصيب الفرد من الناتج بالدولار، FP.CPI.TOTL.ZG التضخم، SP.POP.1564.TO السكان 15-64"},
@@ -1069,6 +1084,8 @@ async def call_builtin(name: str, args) -> str:
         val = next(iter(args.values()))
     if val is None and isinstance(args, dict) and name == "world_bank":
         val = " ".join(str(args.get(k) or "") for k in ("country", "indicator"))
+    if name == "ask_owner":
+        return await ask_owner(args if isinstance(args, dict) and "question" in args else (val or {}))
     if name == "request_email":
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
     if name == "write_file":

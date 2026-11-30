@@ -86,7 +86,7 @@
 
       <div class="card result-card">
         <div class="card-head"><h2>الجواب النهائي <span id="verdict"></span></h2>
-          <div class="actions"><button id="copyBtn" class="ghost hidden" type="button">نسخ</button><button id="exportBtn" class="ghost hidden" type="button">تنزيل التقرير</button></div></div>
+          <div class="actions"><button id="copyBtn" class="ghost hidden" type="button">نسخ</button><select id="exportFmt" class="ghost hidden" aria-label="صيغة التقرير"><option value="md">Markdown</option><option value="docx">Word</option><option value="xlsx">Excel</option><option value="pptx">PowerPoint</option><option value="pdf">PDF</option><option value="csv">CSV (الجداول)</option></select><button id="exportBtn" class="ghost hidden" type="button">تنزيل التقرير</button></div></div>
         <nav id="toc" class="toc hidden" aria-label="أقسام التقرير"></nav>
         <div id="result" class="md muted">قيد العمل...</div>
       </div>
@@ -209,6 +209,24 @@
         </div>
         <div class="actions"><button id="mcpAdd" type="button" class="sm">إضافة خادم</button></div>
         <details><summary class="small">سجل الأدوات</summary><ul id="toolAudit" class="small muted"></ul></details>
+        <h4>Telegram <small class="muted">(قناتك الأساسية مع AGOS)</small></h4>
+        <div id="tgState" class="small"></div>
+        <p class="muted small">أنشئ بوتًا من <span dir="ltr">@BotFather</span> بالأمر <code dir="ltr">/newbot</code>، ثم الصق رمزه هنا. يُحفظ الرمز مشفرًا في الخزنة ولا يظهر بعد الحفظ. بعدها اضغط «ربط حسابي» وافتح الرابط من هاتفك. البوت لا يخدم أحدًا غيرك.</p>
+        <div class="grid" id="tgTokenRow">
+          <label>رمز البوت<input id="tgToken" type="password" autocomplete="off" dir="ltr" placeholder="123456789:AA..."></label>
+        </div>
+        <div class="actions">
+          <button id="tgSave" type="button" class="sm">حفظ الرمز وتفعيل البوت</button>
+          <button id="tgPair" type="button" class="ghost sm">ربط حسابي في Telegram</button>
+          <button id="tgRefresh" type="button" class="ghost sm">تحديث</button>
+          <button id="tgDisconnect" type="button" class="ghost sm danger">فصل البوت</button>
+        </div>
+        <p id="tgPairOut" class="small"></p>
+        <div class="grid hidden" id="tgModeRow">
+          <label>مصدر النماذج لمهام Telegram<select id="tgProvider"><option value="auto">كل المزودين المجانيين (تلقائي)</option><option value="free">Pollinations فقط</option></select></label>
+          <label class="switch"><input id="tgApprove" type="checkbox"><span></span> اعرض الخطة لموافقتي قبل التنفيذ</label>
+        </div>
+        <div class="actions"><button id="tgModeSave" type="button" class="ghost sm hidden">حفظ إعدادات Telegram</button></div>
         <h4>WhatsApp</h4>
         <div id="waState" class="small"></div>
         <p class="muted small">الواجهة الرسمية WhatsApp Cloud API فقط. الرد الحر مسموح داخل نافذة 24 ساعة من آخر رسالة للعميل، وكل إرسال يمر عبر «طلبات AGOS» بموافقتك. رسائل القوالب مدفوعة ومحجوبة ما لم تحفظ <code dir="ltr">WHATSAPP_ALLOW_PAID</code> بالقيمة 1.</p>

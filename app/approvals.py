@@ -147,7 +147,15 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
             drop = {x["id"] for x in done[: len(d["requests"]) - KEEP]}
             d["requests"] = [x for x in d["requests"] if x["id"] not in drop]
         _save(d)
-        return r
+    for hook in list(HOOKS):  # Telegram: the owner hears about a new request at once
+        try:
+            hook(dict(r))
+        except Exception:  # noqa: BLE001 - a notifier must never block filing the request
+            pass
+    return r
+
+
+HOOKS: list = []  # callables(request) told about every new request
 
 
 def listing(status: str = "") -> list[dict]:

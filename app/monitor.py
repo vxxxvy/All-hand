@@ -114,7 +114,12 @@ CHECKS = {"database": _db, "browser": _browser, "sandbox": _sandbox, "vault": _v
 
 
 async def _notify(subject: str, body: str) -> None:
-    from . import admin, vault
+    from . import admin, telegram, vault
+    try:  # Telegram first: it is the owner's main channel
+        if await telegram.notify_owner(f"تنبيه AGOS: {subject}\n{body[:1500]}"):
+            STATE["alerts_sent"] += 1
+    except Exception:  # noqa: BLE001
+        STATE["alert_errors"] += 1
     try:
         acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
     except Exception:  # noqa: BLE001 - vault off or unreadable: no mail, the event stays in /health

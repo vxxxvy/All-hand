@@ -67,6 +67,8 @@ class ToolSpec:
 # ------------------------------------------------------------------ builtins
 # (side effect, default tier) of each tool in tools.TOOLS. Keep in step with tools.TOOLS: a test checks both match.
 BUILTIN_POLICY = {
+    # asks the owner himself on his own channel: no third party is messaged, nothing is spent
+    "ask_owner": ("read", "auto"),
     "web_search": ("read", "auto"),
     "world_bank": ("read", "auto"),
     "research_sources": ("read", "auto"),
@@ -81,7 +83,7 @@ BUILTIN_POLICY = {
     "read_with_session": ("read", "approval"),
 }
 NATIVE_APPROVAL = ("request_email", "read_with_session")
-_OBJECT_ARGS = ("write_file", "request_email")
+_OBJECT_ARGS = ("write_file", "request_email", "ask_owner")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:

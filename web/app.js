@@ -273,7 +273,7 @@ function openRun(id) {
   $("#live").classList.remove("hidden");
   $("#log").innerHTML = ""; $("#board").innerHTML = '<div class="skeleton"></div><div class="skeleton" style="width:70%"></div>'; $("#verdict").textContent = "";
   $("#result").className = "md muted"; $("#result").textContent = "قيد العمل...";
-  ["#followCard", "#exportBtn", "#copyBtn", "#toc", "#deltaCard", "#usageCard"].forEach((s) => $(s).classList.add("hidden"));
+  ["#followCard", "#exportBtn", "#exportFmt", "#copyBtn", "#toc", "#deltaCard", "#usageCard"].forEach((s) => $(s).classList.add("hidden"));
   $$("#history li").forEach((li) => li.classList.toggle("active", li.dataset.id === id));
   refresh();
   es = streamEvents(id, onEvent, () => refresh());
@@ -359,6 +359,9 @@ const LABEL = {
   report_revision: (e) => `تصحيح أقسام التقرير المرفوضة فقط: ${(e.sections || []).join("، ")}`,
   retries_stopped: (e) => `أُوقفت إعادة المحاولة لـ ${e.task}: ${e.reason}`,
   budget_delta: (e) => `تغيير الميزانية: يُعاد حساب ${(e.affected || []).join("، ") || "لا شيء"}، ويبقى ${(e.reused || []).join("، ") || "لا شيء"} كما هو دون بحث جديد`,
+  owner_question: (e) => `سؤال لك من الفريق${e.sensitive ? " (قيمة حساسة تُحفظ في الخزنة)" : ""}: ${e.question} — أجب عنه في Telegram`,
+  owner_answered: () => "وصلت إجابتك، ويكمل الفريق العمل",
+  owner_answer_timeout: () => "لم تصل إجابة في الوقت المحدد؛ تابع الفريق بافتراض موسوم",
   provider_switched: (e) => `انتقل إلى مزود نماذج مجاني آخر: ${e.from} ← ${e.to} (السبب: ${e.reason === "quota_exhausted" ? "نفدت الحصة" : e.reason === "rate_limited" ? "تجاوز معدل الطلبات" : e.reason === "authentication_error" ? "المفتاح مرفوض" : "المزود غير متاح"})`,
   run_paused: (e) => `توقف مؤقت (${e.kind}) في مرحلة ${phaseName(e.phase || e.step)}: ${e.message || ""}`,
   run_finished: (e) => `انتهى: ${RUN_STATUS[e.status] || e.status} — ${e.agents_spawned ?? 0} وكيلًا، ${e.usage?.calls ?? 0} استدعاء نموذج${e.saved === false ? " — لم يُحفظ في السجل الدائم" : ""}`,
@@ -559,12 +562,14 @@ function renderResult(r) {
   }
   $("#followBtn").onclick = () => { const g = $("#followGoal").value; if (g.trim()) { $("#followGoal").value = ""; followHint(); startRun(null, r.id, g); } else $("#followGoal").focus(); };
   $("#exportBtn").classList.toggle("hidden", !r.result);
+  $("#exportFmt").classList.toggle("hidden", !r.result);
   $("#copyBtn").classList.toggle("hidden", !r.result);
   $("#copyBtn").onclick = () => navigator.clipboard?.writeText(r.result).then(() => toast("نُسخ التقرير"), () => toast("تعذر النسخ", "bad"));
   $("#exportBtn").onclick = async () => {
     try {
-      const res = await fetch(`/api/runs/${r.id}/export`, {headers: {"X-Client-Key": clientKey()}});
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const fmt = $("#exportFmt").value || "md";
+      const res = await fetch(`/api/runs/${r.id}/export?format=${encodeURIComponent(fmt)}`, {headers: {"X-Client-Key": clientKey()}});
+      if (!res.ok) { let d = ""; try { d = (await res.json()).detail; } catch { /* */ } throw new Error(d || `HTTP ${res.status}`); }
       const name = (res.headers.get("Content-Disposition") || "").match(/filename="([^"]+)"/)?.[1] || `agos-report-${r.id}.md`;
       const url = URL.createObjectURL(await res.blob()), a = document.createElement("a");
       a.href = url; a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -757,7 +762,7 @@ async function adminLoad() {
     const sel = $("#secretName");
     sel.innerHTML = Object.keys(s.known).filter((n) => n !== "GOOGLE_REFRESH_TOKEN")
       .map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
-    await Promise.all([loadSecrets(), loadGoogle(), loadRequests(), loadTools(), loadWhatsApp(), loadBrowserSessions()]);
+    await Promise.all([loadSecrets(), loadGoogle(), loadRequests(), loadTools(), loadTelegram(), loadWhatsApp(), loadBrowserSessions()]);
   } catch (e) {
     adminShow(false);
     if (e.status === 401 || e.status === 429) { try { sessionStorage.removeItem(ADMIN_KEY); } catch { /* */ } }
@@ -862,6 +867,42 @@ async function loadWhatsApp() {
     ${m.window.open ? `<button type="button" class="ghost sm wa-reply" data-wa-to="${esc(m.from)}">رد</button>` : ""}</li>`).join("")
     : `<li class="muted small">لا رسائل واردة بعد.</li>`;
 }
+async function loadTelegram() {
+  let s;
+  try { s = await adminApi("/api/admin/telegram"); }
+  catch (e) { $("#tgState").textContent = e.message; return; }
+  const bot = s.bot && s.bot.username ? `<b dir="ltr">@${esc(s.bot.username)}</b>` : "";
+  const wh = s.webhook ? (s.webhook.set ? "الاستقبال يعمل" : "الاستقبال غير مضبوط") + (s.webhook.last_error ? ` (آخر خطأ: ${esc(s.webhook.last_error)})` : "") : "";
+  $("#tgState").innerHTML = !s.configured ? "غير مفعّل بعد: لم يُحفظ رمز بوت."
+    : `البوت ${bot} مفعّل. ${wh}. ` + (s.linked ? `مربوط بحسابك <b dir="ltr">${esc(s.linked.username || "")}</b> منذ ${esc(fmtT(s.linked.at))}.` : "لم يُربط حسابك بعد.");
+  $("#tgPair").disabled = $("#tgDisconnect").disabled = !s.configured;
+  $("#tgModeRow").classList.toggle("hidden", !s.linked);
+  $("#tgModeSave").classList.toggle("hidden", !s.linked);
+  if (s.linked) { $("#tgProvider").value = s.linked.provider || "auto"; $("#tgApprove").checked = !!s.linked.approve_plan; }
+}
+$("#tgRefresh").onclick = loadTelegram;
+$("#tgSave").onclick = async () => {
+  const token = $("#tgToken").value.trim(); if (!token) return adminMsg("الصق رمز البوت أولًا.", true);
+  try { const r = await adminApi("/api/admin/telegram/token", {method: "PUT", body: JSON.stringify({token})});
+    $("#tgToken").value = ""; adminMsg(`فُعّل البوت @${r.bot}. اضغط «ربط حسابي في Telegram».`); await loadTelegram(); await loadSecrets();
+  } catch (e) { adminMsg(e.message, true); }
+};
+$("#tgPair").onclick = async () => {
+  try { const r = await adminApi("/api/admin/telegram/pair", {method: "POST", headers: {"X-Client-Key": clientKey()}, body: JSON.stringify({memory_space: memSpace()})});
+    $("#tgPairOut").innerHTML = r.link ? `افتح هذا الرابط من هاتفك خلال 10 دقائق واضغط Start: <a href="${esc(r.link)}" target="_blank" rel="noopener" dir="ltr">${esc(r.link)}</a>`
+      : `أرسل للبوت: <code dir="ltr">/start ${esc(r.code)}</code> خلال 10 دقائق.`;
+  } catch (e) { adminMsg(e.message, true); }
+};
+$("#tgModeSave").onclick = async () => {
+  try { await adminApi("/api/admin/telegram/mode", {method: "PUT", body: JSON.stringify({provider: $("#tgProvider").value, approve_plan: $("#tgApprove").checked})});
+    adminMsg("حُفظت إعدادات Telegram."); await loadTelegram();
+  } catch (e) { adminMsg(e.message, true); }
+};
+$("#tgDisconnect").onclick = async () => {
+  if (!confirm("فصل البوت؟ سيتوقف عن استقبال المهام، ويُحذف رمزه وربط حسابك.")) return;
+  try { await adminApi("/api/admin/telegram/disconnect", {method: "POST"}); $("#tgPairOut").textContent = ""; adminMsg("فُصل البوت."); await loadTelegram(); await loadSecrets(); }
+  catch (e) { adminMsg(e.message, true); }
+};
 $("#waRefresh").onclick = loadWhatsApp;
 $("#waList").addEventListener("click", (e) => { const t = e.target.dataset?.waTo; if (t) { $("#waTo").value = t; $("#waText").focus(); } });
 $("#waRequest").onclick = async () => {

@@ -297,6 +297,13 @@ class RejectIn(BaseModel):
 async def requests_approve(req_id: str, request: Request, x_admin_code: str | None = Header(None)):
     """Executes exactly the stored payload, once. A failed send is recorded and not retried automatically."""
     actor = require_admin(request, x_admin_code)
+    return {"request": await execute_request(req_id, actor)}
+
+
+async def execute_request(req_id: str, actor: str) -> dict:
+    """Approve and run one AGOS Request (the web page and the Telegram buttons both come here)."""
+    if not approvals.enabled():
+        raise HTTPException(503, "مركز الطلبات غير مفعّل على هذا الخادم.")
     r = next((x for x in _appr(approvals.listing) if x["id"] == req_id), None)
     if not r:
         raise HTTPException(404, "الطلب غير موجود.")
@@ -339,10 +346,16 @@ async def requests_approve(req_id: str, request: Request, x_admin_code: str | No
     except Exception as e:  # network errors etc.: recorded, never silently retried
         approvals.finish(req_id, False, {"error": type(e).__name__})
         raise HTTPException(502, "تعذّر التنفيذ؛ سُجّل الطلب كفاشل.") from e
-    return {"request": approvals.finish(req_id, True, out)}
+    return approvals.finish(req_id, True, out)
+
+
+def reject_request(req_id: str, actor: str, reason: str = "") -> dict:
+    if not approvals.enabled():
+        raise HTTPException(503, "مركز الطلبات غير مفعّل على هذا الخادم.")
+    return _appr(approvals.reject, req_id, actor, reason)
 
 
 @router.post("/api/admin/requests/{req_id}/reject")
 async def requests_reject(req_id: str, body: RejectIn, request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
-    return {"request": _appr(approvals.reject, req_id, actor, body.reason)}
+    return {"request": reject_request(req_id, actor, body.reason)}
