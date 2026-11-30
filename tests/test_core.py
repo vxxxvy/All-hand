@@ -167,6 +167,10 @@ def test_api_validation_and_platform_gate(monkeypatch):
 def test_resolve_config(monkeypatch):
     monkeypatch.setenv("APP_ACCESS_CODE", "c")
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("AGOS_ALLOW_PAID_MODELS", "1")  # the owner approved paid models: the platform key as before
     assert llm_mod.resolve_config("platform", None, None, None, "c").api_key == "k"
+    monkeypatch.delenv("AGOS_ALLOW_PAID_MODELS")  # default: a paid model is refused and the free router is used
+    assert llm_mod.resolve_config("platform", None, None, None, "c").provider == "auto"
+    assert llm_mod.resolve_config("platform", None, "x/y:free", None, "c").api_key == "k"
     assert llm_mod.resolve_config("byok", "mine", "m", None, None).model == "m"
     assert llm_mod.resolve_config("free", None, None, None, None).api_key is None

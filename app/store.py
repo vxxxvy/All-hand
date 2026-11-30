@@ -72,6 +72,22 @@ async def list_for_owner(owner: str, limit: int = LIST_LIMIT) -> list[dict] | No
         return None
 
 
+async def list_paused(limit: int = 20) -> list[dict] | None:
+    """Stopped runs waiting for their model to come back (every owner): what the auto-resumer looks at.
+    Only routing fields; the run itself is loaded (and its owner checked) before anything is resumed."""
+    if not enabled():
+        return []
+    select = "id,status,pause:data->pause,resumed_by:data->resumed_by,llm:data->llm,auto_resume:data->auto_resume"
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(),
+                            params={"select": select, "status": "in.(paused_quota,paused_provider)",
+                                    "order": "data->created_at.desc", "limit": str(limit)})
+        return r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
 def effective_status(data: dict, live: bool, now: float | None = None) -> str:
     """What a stored run really is now."""
     status = data.get("status")

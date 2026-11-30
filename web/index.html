@@ -120,13 +120,14 @@
     <div class="radios">
       <label><input type="radio" name="provider" value="free" checked> <span><b>مجاني تجريبي</b><small>Pollinations: بطيء، ومحدود بنحو 100 رد يوميًا</small></span></label>
       <label><input type="radio" name="provider" value="byok"> <span><b>مفتاحي الخاص</b><small>OpenRouter أو أي واجهة متوافقة مع OpenAI</small></span></label>
-      <label><input type="radio" name="provider" value="platform"> <span><b>مفتاح المنصة</b><small>للمالك برمز الوصول</small></span></label>
+      <label><input type="radio" name="provider" value="auto"> <span><b>تلقائي مجاني (للمالك)</b><small>يجرّب كل مزود مجاني مهيأ على الخادم وينتقل للتالي عند نفاد الحصة؛ لا نماذج مدفوعة</small></span></label>
+      <label><input type="radio" name="provider" value="platform"> <span><b>مفتاح المنصة</b><small>للمالك برمز الوصول؛ النموذج المدفوع يحتاج موافقة المالك على الخادم</small></span></label>
     </div>
     <div class="grid">
       <label data-for="byok">مفتاح API<input id="apiKey" type="password" placeholder="sk-or-..." autocomplete="off"></label>
       <label data-for="byok">عنوان الواجهة (اختياري)<input id="baseUrl" placeholder="https://openrouter.ai/api/v1" dir="ltr"></label>
       <label data-for="byok platform">النموذج (اختياري)<input id="model" placeholder="openai/gpt-4o-mini" dir="ltr"></label>
-      <label data-for="platform">رمز الوصول<input id="accessCode" type="password" autocomplete="off"></label>
+      <label data-for="platform auto">رمز الوصول<input id="accessCode" type="password" autocomplete="off"></label>
       <label>أقصى عدد وكلاء لكل مهمة<input id="maxAgents" type="number" min="1" max="500" placeholder="تلقائي"></label>
       <label>رمز تشغيل الكود <small class="muted">(اختياري، يصدره مالك AGOS)</small><input id="execToken" type="password" placeholder="agx_..." autocomplete="off" dir="ltr"></label>
     </div>

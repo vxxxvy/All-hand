@@ -63,6 +63,8 @@ class Run:
     files: list = field(default_factory=list)  # delivered files: name, format, bytes, sha256, verified
     deliverable: str = ""  # the delivered file's content (stored, so it can be served after a restart)
     delta: dict | None = None  # assumption follow-up: {"from", "change", "old", "affected", "reused", "sections_changed"}
+    source: str = "web"  # where the run was started: web | telegram | auto_resume
+    auto_resumes: int = 0  # how many times in a row the server resumed this work by itself (capped, app/resumer.py)
     _base: dict | None = field(default=None, repr=False)  # the previous run's data a delta follow-up builds on (not stored twice)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     created_at: float = field(default_factory=time.time)
@@ -111,7 +113,7 @@ class Run:
                 "research": self.research, "prior_check": self.prior_check, "research_state": self.research_state,
                 "research_gate": self.research_gate, "pause": self.pause, "checkpoint": self.checkpoint,
                 "reviews": self.reviews, "report": self.report, "files": self.files, "deliverable": self.deliverable,
-                "delta": self.delta,
+                "delta": self.delta, "source": self.source, "auto_resumes": self.auto_resumes,
                 "events": self.events}
 
 

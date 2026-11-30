@@ -65,7 +65,7 @@ function loadSettings() {
   fields.forEach((f) => { if (s[f]) $("#" + f).value = s[f]; });
   $("#memOn").checked = s.memOn !== false;
   if (!/^[A-Za-z0-9_-]{20,200}$/.test($("#memSpace").value)) $("#memSpace").value = newSpace();
-  const p = ["free", "byok", "platform"].includes(s.provider) ? s.provider : "free";
+  const p = ["free", "byok", "platform", "auto"].includes(s.provider) ? s.provider : "free";
   document.querySelector(`input[name=provider][value=${p}]`).checked = true;
   syncProvider();
 }
@@ -209,7 +209,7 @@ async function checkHealth() {
 function renderHealth() {
   const pill = $("#modelPill"), txt = $("#modelPillText"), banner = $("#banner");
   const p = provider();
-  let cls = "ok", label = {free: "النموذج المجاني متاح", byok: "مفتاحك الخاص", platform: "مفتاح المنصة"}[p];
+  let cls = "ok", label = {free: "النموذج المجاني متاح", byok: "مفتاحك الخاص", platform: "مفتاح المنصة", auto: "تلقائي مجاني"}[p];
   if (HEALTH.ok === false) { cls = "bad"; label = "الخادم لا يستجيب"; }
   else if (p === "free" && HEALTH.hold) { cls = "warn"; label = HEALTH.hold.kind === "quota_exhausted" ? `الحصة نفدت${HEALTH.until ? " حتى " + HEALTH.until : ""}` : "المزود معلّق مؤقتًا"; }
   pill.className = "pill " + cls; txt.textContent = label;
@@ -242,7 +242,7 @@ async function startRun(resumeFrom = null, followUpOf = null, followGoal = null)
   saveSettings();
   const s = settings();
   if (s.provider === "byok" && !s.apiKey) { toast("أدخل مفتاح API في الإعدادات أو اختر المجاني", "warn"); return openSettings(); }
-  if (s.provider === "platform" && !s.accessCode) { toast("أدخل رمز الوصول في الإعدادات", "warn"); return openSettings(); }
+  if ((s.provider === "platform" || s.provider === "auto") && !s.accessCode) { toast("أدخل رمز الوصول في الإعدادات", "warn"); return openSettings(); }
   const body = {goal: goal || lastRun?.goal || "", provider: s.provider, api_key: s.apiKey || null, base_url: s.baseUrl || null,
     model: s.model || null, access_code: s.accessCode || null, max_agents: s.maxAgents ? Number(s.maxAgents) : null, memory_space: memSpace(),
     scenario: $("#scenario").checked, approve_plan: $("#approvePlan").checked && !resumeFrom && !followUpOf, resume_from: resumeFrom, follow_up_of: followUpOf};
@@ -359,6 +359,7 @@ const LABEL = {
   report_revision: (e) => `تصحيح أقسام التقرير المرفوضة فقط: ${(e.sections || []).join("، ")}`,
   retries_stopped: (e) => `أُوقفت إعادة المحاولة لـ ${e.task}: ${e.reason}`,
   budget_delta: (e) => `تغيير الميزانية: يُعاد حساب ${(e.affected || []).join("، ") || "لا شيء"}، ويبقى ${(e.reused || []).join("، ") || "لا شيء"} كما هو دون بحث جديد`,
+  provider_switched: (e) => `انتقل إلى مزود نماذج مجاني آخر: ${e.from} ← ${e.to} (السبب: ${e.reason === "quota_exhausted" ? "نفدت الحصة" : e.reason === "rate_limited" ? "تجاوز معدل الطلبات" : e.reason === "authentication_error" ? "المفتاح مرفوض" : "المزود غير متاح"})`,
   run_paused: (e) => `توقف مؤقت (${e.kind}) في مرحلة ${phaseName(e.phase || e.step)}: ${e.message || ""}`,
   run_finished: (e) => `انتهى: ${RUN_STATUS[e.status] || e.status} — ${e.agents_spawned ?? 0} وكيلًا، ${e.usage?.calls ?? 0} استدعاء نموذج${e.saved === false ? " — لم يُحفظ في السجل الدائم" : ""}`,
 };

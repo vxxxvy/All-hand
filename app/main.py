@@ -30,6 +30,7 @@ from .research import manager as research_manager
 from .research import relevance as research_relevance
 from .agents import ROLES
 from .llm import LLM, LLMError, resolve_config
+from . import providers
 from .llm import holds as llm_holds
 from .orchestrator import DEFAULT_MAX_AGENTS, Orchestrator, Run
 
@@ -44,11 +45,13 @@ MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "4"))
 
 @asynccontextmanager
 async def lifespan(_app):
-    from . import monitor
+    from . import monitor, resumer
     mon = asyncio.create_task(monitor.loop()) if os.environ.get("AGOS_MONITOR") == "1" else None
+    res = asyncio.create_task(resumer.loop()) if resumer.enabled() else None
     yield
-    if mon:
-        mon.cancel()
+    for t in (mon, res):
+        if t:
+            t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
     # finishes a run before it is killed, the final save overwrites this snapshot.
     await shutdown_runs()
@@ -202,6 +205,7 @@ async def health():
             "history": "supabase" if store.enabled() else "memory",
             "search": {k: v for k, v in tools.STATS.items()},  # counters and the last provider error (no secrets)
             "providers": tools.registry.health(),
+            "models": providers.status(), "auto_resume": _resumer_status(),  # the free-first model router: configured providers, paid rule (no secrets)
             "model_holds": llm_holds(),  # provider base URL -> {kind, until}: calls refused locally, not sent  # per provider: breaker state, requests, results, errors
             "research": {"manager": research_manager.ENABLED, "relevance_gate": research_relevance.VERSION, "documents": documents.available(),
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
@@ -210,6 +214,11 @@ async def health():
             "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
             "exec_guard": exec_guard.status()}
+
+
+def _resumer_status() -> dict:
+    from . import resumer
+    return resumer.status()
 
 
 def _monitor_status() -> dict:
@@ -247,10 +256,19 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
     if prev and prev.get("status") == "running":
         raise HTTPException(409, "انتظر حتى تنتهي المهمة السابقة ثم تابع.")
     # ALLOW_CODE_EXEC=1 no longer opens code execution to everyone: it needs the owner or an owner-issued token
-    ident = exec_guard.identify(request, cfg.provider, x_exec_token, x_admin_code) if exec_guard.active() else None
-    cap = {"free": 25, "platform": 500}.get(cfg.provider, DEFAULT_MAX_AGENTS)
+    ident = exec_guard.identify(request, "platform" if getattr(cfg, "owner", False) else cfg.provider, x_exec_token, x_admin_code) if exec_guard.active() else None
+    run = await launch(req, owner, cfg, ident=ident, prior=prior, prev=prev, source="web")
+    return {"id": run.id, "status": run.status}
+
+
+async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | None = None, prev: dict | None = None,
+                 source: str = "web", llm_factory=None) -> Run:
+    """Start a run and return it. One entry point for every channel (web, Telegram, the auto-resumer), so a run
+    started from the phone or resumed by the server is the same run, with the same owner, history and checks."""
+    owner_level = bool(getattr(cfg, "owner", cfg.provider == "platform"))  # platform key or the owner's router
+    cap = 500 if owner_level else {"free": 25}.get(cfg.provider, DEFAULT_MAX_AGENTS)
     run = Run(goal=prior["goal"] if prior else req.goal.strip(), llm_public=cfg.public(), max_agents=min(req.max_agents or cap, cap),
-              can_exec=cfg.provider == "platform" or ident is not None,
+              can_exec=owner_level or ident is not None,
               memory_space=req.memory_space, owner=owner, approve_plan=req.approve_plan and not prior, clarify=req.clarify,
               scenario=req.scenario or any(bool(d and d.get("scenario")) for d in (prior, prev)))  # tests stay tests
     if prior:  # resume keeps the conversation it belonged to
@@ -283,6 +301,8 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
     async def persist(final: bool = False) -> bool:
         if llm_ref and hasattr(getattr(llm_ref[0], "usage", None), "as_dict"):
             run.usage = llm_ref[0].usage.as_dict()  # every save carries the consumption so far, not only the last one
+            if isinstance(llm_ref[0], providers.RouterLLM) and llm_ref[0].chain is not None:
+                run.llm_public = {**llm_ref[0].router.public(), "active": llm_ref[0].router.model}
         return await store.save({**run.full(), "owner": run.owner, "heartbeat_at": time.time()})
 
     async def heartbeat():
@@ -299,8 +319,14 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
         exec_guard.IDENTITY.set(ident)  # who the run's code execution is charged to (None: no code tools)
         from . import approvals
         approvals.RUN_ID.set(run.id)  # requests filed by this run's agents carry its id
-        llm = LLM(cfg)
+        llm = llm_factory(cfg) if llm_factory else (
+            providers.RouterLLM(cfg) if isinstance(cfg, providers.RouterConfig) else LLM(cfg))
         llm_ref.append(llm)
+        if isinstance(llm, providers.RouterLLM):  # a provider switch is part of the run's record
+            async def switched(sw: dict):
+                run.llm_public = {**llm.router.public(), "active": sw["to"]}
+                await run.emit("provider_switched", sw)
+            llm.on_switch = switched
         if prior and hasattr(getattr(llm, "usage", None), "load"):  # a resumed run continues the count of the run it resumes
             llm.usage.load(prior.get("usage"))
         beat = asyncio.create_task(heartbeat()) if store.enabled() else None
@@ -314,8 +340,28 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
             await llm.close()
             TASKS.pop(run.id, None)
 
+    run.source = source
+    if prior and source == "auto_resume":
+        run.auto_resumes = int(prior.get("auto_resumes") or 0) + 1
+    if prior and store.enabled():  # the stopped run now points to the run that continues it (no double resume)
+        asyncio.create_task(_mark_resumed(prior, run.id))
+    for hook in list(LAUNCH_HOOKS):
+        try:
+            hook(run, source)
+        except Exception:  # noqa: BLE001 - a channel's hook must never stop a run from starting
+            pass
     TASKS[run.id] = asyncio.create_task(go())
-    return {"id": run.id, "status": run.status}
+    return run
+
+
+LAUNCH_HOOKS: list = []  # callables(run, source) told about every new run (Telegram progress, for example)
+
+
+async def _mark_resumed(prior: dict, new_id: str) -> None:
+    data = await store.load(prior["id"])
+    if data and not data.get("resumed_by"):
+        data["resumed_by"] = new_id
+        await store.save(data)
 
 
 @app.get("/api/runs")
