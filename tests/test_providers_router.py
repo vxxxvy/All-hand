@@ -183,3 +183,54 @@ def test_check_once_resumes_once_and_marks_the_prior(monkeypatch):
     assert db["abcabcabcabc"]["resumed_by"] == a[0]
     assert main.RUNS[a[0]].source == "auto_resume" and main.RUNS[a[0]].auto_resumes == 1
     assert main.RUNS[a[0]].owner == owner  # same owner: it appears in the owner's history
+
+
+def test_free_hold_is_read_back_from_stored_pauses():
+    rows = [_row(id="old000000001", pause={"resume_after": NOW - 86400, "at": NOW - 90000, "kind": "quota_exhausted"}),
+            _row(id="new000000001", pause={"resume_after": NOW + 3600, "at": NOW - 60, "kind": "quota_exhausted"})]
+    assert resumer.free_hold_until(rows, NOW) == NOW + 3600
+    # a router run is not held by the free (Pollinations) quota
+    assert resumer.free_hold_until([_row(llm={"provider": "auto"}, pause={"resume_after": NOW + 9, "kind": "quota_exhausted"})], NOW) == 0
+
+
+def test_order_prefers_fresh_work():
+    rows = [_row(id="a", auto_resumes=2, pause={"at": NOW}), _row(id="b", auto_resumes=0, pause={"at": NOW - 100}),
+            _row(id="c", auto_resumes=0, pause={"at": NOW - 10})]
+    assert [r["id"] for r in resumer._order(rows)] == ["c", "b", "a"]
+
+
+def test_check_once_skips_old_free_runs_while_quota_is_held_and_starts_one(monkeypatch):
+    rows = [_row(id="old000000001", pause={"resume_after": NOW - 86400, "at": NOW - 90000, "kind": "quota_exhausted"}),
+            _row(id="new000000001", pause={"resume_after": NOW + 3600, "at": NOW - 60, "kind": "quota_exhausted"}),
+            _row(id="rtr000000001", llm={"provider": "auto"}, pause={"resume_after": NOW - 86400, "at": NOW - 90000}),
+            _row(id="rtr000000002", llm={"provider": "auto"}, pause={"resume_after": NOW - 86400, "at": NOW - 80000})]
+
+    async def list_paused(limit=20):
+        return rows
+    launched = []
+
+    async def load(i):
+        return {"id": i, "owner": "o" * 64, "llm": next(r["llm"] for r in rows if r["id"] == i)}
+
+    async def resumable(i, owner):
+        return {"id": i, "goal": "x"}
+
+    async def launch(req, owner, cfg, prior=None, source=""):
+        launched.append(prior["id"])
+        return type("R", (), {"id": "run" + prior["id"][-9:]})()
+    monkeypatch.setattr(store, "list_paused", list_paused)
+    monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(main, "_resumable", resumable)
+    monkeypatch.setattr(main, "launch", launch)
+    monkeypatch.setattr(resumer, "server_config", lambda llm: object())
+    main.RUNS.clear()
+    started = asyncio.run(resumer.check_once(NOW))
+    assert launched == ["rtr000000002"]  # one only, the most recent router pause; free runs wait for the quota
+    assert len(started) == 1
+    assert resumer.status()["free_hold_until"] == int(NOW + 3600)
+    # only free runs: the old one is due by its own time, but the stored hold of the newer pause keeps it waiting
+    del rows[2:]
+    launched.clear()
+    assert asyncio.run(resumer.check_once(NOW)) == [] and launched == []
+    assert resumer.STATE["skipped"]["old000000001"] == "quota_hold"
+    assert resumer.STATE["skipped"]["new000000001"] == "not_yet"

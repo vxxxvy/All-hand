@@ -10,6 +10,11 @@ What is resumed (all of these must hold):
 - the provider can be rebuilt on the server without the user's secret: free, or the owner's router/platform key.
   A run on the user's own key (BYOK) is never resumed by the server: the key is not stored.
 - fewer than AUTO_RESUME_MAX automatic resumes in a row, and a free slot (MAX_CONCURRENT_RUNS).
+- the shared free quota is not known to be spent: the in-memory model hold is lost on every restart, so the hold is
+  also read back from the database (the latest free run paused for quota says until when). Without this, a deploy
+  restarted every old paused run at once and they spent the day's quota in seconds (seen 2026-11-30 08:26 UTC).
+- one automatic resume at a time: at most one per check, and none while an earlier automatic resume still runs.
+  Order: fewest automatic resumes first, then the most recent pause, so a fresh task is not starved by old ones.
 
 The resumed run is an ordinary resume (same as the web "continue" button): it reuses the plan, the research, every
 reviewed output, and continues the usage count. Memory is not attached (the memory id lives in the owner's browser).
@@ -64,16 +69,43 @@ def server_config(llm_public: dict):
     raise llm.LLMError("needs_user_key")
 
 
+def free_hold_until(rows: list[dict], now: float) -> float:
+    """Until when the shared free quota is known to be spent, from the stored pauses (survives restarts)."""
+    until = 0.0
+    for r in rows:
+        p = r.get("pause") or {}
+        if (r.get("llm") or {}).get("provider") == "free" and p.get("kind") == "quota_exhausted":
+            ra = float(p.get("resume_after") or 0)
+            if ra > now:
+                until = max(until, ra)
+    return until
+
+
+def _order(rows: list[dict]) -> list[dict]:
+    return sorted(rows, key=lambda r: (int(r.get("auto_resumes") or 0), -float((r.get("pause") or {}).get("at") or 0)))
+
+
+def _auto_running(main) -> bool:
+    return any(getattr(r, "source", "") == "auto_resume" and r.status == "running" for r in main.RUNS.values())
+
+
 async def check_once(now: float | None = None) -> list[str]:
     from . import main, store
+    now = now or time.time()
     STATE["checks"] += 1
     rows = await store.list_paused()
     if rows is None:
         STATE["last_error"] = "history_unavailable"
         return []
     started = []
-    for row in rows:
+    hold = free_hold_until(rows, now)
+    STATE["free_hold_until"] = int(hold) if hold else 0
+    if _auto_running(main):
+        return []
+    for row in _order(rows):
         ok, why = due(row, now)
+        if ok and (row.get("llm") or {}).get("provider") == "free" and hold and now < hold + DELAY:
+            ok, why = False, "quota_hold"
         if not ok:
             STATE["skipped"][row.get("id", "?")] = why
             continue
@@ -96,6 +128,7 @@ async def check_once(now: float | None = None) -> list[str]:
             continue
         started.append(run.id)
         STATE["resumed"] = (STATE["resumed"] + [{"from": row["id"], "run": run.id, "at": int(time.time())}])[-20:]
+        break  # one at a time: the next one waits for the next check and for this one to finish
     return started
 
 
@@ -111,4 +144,6 @@ async def loop() -> None:
 
 def status() -> dict:
     return {"enabled": enabled(), "interval_s": INTERVAL, "delay_s": DELAY, "max_chain": MAX_CHAIN,
-            "checks": STATE["checks"], "resumed": STATE["resumed"][-5:], "last_error": STATE["last_error"]}
+            "checks": STATE["checks"], "resumed": STATE["resumed"][-5:], "last_error": STATE["last_error"],
+            "free_hold_until": STATE.get("free_hold_until", 0),
+            "waiting": dict(list(STATE["skipped"].items())[-10:])}
