@@ -1,4 +1,5 @@
-"""Browser Worker interface (design + client; no browser runs inside this service).
+"""Browser Worker interface: contract + client. The worker itself (Chromium/Playwright) is browser_worker/worker.py,
+deployed as its own container next to the app; tools.fetch_raw falls back to it when a page needs a real browser.
 
 Some pages only render with JavaScript. Playwright and Chromium are NOT installed in the Render service (memory,
 image size, attack surface). Instead, a separate worker — not hosted yet; hosting it needs the owner's approval —
@@ -66,6 +67,9 @@ class BrowserResult:
     failure: str | None = None  # blocked, login_required, captcha, mfa_required, timeout, worker_unavailable, ...
     needs_human: str | None = None  # "login" | "mfa" | "captcha": shown to the owner; never solved automatically
     notes: list = field(default_factory=list)
+    title: str = ""
+    read_at: str = ""  # UTC time the worker read the page (evidence timestamp)
+    method: str = ""  # "chromium" for the hosted worker
 
 
 def redact(s: str) -> str:
@@ -88,7 +92,10 @@ def configured() -> bool:
 
 
 def status() -> dict:
-    return {"enabled": configured(), "note": "" if configured() else "غير مفعّل: لا يوجد عامل متصفح مستضاف (يحتاج موافقة المالك)"}
+    if not configured():
+        return {"enabled": False, "note": "غير مفعّل: لا يوجد عامل متصفح مستضاف (BROWSER_WORKER_URL / BROWSER_WORKER_SECRET)"}
+    from .. import tools
+    return {"enabled": True, "note": "Chromium عبر عامل مستقل على شبكة الخادم الخاصة", "fallback": dict(tools.BROWSER_STATS)}
 
 
 class BrowserClient:
@@ -121,7 +128,9 @@ class BrowserClient:
             return BrowserResult(False, req.url, failure=f"worker_http_{r.status_code}")
         d = r.json()
         res = BrowserResult(bool(d.get("ok")), d.get("url") or req.url, d.get("status"), redact(d.get("html", ""))[:3_000_000],
-                            redact(d.get("text", ""))[:500_000], d.get("failure"), d.get("needs_human"))
+                            redact(d.get("text", ""))[:500_000], d.get("failure"), d.get("needs_human"),
+                            list(d.get("notes") or [])[:20], str(d.get("title") or "")[:500], str(d.get("read_at") or ""),
+                            str(d.get("method") or ""))
         if res.needs_human in ("login", "mfa", "captcha"):
             res.ok, res.failure = False, res.failure or f"{res.needs_human}_required"  # handed to the owner, not solved
         return res

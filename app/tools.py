@@ -103,7 +103,61 @@ def fetch_meta(result: str, asked: str = "") -> dict:
     return page
 
 
-async def fetch_raw(url: str, timeout: float = 20.0) -> dict:
+async def fetch_raw(url: str, timeout: float = 20.0, browser_fallback: bool = True) -> dict:
+    """fetch_raw_httpx, then — when that did not give a readable page (network error or timeout, 202/403/429/503,
+    or an HTML shell whose content is drawn by JavaScript) and a browser worker is configured — the same URL in a
+    real Chromium (app/research/browser.py). A rendered page goes through every check a fetched one does (wall
+    detection, relevance gate, evidence); it is marked via="browser". A CAPTCHA, login or MFA wall is never
+    solved: it is returned as needs_human for the owner. robots.txt is never read through the browser."""
+    out = await fetch_raw_httpx(url, timeout)
+    why = _needs_browser(out) if browser_fallback and not urlparse(url or "").path.endswith("/robots.txt") else None
+    if not why:
+        return out
+    from .research import browser as _browser
+    if not _browser.configured():
+        return out
+    BROWSER_STATS["attempts"] += 1
+    br = await _browser.BrowserClient().render(_browser.BrowserRequest(url, action="render", wait_s=BROWSER_WAIT_S))
+    note = {"reason": why, "ok": br.ok, "failure": br.failure, "needs_human": br.needs_human, "read_at": br.read_at}
+    if br.ok and br.html:
+        BROWSER_STATS["rendered"] += 1
+        return {"ok": True, "error": None, "status": br.status or 200, "url": br.url or url,
+                "ctype": "text/html; charset=utf-8", "charset": "utf-8", "body": br.html.encode("utf-8"),
+                "truncated": False, "headers": {}, "via": "browser", "browser": note}
+    BROWSER_STATS["needs_human" if br.needs_human else "failed"] += 1
+    out = dict(out)
+    out["browser"] = note
+    if br.needs_human and not out["ok"]:
+        out["error"] = f"خطأ: الصفحة تحتاج تدخل المالك ({br.needs_human}) — لم تُتجاوز."
+    return out
+
+
+BROWSER_WAIT_S = float(os.environ.get("BROWSER_WAIT_S", "12"))
+BROWSER_STATS = {"attempts": 0, "rendered": 0, "failed": 0, "needs_human": 0}
+_BROWSER_STATUSES = (202, 403, 429, 503)
+
+
+def _needs_browser(out: dict) -> str | None:
+    """Why the plain reader's answer is worth a real browser, or None. Unsafe or invalid URLs never are."""
+    if not out.get("ok"):
+        err = out.get("error") or ""
+        if "العناوين الداخلية" in err or "رابط غير صالح" in err:
+            return None
+        return "timeout" if "Timeout" in err else "network_error"
+    st = out.get("status") or 0
+    if st in _BROWSER_STATUSES:
+        return f"http_{st}"
+    if 200 <= st < 300 and "html" in (out.get("ctype") or "").lower() and not out.get("truncated"):
+        try:
+            txt = (out.get("body") or b"").decode(out.get("charset") or "utf-8", errors="replace")
+        except LookupError:
+            txt = (out.get("body") or b"").decode("utf-8", errors="replace")
+        if len(re.sub(r"\s+", "", _html_to_text(txt))) < 200:
+            return "js_shell"  # e.g. carrefourksa.com answers an empty <body> until scripts run
+    return None
+
+
+async def fetch_raw_httpx(url: str, timeout: float = 20.0) -> dict:
     """The one network reader under fetch_url, the research manager and the crawler. Each hop (including
     redirects) is resolved once, checked, and the connection is pinned to the checked address. The body is
     capped at MAX_BYTES, or DOC_MAX_BYTES when the server or URL announces a document (PDF, Office).
@@ -181,9 +235,17 @@ async def read_url(url: str, max_chars: int = 120_000, main_text: bool = True) -
           "publisher": "", "published": "", "modified": "", "lang": "", "last_modified": raw["headers"].get("last-modified", ""),
           "hash": "", "pages_total": 0, "pages_read": 0, "ocr_pages": [], "completeness": "", "notes": [],
           "retry_after": raw["headers"].get("retry-after", ""), "body_text": "", "full_text": "", "links": [], "wall": ""}
+    br = raw.get("browser") or {}
+    if br:
+        rd["notes"].append(f"browser:{br.get('reason')}:{'ok' if br.get('ok') else br.get('failure')}")
+        rd["read_at"] = br.get("read_at") or ""
     if not raw["ok"]:
         from .research.evidence import classify_failure
         rd["failure"] = classify_failure(raw["error"] or "")
+        if br.get("needs_human"):
+            rd.update(failure="access_wall", wall={"captcha": "challenge"}.get(br["needs_human"], br["needs_human"]))
+        elif br.get("failure") == "blocked_by_site":
+            rd["failure"] = "blocked"  # the site refused the plain reader and a real browser too; not worked around
         return rd
     body, ctype = raw["body"], raw["ctype"]
     s = documents.sniff(body, ctype, raw["url"])
@@ -201,7 +263,7 @@ async def read_url(url: str, max_chars: int = 120_000, main_text: bool = True) -
             rd.update(failure="too_large", method="httpx")
             return rd
         d = await documents.parse(body, ctype, raw["url"])
-        rd["method"] = "httpx+" + (d.get("method") or s["kind"])
+        rd["method"] = raw.get("via", "httpx") + "+" + (d.get("method") or s["kind"])
         rd["notes"] += list(d.get("notes") or [])
         if not d.get("ok"):
             rd["failure"] = "unreadable_document"
@@ -226,13 +288,14 @@ async def read_url(url: str, max_chars: int = 120_000, main_text: bool = True) -
             info = rx.extract(txt)
             full = _html_to_text(txt)
             if not info["offers"]:
-                info["offers"] = rx.listing_offers(full)
+                info["offers"] = rx.card_offers(txt, raw["url"]) or rx.listing_offers(full)
             main = await documents.main_text(body, charset) if main_text else None
             use_main = bool(main) and len(main) >= 200
             rd.update(kind="html", text=(main if use_main else full)[:max_chars], tables=info["tables"],
                       offers=info["offers"], title=info["title"], publisher=info["publisher"],
                       published=info["published"], modified=info["modified"], lang=info["lang"],
-                      method="httpx+" + ("trafilatura" if use_main else "html_parser"), full_text=full)
+                      method=("chromium" if raw.get("via") == "browser" else "httpx") + "+" + ("trafilatura" if use_main else "html_parser"),
+                      full_text=full)
             rd["hash"] = content_hash(full)
             rd["links"] = page_links(txt, raw["url"])
             gate = access.wall(txt)

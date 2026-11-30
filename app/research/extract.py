@@ -215,6 +215,9 @@ def currency_marks(raw_html: str) -> str:
 
 _PRICE_LINE = re.compile(r"^\s*(?:(?:السعر|سعر|price)\s*[:：]?\s*)?(?:(ر\.س|ريال|SAR|SR)\s*)?(\d{1,6}(?:[.,٫]\d{1,2})?)\s*"
                          r"(ر\.س|ريال|SAR|SR)?\s*$", re.I)
+# «لونا قهوة بارده موكا 240 مل SAR 5.25»: a product card rendered as one line, the name then its price (carrefourksa.com).
+_PRICE_INLINE = re.compile(r"^(?P<name>.*?[\u0621-\u064Aa-zA-Z].*?)\s+(?:(?P<c1>ر\.س|ريال|SAR|SR)\s*(?P<p1>\d{1,6}(?:[.,٫]\d{1,2})?)"
+                           r"|(?P<p2>\d{1,6}(?:[.,٫]\d{1,2})?)\s*(?P<c2>ر\.س|ريال|SAR|SR))\s*$", re.I)
 _UI = re.compile(r"إضافة|اضافة|للسلة|السلة|شراء|عرض|نظرة|cart|buy|add to|quick view|wishlist|مقارنة|ترتيب", re.I)
 
 
@@ -246,6 +249,20 @@ def listing_offers(text: str, limit: int = 30) -> list[dict]:
     for i, ln in enumerate(lines):
         m = _PRICE_LINE.match(ln)
         if not m or not (m.group(1) or m.group(3)):
+            im = _PRICE_INLINE.match(ln) if len(ln) <= 200 else None
+            if im:
+                name = _clean_name(im.group("name"))
+                price = im.group("p1") or im.group("p2")
+                cur = (im.group("c1") or im.group("c2")).upper()
+                if (len(re.findall(r"[\u0621-\u064Aa-zA-Z]", name)) >= 3 and not _UI.search(name)
+                        and not re.search(r"(?:ر\.س|ريال|SAR|SR)\s*\d|\d\s*(?:ر\.س|ريال|SAR|SR)\b", name, re.I)
+                        and not re.match(r"^(?:السعر|سعر|price)\b", name, re.I) and (name, price) not in seen):
+                    seen.add((name, price))
+                    out.append({"name": name, "price": price.replace("٫", ".").replace(",", "."),
+                                "currency": "SAR" if cur in ("ر.س", "ريال", "SAR", "SR") else cur,
+                                "availability": "", "from": "listing"})
+                    if len(out) >= limit:
+                        break
             continue
         j = i - 1
         while j >= 0 and not re.sub(r"[.…\s]", "", lines[j]):  # blank, or a «..» left by a cut description
@@ -270,6 +287,66 @@ def listing_offers(text: str, limit: int = 30) -> list[dict]:
         seen.add(key)
         out.append({"name": name, "price": m.group(2).replace("٫", ".").replace(",", "."),
                     "currency": "SAR" if cur in ("ر.س", "ريال", "SAR", "SR") else cur, "availability": "", "from": "listing"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+# ------------------------------------------------------------------ marketplace search-result cards
+# amazon.sa search: each product is <div data-component-type="s-search-result" data-asin=...> with the name in an <h2>
+# and the price in <span class="a-offscreen">‏4.50 ريال</span>. As text the name and the price are separated by the
+# rating and «bought last month» lines, so the line-pair reader cannot pair them; the card can.
+_CARD = re.compile(r'(?is)<div\b[^>]*data-component-type="s-search-result"[^>]*>')
+_ASIN = re.compile(r'data-asin="([A-Z0-9]{10})"')
+_H2 = re.compile(r"(?is)<h2\b([^>]*)>(.*?)</h2>")
+_OFFSCREEN = re.compile(r'(?is)<span class="a-offscreen">([^<]{1,60})</span>')
+_MONEY = re.compile(r"(\d{1,3}(?:[,٬]\d{3})*(?:[.٫]\d{1,2})?|\d+(?:[.٫]\d{1,2})?)\s*(ريال|ر\.س|SAR)|(SAR|ر\.س)\s*(\d+(?:[.,]\d{1,2})?)")
+
+
+def _txt(h: str) -> str:
+    import html as _html
+    return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", h or ""))).strip()
+
+
+def card_offers(raw_html: str, base_url: str = "", limit: int = 30) -> list[dict]:
+    """Name/price/link of each search-result card, verbatim. Cards without a price in a currency are skipped
+    (a sponsored slot, «see options»), never filled in."""
+    from urllib.parse import urljoin
+    h = raw_html or ""
+    starts = [m.start() for m in _CARD.finditer(h)]
+    out, seen = [], set()
+    for i, st in enumerate(starts):
+        block = h[st: starts[i + 1] if i + 1 < len(starts) else st + 60_000]
+        hm = _H2.search(block)
+        if not hm:
+            continue
+        aria = re.search(r'aria-label="([^"]{3,300})"', hm.group(1))
+        name = _txt(aria.group(1) if aria else hm.group(2))
+        name = re.sub(r"^(?:إعلان مُموَّل|Sponsored Ad)\s*[-–—:]?\s*", "", name).strip()
+        price = None
+        for om in _OFFSCREEN.finditer(block):
+            label = _txt(om.group(1))
+            if re.search(r"سعر القائم|List Price|was", label, re.I):
+                continue  # the struck-through list price, not what the buyer pays
+            mm = _MONEY.search(label.replace("\u200f", "").replace("\u200e", ""))
+            if mm:
+                price = (mm.group(1) or mm.group(4)).replace(",", "").replace("٬", "").replace("٫", ".")
+                break
+        if not price or len(re.findall(r"[\u0621-\u064Aa-zA-Z]", name)) < 3:
+            continue
+        link = ""
+        am = re.search(r'(?is)<a\b[^>]*href="([^"]+)"', block)
+        asin = _ASIN.search(block[:600])
+        if asin and base_url:
+            link = urljoin(base_url, "/dp/" + asin.group(1))
+        elif am:
+            link = urljoin(base_url, am.group(1).replace("&amp;", "&"))
+        key = (name, price)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": name[:200], "price": price, "currency": "SAR", "availability": "", "url": link,
+                    "from": "card"})
         if len(out) >= limit:
             break
     return out

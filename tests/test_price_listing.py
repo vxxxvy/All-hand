@@ -80,3 +80,31 @@ def test_a_repeated_category_label_is_not_the_product_name():
     got = {o["name"]: o["price"] for o in listing_offers(text)}
     assert got == {"Grande Caffè Latte": "16.50", "Venti Pike Place": "10.44", "Grande Americano": "13.47",
                    "Venti Cold Brew": "15.89", "Grande Iced Americano": "14.38", "Grande Iced White Mocha": "19.53"}
+
+
+def test_inline_card_name_then_price():
+    """carrefourksa.com renders each product card as one line: «name SAR 5.25» (read through the browser worker)."""
+    from app.research import extract as rx
+    t = ("السعر\nSAR 1 - 194\nلونا قهوة بارده موكا 240 مل SAR 5.25\n200ml اليوم 10:00 ص\n"
+         "أضف إلى السلة SAR 3.00\nStarbucks cold brew 12.50 ر.س\n")
+    offs = rx.listing_offers(t)
+    assert [(o["name"], o["price"], o["currency"]) for o in offs] == [
+        ("لونا قهوة بارده موكا 240 مل", "5.25", "SAR"), ("Starbucks cold brew", "12.50", "SAR")]
+
+
+AMAZON_CARDS = """<div data-asin="B0TEST0001" data-component-type="s-search-result" class="s-result-item">
+<h2 aria-label="قهوة موكا مثلجة بسعة 240 مل من لونا"><span>قهوة موكا مثلجة بسعة 240 مل من لونا</span></h2>
+<span>3.2 من 5 نجوم</span><span class="a-price"><span class="a-offscreen">&rlm;4.50 ريال</span></span></div>
+<div data-asin="B0TEST0002" data-component-type="s-search-result" class="s-result-item">
+<h2><a href="/x/dp/B0TEST0002"><span>كوفيك قهوة مثلجة دوبل شوت</span></a></h2>
+<span class="a-offscreen">سعر القائمه: &rlm;19.51 ريال</span><span class="a-offscreen">&rlm;17.95 ريال</span></div>
+<div data-asin="B0TEST0003" data-component-type="s-search-result"><h2><span>منتج بلا سعر</span></h2>
+<span>عرض خيارات الشراء</span></div>"""
+
+
+def test_amazon_search_cards():
+    from app.research import extract as rx
+    offs = rx.card_offers(AMAZON_CARDS, "https://www.amazon.sa/s?k=x")
+    assert [(o["name"], o["price"], o["url"]) for o in offs] == [
+        ("قهوة موكا مثلجة بسعة 240 مل من لونا", "4.50", "https://www.amazon.sa/dp/B0TEST0001"),
+        ("كوفيك قهوة مثلجة دوبل شوت", "17.95", "https://www.amazon.sa/dp/B0TEST0002")]  # list price skipped

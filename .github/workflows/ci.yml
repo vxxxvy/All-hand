@@ -14,3 +14,4 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
       - run: docker build -t all-hand .
+      - run: docker build -t agos-browser browser_worker
