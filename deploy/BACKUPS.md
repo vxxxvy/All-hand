@@ -39,6 +39,6 @@ sudo docker compose start rest app
 
 To test a restore without touching production, restore into a throwaway database (`createdb agos_restore_test`, then `pg_restore -d agos_restore_test`), compare row counts, and drop it.
 
-## Not done yet (owner decision)
+## Off-server copy (built, off until the owner picks a destination)
 
-The backups sit on the same disk as the database. That protects against mistakes and corruption but not against losing the server. An off-server copy needs a destination the owner chooses, such as Cloudflare R2, S3 or Google Drive through AGOS's Google account. Some of these are paid, so this is waiting on the owner.
+The backups sit on the same disk as the database. That protects against mistakes and corruption but not against losing the server. The optional `offsite` service (`deploy/OFFSITE.md`) encrypts each new dump and vault tar with the owner's age public key and uploads it to a free destination (Cloudflare R2, Backblaze B2, a second machine over sftp, ...), verifies it, keeps 30 sets remotely, and reports to the monitor. It stays disabled until the owner creates the account; the free-tier comparison and recommendation are in `docs/research/OFFSITE_BACKUP.md`.
