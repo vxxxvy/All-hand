@@ -348,6 +348,12 @@ async def _on_message(m: dict) -> None:
         if pend.get("ask"):  # an agent asked for this: it gets the name, never the value
             _answer_ask(pend["ask"], f"وضع المالك القيمة في الخزنة باسم {pend['name']}.")
         return
+    if text and not text.startswith("/"):
+        from . import sensitive
+        found = sensitive.detect(text, expect_otp=bool(pend and pend["kind"] == "otp"))
+        if found:  # a password / key / code never becomes a task, a prompt or a log line
+            await _store_sensitive(cid, m, found)
+            return
     if text.startswith("/"):
         await _command(cid, lk, text)
         return
@@ -464,6 +470,46 @@ def _cfg(lk: dict):
     if lk.get("provider") == "free":
         return llm.resolve_config("free", None, None, None, None)
     return providers.router_config(owner=True)
+
+
+async def _store_sensitive(cid: int, m: dict, found: dict) -> None:
+    """Delete the message first, check that Telegram confirmed it, then store each secret on its account."""
+    from . import accounts, sensitive
+    r = await call("deleteMessage", {"chat_id": cid, "message_id": m.get("message_id")})
+    deleted = bool(r.get("ok") and r.get("result") is True)
+    site = found["site"] or accounts.UNSORTED
+    saved, failed, aid = [], [], ""
+    for it in found["items"]:
+        try:
+            out = accounts.add_secret(site, it["kind"], it["value"], identifier=found["identifier"],
+                                      label="" if it["kind"] == "password" else it["label"], source="telegram",
+                                      actor="telegram")
+            aid = out["account"]["id"]
+            saved.append(it["label"] + (" (موجودة مسبقًا)" if out.get("duplicate") else ""))
+        except (accounts.AccountError, vault.VaultError) as e:
+            failed.append(f"{it['label']}: {accounts.ERR_AR.get(str(e), str(e))}")
+    for it in found["items"]:
+        it["value"] = ""  # drop the values from memory as soon as they are stored
+    STATS["secrets_stored"] += len(saved)
+    name = accounts.SITE_NAMES.get(site, site)
+    who = accounts._mask_id(found["identifier"]) if found["identifier"] else ""
+    lines = []
+    if saved:
+        lines.append(f"حفظتُ في عمليات AGOS ← {name}{' · ' + who if who else ''}: {'، '.join(saved)}.")
+        lines.append("القيمة مشفرة في الخزنة على الخادم، ولن أكتبها في أي رد أو سجل، ولم تُرسل إلى أي نموذج.")
+    if failed:
+        lines.append("لم يُحفظ: " + "؛ ".join(failed))
+    lines.append("حذفتُ رسالتك من المحادثة، وأكد Telegram الحذف." if deleted else
+                 "لم يسمح Telegram بحذف رسالتك (قد تكون أقدم من 48 ساعة). احذفها يدويًا من المحادثة.")
+    if site == accounts.UNSORTED and saved:
+        lines.append("لم أعرف الموقع الذي تخصه؛ حدده من صفحة عمليات AGOS.")
+    base = (os.environ.get("AGOS_PUBLIC_URL") or "").rstrip("/")
+    if saved and base and aid:
+        lines.append(f"لتسجيل الدخول بهذا الحساب وحفظ الجلسة: {base}/#/ops/{aid}")
+    rest = sensitive.mask(found["rest"])
+    if len(rest.replace("•••", "").split()) > 4:
+        lines.append("إن كانت في رسالتك مهمة، أرسلها في رسالة منفصلة دون كلمة المرور، وسأستخدم الحساب المحفوظ.")
+    await send(cid, "\n".join(lines))
 
 
 async def start_task(cid: int, lk: dict, goal: str):

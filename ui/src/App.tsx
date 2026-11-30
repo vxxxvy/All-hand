@@ -1,6 +1,6 @@
 import * as React from "react";
 import {
-  Brain, ChevronLeft, CircleDot, Command as CmdIcon, LogOut, Moon, Plus, Search, Settings2, ShieldCheck, Sun, ListTodo, Home as HomeIcon,
+  Brain, ChevronLeft, CircleDot, Command as CmdIcon, LogOut, Moon, Plus, Search, Settings2, ShieldCheck, Globe, Sun, ListTodo, Home as HomeIcon,
 } from "lucide-react";
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset,
@@ -21,6 +21,7 @@ import RunView from "@/pages/Run";
 import MemoryPage from "@/pages/Memory";
 import Owner from "@/pages/Owner";
 import SettingsPage from "@/pages/Settings";
+import Ops from "@/pages/Ops";
 
 export type RunRow = { id: string; goal: string; status: string; created_at: number; finished_at?: number; tasks_total?: number; tasks_done?: number; awaiting?: string | null };
 export const AppCtx = React.createContext<{ runs: RunRow[]; reloadRuns: () => void; health: any; auth: AuthState; go: (h: string) => void }>(null as any);
@@ -65,10 +66,11 @@ function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void
   let page: React.ReactNode;
   if (view === "run" && arg) page = <RunView key={arg} id={arg} />;
   else if (view === "memory") page = <MemoryPage />;
+  else if (view === "ops") page = <Ops id={arg} />;
   else if (view === "owner") page = <Owner tab={arg || "overview"} />;
   else if (view === "settings") page = <SettingsPage onSignedOut={onSignedOut} />;
   else page = <Home />;
-  const title = view === "run" ? "مهمة" : view === "memory" ? "ذاكرة المنسق" : view === "owner" ? "لوحة المالك" : view === "settings" ? "الإعدادات" : "مهمة جديدة";
+  const title = view === "run" ? "مهمة" : view === "memory" ? "ذاكرة المنسق" : view === "ops" ? "عمليات AGOS" : view === "owner" ? "لوحة المالك" : view === "settings" ? "الإعدادات" : "مهمة جديدة";
   return (
     <AppCtx.Provider value={ctx}>
       <SidebarProvider>
@@ -140,6 +142,7 @@ function AppSidebar({ view, arg, openPalette, onSignedOut }: { view?: string; ar
           <SidebarGroupContent>
             <SidebarMenu>
               <NavItem icon={<HomeIcon />} label="الرئيسية" on={!view} onClick={() => nav("")} />
+              <NavItem icon={<Globe />} label="عمليات AGOS" on={view === "ops"} onClick={() => nav("ops")} />
               <NavItem icon={<Brain />} label="ذاكرة المنسق" on={view === "memory"} onClick={() => nav("memory")} />
               <NavItem icon={<ShieldCheck />} label="لوحة المالك" on={view === "owner"} onClick={() => nav("owner")} badge={pendingReq || undefined} />
               <NavItem icon={<Settings2 />} label="الإعدادات" on={view === "settings"} onClick={() => nav("settings")} />
@@ -204,12 +207,13 @@ function MobileBar({ view, go }: { view?: string; go: (h: string) => void }) {
   const items: [string, string, React.ReactNode, () => void][] = [
     ["", "جديد", <Plus key="p" />, () => go("")],
     ["tasks", "المهام", <ListTodo key="t" />, () => setOpenMobile(true)],
+    ["ops", "العمليات", <Globe key="g" />, () => go("ops")],
     ["memory", "الذاكرة", <Brain key="m" />, () => go("memory")],
     ["owner", "المالك", <ShieldCheck key="o" />, () => go("owner")],
   ];
   return (
     <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t bg-background/90 backdrop-blur pb-[env(safe-area-inset-bottom)]" data-testid="mobile-bar">
-      <div className="grid grid-cols-4">
+      <div className="grid grid-cols-5">
         {items.map(([k, l, ic, f]) => (
           <button key={k} onClick={f} className={cn("flex flex-col items-center gap-1 py-2.5 text-[11px] [&_svg]:size-5", (view || "") === k ? "text-primary" : "text-muted-foreground")} data-testid={`tab-${k || "new"}`}>{ic}{l}</button>
         ))}

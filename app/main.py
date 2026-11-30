@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import admin as admin_api
 from . import browser_sessions as browser_sessions_api
+from . import accounts as accounts_api
 from . import approvals
 from . import assumptions, exec_guard, export, intake, memory, store, tools, vault
 from . import report as report_mod
@@ -84,6 +85,7 @@ async def _auth_gate(request: Request, call_next):
 
 
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
+app.include_router(accounts_api.router)  # AGOS Operations: sites, accounts, secrets lifecycle (app/accounts.py)
 app.include_router(browser_sessions_api.router)  # owner API: authorized browser sessions (app/browser_sessions.py)
 from . import tool_admin  # noqa: E402
 app.include_router(tool_admin.router)  # owner API: tool tiers and MCP servers (app/tool_admin.py)
@@ -264,6 +266,11 @@ _CODE_FAILS: dict[str, list[float]] = {}  # ip -> recent wrong access codes
 async def create_run(req: RunRequest, request: Request, x_client_key: str | None = Header(default=None),
                      x_exec_token: str | None = Header(default=None), x_admin_code: str | None = Header(default=None)):
     owner = _owner(x_client_key)
+    from . import sensitive
+    if sensitive.detect(req.goal):  # a password or key in a goal would reach the model, the history and the logs
+        raise HTTPException(422, {"code": "goal_has_secret", "message":
+                                  "يبدو أن نص المهمة يحوي كلمة مرور أو مفتاحًا. لم تبدأ المهمة ولم يُحفظ النص. "
+                                  "احفظ السر من «عمليات AGOS» ثم اكتب المهمة دونه، وسيستخدم AGOS الحساب المحفوظ."})
     if _running() >= MAX_CONCURRENT_RUNS:
         raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
     gated = (req.provider or "").lower() in ("platform", "auto")

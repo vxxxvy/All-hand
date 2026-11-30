@@ -54,6 +54,7 @@ function detail(body: any, status: number): string {
   const d = body?.detail;
   if (typeof d === "string") return d;
   if (d && typeof d.msg === "string") return d.msg;
+  if (d && typeof d.message === "string") return d.message;
   if (Array.isArray(d) && d[0]?.msg) return "مدخل غير صالح: " + d[0].msg;
   return `تعذر الطلب (HTTP ${status})`;
 }

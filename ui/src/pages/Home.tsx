@@ -44,7 +44,11 @@ export default function Home() {
       setGoal(""); store.set("ah_draft", "");
       toast({ title: "بدأ الفريق العمل" });
       reloadRuns(); go("run/" + id);
-    } catch (e) { toast({ title: "لم تبدأ المهمة", description: (e as Error).message, variant: "destructive" }); }
+    } catch (e) {
+      // a password in the goal: clear it from the box and the saved draft too, so it is not kept in this browser
+      if ((e as any)?.data?.code === "goal_has_secret") { setGoal(""); store.set("ah_draft", ""); }
+      toast({ title: "لم تبدأ المهمة", description: (e as Error).message, variant: "destructive" });
+    }
     finally { setBusy(false); }
   }
   const hour = new Date().getHours();
