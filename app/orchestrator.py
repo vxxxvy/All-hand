@@ -19,6 +19,7 @@ from .research import relevance as research_relevance
 from . import assumptions, export, finmodel, intake, memory, quality
 from . import report as report_mod
 from .agents import ROLES, run_agent
+from .tools import EXEC_TOOLS
 from .llm import FREE_PROMPT_CHARS, LLM, LLMError, ModelPaused, _clip, extract_objects, looks_truncated
 from .llm import phase as llm_phase
 
@@ -119,7 +120,7 @@ NO_EXEC = " (تشغيل الكود معطّل على هذا الخادم: لا �
 
 
 def role_list(can_exec: bool = True) -> str:
-    return "\n".join(f"- {r.id}: {r.name} — {r.mission}" + ("" if can_exec or "run_python" not in r.tools or len(r.tools) > 1
+    return "\n".join(f"- {r.id}: {r.name} — {r.mission}" + ("" if can_exec or not set(r.tools) <= set(EXEC_TOOLS)
                                                           else NO_EXEC) for r in ROLES.values())
 
 
@@ -205,7 +206,7 @@ def _sanitize_plan(plan: dict, depth: int, can_exec: bool = True) -> list[dict]:
         if tid in seen:
             tid = f"{tid}_{i}"
         role = t.get("role") if t.get("role") in ROLES else "assistant"
-        if not can_exec and ROLES[role].tools == ("run_python",):
+        if not can_exec and set(ROLES[role].tools) <= set(EXEC_TOOLS):
             role = "analyst"  # its only tool is disabled here; the analyst calculates without running code
         deps = [str(d).replace(".", "_") for d in (t.get("depends_on") or []) if str(d).replace(".", "_") in seen]
         tasks.append({"id": tid, "title": str(t.get("title") or tid)[:120], "role": role,

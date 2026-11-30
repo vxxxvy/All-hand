@@ -191,7 +191,13 @@ async def health():
             "model_holds": llm_holds(),  # provider base URL -> {kind, until}: calls refused locally, not sent  # per provider: breaker state, requests, results, errors
             "research": {"manager": research_manager.ENABLED, "relevance_gate": research_relevance.VERSION, "documents": documents.available(),
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
-                         "browser_worker": browser.status()}}
+                         "browser_worker": browser.status()},
+            "sandbox": await _sandbox_status()}
+
+
+async def _sandbox_status() -> dict:
+    from . import sandbox
+    return await sandbox.status()
 
 
 @app.get("/api/roles")
@@ -262,6 +268,8 @@ async def create_run(req: RunRequest, x_client_key: str | None = Header(default=
     llm_ref: list = []
 
     async def go():
+        from . import sandbox
+        sandbox.WORKSPACE.set(sandbox.workspace_for(run.id))  # every tool call of this run uses its own workspace
         llm = LLM(cfg)
         llm_ref.append(llm)
         if prior and hasattr(getattr(llm, "usage", None), "load"):  # a resumed run continues the count of the run it resumes

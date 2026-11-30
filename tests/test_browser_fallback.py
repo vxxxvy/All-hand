@@ -138,3 +138,16 @@ def test_site_that_refuses_the_browser_is_reported_blocked(monkeypatch):
     monkeypatch.setattr(browser.BrowserClient, "render", render)
     rd = run(tools.read_url("https://edge.example/p", main_text=False))
     assert rd["failure"] == "blocked" and any("blocked_by_site" in n for n in rd["notes"])
+
+
+def test_shell_the_browser_could_not_open_is_blocked_not_empty(monkeypatch):
+    async def plain(url, timeout=20.0):
+        return {**raw(), "url": url}
+
+    async def render(self, req):
+        return browser.BrowserResult(False, req.url, failure="blocked_by_site")
+    monkeypatch.setenv("BROWSER_WORKER_URL", "http://browser:8000")
+    monkeypatch.setenv("BROWSER_WORKER_SECRET", SECRET)
+    monkeypatch.setattr(tools, "fetch_raw_httpx", plain)
+    monkeypatch.setattr(browser.BrowserClient, "render", render)
+    assert run(tools.read_url("https://edge.example/p", main_text=False))["failure"] == "blocked"

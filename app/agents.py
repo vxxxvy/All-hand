@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from .llm import LLM, LLMError, ModelPaused
-from .tools import READ_MARK, TOOLS, call_tool, fetch_meta, search_meta
+from .tools import EXEC_TOOLS, READ_MARK, TOOLS, call_tool, exec_allowed, fetch_meta, search_meta
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,8 @@ ROLES: dict[str, Role] = {r.id: r for r in [
          ("web_search", "research_sources", "fetch_url", "world_bank")),
     Role("analyst", "محلل بيانات", "يحلل الأرقام والبيانات ويحسب بدقة بأداة الحساب بدل الحساب الذهني.",
          ("calculate", "run_python", "web_search", "world_bank")),
-    Role("coder", "مبرمج", "يكتب كودًا صحيحًا وكاملًا ويختبره بتشغيله فعليًا قبل التسليم.", ("run_python",)),
+    Role("coder", "مبرمج", "يكتب كودًا صحيحًا وكاملًا ويختبره بتشغيله فعليًا قبل التسليم.",
+         ("run_python", "run_shell", "write_file", "read_file")),
     Role("writer", "كاتب", "يكتب نصوصًا واضحة ومنظمة بلغة المستخدم: مقالات، رسائل، ملخصات، تقارير وخطط. يتحقق من كل رقم يكتبه بأداة الحساب.",
          ("calculate",)),
     Role("strategist", "مستشار أعمال", "يحلل الأسواق والمنافسين ونماذج العمل ويقدم توصيات عملية قابلة للتنفيذ.",
@@ -69,7 +70,7 @@ def _research_rules(tools: tuple[str, ...]) -> str:
 
 
 def system_prompt(role: Role, can_exec: bool) -> str:
-    tools = tuple(t for t in role.tools if can_exec or t != "run_python")
+    tools = tuple(t for t in role.tools if exec_allowed(t, can_exec))
     return f"""أنت وكيل متخصص ضمن فريق يديره منسق. دورك: {role.name}.
 مهمتك: {role.mission}
 
@@ -131,7 +132,7 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
     """Tool-using loop. Returns {"output", "confidence", "sources", "steps"}."""
     searched, nudged = False, False
     can_search = bool({"web_search", "fetch_url"} & set(role.tools))
-    allowed = {t for t in role.tools if can_exec or t != "run_python"}
+    allowed = {t for t in role.tools if exec_allowed(t, can_exec)}
     messages = [{"role": "system", "content": system_prompt(role, can_exec)},
                 {"role": "user", "content": f"المهمة:\n{task}\n\nسياق من المنسق ونتائج زملائك:\n{context or '(لا يوجد)'}"}]
     steps, read = 0, []  # read: pages fetch_url actually returned (HTTP 2xx), kept as sources whatever the model claims

@@ -15,3 +15,4 @@ jobs:
       - run: pytest -q
       - run: docker build -t all-hand .
       - run: docker build -t agos-browser browser_worker
+      - run: docker build -t agos-sandbox sandbox_worker

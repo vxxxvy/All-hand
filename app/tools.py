@@ -307,7 +307,8 @@ async def read_url(url: str, max_chars: int = 120_000, main_text: bool = True) -
             rd["hash"] = content_hash(txt)
         rd["completeness"] = "partial" if raw["truncated"] or len(rd["text"]) >= max_chars else "full"
         if len(re.sub(r"\s+", "", rd["text"])) < 40 and not rd["tables"] and not rd["offers"]:
-            rd["failure"] = "empty_content"
+            # an empty shell the real browser could not open either: the site refused it, it is not «empty»
+            rd["failure"] = "blocked" if br.get("failure") == "blocked_by_site" else "empty_content"
         return rd
     rd["failure"] = "non_text"
     return rd
@@ -815,10 +816,27 @@ def _limits():  # runs in the child before exec
     os.setsid()
 
 
+SANDBOX_TRANSPORT = None  # tests: sandbox.mock_sandbox(...)
+
+
+async def _sandbox(path: str, payload: dict) -> dict:
+    from . import sandbox
+    return await sandbox.call(path, payload, transport=SANDBOX_TRANSPORT)
+
+
+def sandbox_on() -> bool:
+    from . import sandbox
+    return sandbox.configured() or SANDBOX_TRANSPORT is not None
+
+
 async def run_python(code: str) -> str:
-    """Execute Python in an isolated child: empty env, temp dir, CPU/memory limits, 20s wall clock."""
+    """Execute Python. With the sandbox (sandbox_worker/: no network, no secrets, own uid per run) it runs there, in
+    the run's workspace. Without it: an isolated child here (empty env, temp dir, CPU/memory limits, 20s)."""
     if not code:
         return "خطأ: لا يوجد كود."
+    if sandbox_on():
+        from . import sandbox
+        return _clip(sandbox.format_exec(await _sandbox("/exec", {"language": "python", "code": code, "timeout_s": 60})))
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "main.py")
         with open(path, "w", encoding="utf-8") as f:
@@ -838,6 +856,48 @@ async def run_python(code: str) -> str:
     if err:
         res += f"\n--- stderr ---\n{err.decode(errors='replace')}"
     return _clip(res)
+
+
+async def run_shell(script: str) -> str:
+    """bash in the run's sandbox workspace (no network). Offered to agents only when the sandbox is configured."""
+    if not script:
+        return "خطأ: لا يوجد أمر."
+    if not sandbox_on():
+        return "خطأ: بيئة التنفيذ غير مفعلة على هذا الخادم."
+    from . import sandbox
+    return _clip(sandbox.format_exec(await _sandbox("/exec", {"language": "bash", "code": script, "timeout_s": 60})))
+
+
+async def write_file(spec: str) -> str:
+    """{"path": "...", "content": "..."} into the run's sandbox workspace."""
+    try:
+        d = json.loads(spec) if isinstance(spec, str) else spec
+        path, content = str(d["path"]), str(d.get("content") or "")
+    except (ValueError, KeyError, TypeError):
+        return 'خطأ: المدخل يجب أن يكون {"path": "...", "content": "..."}.'
+    if not sandbox_on():
+        return "خطأ: بيئة التنفيذ غير مفعلة على هذا الخادم."
+    r = await _sandbox("/files/write", {"path": path, "content": content})
+    return f"كُتب {r.get('path')} ({r.get('size')} B)." if r.get("ok") else f"خطأ: {r.get('failure')}"
+
+
+async def read_file(path: str) -> str:
+    if not sandbox_on():
+        return "خطأ: بيئة التنفيذ غير مفعلة على هذا الخادم."
+    r = await _sandbox("/files/read", {"path": path})
+    if not r.get("ok"):
+        return f"خطأ: {r.get('failure')}"
+    return _clip(r.get("content", "") + ("\n...[قُطع الملف]" if r.get("truncated") else ""))
+
+
+EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
+SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
+
+
+def exec_allowed(tool: str, can_exec: bool) -> bool:
+    if tool not in EXEC_TOOLS:
+        return True
+    return can_exec and (tool not in SANDBOX_ONLY or sandbox_on())
 
 
 _CALC_FUNCS = {"round": round, "min": min, "max": max, "abs": abs, "sum": lambda *a: sum(a[0] if len(a) == 1 else a)}
@@ -943,6 +1003,11 @@ TOOLS = {
                   "desc": "حاسبة دقيقة (ليست كودًا): أسطر بصيغة name = expression أو تعبيرات، بأرقام و+ - * / // % ** وround/min/max/abs/sum. مثال: {\"program\": \"units = 5000\\nprice = 9.5\\nrevenue = units * price\"}"},
     "run_python": {"fn": run_python, "arg": "code",
                    "desc": "تشغيل كود Python 3 معزول (لا شبكة مضمونة، 20 ثانية). اطبع النتائج بـprint. المدخل: {\"code\": \"...\"}"},
+    "run_shell": {"fn": run_shell, "arg": "script",
+                  "desc": "تشغيل أوامر bash في مساحة عمل المهمة المعزولة (بلا شبكة، 60 ثانية؛ متاح python3 وnumpy وpandas وmatplotlib وjq وsqlite3). الملفات تبقى بين الخطوات. المدخل: {\"script\": \"ls -la && python3 x.py\"}"},
+    "write_file": {"fn": write_file, "arg": "spec",
+                   "desc": "كتابة ملف نصي في مساحة عمل المهمة. المدخل: {\"spec\": {\"path\": \"data/a.csv\", \"content\": \"...\"}}"},
+    "read_file": {"fn": read_file, "arg": "path", "desc": "قراءة ملف نصي من مساحة عمل المهمة. المدخل: {\"path\": \"data/a.csv\"}"},
 }
 
 
@@ -955,4 +1020,8 @@ async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
         val = next(iter(args.values()))
     if val is None and isinstance(args, dict) and name == "world_bank":
         val = " ".join(str(args.get(k) or "") for k in ("country", "indicator"))
+    if name == "write_file":
+        if isinstance(args, dict) and "path" in args:
+            val = args
+        return await spec["fn"](val if isinstance(val, dict) else str(val or ""))
     return await spec["fn"](str(val or ""))
