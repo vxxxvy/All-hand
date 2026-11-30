@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import contextvars
 import json
 import os
@@ -44,7 +45,7 @@ class ModelPaused(LLMError):
     it is, keep everything it has, and wait to be resumed; it is neither done nor failed."""
 
 
-_DAILY = re.compile(r"a day|per day|daily|resets? at|/day|quota|insufficient credits|credit balance|out of credits", re.I)
+_DAILY = re.compile(r"a day|per[ -]day|daily|resets? at|/day|quota|insufficient credits|credit balance|out of credits", re.I)
 _RESETS_IN = re.compile(r"in (\d+(?:\.\d+)?) (hour|minute|second)s?", re.I)
 
 
@@ -187,6 +188,7 @@ class Usage:
     by_phase: dict = field(default_factory=dict)
     last_error: dict = field(default_factory=dict)
     carried: int = 0  # replies counted by the run(s) this one resumes (included in calls)
+    by_provider: dict = field(default_factory=dict)  # router runs: replies per provider/model (app/providers.py)
 
     def _ph(self, name: str | None = None) -> dict:
         return self.by_phase.setdefault(name or PHASE.get(), {"calls": 0, "failed": 0, "retried": 0, "avoided": 0})
@@ -205,11 +207,13 @@ class Usage:
         for k in ("calls", "prompt_tokens", "completion_tokens", "errors", "requests", "failed", "retried", "avoided"):
             setattr(self, k, int((d or {}).get(k) or 0))
         self.by_phase = {k: dict(v) for k, v in ((d or {}).get("by_phase") or {}).items() if isinstance(v, dict)}
+        self.by_provider = {k: int(v) for k, v in ((d or {}).get("by_provider") or {}).items() if isinstance(v, (int, float))}
         self.carried = self.calls
 
     def as_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items()}
         d["by_phase"] = {k: dict(v) for k, v in self.by_phase.items()}
+        d["by_provider"] = dict(self.by_provider)
         d["last_error"] = dict(self.last_error)
         return d
 
@@ -225,12 +229,21 @@ def resolve_config(provider: str, api_key: str | None, model: str | None,
     if provider == "platform":
         expected = os.environ.get("APP_ACCESS_CODE") or os.environ.get("AGOS_API_KEY")
         key = os.environ.get("OPENROUTER_API_KEY")
-        if not expected or not access_code or access_code != expected:
+        if not expected or not access_code or not hmac.compare_digest(access_code.encode(), expected.encode()):
             raise LLMError("رمز الوصول غير صحيح؛ مفتاح المنصة متاح للمالك فقط.")
         if not key:
             raise LLMError("لا يوجد OPENROUTER_API_KEY على الخادم.")
-        return LLMConfig("platform", OPENROUTER_BASE,
-                         model or os.environ.get("LLM_MODEL", "openai/gpt-4o-mini"), key, concurrency=8)
+        want = model or os.environ.get("LLM_MODEL", "openai/gpt-4o-mini")
+        from . import providers
+        if not providers.paid_allowed() and not providers.is_free_model(want):
+            return providers.router_config(owner=True, requested=want)  # owner rule: no paid model without approval
+        return LLMConfig("platform", OPENROUTER_BASE, want, key, concurrency=8)
+    if provider == "auto":  # the owner's free-first router: every free provider configured, with failover
+        expected = os.environ.get("APP_ACCESS_CODE") or os.environ.get("AGOS_API_KEY")
+        if not expected or not access_code or not hmac.compare_digest(access_code.encode(), expected.encode()):
+            raise LLMError("رمز الوصول غير صحيح؛ موجّه النماذج متاح للمالك فقط.")
+        from . import providers
+        return providers.router_config(owner=True)
     if provider == "free":
         if os.environ.get("FREE_LLM_ENABLED", "1") != "1":
             raise LLMError("المزود المجاني معطّل على هذا الخادم.")
