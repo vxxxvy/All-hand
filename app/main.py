@@ -73,6 +73,16 @@ async def shutdown_runs(wait: float = 10):
 
 
 app = FastAPI(title="All-hand", version="3.1.0", lifespan=lifespan)
+from . import auth as auth_api  # noqa: E402
+app.include_router(auth_api.router)  # owner sign-in: Telegram ID + one-time code through the bot (app/auth.py)
+
+
+@app.middleware("http")
+async def _auth_gate(request: Request, call_next):
+    denied = auth_api.gate(request)
+    return denied if denied is not None else await call_next(request)
+
+
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
 app.include_router(browser_sessions_api.router)  # owner API: authorized browser sessions (app/browser_sessions.py)
 from . import tool_admin  # noqa: E402
@@ -131,7 +141,14 @@ def _owner(x_client_key: str | None) -> str:
 
 
 def _owns(data_owner: str | None, owner: str) -> bool:
-    return bool(data_owner) and hmac.compare_digest(str(data_owner), owner)
+    if not data_owner:
+        return False
+    return any(hmac.compare_digest(str(data_owner), o) for o in _owner_set(owner))
+
+
+def _owner_set(owner: str) -> list[str]:
+    """The owner and, for the signed-in owner, the browsers whose history was adopted at sign-in (app/auth.py)."""
+    return [owner, *auth_api.aliases(owner)]
 
 
 def _live(run_id: str, owner: str) -> Run:
@@ -256,6 +273,8 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
         _CODE_FAILS[ip] = fails
         if len(fails) >= admin_api.FAIL_MAX:
             raise HTTPException(429, "محاولات خاطئة كثيرة لرمز الوصول. حاول بعد 15 دقيقة.")
+    if gated and not req.access_code and auth_api.enabled() and auth_api.session_ok(request):
+        req.access_code = os.environ.get("APP_ACCESS_CODE") or os.environ.get("AGOS_API_KEY")  # signed in = the owner
     try:
         cfg = resolve_config(req.provider, req.api_key, req.model, req.base_url, req.access_code)
     except LLMError as e:
@@ -386,6 +405,10 @@ async def list_runs(x_client_key: str | None = Header(default=None)):
     owner = _owner(x_client_key)
     live = {r.id: r.summary() for r in reversed(RUNS.values()) if _owns(r.owner, owner)}
     stored = await store.list_for_owner(owner)
+    for alias in auth_api.aliases(owner):
+        more = await store.list_for_owner(alias)
+        if stored is not None and more:
+            stored = stored + more
     runs = dict(live)
     for row in stored or []:
         if row["id"] not in runs:
@@ -619,7 +642,14 @@ async def memory_clear(x_memory_space: str | None = Header(default=None)):
 
 @app.get("/")
 async def index():
-    return FileResponse(WEB / "index.html")
+    """The current interface (React, built into web/v4); the previous one stays at /classic."""
+    v4 = WEB / "v4" / "index.html"
+    return FileResponse(v4 if v4.exists() else WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/classic")
+async def classic():
+    return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=WEB), name="static")

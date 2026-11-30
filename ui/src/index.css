@@ -1,0 +1,136 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* AGOS v4 — graphite surfaces, one mint accent. Light and dark share the same structure. */
+:root {
+  --button-outline: rgba(0, 0, 0, 0.1);
+  --badge-outline: rgba(0, 0, 0, 0.06);
+  --opaque-button-border-intensity: -8;
+  --elevate-1: rgba(0, 0, 0, 0.03);
+  --elevate-2: rgba(0, 0, 0, 0.07);
+  --background: 220 20% 98%;
+  --foreground: 222 30% 12%;
+  --border: 220 14% 89%;
+  --card: 0 0% 100%;
+  --card-foreground: 222 30% 12%;
+  --card-border: 220 14% 90%;
+  --sidebar: 220 18% 96%;
+  --sidebar-foreground: 222 25% 18%;
+  --sidebar-border: 220 14% 90%;
+  --sidebar-primary: 162 72% 34%;
+  --sidebar-primary-foreground: 0 0% 100%;
+  --sidebar-accent: 220 16% 91%;
+  --sidebar-accent-foreground: 222 30% 12%;
+  --sidebar-ring: 162 72% 34%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 222 30% 12%;
+  --popover-border: 220 14% 89%;
+  --primary: 162 72% 34%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 220 16% 93%;
+  --secondary-foreground: 222 30% 14%;
+  --muted: 220 16% 94%;
+  --muted-foreground: 220 9% 40%;
+  --accent: 162 50% 93%;
+  --accent-foreground: 163 70% 20%;
+  --destructive: 0 72% 46%;
+  --destructive-foreground: 0 0% 100%;
+  --warning: 36 92% 42%;
+  --success: 152 64% 34%;
+  --input: 220 14% 84%;
+  --ring: 162 72% 34%;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-serif: Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --radius: 0.75rem;
+  --primary-border: hsl(var(--primary));
+  --secondary-border: hsl(var(--secondary));
+  --muted-border: hsl(var(--muted));
+  --accent-border: hsl(var(--accent));
+  --destructive-border: hsl(var(--destructive));
+  --sidebar-primary-border: hsl(var(--sidebar-primary));
+  --sidebar-accent-border: hsl(var(--sidebar-accent));
+}
+
+.dark {
+  --button-outline: rgba(255, 255, 255, 0.1);
+  --badge-outline: rgba(255, 255, 255, 0.06);
+  --opaque-button-border-intensity: 9;
+  --elevate-1: rgba(255, 255, 255, 0.04);
+  --elevate-2: rgba(255, 255, 255, 0.09);
+  --background: 224 18% 7%;
+  --foreground: 210 20% 94%;
+  --border: 222 14% 17%;
+  --card: 224 16% 10%;
+  --card-foreground: 210 20% 94%;
+  --card-border: 222 14% 16%;
+  --sidebar: 225 18% 8.5%;
+  --sidebar-foreground: 215 16% 82%;
+  --sidebar-border: 222 14% 15%;
+  --sidebar-primary: 160 70% 46%;
+  --sidebar-primary-foreground: 224 30% 8%;
+  --sidebar-accent: 222 14% 15%;
+  --sidebar-accent-foreground: 210 20% 96%;
+  --sidebar-ring: 160 70% 46%;
+  --popover: 224 16% 11%;
+  --popover-foreground: 210 20% 94%;
+  --popover-border: 222 14% 19%;
+  --primary: 160 70% 46%;
+  --primary-foreground: 224 30% 7%;
+  --secondary: 222 14% 15%;
+  --secondary-foreground: 210 20% 92%;
+  --muted: 222 14% 14%;
+  --muted-foreground: 217 10% 62%;
+  --accent: 162 40% 15%;
+  --accent-foreground: 158 70% 70%;
+  --destructive: 0 70% 56%;
+  --destructive-foreground: 0 0% 100%;
+  --warning: 38 92% 58%;
+  --success: 152 60% 50%;
+  --input: 222 14% 22%;
+  --ring: 160 70% 46%;
+}
+
+@layer base {
+  * { @apply border-border; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { @apply font-sans antialiased bg-background text-foreground; font-feature-settings: "ss01"; }
+  ::selection { background: hsl(var(--primary) / 0.25); }
+  :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+}
+
+/* elevation helpers used by the shadcn components copied from the template */
+@layer utilities {
+  .hover-elevate { position: relative; }
+  .hover-elevate:hover { background-image: linear-gradient(var(--elevate-1), var(--elevate-1)); }
+  .active-elevate-2:active { background-image: linear-gradient(var(--elevate-2), var(--elevate-2)); }
+  .toggle-elevate.toggle-elevated { background-image: linear-gradient(var(--elevate-2), var(--elevate-2)); }
+  .no-default-hover-elevate:hover, .no-default-active-elevate:active { background-image: none; }
+  .scrollbar-thin { scrollbar-width: thin; }
+  .text-balance { text-wrap: balance; }
+  .num { font-variant-numeric: tabular-nums; }
+}
+
+.glow {
+  background:
+    radial-gradient(600px 260px at 50% -40px, hsl(var(--primary) / 0.16), transparent 70%),
+    radial-gradient(400px 200px at 85% 0, hsl(200 90% 60% / 0.07), transparent 70%);
+}
+.grid-bg {
+  background-image: linear-gradient(hsl(var(--border) / 0.5) 1px, transparent 1px),
+    linear-gradient(90deg, hsl(var(--border) / 0.5) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(ellipse at center top, black 10%, transparent 70%);
+}
+@keyframes pulse-dot { 0%, 100% { opacity: 1 } 50% { opacity: .35 } }
+.pulse-dot { animation: pulse-dot 1.4s ease-in-out infinite; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px) } to { opacity: 1; transform: none } }
+.rise { animation: rise .35s cubic-bezier(.2,.7,.2,1) both; }
+@media (prefers-reduced-motion: reduce) { .rise, .pulse-dot { animation: none } }
+
+/* report body */
+.prose-agos { line-height: 1.85; }
+.prose-agos table { display: block; overflow-x: auto; white-space: nowrap; }
+.prose-agos th, .prose-agos td { white-space: normal; min-width: 7rem; }
+.prose-agos :where(code):not(:where(pre *)) { direction: ltr; unicode-bidi: isolate; }

@@ -51,6 +51,9 @@ def _ip(request: Request) -> str:
 
 
 def require_admin(request: Request, code: str | None) -> str:
+    from . import auth
+    if auth.enabled() and auth.session_ok(request):  # the owner signed in with Telegram: the console is theirs
+        return "owner:" + hashlib.sha256(_ip(request).encode()).hexdigest()[:8]
     want = os.environ.get("AGOS_ADMIN_CODE", "")
     if len(want) < 16:
         raise HTTPException(503, "إدارة AGOS غير مفعّلة على هذا الخادم (AGOS_ADMIN_CODE).")
@@ -94,6 +97,8 @@ async def put_secret(name: str, body: SecretIn, request: Request, x_admin_code: 
     actor = require_admin(request, x_admin_code)
     if name == "GOOGLE_REFRESH_TOKEN" or name == "GOOGLE_ACCOUNT":
         raise HTTPException(400, "يُضبط هذا تلقائيًا عند ربط حساب Google.")
+    if name in ("AUTH_SESSIONS", "OWNER_PROFILE", "TELEGRAM_LINK", "TELEGRAM_WEBHOOK_SECRET"):
+        raise HTTPException(400, "يديره AGOS تلقائيًا ولا يُكتب يدويًا.")
     return {"secret": _vault_call(vault.put, name, body.value, actor)}  # the value is never echoed back
 
 

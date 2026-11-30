@@ -1,0 +1,376 @@
+import * as React from "react";
+import {
+  Activity, Check, ExternalLink, KeyRound, Loader2, Mail, MessageCircle, PlugZap, RefreshCw, Send, ShieldCheck, Trash2, Wrench, X, Inbox,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useToast } from "@/hooks/use-toast";
+import { AppCtx } from "@/App";
+import { Empty, Pill, Section, useAsk } from "@/components/bits";
+import { api } from "@/lib/api";
+import { fmtN, fmtT } from "@/lib/labels";
+import { cn } from "@/lib/utils";
+
+const TABS: [string, string, React.ElementType][] = [
+  ["overview", "حالة النظام", Activity], ["telegram", "Telegram", MessageCircle], ["requests", "طلبات الموافقة", Inbox],
+  ["secrets", "الخزنة", KeyRound], ["google", "Google والبريد", Mail], ["tools", "الأدوات", Wrench], ["security", "الأمان", ShieldCheck],
+];
+
+export default function Owner({ tab }: { tab: string }) {
+  const { go } = React.useContext(AppCtx);
+  const t = TABS.some(([k]) => k === tab) ? tab : "overview";
+  return (
+    <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-5">
+      <div>
+        <h2 className="text-xl font-semibold">لوحة المالك</h2>
+        <p className="text-sm text-muted-foreground mt-1">كل ما هنا متصل بالخادم مباشرة. للأجزاء غير المنقولة بعد (جلسات المتصفح، WhatsApp) استخدم <a href="/classic" className="text-primary hover:underline">الواجهة الكلاسيكية</a>.</p>
+      </div>
+      <nav className="flex gap-1 overflow-x-auto scrollbar-thin -mx-1 px-1 pb-1" data-testid="owner-tabs">
+        {TABS.map(([k, n, I]) => (
+          <button key={k} onClick={() => go("owner/" + k)} data-testid={`otab-${k}`}
+            className={cn("shrink-0 inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors", t === k ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground")}>
+            <I className="size-4" />{n}
+          </button>
+        ))}
+      </nav>
+      {t === "overview" && <Overview />}
+      {t === "telegram" && <Telegram />}
+      {t === "requests" && <Requests />}
+      {t === "secrets" && <Secrets />}
+      {t === "google" && <Google />}
+      {t === "tools" && <Tools />}
+      {t === "security" && <Security />}
+    </div>
+  );
+}
+
+function useLoad<T = any>(path: string) {
+  const [d, setD] = React.useState<T | null>(null);
+  const [err, setErr] = React.useState<string | null>(null);
+  const load = React.useCallback(async () => { try { setD(await api<T>(path)); setErr(null); } catch (e) { setErr((e as Error).message); } }, [path]);
+  React.useEffect(() => { load(); }, [load]);
+  return { d, err, load };
+}
+function useAct(after?: () => void) {
+  const { toast } = useToast();
+  const [busy, setBusy] = React.useState<string | null>(null);
+  return {
+    busy,
+    run: async (key: string, fn: () => Promise<any>, ok: string | ((r: any) => string)) => {
+      setBusy(key);
+      try { const r = await fn(); toast({ title: typeof ok === "function" ? ok(r) : ok }); after?.(); return r; }
+      catch (e) { toast({ title: "لم يُنفذ", description: (e as Error).message, variant: "destructive" }); return null; }
+      finally { setBusy(null); }
+    },
+  };
+}
+const Loading = () => <div className="space-y-2"><Skeleton className="h-20" /><Skeleton className="h-20" /></div>;
+const Err = ({ text, retry }: { text: string; retry: () => void }) => <Empty icon={<X />} title="تعذر التحميل" text={text} action={<Button size="sm" variant="outline" onClick={retry}><RefreshCw /> أعد المحاولة</Button>} />;
+const agoAr = (s: string) => s.replace(/\((\d+(?:\.\d+)?)h ago\)/, (_, h) => `(قبل ${Number(h).toLocaleString("ar-SA-u-nu-latn")} ساعة)`);
+
+function Stat({ label, value, tone }: { label: string; value: React.ReactNode; tone?: "ok" | "bad" | "warn" }) {
+  return (
+    <div className="rounded-xl border bg-card px-4 py-3">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className={cn("text-sm font-medium mt-1", tone === "ok" && "text-[hsl(var(--success))]", tone === "bad" && "text-destructive", tone === "warn" && "text-[hsl(var(--warning))]")}>{value}</p>
+    </div>
+  );
+}
+
+function Overview() {
+  const { d: h, err, load } = useLoad<any>("/health");
+  if (err) return <Err text={err} retry={load} />;
+  if (!h) return <Loading />;
+  const holds = Object.entries(h.model_holds || {}) as [string, any][];
+  const comps = Object.entries(h.monitor?.components || {}) as [string, any][];
+  const ar = h.auto_resume || {};
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <Stat label="الخادم" value={`يعمل منذ ${Math.round(h.uptime_s / 3600)} ساعة`} tone="ok" />
+        <Stat label="مهام تعمل الآن" value={fmtN(h.runs_live)} />
+        <Stat label="السجل الدائم" value={h.history === "supabase" ? "قاعدة البيانات" : "الذاكرة المؤقتة"} tone={h.history === "supabase" ? "ok" : "warn"} />
+        <Stat label="النماذج المدفوعة" value={h.models?.paid_allowed ? "مسموحة" : "ممنوعة (مجاني فقط)"} tone={h.models?.paid_allowed ? "warn" : "ok"} />
+      </div>
+      <Section title="النماذج" desc={`سلسلة المزودين: ${(h.models?.chain || []).join("، ") || "لا يوجد"}`}>
+        {holds.length === 0 ? <p className="text-sm text-muted-foreground">لا يوجد مزود موقوف حاليًا.</p> : (
+          <ul className="space-y-2">{holds.map(([u, x]) => (
+            <li key={u} className="flex flex-wrap items-center gap-2 text-sm"><Pill tone="warn">{x.kind === "quota" ? "حصة منتهية" : "موقوف"}</Pill><span dir="ltr" className="text-xs text-muted-foreground">{u}</span><span className="text-xs">حتى {fmtT(x.until)}</span></li>
+          ))}</ul>
+        )}
+      </Section>
+      <Section title="الاستئناف التلقائي" desc={ar.enabled ? "يستكمل المهام المتوقفة بسبب الحصة عند عودة النموذج." : "متوقف."}>
+        <div className="space-y-2 text-sm">
+          {ar.free_hold_until > Date.now() / 1000 && <p>النماذج المجانية متوقفة حتى <b>{fmtT(ar.free_hold_until)}</b>؛ لن يُستأنف شيء قبل ذلك.</p>}
+          {Object.keys(ar.waiting || {}).length ? (
+            <ul className="space-y-1">{Object.entries(ar.waiting).map(([id, why]: any) => <li key={id}><a href={`#/run/${id}`} className="text-primary font-mono text-xs" dir="ltr">{id}</a> <span className="text-xs text-muted-foreground">— {String(why)}</span></li>)}</ul>
+          ) : <p className="text-muted-foreground">لا توجد مهام بانتظار الاستئناف.</p>}
+          {ar.resumed?.length ? <p className="text-xs text-muted-foreground">آخر ما استُؤنف: {ar.resumed.map((x: any) => x.run || x.id || JSON.stringify(x)).join("، ")}</p> : null}
+        </div>
+      </Section>
+      <Section title="المراقبة" desc={h.monitor?.enabled ? `آخر فحص ${fmtT(h.monitor.last_check)}` : "المراقبة غير مفعّلة على هذا الخادم."}
+        actions={<Button size="sm" variant="ghost" onClick={load}><RefreshCw /> تحديث</Button>}>
+        {comps.length ? (
+          <ul className="grid sm:grid-cols-2 gap-2">{comps.map(([k, c]) => (
+            <li key={k} className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm"><Pill tone={c.ok ? "ok" : "bad"}>{c.ok ? "سليم" : "عطل"}</Pill><span>{COMP[k] || k}</span><span className="ms-auto text-xs text-muted-foreground truncate" dir="auto">{agoAr(String(c.detail || ""))}</span></li>
+          ))}</ul>
+        ) : <p className="text-sm text-muted-foreground">لا توجد نتائج فحص بعد.</p>}
+      </Section>
+    </div>
+  );
+}
+const COMP: Record<string, string> = { database: "قاعدة البيانات", browser: "المتصفح", sandbox: "بيئة التشغيل", vault: "الخزنة", backup: "النسخ الاحتياطي", offsite: "النسخة خارج الخادم", telegram: "Telegram", disk: "القرص" };
+
+function Telegram() {
+  const { d, err, load } = useLoad<any>("/api/admin/telegram");
+  const { busy, run } = useAct(load);
+  const ask = useAsk();
+  const [tok, setTok] = React.useState("");
+  const [tokMsg, setTokMsg] = React.useState<{ ok: boolean; text: string } | null>(null);
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  const lk = d.linked;
+  async function saveToken() {
+    setTokMsg(null);
+    const r = await run("tok", () => api("/api/admin/telegram/token", { method: "PUT", json: { token: tok.trim() } }), (x) => `حُفظ الرمز وتم التحقق منه: @${x.bot}`);
+    if (r) { setTok(""); setTokMsg({ ok: true, text: `حُفظ الرمز في الخزنة، وتحقق منه Telegram (البوت @${r.bot})، وضُبط الاستقبال.` }); }
+    else setTokMsg({ ok: false, text: "لم يُحفظ الرمز. تحقق منه وأعد المحاولة؛ الرمز الحالي لم يتغير." });
+  }
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <Stat label="البوت" value={d.bot?.username ? <span dir="ltr">@{d.bot.username}</span> : d.configured ? "رمز غير صالح" : "غير مضبوط"} tone={d.bot?.username ? "ok" : "bad"} />
+        <Stat label="الاستقبال (Webhook)" value={d.webhook?.set ? "يعمل" : "غير مضبوط"} tone={d.webhook?.set ? "ok" : "bad"} />
+        <Stat label="حسابك" value={lk ? `مربوط${lk.username ? " @" + lk.username : ""}` : "لم يُربط بعد"} tone={lk ? "ok" : "warn"} />
+        <Stat label="الرسائل" value={`${fmtN(d.stats?.received || 0)} واردة · ${fmtN(d.stats?.sent || 0)} صادرة`} />
+      </div>
+      {d.webhook?.last_error && <p className="text-xs text-destructive">آخر خطأ استقبال: {d.webhook.last_error}</p>}
+      {!lk && d.bot?.username && (
+        <Section title="اربط حسابك" desc="افتح البوت واضغط Start مرة واحدة؛ يتعرف AGOS على معرّفك ويربطه تلقائيًا.">
+          <Button asChild><a href={`https://t.me/${d.bot.username}?start=hello`} target="_blank" rel="noopener noreferrer" data-testid="tg-open"><ExternalLink /> افتح @{d.bot.username}</a></Button>
+        </Section>
+      )}
+      {lk && (
+        <Section title="طريقة العمل من Telegram">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div><p className="text-sm font-medium">النموذج للمهام من Telegram</p><p className="text-xs text-muted-foreground">لا يُستخدم أي نموذج مدفوع في الحالتين.</p></div>
+              <Select value={lk.provider} onValueChange={(v) => run("mode", () => api("/api/admin/telegram/mode", { method: "PUT", json: { provider: v, approve_plan: lk.approve_plan } }), "حُفظ")}>
+                <SelectTrigger className="w-44" data-testid="tg-provider"><SelectValue /></SelectTrigger>
+                <SelectContent><SelectItem value="auto">تلقائي (مجاني أولًا)</SelectItem><SelectItem value="free">مجاني فقط</SelectItem></SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <div><p className="text-sm font-medium">اعرض الخطة عليّ قبل التنفيذ</p><p className="text-xs text-muted-foreground">تصلك الخطة في Telegram مع أزرار اعتماد.</p></div>
+              <Switch checked={lk.approve_plan} onCheckedChange={(v) => run("mode", () => api("/api/admin/telegram/mode", { method: "PUT", json: { provider: lk.provider, approve_plan: v } }), "حُفظ")} data-testid="tg-approve" />
+            </div>
+            <Button variant="outline" size="sm" disabled={!!busy} data-testid="tg-unlink"
+              onClick={async () => { if (await ask({ title: "فك ربط حسابك؟", text: "يعود الربط تلقائيًا عندما تضغط Start في البوت مجددًا.", ok: "فك الربط", danger: true })) run("unlink", () => api("/api/admin/telegram/unlink", { method: "POST" }), "فُك الربط"); }}>فك ربط الحساب</Button>
+          </div>
+        </Section>
+      )}
+      <Section title={d.configured ? "استبدال رمز البوت" : "رمز البوت"} desc="يُحفظ في الخزنة مشفرًا ولا يظهر مرة أخرى. يتحقق منه Telegram قبل الحفظ؛ إن رُفض لا يتغير الرمز الحالي.">
+        <div className="flex flex-col sm:flex-row gap-2">
+          <Input type="password" dir="ltr" autoComplete="off" value={tok} onChange={(e) => { setTok(e.target.value); setTokMsg(null); }} placeholder="123456789:AA..." data-testid="tg-token" />
+          <Button disabled={tok.trim().length < 20 || !!busy} onClick={saveToken} data-testid="tg-save-token">{busy === "tok" ? <Loader2 className="animate-spin" /> : <Check />} تحقق واحفظ</Button>
+        </div>
+        {tokMsg && <p className={cn("text-sm mt-3", tokMsg.ok ? "text-[hsl(var(--success))]" : "text-destructive")} data-testid="tg-token-msg">{tokMsg.text}</p>}
+        {d.configured && (
+          <Button variant="ghost" size="sm" className="text-destructive mt-3" disabled={!!busy} data-testid="tg-disconnect"
+            onClick={async () => { if (await ask({ title: "فصل البوت عن AGOS؟", text: "يُحذف الرمز والربط ويتوقف الاستقبال. تسجيل الدخول برمز Telegram سيتوقف أيضًا حتى تضيف رمزًا جديدًا.", ok: "افصل", danger: true })) run("disc", () => api("/api/admin/telegram/disconnect", { method: "POST" }), "فُصل البوت"); }}>
+            <Trash2 /> فصل البوت
+          </Button>
+        )}
+      </Section>
+    </div>
+  );
+}
+
+const REQ_ST: Record<string, [string, "ok" | "bad" | "warn" | "idle" | "run"]> = { pending: ["بانتظارك", "warn"], approved: ["موافق عليه", "run"], done: ["نُفذ", "ok"], failed: ["فشل التنفيذ", "bad"], rejected: ["مرفوض", "idle"], expired: ["انتهى", "idle"] };
+function Requests() {
+  const { d, err, load } = useLoad<any>("/api/admin/requests");
+  const { busy, run } = useAct(load);
+  const [reason, setReason] = React.useState<Record<string, string>>({});
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  const rs = d.requests || [];
+  if (!rs.length) return <Empty icon={<Inbox />} title="لا طلبات" text="عندما يحتاج وكيل إذنك لإجراء له أثر خارجي يظهر الطلب هنا وفي Telegram." />;
+  return (
+    <ul className="space-y-2.5">
+      {rs.map((r: any) => {
+        const [st, tone] = REQ_ST[r.status] || [r.status, "idle"];
+        return (
+          <li key={r.id} className="rounded-xl border bg-card px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Pill tone={tone}>{st}</Pill><span className="text-sm font-medium" dir="auto">{r.title}</span>
+              <span className="ms-auto text-[11px] text-muted-foreground">{fmtT(r.created)}</span>
+            </div>
+            <p className="text-xs text-muted-foreground mt-1">{d.kinds?.[r.kind] || r.kind}{r.run_id ? <> · المهمة <a className="text-primary" href={`#/run/${r.run_id}`}>{r.run_id}</a></> : null}{r.decided_by ? ` · قرر: ${r.decided_by}` : ""}</p>
+            {r.payload && <pre className="mt-2 max-h-40 overflow-auto rounded-lg bg-muted/60 p-2 text-[11px] leading-relaxed scrollbar-thin" dir="ltr">{JSON.stringify(r.payload, null, 2)}</pre>}
+            {r.status === "pending" && (
+              <div className="flex flex-col sm:flex-row gap-2 mt-3">
+                <Button size="sm" disabled={!!busy} onClick={() => run(r.id, () => api(`/api/admin/requests/${r.id}/approve`, { method: "POST" }), "وافقت ونُفذ الطلب")} data-testid="req-approve"><Check /> وافق ونفّذ</Button>
+                <Input className="h-9" value={reason[r.id] || ""} onChange={(e) => setReason({ ...reason, [r.id]: e.target.value })} placeholder="سبب الرفض (اختياري)" maxLength={300} />
+                <Button size="sm" variant="outline" disabled={!!busy} onClick={() => run(r.id, () => api(`/api/admin/requests/${r.id}/reject`, { method: "POST", json: { reason: reason[r.id] || "" } }), "رُفض الطلب")} data-testid="req-reject"><X /> ارفض</Button>
+              </div>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+const AUTO = new Set(["AUTH_SESSIONS", "OWNER_PROFILE", "TELEGRAM_LINK", "TELEGRAM_WEBHOOK_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_ACCOUNT"]);
+function Secrets() {
+  const { d, err, load } = useLoad<any>("/api/admin/secrets");
+  const { busy, run } = useAct(load);
+  const ask = useAsk();
+  const [name, setName] = React.useState("");
+  const [val, setVal] = React.useState("");
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  if (!d.vault?.enabled) return <Empty icon={<KeyRound />} title="الخزنة غير مفعّلة" text="يلزم ضبط مفتاح التشفير على الخادم." />;
+  const okName = /^[A-Z][A-Z0-9_]{1,63}$/.test(name);
+  return (
+    <div className="space-y-5">
+      <Section title="إضافة أو تحديث سر" desc="القيمة تُشفّر ولا تُعرض أبدًا؛ تظهر فقط بصمة قصيرة للتأكد أنها تغيرت.">
+        <div className="grid sm:grid-cols-[1fr_1.4fr_auto] gap-2">
+          <Input dir="ltr" value={name} onChange={(e) => setName(e.target.value.toUpperCase())} placeholder="SECRET_NAME" data-testid="sec-name" />
+          <Input dir="ltr" type="password" autoComplete="off" value={val} onChange={(e) => setVal(e.target.value)} placeholder="القيمة" data-testid="sec-value" />
+          <Button disabled={!okName || !val || !!busy} onClick={async () => { const r = await run("put", () => api(`/api/admin/secrets/${name}`, { method: "PUT", json: { value: val } }), (x) => `حُفظ ${name} · بصمة ${x.secret?.fingerprint || ""}`); if (r) { setVal(""); setName(""); } }} data-testid="sec-save"><Check /> احفظ</Button>
+        </div>
+        {name && !okName && <p className="text-xs text-destructive mt-2">الاسم بحروف إنجليزية كبيرة وأرقام و _ فقط.</p>}
+      </Section>
+      <Section title={`الأسرار المحفوظة (${fmtN(d.secrets.length)})`}>
+        <ul className="divide-y">
+          {d.secrets.map((s: any) => (
+            <li key={s.name} className="flex flex-wrap items-center gap-3 py-2.5">
+              <span className="font-mono text-xs" dir="ltr">{s.name}</span>
+              {AUTO.has(s.name) && <Pill>يديره AGOS</Pill>}
+              <span className="text-[11px] text-muted-foreground">بصمة <span className="font-mono" dir="ltr">{s.fingerprint}</span> · {fmtT(s.updated)}</span>
+              {!AUTO.has(s.name) && <Button size="sm" variant="ghost" className="ms-auto text-destructive" disabled={!!busy}
+                onClick={async () => { if (await ask({ title: `حذف ${s.name}؟`, text: "أي ميزة تعتمد عليه ستتوقف.", ok: "احذف", danger: true })) run(s.name, () => api(`/api/admin/secrets/${s.name}`, { method: "DELETE" }), "حُذف"); }}><Trash2 /> احذف</Button>}
+            </li>
+          ))}
+        </ul>
+      </Section>
+      {d.audit?.length ? (
+        <Section title="سجل الخزنة">
+          <ul className="space-y-1 text-xs text-muted-foreground max-h-56 overflow-y-auto scrollbar-thin">
+            {d.audit.map((a: any, i: number) => <li key={i}><span className="num">{fmtT(a.at)}</span> · {a.op} · <span dir="ltr" className="font-mono">{a.name}</span> · {a.actor}</li>)}
+          </ul>
+        </Section>
+      ) : null}
+    </div>
+  );
+}
+
+function Google() {
+  const { d, err, load } = useLoad<any>("/api/admin/google");
+  const { busy, run } = useAct(load);
+  const ask = useAsk();
+  const [inbox, setInbox] = React.useState<any[] | null>(null);
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 gap-2.5">
+        <Stat label="تطبيق Google" value={d.client_configured ? "مضبوط" : "غير مضبوط"} tone={d.client_configured ? "ok" : "warn"} />
+        <Stat label="الحساب" value={d.connected ? <span dir="ltr">{d.email}</span> : "غير مربوط"} tone={d.connected ? "ok" : "warn"} />
+      </div>
+      {!d.client_configured ? (
+        <Section title="خطوة مطلوبة" desc="أضف GOOGLE_OAUTH_CLIENT_ID و GOOGLE_OAUTH_CLIENT_SECRET في الخزنة، وأضف عنوان العودة هذا في Google Cloud:">
+          <code className="block rounded-lg bg-muted px-3 py-2 text-xs" dir="ltr">{d.redirect_uri}</code>
+        </Section>
+      ) : !d.connected ? (
+        <Button disabled={!!busy} onClick={async () => { const r = await run("start", () => api("/api/admin/google/start", { method: "POST" }), "يُفتح Google لتأكيد الإذن"); if (r?.auth_url) window.location.href = r.auth_url; }} data-testid="g-connect"><PlugZap /> اربط حساب Google</Button>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" disabled={!!busy} onClick={async () => { const r = await run("inbox", () => api("/api/admin/mail/inbox?limit=10"), "جُلب البريد"); if (r) setInbox(r.messages); }} data-testid="g-inbox"><Inbox /> آخر الرسائل</Button>
+          <Button variant="outline" disabled={!!busy} onClick={() => run("test", () => api("/api/admin/mail/test", { method: "POST" }), (r) => `أُرسلت رسالة اختبار إلى ${r.to}`)} data-testid="g-test"><Send /> رسالة اختبار لنفسك</Button>
+          <Button variant="ghost" className="text-destructive" disabled={!!busy} onClick={async () => { if (await ask({ title: "فصل حساب Google؟", ok: "افصل", danger: true })) run("disc", () => api("/api/admin/google/disconnect", { method: "POST" }), "فُصل الحساب"); }}><Trash2 /> افصل</Button>
+        </div>
+      )}
+      {inbox && (
+        <Section title="آخر الرسائل">
+          {inbox.length === 0 ? <p className="text-sm text-muted-foreground">لا رسائل.</p> : (
+            <ul className="divide-y">{inbox.map((m: any) => <li key={m.id} className="py-2"><p className="text-sm" dir="auto">{m.subject || "(بلا عنوان)"}</p><p className="text-xs text-muted-foreground" dir="auto">{m.from} · {m.date}</p></li>)}</ul>
+          )}
+        </Section>
+      )}
+    </div>
+  );
+}
+
+function Tools() {
+  const { d, err, load } = useLoad<any>("/api/admin/tools");
+  const mcp = useLoad<any>("/api/admin/mcp/servers");
+  const { busy, run } = useAct(load);
+  const [q, setQ] = React.useState("");
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  const tools = (d.tools || []).filter((t: any) => !q || t.name.includes(q) || String(t.description).includes(q));
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm text-muted-foreground">{fmtN(d.tools.length)} أداة. حدّد ما يعمل تلقائيًا وما يحتاج موافقتك.</p>
+        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="ابحث" className="w-44" />
+      </div>
+      <ul className="rounded-2xl border bg-card divide-y">
+        {tools.map((t: any) => (
+          <li key={t.name} className="flex flex-wrap items-center gap-3 px-4 py-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-mono" dir="ltr">{t.name}</p>
+              <p className="text-xs text-muted-foreground line-clamp-1">{d.side_effects?.[t.side_effect] || t.side_effect} · {t.description}</p>
+            </div>
+            <Select value={t.tier} onValueChange={(v) => run(t.name, () => api(`/api/admin/tools/${encodeURIComponent(t.name)}/policy`, { method: "PUT", json: { tier: v } }), "حُفظت السياسة")} disabled={!!busy}>
+              <SelectTrigger className="w-40 h-8 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>{(t.allowed_tiers || []).map((k: string) => <SelectItem key={k} value={k}>{d.tiers?.[k] || k}</SelectItem>)}</SelectContent>
+            </Select>
+            {t.override && <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => run(t.name, () => api(`/api/admin/tools/${encodeURIComponent(t.name)}/policy`, { method: "DELETE" }), "أُعيدت للافتراضي")}>افتراضي</Button>}
+          </li>
+        ))}
+      </ul>
+      <Section title="خوادم MCP" desc="أدوات خارجية متصلة. للإضافة استخدم الواجهة الكلاسيكية حاليًا.">
+        {!mcp.d ? <Skeleton className="h-10" /> : mcp.d.servers.length === 0 ? <p className="text-sm text-muted-foreground">لا خوادم متصلة.</p> : (
+          <ul className="space-y-1.5">{mcp.d.servers.map((s: any) => <li key={s.name} className="flex items-center gap-2 text-sm"><Pill tone={s.enabled === false ? "idle" : "ok"}>{s.enabled === false ? "معطل" : "مفعّل"}</Pill><span dir="ltr" className="font-mono text-xs">{s.name}</span><span className="text-xs text-muted-foreground">{fmtN(s.tools?.length || 0)} أداة</span></li>)}</ul>
+        )}
+      </Section>
+    </div>
+  );
+}
+
+function Security() {
+  const { d, err, load } = useLoad<any>("/api/auth/me");
+  const { busy, run } = useAct();
+  const ask = useAsk();
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-2 gap-2.5">
+        <Stat label="تسجيل الدخول" value={d.enabled ? "برمز مؤقت عبر Telegram" : "غير مفعّل"} tone={d.enabled ? "ok" : "warn"} />
+        <Stat label="الجلسات المفتوحة" value={fmtN(d.sessions)} />
+      </div>
+      <Section title="كيف يحمي AGOS دخولك" desc="">
+        <ul className="text-sm leading-7 list-disc ps-5 text-muted-foreground">
+          <li>يرسل البوت {d.bot ? <span dir="ltr">@{d.bot}</span> : null} رمزًا من 6 أرقام صالحًا 5 دقائق، إلى معرّف المالك فقط.</li>
+          <li>خمس محاولات خاطئة تُبطل الرمز، مع حد للطلبات من كل عنوان.</li>
+          <li>الجلسة في ملف تعريف محمي (HttpOnly) مدته 30 يومًا، ولا يُحفظ على الخادم إلا بصمته.</li>
+        </ul>
+      </Section>
+      <Section title="إنهاء كل الجلسات" desc="يُسجَّل الخروج من كل الأجهزة، بما فيها هذا الجهاز.">
+        <Button variant="outline" className="text-destructive" disabled={!!busy} data-testid="logout-all"
+          onClick={async () => { if (await ask({ title: "إنهاء كل الجلسات؟", text: "ستحتاج رمزًا جديدًا على كل جهاز.", ok: "أنهِ الكل", danger: true })) { const r = await run("all", () => api("/api/auth/logout-all", { method: "POST" }), "أُنهيت كل الجلسات"); if (r) setTimeout(() => location.reload(), 600); } }}>
+          <ShieldCheck /> أنهِ كل الجلسات
+        </Button>
+      </Section>
+      <p className="text-xs text-muted-foreground"><Label className="text-xs">ملاحظة:</Label> رمز المالك القديم (للطوارئ) ما زال يعمل للوصول الإداري من سطر الأوامر فقط.</p>
+    </div>
+  );
+}
