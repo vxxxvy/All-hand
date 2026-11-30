@@ -77,7 +77,9 @@ async def list_paused(limit: int = 20) -> list[dict] | None:
     Only routing fields; the run itself is loaded (and its owner checked) before anything is resumed."""
     if not enabled():
         return []
-    select = "id,status,pause:data->pause,resumed_by:data->resumed_by,llm:data->llm,auto_resume:data->auto_resume"
+    select = (
+        "id,status,pause:data->pause,resumed_by:data->resumed_by,llm:data->llm,auto_resume:data->auto_resume,"
+        "auto_resumes:data->auto_resumes")
     try:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(),
