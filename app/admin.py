@@ -302,11 +302,23 @@ async def requests_approve(req_id: str, request: Request, x_admin_code: str | No
         raise HTTPException(404, "الطلب غير موجود.")
     if r["kind"] == "mail.send" and not vault.get("GOOGLE_REFRESH_TOKEN"):
         raise HTTPException(409, "اربط حساب Google أولًا؛ الطلب باقٍ بانتظارك.")
+    if r["kind"] == "whatsapp.send":  # window/paid/caps re-checked before the claim; blocked stays pending
+        from . import whatsapp
+        try:
+            whatsapp.precheck(r["payload"])
+        except whatsapp.WhatsAppError as e:
+            raise HTTPException(409, whatsapp.ERR_AR.get(str(e), str(e))) from e
     r = _appr(approvals.claim, req_id, actor)
     try:
         if r["kind"] == "mail.send":
             p = r["payload"]
             out = await gmail_send(p["to"], p["subject"], p["body"], {"X-AGOS-Request": r["id"]})
+        elif r["kind"] == "whatsapp.send":
+            from . import whatsapp
+            try:
+                out = await whatsapp.execute(r)
+            except whatsapp.WhatsAppError as e:
+                raise HTTPException(502, whatsapp.ERR_AR.get(str(e), str(e))) from e
         else:  # pragma: no cover - KINDS is closed
             raise HTTPException(400, "نوع طلب غير مدعوم.")
     except HTTPException as e:

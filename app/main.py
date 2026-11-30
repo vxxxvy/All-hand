@@ -70,6 +70,8 @@ async def shutdown_runs(wait: float = 10):
 
 app = FastAPI(title="All-hand", version="3.1.0", lifespan=lifespan)
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
+from . import whatsapp as whatsapp_api  # noqa: E402
+app.include_router(whatsapp_api.router)  # WhatsApp Cloud API webhook + owner inbox (app/whatsapp.py)
 RUNS: "OrderedDict[str, Run]" = OrderedDict()
 TASKS: dict[str, asyncio.Task] = {}
 STARTED = time.time()
@@ -200,6 +202,7 @@ async def health():
                          "document_stats": dict(documents.STATS), "budget": asdict(research_manager.Budget()),
                          "browser_worker": browser.status()},
             "sandbox": await _sandbox_status(), "vault": vault.status(), "approvals": approvals.status(),
+            "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16}
 
 

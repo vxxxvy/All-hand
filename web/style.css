@@ -237,6 +237,7 @@ ul.plain li{padding:8px 0;border-bottom:1px solid var(--line)}
 .secrets li{display:flex;gap:var(--s2);align-items:center;flex-wrap:wrap}
 .mail li{display:flex;flex-direction:column;gap:2px;padding:6px 8px;border:1px solid var(--line);border-radius:var(--r-md,8px)}
 .mail li.unread{border-inline-start:3px solid var(--accent)}
+.mail li .wa-reply{align-self:flex-start}
 .admin code.copy{user-select:all;word-break:break-all}
 .reqs{list-style:none;padding:0;margin:var(--s2) 0;display:flex;flex-direction:column;gap:8px}
 .req{border:1px solid var(--line);border-radius:var(--r);padding:8px 10px}.req.pending{border-inline-start:3px solid var(--accent)}

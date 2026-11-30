@@ -24,7 +24,7 @@ NAME = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 # Known integrations: a name outside this list is allowed (custom) but marked as such.
 KNOWN = {
     "GOOGLE_OAUTH_CLIENT_ID": "google", "GOOGLE_OAUTH_CLIENT_SECRET": "google", "GOOGLE_REFRESH_TOKEN": "google",
-    "WHATSAPP_ACCESS_TOKEN": "whatsapp", "WHATSAPP_PHONE_NUMBER_ID": "whatsapp", "WHATSAPP_APP_SECRET": "whatsapp",
+    "WHATSAPP_TOKEN": "whatsapp", "WHATSAPP_ALLOW_PAID": "whatsapp", "WHATSAPP_ACCESS_TOKEN": "whatsapp", "WHATSAPP_PHONE_NUMBER_ID": "whatsapp", "WHATSAPP_APP_SECRET": "whatsapp",
     "WHATSAPP_VERIFY_TOKEN": "whatsapp", "BRAVE_API_KEY": "search", "TAVILY_API_KEY": "search",
     "GITHUB_TOKEN": "github", "OPENALEX_API_KEY": "research",
 }
