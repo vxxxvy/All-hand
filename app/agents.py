@@ -22,7 +22,7 @@ ROLES: dict[str, Role] = {r.id: r for r in [
     Role("researcher", "باحث", "يجمع المعلومات من الويب ويستشهد بالروابط. لا يخترع حقائق؛ إن لم يجد يقول ذلك.",
          ("web_search", "research_sources", "fetch_url", "world_bank")),
     Role("analyst", "محلل بيانات", "يحلل الأرقام والبيانات ويحسب بدقة بأداة الحساب بدل الحساب الذهني.",
-         ("calculate", "run_python", "web_search", "world_bank")),
+         ("calculate", "run_python", "web_search", "fetch_url", "world_bank")),
     Role("coder", "مبرمج", "يكتب كودًا صحيحًا وكاملًا ويختبره بتشغيله فعليًا قبل التسليم.",
          ("run_python", "run_shell", "write_file", "read_file")),
     Role("writer", "كاتب", "يكتب نصوصًا واضحة ومنظمة بلغة المستخدم: مقالات، رسائل، ملخصات، تقارير وخطط. يتحقق من كل رقم يكتبه بأداة الحساب.",

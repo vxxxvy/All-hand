@@ -24,3 +24,9 @@ def test_available_without_code_execution():
     allowed = {t for t in ROLES["analyst"].tools if t != "run_python"}  # production free provider: no run_python
     assert asyncio.run(call_tool("calculate", {"program": "2 * 21"}, allowed)) == "2 * 21 = 42"
     assert "calculate" in system_prompt(ROLES["writer"], False) and "صحّحه" in system_prompt(ROLES["writer"], False)
+
+
+def test_analyst_can_read_the_pages_it_cites():
+    # production b6634b2bb202: the analyst called fetch_url three times and got "tool not allowed",
+    # then cited prices from search snippets the final review rejected as unread pages
+    assert "fetch_url" in ROLES["analyst"].tools
