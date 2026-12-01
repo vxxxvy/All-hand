@@ -31,3 +31,16 @@ def _research_manager_off(monkeypatch):
     from app.research import manager
     monkeypatch.setattr(manager, "ENABLED", False)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _own_telegram_state(tmp_path, monkeypatch):
+    """Durable Telegram state (app/tg_state.py) goes to this test's own file, never to /data or another test's."""
+    from app import telegram, tg_state
+    monkeypatch.setenv("AGOS_TG_STATE_PATH", str(tmp_path / "tg-state" / "telegram_state.sqlite3"))
+    tg_state.reset()
+    telegram._WAITERS.clear()
+    telegram._WATCH.clear()
+    telegram._PRIOR.clear()
+    yield
+    tg_state.reset()

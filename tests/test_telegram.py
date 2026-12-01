@@ -51,9 +51,8 @@ def bot(tmp_path, monkeypatch):
     admin._FAILS.clear()
     fb = FakeBot()
     monkeypatch.setattr(telegram, "TRANSPORT", httpx.MockTransport(fb.handler))
-    for d in (telegram._PAIR, telegram._PENDING, telegram._ASKS, telegram._WATCH):
-        d.clear()
-    telegram._SEEN.clear()
+    telegram._WAITERS.clear()
+    telegram._WATCH.clear()
     return fb
 
 
@@ -256,7 +255,7 @@ def test_finished_run_sends_answer_and_report_file(bot):
         def full(self):
             return {"id": self.id}
 
-    asyncio.run(telegram._report(FakeRun(), 555, {"type": "run_finished"}, True))
+    asyncio.run(telegram._report(FakeRun(), {"chat_id": 555, "owner": "o"}, {"type": "run_finished"}, True))
     assert "الخلاصة" in bot.texts() and ("sendDocument", {"_multipart": True}) in bot.calls
 
 

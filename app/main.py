@@ -49,8 +49,10 @@ async def lifespan(_app):
     from . import monitor, resumer
     mon = asyncio.create_task(monitor.loop()) if os.environ.get("AGOS_MONITOR") == "1" else None
     res = asyncio.create_task(resumer.loop()) if resumer.enabled() else None
+    # Telegram state is durable (app/tg_state.py): deliver what an earlier process left unsent, expire old rows
+    tgr = asyncio.create_task(telegram_api.recover_loop()) if telegram_api.enabled() else None
     yield
-    for t in (mon, res):
+    for t in (mon, res, tgr):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
@@ -224,6 +226,7 @@ def _running() -> int:
 async def health():
     return {"status": "ok", "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
+            "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets
             "search": {k: v for k, v in tools.STATS.items()},  # counters and the last provider error (no secrets)
             "providers": tools.registry.health(),
             "models": providers.status(), "auto_resume": _resumer_status(),  # the free-first model router: configured providers, paid rule (no secrets)
@@ -310,9 +313,14 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
     cap = 500 if owner_level else {"free": 25}.get(cfg.provider, DEFAULT_MAX_AGENTS)
     run = Run(goal=prior["goal"] if prior else req.goal.strip(), llm_public=cfg.public(), max_agents=min(req.max_agents or cap, cap),
               can_exec=owner_level or ident is not None,
-              memory_space=req.memory_space, owner=owner, approve_plan=req.approve_plan and not prior, clarify=req.clarify,
+              memory_space=req.memory_space, owner=owner, clarify=req.clarify,
+              # a resumed run reuses its plan without asking again, unless that plan was waiting for the owner's
+              # approval when the run stopped (restart): then the approval is still required
+              approve_plan=(req.approve_plan and not prior) or bool(prior and prior.get("approve_plan")
+                                                                    and not prior.get("plan_decision")),
               scenario=req.scenario or any(bool(d and d.get("scenario")) for d in (prior, prev)))  # tests stay tests
     if prior:  # resume keeps the conversation it belonged to
+        run.resumed_from = prior.get("id")  # saved owner answers/decisions of that run apply here (app/telegram.py)
         run.follow_up_of, run.thread_id, run.context = prior.get("follow_up_of"), prior.get("thread_id"), prior.get("context") or ""
         run.goal_checks = prior.get("goal_checks")
         run.prior_check = prior.get("prior_check")
@@ -546,13 +554,9 @@ class OwnerAnswer(BaseModel):
 @app.post("/api/runs/{run_id}/answer")
 async def answer_run(run_id: str, a: OwnerAnswer, x_client_key: str | None = Header(default=None)):
     """The owner answers an agent's question (ask_owner) from the web page instead of Telegram."""
-    _live(run_id, _owner(x_client_key))
-    q = telegram_api._ASKS.get(a.qid)
-    if not q or q["run"] != run_id or q["future"].done():
-        raise HTTPException(409, "لا يوجد سؤال ينتظر إجابتك بهذا المعرف.")
-    if q.get("sensitive"):
-        raise HTTPException(400, "هذا سؤال عن قيمة حساسة؛ أرسلها عبر Telegram لتُحفظ في الخزنة.")
-    telegram_api._answer_ask(a.qid, a.text.strip())
+    owner = _owner(x_client_key)
+    _live(run_id, owner)
+    await telegram_api.answer_from_web(run_id, a.qid, owner, a.text.strip())  # saved durably before the agent wakes
     return {"ok": True}
 
 
