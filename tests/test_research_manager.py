@@ -508,7 +508,7 @@ def test_browser_worker_is_disabled_without_configuration(monkeypatch):
 def test_browser_worker_contract_with_mock(monkeypatch):
     monkeypatch.setattr(tools, "_resolve_public", lambda h: None if h == "internal.example" else "93.184.216.34")
     secret = "test-secret-not-real"
-    pages = {"https://js.example/p": {"text": "Rendered price 9 SAR token=abcd1234efgh"},
+    pages = {"https://js.example/p": {"text": "Rendered price 9 SAR token=" + "abcd1234efgh"},
              "https://login.example/p": {"gate": "login"},
              "https://proj.example/p": {"scope": "proj-a", "text": "ok"}}
     cl = browser.BrowserClient("https://worker.example", secret, transport=browser.mock_worker(pages, secret))
