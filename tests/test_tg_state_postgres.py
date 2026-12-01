@@ -662,13 +662,31 @@ def test_membership_grants_are_inherited_003_cannot_remove_them_and_the_receipt_
         assert f"verdict anon=NO effective={ALL}" in out
         assert "verdict authenticated=yes" in out
         members = out.split("## role memberships", 1)[1].splitlines()[1]
-        assert f"anon <- {EXTRA}" in members and f"service_role <- {EXTRA}" in members
+        assert f"anon <- {EXTRA} inherit=yes" in members and f"service_role <- {EXTRA} inherit=yes" in members
         assert f"{EXTRA}: {ALL}" in out  # the full ACL names the source
         assert "public_privileges=none" in out
     finally:
         _drop_extra(pg)
     assert _effective(pg, "telegram_state", "service_role") == "DELETE,INSERT,SELECT,UPDATE"
     assert "verdict service_role=yes" in _verify_grants(pg)
+
+
+def test_membership_without_inherit_is_shown_as_inherit_no_and_grants_nothing(pg):
+    """Postgres 16+: a membership granted WITH INHERIT FALSE carries no table privileges. The receipt lists the edge
+    with inherit=no (not as a source of privileges), and the verdict stays yes because the effective set is clean."""
+    if _pg_version(pg) < 160000:
+        pytest.skip("per-grant inherit_option exists from Postgres 16")
+    _roles(pg)
+    try:
+        pg.psql(f"create role {EXTRA} nologin; grant all on public.telegram_state to {EXTRA};"
+                f"grant {EXTRA} to anon with inherit false;")
+        assert _effective(pg, "telegram_state", "anon") == ""
+        out = _verify_grants(pg)
+        members = out.split("## role memberships", 1)[1].splitlines()[1]
+        assert f"anon <- {EXTRA} inherit=no" in members
+        assert "verdict anon=yes" in out
+    finally:
+        _drop_extra(pg)
 
 
 def test_maintain_inherited_through_membership_is_caught_where_a_seven_privilege_check_says_exact(pg):

@@ -63,13 +63,20 @@ grants() {
   dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select r.rolname || ' bypassrls=' || r.rolbypassrls
     || ' effective=' || coalesce(nullif($eff, ''), 'none')
     from pg_roles r where r.rolname in ('service_role', 'anon', 'authenticated', 'authenticator') order by 1"
-  echo "## role memberships (roles these roles inherit from, transitively)"
-  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "with recursive m(member, granted) as (
-      select r.oid, a.roleid from pg_roles r join pg_auth_members a on a.member = r.oid
+  # Each membership edge carries whether privileges flow through it: on Postgres 16+ that is the grant's own
+  # inherit_option; before 16 it is the member role's rolinherit. A chain inherits only if every edge does
+  # (has_table_privilege above already applies this; the line below shows why).
+  local inh
+  if [ "$ver" -ge 160000 ]; then inh="a.inherit_option"; else inh="(select rolinherit from pg_roles x where x.oid = a.member)"; fi
+  echo "## role memberships (transitive; inherit=yes means the granted role's privileges reach the member)"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "with recursive m(member, granted, inh) as (
+      select r.oid, a.roleid, $inh from pg_roles r join pg_auth_members a on a.member = r.oid
       where r.rolname in ('service_role', 'anon', 'authenticated', 'authenticator')
-      union select m.member, a.roleid from m join pg_auth_members a on a.member = m.granted)
-    select coalesce(string_agg(pg_get_userbyid(member) || ' <- ' || pg_get_userbyid(granted), '; '
-      order by pg_get_userbyid(member), pg_get_userbyid(granted)), 'none') from m"
+      union select m.member, a.roleid, m.inh and $inh from m join pg_auth_members a on a.member = m.granted)
+    select coalesce(string_agg(pg_get_userbyid(member) || ' <- ' || pg_get_userbyid(granted)
+      || ' inherit=' || case when inh then 'yes' else 'no' end, '; '
+      order by pg_get_userbyid(member), pg_get_userbyid(granted)), 'none')
+    from (select member, granted, bool_or(inh) as inh from m group by member, granted) m"
   echo "## verdict (yes = as required; NO = a privilege the migration does not allow, or a missing role)"
   dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "with w(rolname, want) as (values
       ('service_role', 'DELETE,INSERT,SELECT,UPDATE'), ('anon', ''), ('authenticated', ''))
