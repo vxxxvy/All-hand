@@ -15,7 +15,22 @@
 -- Isolation: every row carries `space` (the sha256 of the owner's memory key, as public.memories). The functions
 -- take the space as a required argument and never read across spaces. RLS on, no policies; only service_role.
 
+-- resolve `vector` wherever pgvector lives (see the check below); session-local, the database default is untouched
+set search_path = public, extensions, pg_temp;
+
 create extension if not exists vector;
+
+-- pgvector may live outside public: Supabase-style setups (production included) install extensions into the
+-- `extensions` schema. The two functions pin their search_path, so it must name that schema too. Refuse, with a
+-- clear message, if the type is somewhere this file does not cover (rather than failing later inside a function).
+do $$
+declare s text;
+begin
+  select n.nspname into s from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'vector';
+  if s is null or s not in ('public', 'extensions') then
+    raise exception 'pgvector is installed in schema %, expected public or extensions; 004 not applied', s;
+  end if;
+end $$;
 
 -- lifecycle on the items themselves: a superseded item is kept (with a link to what replaced it), not deleted
 alter table public.memories add column if not exists status text not null default 'active';
@@ -77,7 +92,7 @@ alter table public.memory_edges enable row level security;
 -- nearest items to a query vector, in one space and one model, active items only
 create or replace function public.agos_memory_match(p_space text, p_model text, p_query text, p_k int default 20)
 returns table (item_id text, score double precision)
-language sql stable security invoker set search_path = public, pg_temp as $$
+language sql stable security invoker set search_path = public, extensions, pg_temp as $$
   select v.item_id, 1 - (v.embedding <=> p_query::vector) as score
   from public.memory_vectors v join public.memories m on m.id = v.item_id and m.space = v.space
   where v.space = p_space and v.model = p_model and m.status = 'active'
@@ -88,7 +103,7 @@ $$;
 -- breadth-first neighbourhood of seed nodes over active edges, both directions, up to p_depth hops (max 3)
 create or replace function public.agos_memory_neighbors(p_space text, p_seeds text[], p_depth int default 2)
 returns table (node text, kind text, hops int, via text)
-language sql stable security invoker set search_path = public, pg_temp as $$
+language sql stable security invoker set search_path = public, extensions, pg_temp as $$
   with recursive walk(node, kind, hops, via, path) as (
     select s, 'seed'::text, 0, null::text, array[s] from unnest(p_seeds) s
     union all
