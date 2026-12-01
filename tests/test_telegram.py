@@ -125,9 +125,13 @@ def test_owner_message_starts_a_run_with_free_router(bot, monkeypatch):
     class R:
         id = "run123"
 
-    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web"):
-        seen.update(goal=req.goal, owner=owner, cfg=cfg, source=source)
-        return R()
+    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", run_id=None, gate=None):
+        seen.update(goal=req.goal, owner=owner, cfg=cfg, source=source, run_id=run_id)
+        r = R()
+        r.id = run_id or r.id
+        if gate:
+            await gate(r)
+        return r
 
     monkeypatch.setattr(main, "launch", fake_launch)
     _update(c, secret, 10, "حلل سوق القهوة في جدة")
@@ -135,7 +139,7 @@ def test_owner_message_starts_a_run_with_free_router(bot, monkeypatch):
     assert seen["owner"] == hashlib.sha256(OWNER_KEY.encode()).hexdigest()
     from app import providers
     assert isinstance(seen["cfg"], providers.RouterConfig)
-    assert "run123" in bot.texts()
+    assert seen["run_id"] and seen["run_id"] in bot.texts()  # the run id is derived from the update
     n = len(bot.sent())
     _update(c, secret, 10, "حلل سوق القهوة في جدة")  # the same update again: ignored
     assert len(bot.sent()) == n

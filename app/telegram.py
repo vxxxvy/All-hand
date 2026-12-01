@@ -16,10 +16,22 @@ Security
 - Telegram is the owner's channel, not a public one: there is no paid messaging and no outbound message to anyone else.
 
 State (app/tg_state.py)
-- Everything the chat waits for (pairing code, seen updates, the pending conversation, agents' questions, plan and
-  intake decisions, result deliveries) is a durable row, written before the bot acknowledges it, read back after a
-  restart. Process memory holds only wake-up handles (_WAITERS) and watcher tasks (_WATCH), both rebuilt or not needed
-  after a restart; neither is a source of truth.
+- Inbox: every update is stored (sealed) before Telegram is told "ok", then processed under a lease. An update whose
+  processing was cut (crash, kill, deploy) is processed again by the next process from the stored copy: the owner
+  never has to send it again. What the update was found to be (a task, the answer to question X, ...) is recorded
+  once (its route), and every effect is keyed by the update: a task id derived from it, answers and decisions tagged
+  with it, replies queued under it. Processing it twice therefore has the effect of processing it once.
+- Answers: saved first (question row), then the chat's pending pointer closed, then the waiting agent woken, then the
+  owner told. A crash between any two steps is completed by re-processing; the pointer never closes before the
+  answer exists (a stale open pointer is closed on the next read).
+- Tasks: the watch row (where the result goes) is written before the run is started, and the run claims it
+  (registered -> running) before its first step; if the row cannot be written, nothing starts.
+- Outbox: replies to an update and every result are queued rows, sent with retries; "sent" is recorded only after
+  Telegram answered ok. Guarantee: at least once, de-duplicated per message key. Telegram has no idempotency key, so
+  a crash after Telegram accepted a message but before "sent" was saved sends that one message again (bounded: one
+  message, once per such crash). Never: a message recorded as sent that Telegram did not accept.
+- Approvals and intake answers: the saved decision is the truth; it becomes "applied" only after the run saved it.
+- Process memory holds only wake-up handles (_WAITERS) and watcher tasks (_WATCH); neither is a source of truth.
 - If the store cannot be reached the webhook answers 503 (Telegram delivers the update again later) and no message is
   turned into a task while its conversation state is unknown.
 """
@@ -58,12 +70,15 @@ PROTECTED = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "TELEGRAM_LINK", "
 # In memory only: wake-up handles for agents waiting in this process, and the watcher task of each live run.
 _WAITERS: dict = {}  # question id -> asyncio future of the agent waiting in this process (not the question itself)
 _WATCH: dict = {}  # run id -> watcher task (its durable side is the "watch" row)
-UPDATE: contextvars.ContextVar = contextvars.ContextVar("telegram_update", default=None)  # (bot, update_id) being handled
-STARTED_AT = time.time()  # updates claimed before this were claimed by an earlier process
+UPDATE: contextvars.ContextVar = contextvars.ContextVar("telegram_update", default=None)  # inbox key being processed
+_SEQ: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_seq", default=None)  # replies of that update
+INSTANCE = secrets.token_hex(6)  # this process; an inbox lease held by another instance id is a dead process's
+RETRY_AFTER = 10  # seconds: an update still "received" this long after arriving is processed by the state loop
+STATE_TICK = 5
 FINAL = ("done", "partial", "failed", "cancelled", "needs_input")
 LOG = logging.getLogger("agos.telegram")
 STATS = {"update_errors": 0, "received": 0, "rejected": 0, "sent": 0, "send_errors": 0, "runs_started": 0, "secrets_stored": 0,
-         "duplicates": 0, "state_errors": 0, "recovered": 0}
+         "duplicates": 0, "state_errors": 0, "recovered": 0, "replayed": 0, "outbox_retries": 0}
 STATE_DOWN = "لم أستطع الوصول إلى سجل المحادثة الدائم الآن، فلم أعالج رسالتك. أعد إرسالها بعد قليل."
 
 
@@ -301,49 +316,186 @@ async def webhook(request: Request, background: BackgroundTasks,
     uid = upd.get("update_id")
     if not isinstance(uid, int):
         raise HTTPException(400, "bad update")
-    try:  # recorded durably before Telegram is told "ok": a redelivery (even after a restart) is not processed again
-        fresh = await tg_state.claim_update(_bot(), uid, "callback" if "callback_query" in upd else "message")
+    try:  # stored (sealed) before Telegram is told "ok": a crash after this point loses nothing
+        fresh = await tg_state.receive_update(_bot(), uid, "callback" if "callback_query" in upd else "message", upd)
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
         raise HTTPException(503, "state store unavailable") from None  # Telegram retries later; nothing was done
+    tg_state.crashpoint("inbox.after_receive")
     if not fresh:
         STATS["duplicates"] += 1
         return {"ok": True}
     STATS["received"] += 1
-    background.add_task(handle_update, upd)
+    background.add_task(process_update, tg_state.ukey(_bot(), uid))
     return {"ok": True}  # answer Telegram at once; the work happens after
 
 
-async def handle_update(upd: dict) -> None:
-    ref = (_bot(), upd.get("update_id")) if isinstance(upd.get("update_id"), int) else None
-    tok = UPDATE.set(ref)
-    final = "done"
+async def process_update(key: str, force: bool = False) -> str | None:
+    """Process one stored update under a lease (once at a time). Returns the final inbox status, or None if another
+    worker holds it / it is finished. Called by the webhook, the state loop and startup recovery alike."""
+    try:
+        got = await tg_state.lease_update(key, INSTANCE, force=force)
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return None
+    if not got:
+        return None
+    if got.get("failed"):  # failed MAX_ATTEMPTS times: given up, and the owner is told (never silently dropped)
+        lk = link() if enabled() else None
+        if lk:
+            await _enqueue_send(f"{key}:gaveup", lk, "تعذر علي معالجة رسالة منك بعد عدة محاولات، فتوقفت عن "
+                                                     "إعادة المحاولة. أعد إرسالها إن كانت ما زالت مطلوبة.")
+        return "failed"
+    if got["attempts"] > 1:
+        STATS["replayed"] += 1
+    final = await _handle(key, got.get("body") or {})
+    if final == "retry":
+        try:
+            await tg_state.release_update(key, RETRY_AFTER)
+        except tg_state.Unavailable:
+            STATS["state_errors"] += 1  # the lease expires; the state loop takes it again
+        return "received"
+    try:
+        await tg_state.finish_update(key, final)
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1  # processed; re-processing it is idempotent
+    return final
+
+
+async def _handle(key: str | None, upd: dict) -> str:
+    tok, stok = UPDATE.set(key), _SEQ.set([0])
     try:
         if "callback_query" in upd:
             await _on_callback(upd["callback_query"])
         elif "message" in upd:
             await _on_message(upd["message"])
+        return "done"
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return "retry"  # the store went away mid-way: the stored update is processed again later
     except Exception as e:  # noqa: BLE001 - one bad update must not break the bot
-        final = "failed"
         STATS["update_errors"] += 1
         tb = e.__traceback__
         while tb and tb.tb_next:
             tb = tb.tb_next
         # the type and the code line only: an exception message could quote the owner's text
         LOG.warning("telegram update failed: %s at line %s", type(e).__name__, tb.tb_lineno if tb else "?")
+        return "failed"
     finally:
         UPDATE.reset(tok)
-        if ref:
-            try:
-                await tg_state.mark_update(*ref, final, expect=("claimed", "launching", "started"))
-            except tg_state.Unavailable:
-                STATS["state_errors"] += 1
+        _SEQ.reset(stok)
 
 
-async def _mark_update(status: str, run_id: str | None = None) -> None:
-    ref = UPDATE.get()
-    if ref:
-        await tg_state.mark_update(*ref, status, run_id=run_id)
+async def handle_update(upd: dict) -> None:
+    """Process an update that is not in the inbox (tests, internal callers): same handlers, no durability."""
+    uid = upd.get("update_id")
+    if isinstance(uid, int):
+        k = tg_state.ukey(_bot(), uid)
+        try:
+            if await tg_state.receive_update(_bot(), uid, "callback" if "callback_query" in upd else "message", upd) \
+                    or (await tg_state.get_update(k) or {}).get("status") in ("received", "processing"):
+                await process_update(k)
+                return
+        except tg_state.Unavailable:
+            STATS["state_errors"] += 1
+            return
+        STATS["duplicates"] += 1
+        return
+    await _handle(None, upd)
+
+
+async def _route(compute) -> dict:
+    """What the update being processed is, recorded the first time: a re-processing follows the same route."""
+    r = compute()
+    key = UPDATE.get()
+    if not key:
+        return r
+    return await tg_state.set_route(key, r)
+
+
+# ------------------------------------------------------------------ replies (outbox)
+def _idem() -> str | None:
+    key, seq = UPDATE.get(), _SEQ.get()
+    if not key or seq is None:
+        return None
+    seq[0] += 1
+    return f"{key}:r{seq[0]}"
+
+
+async def say(cid: int, text: str, buttons: list | None = None, idem: str | None = None) -> dict:
+    """A reply. While an update is processed it goes through the outbox under a key derived from the update and the
+    reply's position, so a re-processed update does not repeat replies already sent. Outside an update: sent now."""
+    idem = idem or _idem()
+    lk = link() if enabled() else None
+    if not idem or not lk:
+        return await send(cid, text, buttons)
+    try:
+        await tg_state.enqueue(idem, lk["owner"], cid, None, "sendMessage", {"text": text, "buttons": buttons})
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return await send(cid, text, buttons)
+    return await _send_out(tg_state.okey(idem)) or {"ok": None}
+
+
+async def _enqueue_send(idem: str, lk: dict, text: str, buttons: list | None = None, run_id: str | None = None,
+                        cid: int | None = None) -> None:
+    await tg_state.enqueue(idem, lk["owner"], lk["chat_id"] if cid is None else cid, run_id, "sendMessage",
+                           {"text": text, "buttons": buttons})
+    await _send_out(tg_state.okey(idem))
+
+
+async def _send_out(key: str) -> dict | None:
+    """Send one outbox message under a lease. Recorded "sent" only with Telegram's ok in hand; anything else is
+    a retry (backoff) and, after OUT_MAX_ATTEMPTS, "dead" (kept, counted in /health)."""
+    try:
+        it = await tg_state.lease_out(key, INSTANCE)
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return None
+    if not it:
+        return None
+    tg_state.crashpoint("outbox.before_send")
+    c = it["content"] or {}
+    if it["method"] == "sendDocument":
+        r = await _send_doc(it["chat_id"], c)
+    else:
+        r = await _send_parts(it["chat_id"], c.get("text") or "", c.get("buttons"))
+    tg_state.crashpoint("outbox.after_send")
+    try:
+        if r.get("ok") is True:
+            await tg_state.out_sent(key, it["rev"], {"message_id": (r.get("result") or {}).get("message_id")
+                                                     if isinstance(r.get("result"), dict) else None})
+        else:
+            STATS["outbox_retries"] += 1
+            await tg_state.out_failed(key, it["rev"], str(r.get("description") or "not ok"), it["attempts"])
+        if it.get("run_id"):
+            await _maybe_delivered(it["run_id"])
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1  # the lease expires and the message is retried (at least once)
+    return r
+
+
+async def _send_parts(chat_id: int, text: str, buttons: list | None) -> dict:
+    """Like send(), but stops at the first part Telegram did not accept (the whole message is then retried)."""
+    parts = [text[i:i + MSG_LIMIT] for i in range(0, max(1, len(text)), MSG_LIMIT)][:6] or [""]
+    out = {}
+    for n, part in enumerate(parts):
+        p = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
+        if buttons and n == len(parts) - 1:
+            p["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+        out = await call("sendMessage", p)
+        if out.get("ok") is not True:
+            return out
+        STATS["sent"] += 1
+    return out
+
+
+async def flush_outbox() -> int:
+    n = 0
+    for row in await tg_state.due_outbox():
+        r = await _send_out(row["key"])
+        n += bool(r and r.get("ok") is True)
+    return n
 
 
 def _is_owner(lk: dict | None, chat: dict, user: dict) -> bool:
@@ -364,48 +516,56 @@ async def _on_message(m: dict) -> None:
             lk2 = link() or {}
             lk2["username"] = user.get("username") or user.get("first_name", "")
             _save_link(lk2)
-            await send(chat["id"], "أهلًا بك. هذا البوت مربوط بحسابك في AGOS.\n"
+            await say(chat["id"], "أهلًا بك. هذا البوت مربوط بحسابك في AGOS.\n"
                                    "ستصلك هنا رموز الدخول، وتقدّم المهام، والأسئلة، وطلبات الموافقة.\n\n" + HELP)
             return
         code = text[len("/start"):].strip().upper() if text.startswith("/start") else ""
         pr = None
         if code:
             try:  # the code is looked up by its hash and can be used once (atomic), even after a restart
-                pr = await tg_state.consume_pair(hashlib.sha256(code.encode()).hexdigest())
+                pr = await tg_state.consume_pair(hashlib.sha256(code.encode()).hexdigest(), by=UPDATE.get())
             except tg_state.Unavailable:
+                if UPDATE.get():
+                    raise  # the stored update is processed again when the store is back
                 STATS["state_errors"] += 1
-                await send(chat["id"], STATE_DOWN)
+                await say(chat["id"], STATE_DOWN)
                 return
         if pr:
             new = {"chat_id": chat["id"], "user_id": user.get("id"), "username": user.get("username") or user.get("first_name", ""),
                    "owner": pr["owner"], "memory_space": (pr.get("payload") or {}).get("memory_space"), "provider": "auto",
                    "approve_plan": False, "at": int(time.time())}
             _save_link(new)
-            await send(chat["id"], "تم الربط. أنا AGOS، وهذه محادثتك الخاصة معي.\n\n" + HELP)
+            await say(chat["id"], "تم الربط. أنا AGOS، وهذه محادثتك الخاصة معي.\n\n" + HELP)
             return
         STATS["rejected"] += 1
         if text.startswith("/start"):
-            await send(chat["id"], "هذا البوت خاص بمالكه. للربط أنشئ رمزًا من إعدادات AGOS ثم أرسله هنا.")
+            await say(chat["id"], "هذا البوت خاص بمالكه. للربط أنشئ رمزًا من إعدادات AGOS ثم أرسله هنا.")
         return
     cid = chat["id"]
     try:
         pend = await _pending(cid, lk)
     except tg_state.Unavailable:  # unknown conversation state: never guess (a reply must not become a task)
+        if UPDATE.get():
+            raise  # stored: processed again when the store is back, the owner does not resend it
         STATS["state_errors"] += 1
-        await send(cid, STATE_DOWN)
+        await say(cid, STATE_DOWN)
         return
-    if pend and pend["kind"] == "secret" and text and not text.startswith("/"):
-        await call("deleteMessage", {"chat_id": cid, "message_id": m.get("message_id")})  # the value leaves the chat
-        try:
-            d = vault.put(pend["name"], text, "telegram")
-        except vault.VaultError as e:
-            await send(cid, f"تعذر حفظ {pend['name']}: {e}")
-            return
-        STATS["secrets_stored"] += 1
-        await _close_pending(cid, lk, pend, "answered")
-        await send(cid, f"حُفظ {pend['name']} في الخزنة (البصمة {d['fingerprint']}). حذفتُ رسالتك من المحادثة، ولا تظهر القيمة في أي سجل.")
-        if pend.get("ask"):  # an agent asked for this: it gets the name, never the value
-            await _record_answer(cid, lk, pend["ask"], None, vault_name=pend["name"])
+
+    def compute() -> dict:
+        if pend and pend["kind"] == "secret" and text and not text.startswith("/"):
+            return {"r": "secret", "name": pend["name"], "ask": pend.get("ask"), "rev": pend.get("rev")}
+        if text.startswith("/"):
+            return {"r": "command"}
+        if pend and pend["kind"] == "clarify" and text:
+            left = [q["key"] for q in pend["questions"] if q["key"] not in (pend.get("answers") or {})]
+            return {"r": "clarify", "run": pend.get("run"), "qkey": left[0] if left else None}
+        if pend and pend["kind"] == "ask" and text:
+            return {"r": "ask", "qid": pend["qid"], "rev": pend.get("rev")}
+        return {"r": "task"} if text else {"r": "none"}
+    route = await _route(compute)
+    r = route["r"]
+    if r == "secret":
+        await _secret_answer(cid, lk, m, text, route)
         return
     if text and not text.startswith("/"):
         from . import sensitive
@@ -413,18 +573,34 @@ async def _on_message(m: dict) -> None:
         if found:  # a password / key / code never becomes a task, a prompt or a log line
             await _store_sensitive(cid, m, found)
             return
-    if text.startswith("/"):
+    if r == "command":
         await _command(cid, lk, text)
-        return
-    if pend and pend["kind"] == "clarify" and text:
-        await _clarify_answer(cid, lk, pend, text)
-        return
-    if pend and pend["kind"] == "ask" and text:
-        await _close_pending(cid, lk, pend, "answered")
-        await _record_answer(cid, lk, pend["qid"], text)
-        return
-    if text:
+    elif r == "clarify":
+        await _clarify_answer(cid, lk, route, text)
+    elif r == "ask":
+        await _record_answer(cid, lk, route["qid"], text, pointer_rev=route.get("rev"))
+    elif r == "task":
         await start_task(cid, lk, text)
+
+
+async def _secret_answer(cid: int, lk: dict, m: dict, text: str, route: dict) -> None:
+    """The value goes to the vault, the message leaves the chat; then (if an agent asked) the answer is saved, and
+    only then is the chat's pending pointer closed. Each step is safe to repeat."""
+    await call("deleteMessage", {"chat_id": cid, "message_id": m.get("message_id")})  # the value leaves the chat
+    try:
+        d = vault.put(route["name"], text, "telegram")
+    except vault.VaultError as e:
+        await say(cid, f"تعذر حفظ {route['name']}: {e}")
+        return
+    STATS["secrets_stored"] += 1
+    tg_state.crashpoint("secret.after_vault")
+    if route.get("ask"):  # an agent asked for this: it gets the name, never the value
+        await _record_answer(cid, lk, route["ask"], None, vault_name=route["name"], pointer_rev=route.get("rev"),
+                             confirm=f"حُفظ {route['name']} في الخزنة (البصمة {d['fingerprint']}). حذفتُ رسالتك "
+                                     "من المحادثة، ولا تظهر القيمة في أي سجل.")
+        return
+    await _close_pending(cid, lk, {"rev": route.get("rev")}, "answered")
+    await say(cid, f"حُفظ {route['name']} في الخزنة (البصمة {d['fingerprint']}). حذفتُ رسالتك من المحادثة، ولا تظهر القيمة في أي سجل.")
 
 
 async def _pending(cid: int, lk: dict) -> dict | None:
@@ -448,41 +624,58 @@ async def _pending(cid: int, lk: dict) -> dict | None:
         a = await tg_state.get_ask(qid, lk["owner"])
         alive = bool(a and a["open"])
         p["detached"] = qid not in _WAITERS
+        if a and a.get("status") == "answered":  # answered (web, or this update before a crash): the pointer follows
+            p["closed_as"] = "answered"
     if not alive:
-        await tg_state.close_pending(cid, lk["owner"], p["rev"], "closed")
+        await tg_state.close_pending(cid, lk["owner"], p["rev"], p.get("closed_as", "closed"))
         return None
     return p
 
 
 async def _close_pending(cid: int, lk: dict, p: dict, status: str) -> None:
+    """Close the chat's pointer, only the version that was read (rev): a newer question is never closed by it."""
+    if not p.get("rev"):
+        return
     try:
         await tg_state.close_pending(cid, lk["owner"], p.get("rev"), status)
     except tg_state.Unavailable:  # the question row is the truth; a stale pointer is closed on the next read
         STATS["state_errors"] += 1
 
 
-async def _record_answer(cid: int, lk: dict, qid: str, text: str | None, vault_name: str | None = None) -> bool:
-    """Save the owner's answer durably first; only then wake the waiting agent and confirm to the owner."""
+async def _record_answer(cid: int, lk: dict, qid: str, text: str | None, vault_name: str | None = None,
+                         pointer_rev: str | None = None, confirm: str | None = None) -> bool:
+    """1) save the answer (question row, tagged with this update), 2) close the chat's pointer, 3) wake the waiting
+    agent, 4) tell the owner. Re-processing the same update after a crash at any step completes the rest."""
+    by = UPDATE.get()
     try:
-        ok = await tg_state.answer_ask(qid, lk["owner"], text, vault_name=vault_name)
-        a = await tg_state.get_ask(qid, lk["owner"]) if ok else None
+        ok = await tg_state.answer_ask(qid, lk["owner"], text, vault_name=vault_name, by=by)
     except tg_state.Unavailable:
+        if by:
+            raise  # nothing saved yet; the stored update is processed again
         STATS["state_errors"] += 1
-        await send(cid, "لم أستطع حفظ إجابتك الآن، فلم أرسلها إلى الفريق. أعد إرسالها بعد قليل.")
+        await say(cid, "لم أستطع حفظ إجابتك الآن، فلم أرسلها إلى الفريق. أعد إرسالها بعد قليل.")
         return False
+    tg_state.crashpoint("answer.after_save")
     if not ok:
-        await send(cid, "هذا السؤال أُجيب عنه أو انتهت مهلته؛ لم أعدّ رسالتك إجابة ولا مهمة جديدة.")
+        await _close_pending(cid, lk, {"rev": pointer_rev}, "closed")
+        await say(cid, "هذا السؤال أُجيب عنه أو انتهت مهلته؛ لم أعدّ رسالتك إجابة ولا مهمة جديدة.")
         return False
+    await _close_pending(cid, lk, {"rev": pointer_rev}, "answered")
+    tg_state.crashpoint("answer.after_close")
+    a = await tg_state.get_ask(qid, lk["owner"])
     reply = _answer_text(text, vault_name)
     fut = _WAITERS.get(qid)
+    if confirm:
+        await say(cid, confirm)
     if fut and not fut.done():
         fut.set_result(reply)
+        tg_state.crashpoint("answer.after_wake")
         if text is not None:
-            await send(cid, "وصلت إجابتك، ويكمل الفريق العمل.")
-    else:
+            await say(cid, "وصلت إجابتك، ويكمل الفريق العمل.")
+    elif fut is None:
         rid = (a or {}).get("run", "")
-        await send(cid, f"حفظتُ إجابتك. المهمة {rid} ليست قيد التشغيل الآن (توقفت بإعادة تشغيل الخادم)، "
-                        f"وستُستخدم الإجابة عند استكمالها دون أن أسألك مرة أخرى.", [[("استكمل الآن", f"rs:{rid}")]])
+        await say(cid, f"حفظتُ إجابتك. المهمة {rid} ليست قيد التشغيل الآن (توقفت بإعادة تشغيل الخادم)، "
+                       f"وستُستخدم الإجابة عند استكمالها دون أن أسألك مرة أخرى.", [[("استكمل الآن", f"rs:{rid}")]])
     return True
 
 
@@ -503,10 +696,10 @@ async def _command(cid: int, lk: dict, text: str) -> None:
     cmd, _, arg = text.partition(" ")
     cmd, arg = cmd.split("@")[0].lower(), arg.strip()
     if cmd in ("/start", "/help"):
-        await send(cid, HELP)
+        await say(cid, HELP)
     elif cmd == "/new":
         if not arg:
-            await send(cid, "اكتب نص المهمة بعد /new، أو أرسله مباشرة دون أمر.")
+            await say(cid, "اكتب نص المهمة بعد /new، أو أرسله مباشرة دون أمر.")
         else:
             await start_task(cid, lk, arg)
     elif cmd == "/runs":
@@ -519,21 +712,21 @@ async def _command(cid: int, lk: dict, text: str) -> None:
             seen.add(r["id"])
             st = store.effective_status(r, live=r["id"] in main.RUNS)
             lines.append(f"{r['id']} — {STATUS_AR.get(st, st)} — {(r.get('goal') or '')[:70]}")
-        await send(cid, "\n".join(lines[:8]) or "لا توجد مهام بعد.")
+        await say(cid, "\n".join(lines[:8]) or "لا توجد مهام بعد.")
     elif cmd == "/status":
         from . import providers, resumer
         running = [r for r in main.RUNS.values() if r.status == "running"]
-        await send(cid, f"AGOS يعمل. مهام جارية الآن: {len(running)}.\nمزودو النماذج: {', '.join(providers.names()) or 'لا شيء'}\n"
+        await say(cid, f"AGOS يعمل. مهام جارية الآن: {len(running)}.\nمزودو النماذج: {', '.join(providers.names()) or 'لا شيء'}\n"
                         f"الاستئناف التلقائي: {'مفعّل' if resumer.enabled() else 'غير مفعّل'}\n"
                         f"مصدر النماذج لمهام Telegram: {lk.get('provider', 'auto')}")
     elif cmd == "/cancel":
         run = main.RUNS.get(arg)
         t = main.TASKS.get(arg)
         if not run or run.owner != lk["owner"] or not t:
-            await send(cid, "لا توجد مهمة جارية بهذا المعرف.")
+            await say(cid, "لا توجد مهمة جارية بهذا المعرف.")
         else:
             t.cancel()
-            await send(cid, f"أوقفتُ المهمة {arg}. عملها المنجز محفوظ ويمكن استكماله بـ /resume {arg}.")
+            await say(cid, f"أوقفتُ المهمة {arg}. عملها المنجز محفوظ ويمكن استكماله بـ /resume {arg}.")
     elif cmd == "/resume":
         await resume_task(cid, lk, arg)
     elif cmd == "/requests":
@@ -541,27 +734,27 @@ async def _command(cid: int, lk: dict, text: str) -> None:
     elif cmd == "/secret":
         name = arg.upper()
         if not SECRET_NAME.match(name) or name in PROTECTED:
-            await send(cid, "اكتب اسمًا بالأحرف الإنجليزية الكبيرة، مثل: /secret GROQ_API_KEY")
+            await say(cid, "اكتب اسمًا بالأحرف الإنجليزية الكبيرة، مثل: /secret GROQ_API_KEY")
         else:
             try:
                 await tg_state.set_pending(cid, lk["owner"], {"kind": "secret", "name": name}, PAIR_TTL)
             except tg_state.Unavailable:
                 STATS["state_errors"] += 1
-                await send(cid, STATE_DOWN)
+                await say(cid, STATE_DOWN)
                 return
-            await send(cid, f"أرسل الآن قيمة {name} في رسالة واحدة. سأحفظها مشفرة وأحذف رسالتك من المحادثة.")
+            await say(cid, f"أرسل الآن قيمة {name} في رسالة واحدة. سأحفظها مشفرة وأحذف رسالتك من المحادثة.")
     elif cmd == "/secrets":
         items = vault.listing()
-        await send(cid, "\n".join(f"{s['name']} — {s['fingerprint']}" for s in items) or "الخزنة فارغة.")
+        await say(cid, "\n".join(f"{s['name']} — {s['fingerprint']}" for s in items) or "الخزنة فارغة.")
     elif cmd == "/mode":
         if arg not in ("auto", "free"):
-            await send(cid, "استخدم /mode auto (كل المزودين المجانيين) أو /mode free (Pollinations فقط).")
+            await say(cid, "استخدم /mode auto (كل المزودين المجانيين) أو /mode free (Pollinations فقط).")
         else:
             lk["provider"] = arg
             _save_link(lk)
-            await send(cid, f"مصدر النماذج لمهام Telegram: {arg}.")
+            await say(cid, f"مصدر النماذج لمهام Telegram: {arg}.")
     else:
-        await send(cid, "أمر غير معروف.\n\n" + HELP)
+        await say(cid, "أمر غير معروف.\n\n" + HELP)
 
 
 STATUS_AR = {"running": "تعمل", "done": "اكتملت", "partial": "اكتملت جزئيًا", "failed": "فشلت", "cancelled": "أُوقفت",
@@ -614,33 +807,80 @@ async def _store_sensitive(cid: int, m: dict, found: dict) -> None:
     rest = sensitive.mask(found["rest"])
     if len(rest.replace("•••", "").split()) > 4:
         lines.append("إن كانت في رسالتك مهمة، أرسلها في رسالة منفصلة دون كلمة المرور، وسأستخدم الحساب المحفوظ.")
-    await send(cid, "\n".join(lines))
+    await say(cid, "\n".join(lines))
+
+
+def _run_id_for(kind: str) -> str | None:
+    """The id of the run this update starts: derived from the update, so processing it again names the same run."""
+    key = UPDATE.get()
+    return hashlib.sha256(f"{key}|{kind}".encode()).hexdigest()[:12] if key else None
+
+
+async def _launch_once(cid: int, lk: dict, kind: str, make):
+    """Start at most one run for the update being processed. The watch row (where the result goes) is written
+    first; the run claims it (registered -> running) inside its own task before any step. Returns (run, state):
+    "started", "duplicate" (an earlier attempt started it), or raises Unavailable (nothing started; retried)."""
+    from . import main
+    rid = _run_id_for(kind)
+    if rid is None:  # not from a stored update (direct internal call): no recovery record to key it on
+        return await make(None, None), "started"
+    if rid in main.RUNS:
+        return main.RUNS[rid], "duplicate"
+    w = await tg_state.get_watch(rid)
+    if w and w["status"] != "registered":
+        return None, "duplicate"  # started by an earlier attempt (that process died: reconciled from the watch row)
+    await tg_state.register_watch(rid, lk["owner"], cid, True, origin=UPDATE.get())
+    tg_state.crashpoint("launch.after_register")
+    fut = asyncio.get_running_loop().create_future()
+    here = asyncio.current_task()
+
+    async def gate(run) -> bool:
+        if asyncio.current_task() is not here:  # the run's own task: its messages are not replies to this update
+            UPDATE.set(None)
+            _SEQ.set(None)
+        try:
+            ok = await tg_state.start_watch(run.id)
+        except tg_state.Unavailable:
+            ok = None
+        if not fut.done():
+            fut.set_result(ok)
+        return bool(ok)
+    run = await make(rid, gate)
+    try:  # the gate is the first thing the run's task does
+        res = await asyncio.wait_for(asyncio.shield(fut), 30)
+    except asyncio.TimeoutError:
+        res = None  # if it starts later it owns the watch row, and a retry of this update sees it as started
+    tg_state.crashpoint("launch.after_gate")
+    if res is None:
+        raise tg_state.Unavailable("watch row could not be claimed")
+    if res is False:
+        return None, "duplicate"
+    STATS["runs_started"] += 1
+    return run, "started"
 
 
 async def start_task(cid: int, lk: dict, goal: str):
     from . import main
     if main._running() >= main.MAX_CONCURRENT_RUNS:
-        await send(cid, "الخادم مشغول بمهام أخرى الآن؛ أرسل المهمة بعد قليل.")
+        await say(cid, "الخادم مشغول بمهام أخرى الآن؛ أرسل المهمة بعد قليل.")
         return None
     try:
         cfg = _cfg(lk)
     except Exception as e:  # noqa: BLE001
-        await send(cid, f"لا يمكن البدء: {e}")
+        await say(cid, f"لا يمكن البدء: {e}")
         return None
     req = main.RunRequest(goal=goal[:20000], memory_space=lk.get("memory_space"), approve_plan=bool(lk.get("approve_plan")))
-    try:  # if this process dies between here and "started", recovery tells the owner instead of starting it again
-        await _mark_update("launching")
-    except tg_state.Unavailable:
-        STATS["state_errors"] += 1
-        await send(cid, STATE_DOWN)
-        return None
-    run = await main.launch(req, lk["owner"], cfg, source="telegram")
-    STATS["runs_started"] += 1
-    try:
-        await _mark_update("started", run.id)
-    except tg_state.Unavailable:
-        STATS["state_errors"] += 1
-    await send(cid, f"استلمتُ المهمة ({run.id}). أبدأ بالتحليل والتخطيط، وسأرسل لك التقدم هنا.")
+
+    async def make(rid, gate):
+        return await main.launch(req, lk["owner"], cfg, source="telegram", run_id=rid, gate=gate)
+    run, state = await _launch_once(cid, lk, "task", make)
+    if UPDATE.get():
+        try:
+            await tg_state.note_update(UPDATE.get(), _run_id_for("task"))
+        except tg_state.Unavailable:
+            STATS["state_errors"] += 1
+    rid = run.id if run else _run_id_for("task")
+    await say(cid, f"استلمتُ المهمة ({rid}). أبدأ بالتحليل والتخطيط، وسأرسل لك التقدم هنا.")
     return run
 
 
@@ -648,15 +888,28 @@ async def resume_task(cid: int, lk: dict, run_id: str):
     from . import main
     try:
         prior = await main._resumable(run_id, lk["owner"])
-        run = await main.launch(main.RunRequest(goal=prior["goal"], resume_from=run_id, memory_space=lk.get("memory_space")),
-                                lk["owner"], _cfg(lk), prior=prior, source="telegram")
+        cfg = _cfg(lk)
+
+        async def make(rid, gate):
+            return await main.launch(main.RunRequest(goal=prior["goal"], resume_from=run_id,
+                                                     memory_space=lk.get("memory_space")),
+                                     lk["owner"], cfg, prior=prior, source="telegram", run_id=rid, gate=gate)
+        run, state = await _launch_once(cid, lk, f"resume:{run_id}", make)
+    except tg_state.Unavailable:
+        raise
     except HTTPException as e:
-        await send(cid, f"لا يمكن الاستكمال: {e.detail}")
+        if UPDATE.get() and _run_id_for(f"resume:{run_id}") and (e.status_code == 409):
+            w = await tg_state.get_watch(_run_id_for(f"resume:{run_id}"))
+            if w and w["status"] != "registered":  # this same button press already resumed it
+                await say(cid, f"أستكمل {run_id} من حيث توقفت، في المهمة الجديدة {w['run_id']}. لن يُعاد العمل المنجز.")
+                return None
+        await say(cid, f"لا يمكن الاستكمال: {e.detail}")
         return None
     except Exception as e:  # noqa: BLE001
-        await send(cid, f"لا يمكن الاستكمال: {e}")
+        await say(cid, f"لا يمكن الاستكمال: {e}")
         return None
-    await send(cid, f"أستكمل {run_id} من حيث توقفت، في المهمة الجديدة {run.id}. لن يُعاد العمل المنجز.")
+    rid = run.id if run else _run_id_for(f"resume:{run_id}")
+    await say(cid, f"أستكمل {run_id} من حيث توقفت، في المهمة الجديدة {rid}. لن يُعاد العمل المنجز.")
     return run
 
 
@@ -670,9 +923,11 @@ def on_launch(run, source: str) -> None:
 
 async def _watch(run, lk: dict, verbose: bool) -> None:
     cid = lk["chat_id"]
+    UPDATE.set(None)  # this task's messages are not replies to the update that may have started the run
+    _SEQ.set(None)
     q = run.subscribe()
     try:
-        try:  # the durable side: after a restart, recover() still knows this chat waits for this run's result
+        try:  # the durable side (Telegram runs: written before the run started; web runs: now)
             await tg_state.watch(run.id, lk["owner"], cid, verbose)
         except tg_state.Unavailable:
             STATS["state_errors"] += 1
@@ -722,15 +977,24 @@ async def _report(run, lk: dict, ev: dict, verbose: bool) -> None:
     t = ev["type"]
     rid = run.id
     if t == "run_started" and run.source == "auto_resume":
-        await send(cid, f"عادت حصة النموذج، فاستأنفتُ المهمة تلقائيًا ({rid}): {run.goal[:120]}")
+        await say(cid, f"عادت حصة النموذج، فاستأنفتُ المهمة تلقائيًا ({rid}): {run.goal[:120]}")
     elif t == "plan" and ev.get("scope") == "root" and verbose:
         lines = [f"- {x['id']}: {x['title']}" for x in ev.get("tasks") or []]
-        await send(cid, f"الخطة ({rid}):\n{ev.get('summary', '')}\n\n" + "\n".join(lines))
+        await say(cid, f"الخطة ({rid}):\n{ev.get('summary', '')}\n\n" + "\n".join(lines))
     elif t == "plan_awaiting_approval":
         await _plan_waiting(run, lk)
     elif t == "plan_decision":
+        if ev.get("persisted") is False:
+            return  # the run did not save it: the saved decision stays "decided" and is applied on resume
         try:
-            await tg_state.close_plan(rid, "closed", {k: ev.get(k) for k in ("action", "dropped", "note")})
+            src = (getattr(run, "plan_decision", None) or {}).get("restored_from")
+            if src:
+                await tg_state.mark_applied("plan", src, rid)
+            own = await tg_state.get_plan(rid, lk["owner"])
+            if own and own.get("status") == "decided":
+                await tg_state.mark_applied("plan", rid, rid)
+            else:  # decided elsewhere (web) or timed out: the open row is closed with what happened
+                await tg_state.close_plan(rid, "closed", {k: ev.get(k) for k in ("action", "dropped", "note")})
         except tg_state.Unavailable:
             STATS["state_errors"] += 1
     elif t == "clarification_needed":
@@ -739,6 +1003,9 @@ async def _report(run, lk: dict, ev: dict, verbose: bool) -> None:
             await _clarify_waiting(run, lk, qs, ev.get("blocking") or [])
     elif t in ("clarification_answered", "clarification_timeout"):
         try:
+            if t == "clarification_answered" and ev.get("persisted") is not False:
+                src = (getattr(run, "clarification", None) or {}).get("restored_from")
+                await tg_state.mark_applied("clarify", src or rid, rid)
             p = await tg_state.get_pending(cid, lk["owner"])
             if p and p.get("kind") == "clarify" and p.get("run") == rid:
                 await tg_state.close_pending(cid, lk["owner"], p["rev"], "closed")
@@ -747,33 +1014,71 @@ async def _report(run, lk: dict, ev: dict, verbose: bool) -> None:
     elif t == "task_finished" and verbose and not str(ev.get("task", "")).count("."):
         task = run.tasks.get(ev.get("task")) or {}
         word = "أُنجزت" if ev.get("status") == "done" else "لم تنجح"
-        await send(cid, f"{word} المهمة الفرعية {ev.get('task')}: {task.get('title', '')}")
+        await say(cid, f"{word} المهمة الفرعية {ev.get('task')}: {task.get('title', '')}")
     elif t == "provider_switched":
-        await send(cid, f"انتقلتُ إلى مزود نماذج مجاني آخر ({ev.get('to')}) لأن السابق توقف ({ev.get('reason')}). العمل مستمر.")
+        await say(cid, f"انتقلتُ إلى مزود نماذج مجاني آخر ({ev.get('to')}) لأن السابق توقف ({ev.get('reason')}). العمل مستمر.")
     elif t == "owner_question":
         pass  # sent by ask() itself, with its own pending state
     elif t == "run_paused":
         when = ev.get("resume_after")
         at = time.strftime("%Y-%m-%d %H:%M", time.gmtime(when + 3 * 3600)) + " بتوقيت الرياض" if when else "عند عودة المزود"
-        await send(cid, f"توقفت المهمة {rid} مؤقتًا: {ev.get('message', '')[:300]}\nكل العمل محفوظ. الاستئناف المتوقع: {at}.",
+        await say(cid, f"توقفت المهمة {rid} مؤقتًا: {ev.get('message', '')[:300]}\nكل العمل محفوظ. الاستئناف المتوقع: {at}.",
                    [[("استكمل الآن", f"rs:{rid}")]])
     elif t == "run_finished":
         await _deliver(run, cid)
 
 
 async def _deliver(run, cid: int) -> None:
-    """Send the result once: the delivery is claimed durably first (watching -> delivered), so neither a second
-    watcher nor recovery after a restart sends it again."""
+    """Queue the result (outbox rows keyed by the run: a second watcher or recovery queues nothing new), then send.
+    The watch row says "result_queued" until every part is confirmed by Telegram, then "delivered"."""
+    lk = link() if enabled() else None
+    if not lk:
+        return
     paused = run.status in ("paused_quota", "paused_provider")
     try:
-        claimed = await tg_state.claim_delivery(run.id, "paused" if paused else "delivered", run.status)
-        known = claimed or await tg_state.get_watch(run.id) is not None
-    except tg_state.Unavailable:  # cannot record it: deliver anyway (a missing result is worse than a repeated one)
+        if paused:  # run_paused already told the owner; a resumed run has its own watch
+            await tg_state.set_watch(run.id, "paused", ("registered", "running"), run_status=run.status)
+            return
+        await _queue_result(run, lk, cid)
+    except tg_state.Unavailable:  # not queued: the watch row stays open and the state loop queues it later
         STATS["state_errors"] += 1
-        claimed, known = True, False
-    if known and not claimed:
         return
-    await _send_result(run, cid)
+    for k in ("text", "doc"):
+        await _send_out(tg_state.okey(f"res:{run.id}:{k}"))
+
+
+async def _queue_result(run, lk: dict, cid: int) -> None:
+    from . import export
+    st = STATUS_AR.get(run.status, run.status)
+    body = (run.result or "").strip()
+    head = f"انتهت المهمة {run.id}: {st}."
+    await tg_state.enqueue(f"res:{run.id}:text", lk["owner"], cid, run.id, "sendMessage",
+                           {"text": head + ("\n\n" + body[:MSG_LIMIT * 2] if body else "")})
+    name = next((f["name"] for f in run.files if f.get("verified")), f"agos-{run.id}.md")
+    content = run.deliverable or (export.to_markdown(run.full()) if body else "")
+    if content:
+        await tg_state.enqueue(f"res:{run.id}:doc", lk["owner"], cid, run.id, "sendDocument",
+                               {"name": name, "content": content, "run_id": run.id})
+    tg_state.crashpoint("deliver.after_enqueue")
+    await tg_state.set_watch(run.id, "result_queued", ("registered", "running"), run_status=run.status)
+
+
+async def _send_doc(chat_id: int, c: dict) -> dict:
+    from . import formats
+    name, content, rid = c.get("name") or "agos.md", c.get("content") or "", c.get("run_id") or ""
+    try:  # a Word file opens on any phone; the Markdown is the fallback
+        blob, _ = await asyncio.to_thread(formats.build, "docx", content, formats.title_of(content, rid))
+        doc = (re.sub(r"\.md$", "", name) + ".docx", blob, formats.FORMATS["docx"])
+    except Exception:  # noqa: BLE001
+        doc = (name, content.encode("utf-8"), "text/markdown")
+    return await call("sendDocument", {"chat_id": chat_id, "caption": f"تقرير المهمة {rid}"}, files={"document": doc})
+
+
+async def _maybe_delivered(run_id: str) -> None:
+    """result_queued -> delivered once every result part of the run was confirmed sent."""
+    rows = [r for r in await tg_state.outbox_for_run(run_id) if r["key"].startswith(tg_state.okey(f"res:{run_id}:"))]
+    if rows and all(r["status"] == "sent" for r in rows):
+        await tg_state.set_watch(run_id, "delivered", ("result_queued",))
 
 
 async def _plan_waiting(run, lk: dict) -> None:
@@ -785,16 +1090,15 @@ async def _plan_waiting(run, lk: dict) -> None:
         if saved and run.awaiting == "plan" and run._decision and not run._decision.is_set():
             run.plan_decision = {"action": saved["action"], "dropped": saved.get("dropped") or [], "note": saved.get("note"),
                                  "at": time.time(), "restored_from": saved["run"]}
-            await tg_state.mark_applied("plan", saved["run"], rid)
-            run._decision.set()
+            run._decision.set()  # marked applied when the run reports it saved the decision (plan_decision event)
             word = "اعتمادها" if saved["action"] == "approve" else "رفضها"
-            await send(cid, f"طبقتُ قرارك المحفوظ على الخطة نفسها ({word}) من المهمة {saved['run']}، دون أن أسألك مرة أخرى.")
+            await say(cid, f"طبقتُ قرارك المحفوظ على الخطة نفسها ({word}) من المهمة {saved['run']}، دون أن أسألك مرة أخرى.")
             return
         await tg_state.open_plan(rid, lk["owner"], cid, fp)
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
     lines = [f"- {t['id']}: {t.get('title', '')}" for t in (getattr(run, "tasks", None) or {}).values() if not t.get("parent")]
-    await send(cid, f"الخطة تنتظر موافقتك ({rid}).\n" + "\n".join(lines[:20]),
+    await say(cid, f"الخطة تنتظر موافقتك ({rid}).\n" + "\n".join(lines[:20]),
                [[("اعتمد الخطة", f"pa:{rid}"), ("ارفض", f"pr:{rid}")]])
 
 
@@ -807,38 +1111,16 @@ async def _clarify_waiting(run, lk: dict, qs: list, blocking: list) -> None:
         if saved and run.awaiting == "clarification" and run._decision and not run._decision.is_set():
             run.clarification = {"action": saved.get("action", "answer"), "answers": saved.get("answers") or {},
                                  "assume": bool(saved.get("assume")), "at": time.time(), "restored_from": saved["run"]}
-            await tg_state.mark_applied("clarify", saved["run"], rid)
-            run._decision.set()
-            await send(cid, f"استخدمتُ إجاباتك المحفوظة من المهمة {saved['run']} على أسئلة ما قبل البدء، دون أن أسألك مرة أخرى.")
+            run._decision.set()  # marked applied on clarification_answered (after the run saved it)
+            await say(cid, f"استخدمتُ إجاباتك المحفوظة من المهمة {saved['run']} على أسئلة ما قبل البدء، دون أن أسألك مرة أخرى.")
             return
         await tg_state.set_pending(cid, lk["owner"], {"kind": "clarify", "run": rid, "questions": qs, "blocking": blocking},
                                    APPROVAL_TIMEOUT, answers={})
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
-        await send(cid, f"تنتظر المهمة {rid} إجاباتك، لكن سجل المحادثة غير متاح الآن؛ أجب من صفحة المهمة.")
+        await say(cid, f"تنتظر المهمة {rid} إجاباتك، لكن سجل المحادثة غير متاح الآن؛ أجب من صفحة المهمة.")
         return
     await _ask_next_clarify(cid, lk)
-
-
-async def _send_result(run, cid: int) -> None:
-    from . import export
-    st = STATUS_AR.get(run.status, run.status)
-    body = (run.result or "").strip()
-    head = f"انتهت المهمة {run.id}: {st}."
-    if run.status in ("paused_quota", "paused_provider"):
-        return  # run_paused already told the owner
-    await send(cid, head + ("\n\n" + body[:MSG_LIMIT * 2] if body else ""))
-    data = run.full()
-    name = next((f["name"] for f in run.files if f.get("verified")), f"agos-{run.id}.md")
-    content = run.deliverable or (export.to_markdown(data) if body else "")
-    if content:
-        from . import formats
-        try:  # a Word file opens on any phone; the Markdown is the fallback
-            blob, _ = await asyncio.to_thread(formats.build, "docx", content, formats.title_of(content, run.id))
-            doc = (re.sub(r"\.md$", "", name) + ".docx", blob, formats.FORMATS["docx"])
-        except Exception:  # noqa: BLE001
-            doc = (name, content.encode("utf-8"), "text/markdown")
-        await call("sendDocument", {"chat_id": cid, "caption": f"تقرير المهمة {run.id}"}, files={"document": doc})
 
 
 async def _ask_next_clarify(cid: int, lk: dict, p: dict | None = None) -> None:
@@ -850,30 +1132,28 @@ async def _ask_next_clarify(cid: int, lk: dict, p: dict | None = None) -> None:
     if not left:
         return await _finish_clarify(cid, lk, assume=False)
     q = left[0]
-    await send(cid, f"سؤال قبل البدء ({p['run']}): {q.get('question')}\n{q.get('why', '')}\n{q.get('example', '')}",
+    await say(cid, f"سؤال قبل البدء ({p['run']}): {q.get('question')}\n{q.get('why', '')}\n{q.get('example', '')}",
                [[("تابع بافتراضات موسومة", f"ca:{p['run']}")]])
 
 
-async def _clarify_answer(cid: int, lk: dict, p: dict, text: str) -> None:
-    for _ in range(3):  # optimistic: the answer is saved only on the version that was read; re-read on a conflict
+async def _clarify_answer(cid: int, lk: dict, route: dict, text: str) -> None:
+    """Save this message as the answer to the question it was routed to (route["qkey"]), on the version read.
+    Processed again after a crash: that question already has its answer, nothing is overwritten."""
+    p = None
+    for _ in range(3):
+        p = await tg_state.get_pending(cid, lk["owner"])
+        if not p or p.get("kind") != "clarify" or p.get("run") != route.get("run"):
+            return  # finished meanwhile (a re-processed update, or answered another way)
         answers = dict(p.get("answers") or {})
-        left = [q for q in p["questions"] if q["key"] not in answers]
-        if not left:
+        q = route.get("qkey")
+        if not q or q in answers:
             break
-        answers[left[0]["key"]] = text[:300]
-        try:
-            rev = await tg_state.save_pending_answers(cid, lk["owner"], p["rev"], answers)
-        except tg_state.Unavailable:
-            STATS["state_errors"] += 1
-            await send(cid, "لم أستطع حفظ إجابتك الآن؛ أعد إرسالها بعد قليل.")
-            return
+        answers[q] = text[:300]
+        rev = await tg_state.save_pending_answers(cid, lk["owner"], p["rev"], answers)
         if rev:
             p = {**p, "answers": answers, "rev": rev}
             break
-        p = await tg_state.get_pending(cid, lk["owner"])
-        if not p or p.get("kind") != "clarify":
-            await send(cid, "هذه الأسئلة لم تعد تنتظر إجابة.")
-            return
+    tg_state.crashpoint("clarify.after_save")
     await _ask_next_clarify(cid, lk, p)
 
 
@@ -884,35 +1164,34 @@ async def _finish_clarify(cid: int, lk: dict, assume: bool) -> None:
     try:
         p = await tg_state.get_pending(cid, lk["owner"])
         if not p or p.get("kind") != "clarify":
-            await send(cid, "هذه الأسئلة لم تعد تنتظر إجابة.")
+            await say(cid, "هذه الأسئلة لم تعد تنتظر إجابة.")
             return
         run = main.RUNS.get(p["run"])
         if run is not None and (run.awaiting != "clarification" or not run._decision or run._decision.is_set()):
             await tg_state.close_pending(cid, lk["owner"], p["rev"], "closed")
-            await send(cid, "هذه الأسئلة لم تعد تنتظر إجابة.")
+            await say(cid, "هذه الأسئلة لم تعد تنتظر إجابة.")
             return
         answers = {k: v for k, v in (p.get("answers") or {}).items() if k in intake.QUESTIONS}
         blocking = (run.brief or {}).get("blocking") if run is not None else p.get("blocking")
         missing = [k for k in blocking or [] if k not in answers]
         decision = {"action": "answer", "answers": answers, "assume": assume or bool(missing), "at": time.time()}
-        await tg_state.save_clarify(p["run"], lk["owner"], cid, decision)
+        await tg_state.save_clarify(p["run"], lk["owner"], cid, decision)  # once per run: a replay keeps the first
+        tg_state.crashpoint("clarify.after_decision")
         if not await tg_state.close_pending(cid, lk["owner"], p["rev"], "answered"):
             return  # another message finished it first
     except tg_state.Unavailable:
+        if UPDATE.get():
+            raise
         STATS["state_errors"] += 1
-        await send(cid, "لم أستطع حفظ إجاباتك الآن؛ أعد المحاولة بعد قليل.")
+        await say(cid, "لم أستطع حفظ إجاباتك الآن؛ أعد المحاولة بعد قليل.")
         return
     if run is None:
-        await send(cid, f"حفظتُ إجاباتك. المهمة {p['run']} ليست قيد التشغيل الآن (توقفت بإعادة تشغيل الخادم)، "
+        await say(cid, f"حفظتُ إجاباتك. المهمة {p['run']} ليست قيد التشغيل الآن (توقفت بإعادة تشغيل الخادم)، "
                         "وستُستخدم عند استكمالها دون أن أسألك مرة أخرى.", [[("استكمل الآن", f"rs:{p['run']}")]])
         return
     run.clarification = decision
-    try:
-        await tg_state.mark_applied("clarify", run.id, run.id)
-    except tg_state.Unavailable:
-        STATS["state_errors"] += 1
-    run._decision.set()
-    await send(cid, "شكرًا، بدأ التخطيط." if not assume else "سأتابع بافتراضات موسومة وأذكرها في التقرير.")
+    run._decision.set()  # "applied" only after the run saved it (clarification_answered, _report)
+    await say(cid, "شكرًا، بدأ التخطيط." if not assume else "سأتابع بافتراضات موسومة وأذكرها في التقرير.")
 
 
 async def _on_callback(cq: dict) -> None:
@@ -930,7 +1209,7 @@ async def _on_callback(cq: dict) -> None:
             p = await tg_state.get_pending(cid, lk["owner"])
         except tg_state.Unavailable:
             STATS["state_errors"] += 1
-            await send(cid, STATE_DOWN)
+            await say(cid, STATE_DOWN)
             return
         if (p or {}).get("kind") == "clarify" and p.get("run") == ref:
             await _finish_clarify(cid, lk, assume=True)
@@ -945,43 +1224,45 @@ async def _plan_button(cid: int, lk: dict, ref: str, approve: bool) -> None:
     run = main.RUNS.get(ref)
     if run is not None and (run.owner != lk["owner"] or run.awaiting != "plan" or not run._decision
                             or run._decision.is_set()):
-        await send(cid, "هذه الخطة لم تعد تنتظر قرارًا.")
+        await say(cid, "هذه الخطة لم تعد تنتظر قرارًا.")
         return
     decision = {"action": "approve" if approve else "reject", "dropped": [], "note": None, "at": time.time()}
     try:  # durable first: the decision survives a restart between this button and the plan starting
         if run is not None and await tg_state.get_plan(ref, lk["owner"]) is None:  # waiting, but not seen by a watcher
             await tg_state.open_plan(ref, lk["owner"], cid, _plan_fp(run))
-        ok = await tg_state.decide_plan(ref, lk["owner"], decision)
-        if ok and run is not None:
-            await tg_state.mark_applied("plan", ref, ref)
+        ok = await tg_state.decide_plan(ref, lk["owner"], decision, by=UPDATE.get())
+        tg_state.crashpoint("plan.after_decide")
+        # not "applied" here: that happens when the run has saved the decision (plan_decision event, _report)
     except tg_state.Unavailable:
+        if UPDATE.get():
+            raise
         STATS["state_errors"] += 1
-        await send(cid, "لم أستطع حفظ قرارك الآن؛ اضغط الزر مرة أخرى بعد قليل.")
+        await say(cid, "لم أستطع حفظ قرارك الآن؛ اضغط الزر مرة أخرى بعد قليل.")
         return
     if not ok:
-        await send(cid, "هذه الخطة لم تعد تنتظر قرارًا.")
+        await say(cid, "هذه الخطة لم تعد تنتظر قرارًا.")
         return
     if run is None:
         word = "اعتماد" if approve else "رفض"
-        await send(cid, f"حفظتُ قرارك ({word} الخطة). المهمة {ref} ليست قيد التشغيل الآن (توقفت بإعادة تشغيل الخادم)، "
+        await say(cid, f"حفظتُ قرارك ({word} الخطة). المهمة {ref} ليست قيد التشغيل الآن (توقفت بإعادة تشغيل الخادم)، "
                         "وسيُطبق القرار على الخطة نفسها عند استكمالها.", [[("استكمل الآن", f"rs:{ref}")]])
         return
     run.plan_decision = decision
     run._decision.set()
-    await send(cid, "اعتمدتُ الخطة وبدأ التنفيذ." if approve else "رُفضت الخطة؛ لن ينفذ شيء منها.")
+    await say(cid, "اعتمدتُ الخطة وبدأ التنفيذ." if approve else "رُفضت الخطة؛ لن ينفذ شيء منها.")
 
 
 # ------------------------------------------------------------------ AGOS Requests
 async def _send_requests(cid: int) -> None:
     from . import approvals
     if not approvals.enabled():
-        await send(cid, "مركز الطلبات غير مفعّل.")
+        await say(cid, "مركز الطلبات غير مفعّل.")
         return
     rs = approvals.listing("pending")[:5]
     if not rs:
-        await send(cid, "لا توجد طلبات تنتظر موافقتك.")
+        await say(cid, "لا توجد طلبات تنتظر موافقتك.")
     for r in rs:
-        await send(cid, f"طلب {r['id']} ({approvals.KINDS.get(r['kind'], r['kind'])}): {r['title']}",
+        await say(cid, f"طلب {r['id']} ({approvals.KINDS.get(r['kind'], r['kind'])}): {r['title']}",
                    [[("وافق", f"ra:{r['id']}"), ("ارفض", f"rr:{r['id']}")]])
 
 
@@ -999,12 +1280,12 @@ async def _decide_request(cid: int, req_id: str, approve: bool) -> None:
     try:
         if approve:
             out = await admin.execute_request(req_id, "telegram")
-            await send(cid, f"نُفذ الطلب {req_id}: {out.get('status', 'done')}.")
+            await say(cid, f"نُفذ الطلب {req_id}: {out.get('status', 'done')}.")
         else:
             admin.reject_request(req_id, "telegram", "رُفض من Telegram")
-            await send(cid, f"رُفض الطلب {req_id}.")
+            await say(cid, f"رُفض الطلب {req_id}.")
     except HTTPException as e:
-        await send(cid, f"تعذر: {e.detail}")
+        await say(cid, f"تعذر: {e.detail}")
 
 
 # ------------------------------------------------------------------ agents asking the owner
@@ -1068,10 +1349,10 @@ async def ask(run_id: str, question: str, sensitive_name: str | None = None) -> 
         await run.emit("owner_question", {"qid": qid, "question": question[:600], "channel": "telegram",
                                           "sensitive": bool(sensitive_name)})
         if sensitive_name:
-            await send(cid, f"سؤال من فريق المهمة {run_id}: {question[:600]}\n\nأرسل القيمة في رسالة واحدة؛ ستُحفظ في الخزنة باسم "
+            await say(cid, f"سؤال من فريق المهمة {run_id}: {question[:600]}\n\nأرسل القيمة في رسالة واحدة؛ ستُحفظ في الخزنة باسم "
                             f"{sensitive_name} وتُحذف رسالتك، ولن يراها أي وكيل.")
         else:
-            await send(cid, f"سؤال من فريق المهمة {run_id}:\n{question[:600]}\n\nاكتب ردك هنا.")
+            await say(cid, f"سؤال من فريق المهمة {run_id}:\n{question[:600]}\n\nاكتب ردك هنا.")
         try:
             answer = await asyncio.wait_for(fut, ASK_TIMEOUT)
             await run.emit("owner_answered", {"qid": qid, "sensitive": bool(sensitive_name)})
@@ -1094,49 +1375,86 @@ async def ask(run_id: str, question: str, sensitive_name: str | None = None) -> 
         _WAITERS.pop(qid, None)
 
 
-# ------------------------------------------------------------------ restart recovery
-async def recover(started_at: float | None = None) -> dict:
-    """At startup: expire old rows, tell the owner about updates an earlier process left unfinished, and deliver the
-    results (or the interruption) of runs this chat was waiting for. Each notice is claimed durably first, so a second
-    recovery never repeats it. Returns counts (also for tests)."""
-    from . import main, store
-    out = {"updates": 0, "delivered": 0, "interrupted": 0, "cleanup": None}
+# ------------------------------------------------------------------ restart recovery and the state loop
+async def recover() -> dict:
+    """At startup: expire old rows; process again every update an earlier process left unfinished (from its stored
+    copy, under the same keys, so nothing is done twice); reconcile the watches; send what the outbox still holds."""
+    out = {"updates": 0, "delivered": 0, "interrupted": 0, "cleanup": None, "sent": 0}
     lk = link() if enabled() else None
     if not lk:
         return out
-    before = STARTED_AT if started_at is None else started_at
     out["cleanup"] = await tg_state.cleanup()
-    for u in await tg_state.unfinished_updates(before):
-        _, bot, uid = u["key"].split(":", 2)
-        if not await tg_state.mark_update(bot, int(uid), "interrupted", expect=(u["status"],)):
-            continue
-        out["updates"] += 1
-        if u["status"] == "launching":
-            await send(lk["chat_id"], "أُعيد تشغيل الخادم أثناء بدء مهمة أرسلتها؛ قد تكون بدأت أو لم تبدأ. لن أبدأها مرة "
-                                      "أخرى تلقائيًا: راجع /runs، وأعد إرسالها إن لم تجدها.")
-        else:
-            await send(lk["chat_id"], "أُعيد تشغيل الخادم قبل أن أكمل معالجة رسالة منك. لن أعيد تنفيذها تلقائيًا؛ "
-                                      "أعد إرسالها إن كانت ما زالت مطلوبة.")
-    for w in await tg_state.open_watches():
-        rid = w["run_id"]
-        if rid in main.RUNS and main.RUNS[rid].status == "running":
-            continue
-        if w.get("owner") != lk["owner"]:
-            continue
-        data = await store.load(rid) if store.enabled() else None
-        st = store.effective_status(data, live=False) if data else None
-        if st in FINAL:
-            if await tg_state.claim_delivery(rid, "delivered", st):
-                await _send_result(_Stored(data, st), w["chat_id"])
-                out["delivered"] += 1
-        elif await tg_state.claim_delivery(rid, "interrupted_notified", st):
-            waiting = [a for a in await tg_state.asks_for_run(rid, lk["owner"]) if a["status"] == "open"]
-            note = "\nسؤال الفريق لك ما زال محفوظًا؛ إجابتك تُحفظ وتُستخدم عند الاستكمال." if waiting else ""
-            await send(w["chat_id"], f"توقفت المهمة {rid} بإعادة تشغيل الخادم. العمل المنجز محفوظ ولن يُعاد.{note}",
-                       [[("استكمل الآن", f"rs:{rid}")]])
-            out["interrupted"] += 1
+    out["orphans"] = await tg_state.requeue_orphans(INSTANCE)
+    for u in await tg_state.unfinished_updates():
+        holder = (u.get("payload") or {}).get("holder")
+        force = u["status"] == "processing" and holder != INSTANCE  # its holder is a process that no longer runs
+        if await process_update(u["key"], force=force):
+            out["updates"] += 1
+    r = await reconcile(lk)
+    out["delivered"], out["interrupted"] = r["queued"], r["interrupted"]
+    out["sent"] = await flush_outbox()
     STATS["recovered"] += out["updates"] + out["delivered"] + out["interrupted"]
     return out
+
+
+async def reconcile(lk: dict) -> dict:
+    """Every open watch whose run is not running here: a finished run's result is queued (keyed by the run: never
+    twice); an interrupted one gets one notice with a resume button; a watch registered by an update that ended
+    without starting its run is closed."""
+    from . import main, store
+    out = {"queued": 0, "interrupted": 0}
+    for w in await tg_state.open_watches():
+        rid = w["run_id"]
+        if w.get("owner") != lk["owner"]:
+            continue
+        live = main.RUNS.get(rid)
+        if live is not None and (live.status == "running" or rid in _WATCH):
+            continue  # its watcher delivers it
+        if w["status"] == "registered":
+            origin = (w.get("payload") or {}).get("origin")
+            u = await tg_state.get_update(origin) if origin else None
+            if live is None and (not u or u["status"] in ("done", "failed")):
+                await tg_state.set_watch(rid, "abandoned", ("registered",))
+            continue  # otherwise the update is re-processed and starts it
+        if w["status"] == "result_queued":
+            await _maybe_delivered(rid)
+            continue
+        if live is not None:
+            data, st = None, live.status
+        else:
+            data = await store.load(rid) if store.enabled() else None
+            st = store.effective_status(data, live=False) if data else None
+        if st in FINAL:
+            await _queue_result(live if live is not None else _Stored(data, st), lk, w["chat_id"])
+            out["queued"] += 1
+        elif st in ("paused_quota", "paused_provider"):
+            await tg_state.set_watch(rid, "paused", ("running",), run_status=st)
+        else:
+            waiting = [a for a in await tg_state.asks_for_run(rid, lk["owner"]) if a["status"] == "open"]
+            note = "\nسؤال الفريق لك ما زال محفوظًا؛ إجابتك تُحفظ وتُستخدم عند الاستكمال." if waiting else ""
+            await tg_state.enqueue(f"intr:{rid}", lk["owner"], w["chat_id"], None, "sendMessage", {
+                "text": f"توقفت المهمة {rid} بإعادة تشغيل الخادم. العمل المنجز محفوظ ولن يُعاد.{note}",
+                "buttons": [[("استكمل الآن", f"rs:{rid}")]]})
+            await tg_state.set_watch(rid, "interrupted_notified", ("running",), run_status=st)
+            out["interrupted"] += 1
+    return out
+
+
+async def tick() -> None:
+    """One pass of the state loop: updates left "received" (their background task died) or with an expired lease are
+    processed; watches are reconciled; due outbox messages are (re)sent."""
+    lk = link() if enabled() else None
+    if not lk:
+        return
+    t = tg_state.now()
+    for u in await tg_state.unfinished_updates():
+        due = tg_state.epoch(u.get("next_at")) or 0
+        if u["status"] == "received" and t - (tg_state.epoch(u.get("updated_at")) or t) >= RETRY_AFTER and due <= t:
+            await process_update(u["key"])
+        elif u["status"] == "processing" and due <= t:
+            await process_update(u["key"])  # lease expired: its worker is gone
+    await reconcile(lk)
+    await flush_outbox()
 
 
 class _Stored:
@@ -1150,14 +1468,22 @@ class _Stored:
 
 
 async def recover_loop(tries: int = 10, wait: float = 30) -> None:
-    """main.lifespan: recover() at startup, retried while the store is unreachable."""
+    """main.lifespan: recover() at startup (retried while the store is unreachable), then the state loop."""
     for _ in range(tries):
         try:
             await recover()
-            return
+            break
         except tg_state.Unavailable:
             STATS["state_errors"] += 1
         except Exception as e:  # noqa: BLE001 - recovery must never stop the app
             LOG.warning("telegram recovery failed: %s", type(e).__name__)
-            return
+            break
         await asyncio.sleep(wait)
+    while True:
+        await asyncio.sleep(STATE_TICK)
+        try:
+            await tick()
+        except tg_state.Unavailable:
+            STATS["state_errors"] += 1
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("telegram state loop: %s", type(e).__name__)

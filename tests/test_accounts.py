@@ -133,6 +133,8 @@ def test_password_in_chat_goes_to_the_account_not_to_a_task(env, monkeypatch):
 
     async def no_launch(*a, **kw):
         started.append(1)
+        if kw.get("gate"):
+            await kw["gate"](type("R", (), {"id": kw.get("run_id")}))
     monkeypatch.setattr(main, "launch", no_launch)
     c = TestClient(app)
     secret = _setup(c, fb)

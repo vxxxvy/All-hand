@@ -1010,7 +1010,10 @@ class Orchestrator:
             return False
         r.goal, record = intake.apply_answers(r.goal, r.brief, c.get("answers") or {}, bool(c.get("assume")))
         r.brief = {**r.brief, "resolved": record}
-        await r.emit("clarification_answered", record)
+        # saved before it is reported as applied: the owner's saved answers stay "decided" (re-applicable on resume)
+        # until the run itself has recorded them (app/telegram.py marks them applied on this event)
+        persisted = await self.persist() if self.persist else None
+        await r.emit("clarification_answered", {**record, "persisted": persisted})
         return not record["unanswered"]
 
     async def _await_approval(self, tasks: list[dict]) -> list[dict]:
@@ -1028,7 +1031,9 @@ class Orchestrator:
         finally:
             r.awaiting = None
         d = r.plan_decision or {}
-        await r.emit("plan_decision", {k: d.get(k) for k in ("action", "dropped", "note")})
+        # the decision is saved with the run before it is reported: only then is the owner's saved decision "applied"
+        persisted = await self.persist() if self.persist else None
+        await r.emit("plan_decision", {**{k: d.get(k) for k in ("action", "dropped", "note")}, "persisted": persisted})
         if d.get("action") != "approve":
             for t in tasks:
                 t["status"] = "skipped"

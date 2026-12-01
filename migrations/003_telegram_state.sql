@@ -7,15 +7,18 @@
 -- Version compatibility
 -- - New code, table missing (migration not applied yet): app/tg_state.py detects it and keeps the same state in a
 --   SQLite file on the data volume; /health shows telegram_state.backend = "sqlite" with reason
---   "migration_003_not_applied". Apply this file, then restart the app, to move to Postgres (rows already in the
---   SQLite file are not copied: they are short-lived conversation pointers).
+--   "migration_003_not_applied". Apply this file, then restart the app: on its first successful Postgres check the
+--   app copies every SQLite row (open questions, plans, watches, unprocessed updates, unsent messages) into this
+--   table, verifies each key arrived, and only then renames the file to <file>.migrated-<time> (kept as evidence).
+--   If the copy fails the app refuses to use either store (fails closed) instead of starting from an empty table.
 -- - Old code, table present: the table is ignored.
 --
--- Rows hold no secret: secrets go to the vault; owner answers are AES-GCM ciphertext in `sealed`.
+-- Rows hold no secret: secrets go to the vault; owner answers, stored Telegram updates and queued messages are
+-- AES-GCM ciphertext in `sealed` (erased once processed / sent).
 
 create table if not exists public.telegram_state (
   key text primary key,                 -- e.g. upd:<bot>:<update_id>, pending:<chat>, ask:<qid>, plan:<run>
-  kind text not null check (kind in ('update','pair','pending','ask','plan','clarify','watch')),
+  kind text not null check (kind in ('update','pair','pending','ask','plan','clarify','watch','outbox')),
   owner text not null default '',       -- sha256 of the owner's client key ('' only for update dedupe tokens)
   chat_id bigint,
   run_id text,
@@ -23,6 +26,8 @@ create table if not exists public.telegram_state (
   payload jsonb not null default '{}'::jsonb,  -- non-secret metadata only
   sealed text,                          -- AES-256-GCM ciphertext of the owner's free-text answers
   rev text not null,                    -- changes on every write; conditional updates compare it
+  attempts int not null default 0,      -- inbox / outbox: processing or send attempts so far
+  next_at timestamptz,                  -- inbox / outbox: lease end or next retry time
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   expires_at timestamptz
@@ -31,6 +36,7 @@ create index if not exists telegram_state_kind_status on public.telegram_state (
 create index if not exists telegram_state_run on public.telegram_state (run_id);
 create index if not exists telegram_state_owner_kind on public.telegram_state (owner, kind);
 create index if not exists telegram_state_expires on public.telegram_state (expires_at);
+create index if not exists telegram_state_due on public.telegram_state (kind, status, next_at);
 alter table public.telegram_state enable row level security;
 -- RLS is enabled with no policies, like public.runs and public.memories: only the service key (server side) can
 -- read or write. Grants follow the database's existing defaults for the role PostgREST uses with that key.

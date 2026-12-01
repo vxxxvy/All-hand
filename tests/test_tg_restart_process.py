@@ -67,10 +67,26 @@ class FakeTelegram:
         return " ".join(b.get("text", "") for m, b in self.calls if m == "sendMessage")
 
 
-LAUNCH = ("import sys, uvicorn\n"
+LAUNCH = ("import os, sys, uvicorn\n"
           "from app import telegram\n"
           "telegram.API = sys.argv[1]\n"
           "from app.main import app\n"
+          "if os.environ.get('AGOS_TEST_STUB_LLM'):\n"  # tests only: a model that fails at once (no network)
+          "    from app import main\n"
+          "    class L:\n"
+          "        usage = type('U', (), {'as_dict': lambda s: {}, 'last_error': None})()\n"
+          "        async def chat(self, *a, **k):\n"
+          "            raise RuntimeError('stub model')\n"
+          "        chat_json = chat_long = chat\n"
+          "        async def close(self):\n"
+          "            pass\n"
+          "    real = main.launch\n"
+          "    async def launch(*a, **k):\n"
+          "        k['llm_factory'] = lambda c: L()\n"
+          "        return await real(*a, **k)\n"
+          "    main.launch = launch\n"
+          "    telegram._cfg = lambda lk: type('C', (), {'provider': 'platform', 'owner': True,\n"
+          "                                              'public': lambda s: {'provider': 'stub'}})()\n"
           "uvicorn.run(app, host='127.0.0.1', port=int(sys.argv[2]), log_level='warning')\n")
 
 
@@ -93,6 +109,11 @@ class App:
                 raise RuntimeError(self.proc.stderr.read().decode()[-2000:])
             time.sleep(0.1)
         raise RuntimeError("app did not start")
+
+    def died_by_itself(self, timeout=15):
+        """AGOS_CRASH_AT: the process sent itself SIGKILL at the armed point."""
+        self.proc.wait(timeout)
+        assert self.proc.returncode == -signal.SIGKILL
 
     def kill9(self):
         self.proc.send_signal(signal.SIGKILL)
@@ -175,4 +196,111 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     h = httpx.get(d.url + "/health", timeout=5).json()
     assert h["telegram_state"]["backend"] == "sqlite" and h["telegram_state"]["reason"] == "no_database_configured"
     d.kill9()
+    tg.srv.shutdown()
+
+
+# ------------------------------------------------------------------ kill -9 at the armed loss windows (AGOS_CRASH_AT)
+def _linked_app(env, tg, monkeypatch):
+    """Token + pairing in a first process, then killed: returns the webhook secret."""
+    a = App(env, tg).start()
+    adm = {"x-admin-code": CODE}
+    assert httpx.put(a.url + "/api/admin/telegram/token", json={"token": TOKEN}, headers=adm, timeout=10).status_code == 200
+    code = httpx.post(a.url + "/api/admin/telegram/pair", json={}, headers={**adm, "x-client-key": OWNER_KEY},
+                      timeout=10).json()["code"]
+    for k in ("AGOS_VAULT_PATH", "AGOS_BYOK_KEK"):
+        monkeypatch.setenv(k, env[k])
+    from app import vault
+    secret = vault.get("TELEGRAM_WEBHOOK_SECRET")
+    assert a.update(secret, 1, "/start " + code).status_code == 200
+    assert _wait(lambda: "تم الربط" in tg.texts())
+    a.kill9()
+    return secret
+
+
+def _state(env, kind):
+    import sqlite3
+    path = os.path.join(os.path.dirname(env["AGOS_VAULT_PATH"]), "telegram_state.sqlite3")
+    with sqlite3.connect(path) as c:
+        c.row_factory = sqlite3.Row
+        return [dict(r) for r in c.execute("select * from telegram_state where kind = ?", (kind,))]
+
+
+def _crashing(env, point):
+    return {**env, "AGOS_CRASH_AT": point, "AGOS_TEST_STUB_LLM": "1"}
+
+
+def test_kill9_right_after_the_update_is_stored_it_is_processed_by_the_next_process(env, monkeypatch):
+    tg = FakeTelegram()
+    secret = _linked_app(env, tg, monkeypatch)
+    b = App(_crashing(env, "inbox.after_receive"), tg).start()
+    with pytest.raises(httpx.HTTPError):  # killed before answering Telegram
+        b.update(secret, 2, "/status")
+    b.died_by_itself()
+    assert [r["status"] for r in _state(env, "update") if r["key"].endswith(":2")] == ["received"]
+    c = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()  # nobody resends anything
+    assert _wait(lambda: "AGOS يعمل" in tg.texts())
+    assert c.update(secret, 2, "/status").status_code == 200  # Telegram's own redelivery (no 200 was seen)
+    _wait(lambda: False, 1.0)
+    assert tg.texts().count("AGOS يعمل") == 1
+    c.kill9()
+    assert [r["status"] for r in _state(env, "update") if r["key"].endswith(":2")] == ["done"]
+    tg.srv.shutdown()
+
+
+def test_kill9_after_the_watch_is_registered_starts_the_task_once(env, monkeypatch):
+    tg = FakeTelegram()
+    secret = _linked_app(env, tg, monkeypatch)
+    b = App(_crashing(env, "launch.after_register"), tg).start()
+    assert b.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200  # acked, then killed while launching
+    b.died_by_itself()
+    assert [w["status"] for w in _state(env, "watch")] == ["registered"]
+    c = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert _wait(lambda: "استلمتُ المهمة" in tg.texts())
+    assert _wait(lambda: "انتهت المهمة" in tg.texts(), 20)  # the stub model fails it at once; the result is delivered
+    _wait(lambda: False, 1.0)
+    c.kill9()
+    w = _state(env, "watch")
+    assert len(w) == 1 and w[0]["status"] == "delivered"
+    assert tg.texts().count("استلمتُ المهمة") == 1 and tg.texts().count("انتهت المهمة") == 1
+    d = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert d.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200  # redelivered to a third process
+    _wait(lambda: False, 1.5)
+    d.kill9()
+    assert len(_state(env, "watch")) == 1 and tg.texts().count("استلمتُ المهمة") == 1
+    tg.srv.shutdown()
+
+
+def test_kill9_after_telegram_accepted_a_reply_resends_it_once_and_never_marks_unsent_as_sent(env, monkeypatch):
+    tg = FakeTelegram()
+    secret = _linked_app(env, tg, monkeypatch)
+    b = App(_crashing(env, "outbox.after_send"), tg).start()
+    assert b.update(secret, 2, "/status").status_code == 200
+    b.died_by_itself()
+    assert tg.texts().count("AGOS يعمل") == 1
+    # Telegram got it, the process died before saving "sent": the row is still "sending", never "sent"
+    assert sorted(r["status"] for r in _state(env, "outbox")).count("sending") == 1
+    c = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert _wait(lambda: tg.texts().count("AGOS يعمل") == 2)  # at least once: the one documented duplicate
+    _wait(lambda: False, 1.0)
+    c.kill9()
+    assert {r["status"] for r in _state(env, "outbox")} == {"sent"}
+    d = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    _wait(lambda: False, 1.5)
+    d.kill9()
+    assert tg.texts().count("AGOS يعمل") == 2  # bounded
+    tg.srv.shutdown()
+
+
+def test_kill9_before_a_reply_is_sent_sends_it_once_after_restart(env, monkeypatch):
+    tg = FakeTelegram()
+    secret = _linked_app(env, tg, monkeypatch)
+    b = App(_crashing(env, "outbox.before_send"), tg).start()
+    assert b.update(secret, 2, "/status").status_code == 200
+    b.died_by_itself()
+    assert "AGOS يعمل" not in tg.texts()
+    c = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert _wait(lambda: "AGOS يعمل" in tg.texts())
+    _wait(lambda: False, 1.0)
+    c.kill9()
+    assert tg.texts().count("AGOS يعمل") == 1 and {r["status"] for r in _state(env, "outbox")} == {"sent"}
     tg.srv.shutdown()

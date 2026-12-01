@@ -95,7 +95,7 @@ def test_migration_up_twice_down_keeps_other_tables_then_up_again(pg):
     pg.psql("delete from public.runs where id = 'mig-run'")
 
 
-def test_app_without_migration_003_falls_back_to_sqlite_and_says_why(pg, monkeypatch):
+def test_app_without_migration_003_falls_back_to_sqlite_and_says_why(pg, bot, monkeypatch):  # bot: vault key
     """Version compatibility: new code on a database that does not have 003 yet keeps working (SQLite, reported)."""
     monkeypatch.setattr(store, "URL", pg.url)
     monkeypatch.setattr(store, "KEY", pg.key)
@@ -103,7 +103,7 @@ def test_app_without_migration_003_falls_back_to_sqlite_and_says_why(pg, monkeyp
     pg.wait_status("telegram_state", 404)
     try:
         tg_state.reset()
-        assert asyncio.run(tg_state.claim_update("b", 1, "message")) is True
+        assert asyncio.run(tg_state.receive_update("b", 1, "message", {"update_id": 1})) is True
         assert tg_state.health()["backend"] == "sqlite"
         assert tg_state.health()["reason"] == "migration_003_not_applied"
     finally:
@@ -115,13 +115,27 @@ def test_app_without_migration_003_falls_back_to_sqlite_and_says_why(pg, monkeyp
 # ------------------------------------------------------------------ atomicity under real concurrent transactions
 def test_concurrent_claims_and_answers_have_exactly_one_winner(use_pg, bot):  # bot: vault key for sealing
     async def go():
-        claims = await asyncio.gather(*[tg_state.claim_update("bot1", 77, "message") for _ in range(25)])
+        claims = await asyncio.gather(*[tg_state.receive_update("bot1", 77, "message", {"update_id": 77})
+                                        for _ in range(25)])
+        leases = await asyncio.gather(*[tg_state.lease_update(tg_state.ukey("bot1", 77), f"w{i}") for i in range(25)])
         await tg_state.open_ask("q1", "runA", "ownerA", 555, "ما اسم المورد؟", None, 600)
         answers = await asyncio.gather(*[tg_state.answer_ask("q1", "ownerA", f"جواب {i}") for i in range(25)])
-        return claims, answers
-    claims, answers = asyncio.run(go())
+        await tg_state.register_watch("runW", "ownerA", 555, True)
+        starts = await asyncio.gather(*[tg_state.start_watch("runW") for _ in range(25)])
+        await tg_state.enqueue("m1", "ownerA", 555, None, "sendMessage", {"text": "نص"})
+        outs = await asyncio.gather(*[tg_state.lease_out(tg_state.okey("m1")) for _ in range(25)])
+        plans = []
+        await tg_state.open_plan("runP", "ownerA", 555, "fp")
+        plans = await asyncio.gather(*[tg_state.decide_plan("runP", "ownerA", {"action": "approve" if i % 2 else "reject"},
+                                                            by=f"upd:{i}") for i in range(25)])
+        return claims, leases, answers, starts, outs, plans
+    claims, leases, answers, starts, outs, plans = asyncio.run(go())
     assert tg_state.health()["backend"] == "postgres"
     assert claims.count(True) == 1 and answers.count(True) == 1
+    assert sum(1 for x in leases if x) == 1  # one worker processes the update
+    assert starts.count(True) == 1  # one run start claims the watch: a task cannot start twice
+    assert sum(1 for x in outs if x) == 1  # one sender holds the message
+    assert plans.count(True) == 1  # one decision; the others are refused, not overwritten
     row = _rows(use_pg, "key = 'ask:q1'")[0]
     assert row["status"] == "answered" and row["sealed"].startswith("v1:")
     assert "جواب" not in json.dumps(row, ensure_ascii=False)  # the answer is ciphertext in the database
@@ -138,11 +152,14 @@ def test_database_outage_fails_closed_and_reconnects_without_duplicates(use_pg, 
     _pair(c, secret)
     started = []
 
-    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None):
+    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None,
+                          run_id=None, gate=None):
         started.append(req.goal)
 
         class R:
-            id = f"runO{len(started)}"
+            id = run_id or f"runO{len(started)}"
+        if gate:
+            await gate(R)
         return R()
     monkeypatch.setattr(main, "launch", fake_launch)
     use_pg.stop_pg()  # kill -9 equivalent for the database (immediate shutdown)
@@ -157,7 +174,8 @@ def test_database_outage_fails_closed_and_reconnects_without_duplicates(use_pg, 
     assert _update(c, secret, 300, "حلل مبيعات الأسبوع").status_code == 200  # redelivery
     assert started == ["حلل مبيعات الأسبوع"] and tg_state.health()["backend"] == "postgres"
     upd = _rows(use_pg, "kind = 'update' and key like '%:300'")
-    assert len(upd) == 1 and upd[0]["status"] == "done" and upd[0]["run_id"] == "runO1"
+    w = _rows(use_pg, "kind = 'watch'")
+    assert len(upd) == 1 and upd[0]["status"] == "done" and len(w) == 1 and upd[0]["run_id"] == w[0]["run_id"]
 
 
 # ------------------------------------------------------------------ full lifecycle with a real Orchestrator
@@ -256,7 +274,6 @@ def test_full_lifecycle_across_an_app_restart(use_pg, bot, monkeypatch):
     main.TASKS.clear()
     tg_state.reset()
     assert _stored(rid)["status"] == "interrupted"
-    monkeypatch.setattr(telegram, "STARTED_AT", time.time())
     n_q = bot.texts().count(QUESTION)
     with TestClient(app) as c:  # new process: recovery tells the owner the run stopped
         assert _wait(lambda: f"توقفت المهمة {rid}" in bot.texts()), bot.texts()[-600:]
@@ -279,3 +296,82 @@ def test_full_lifecycle_across_an_app_restart(use_pg, bot, monkeypatch):
     assert [r["run_id"] for r in _rows(use_pg, "kind = 'update' and run_id is not null")] == [rid]  # one new task
     assert use_pg.psql(f"select count(*) from public.runs where data->>'resumed_from' = '{rid}'") == "1"  # one resume
     assert [r["status"] for r in _rows(use_pg, "kind = 'update' and key like '%:502'")] == ["done"]
+
+
+# ------------------------------------------------------------------ SQLite -> Postgres cutover with open state
+def test_cutover_moves_open_pending_ask_plan_watch_inbox_and_outbox_to_postgres(pg, bot, monkeypatch):
+    """The app ran on the SQLite fallback (003 not applied) with a conversation in flight; 003 is applied and the app
+    restarts: every row moves to Postgres before Postgres is used, the open question is still answerable, and the
+    SQLite file is renamed (kept as evidence), so it can never be read again by mistake."""
+    import glob
+    from tests.test_tg_state import _msg
+    c = TestClient(app)
+    secret = _setup(c, bot)
+    _pair(c, secret)  # SQLite: no database configured yet
+    lk = telegram.link()
+    assert tg_state.health()["backend"] == "sqlite"
+
+    async def seed():
+        await tg_state.open_ask("qcut", "runCut", lk["owner"], 555, "ما اسم المورد؟", None, 600)
+        await tg_state.set_pending(555, lk["owner"], {"kind": "ask", "qid": "qcut", "run": "runCut"}, 600)
+        await tg_state.open_plan("runPlan", lk["owner"], 555, "fp1")
+        await tg_state.register_watch("runW1", lk["owner"], 555, True)
+        await tg_state.watch("runW2", lk["owner"], 555, True)
+        await tg_state.receive_update(telegram._bot(), 9100, "message", {"update_id": 9100, "message": _msg(9100, "/status")})
+        await tg_state.enqueue("cut-msg", lk["owner"], 555, None, "sendMessage", {"text": "رسالة معلقة"})
+    asyncio.run(seed())
+    path = tg_state.sqlite_path()
+    with __import__("sqlite3").connect(path) as cx:
+        n_sqlite = cx.execute("select count(*) from telegram_state").fetchone()[0]
+    monkeypatch.setattr(store, "URL", pg.url)
+    monkeypatch.setattr(store, "KEY", pg.key)
+    pg.psql("delete from public.telegram_state")
+    tg_state.reset()
+    main.RUNS.clear()
+    try:
+        assert asyncio.run(tg_state.get_ask("qcut", lk["owner"]))["open"]  # first use: cutover, then Postgres
+        h = tg_state.health()
+        assert h["backend"] == "postgres" and h["cutover"]["rows"] == n_sqlite and h["cutover"]["active"] >= 6
+        assert not os.path.exists(path) and glob.glob(path + ".migrated-*")  # renamed, kept
+        kinds = {r["key"]: r["status"] for r in _rows(pg)}
+        assert kinds["ask:qcut"] == "open" and kinds["pending:555"] == "open" and kinds["plan:runPlan"] == "open"
+        assert kinds["watch:runW1"] == "registered" and kinds["watch:runW2"] == "running"
+        assert kinds[tg_state.ukey(telegram._bot(), 9100)] == "received" and kinds["out:cut-msg"] == "pending"
+        assert pg.psql("select count(*) from public.telegram_state") == str(n_sqlite)
+        # the conversation continues on Postgres: the reply is the answer (not a task), the inbox and outbox drain
+        assert _update(TestClient(app), secret, 9101, "مورد الشرق").status_code == 200
+        assert _rows(pg, "key = 'ask:qcut'")[0]["status"] == "answered"
+        assert _rows(pg, "key = 'pending:555'")[0]["status"] == "answered"
+        asyncio.run(telegram.recover())
+        assert _rows(pg, f"key = '{tg_state.ukey(telegram._bot(), 9100)}'")[0]["status"] == "done"
+        assert _rows(pg, "key = 'out:cut-msg'")[0]["status"] == "sent" and "رسالة معلقة" in bot.texts()
+        tg_state.reset()  # a second start: nothing left to move, nothing duplicated
+        asyncio.run(tg_state.get_ask("qcut", lk["owner"]))
+        assert tg_state.health()["cutover"] is None
+    finally:
+        tg_state.reset()
+        main.RUNS.clear()
+        main.TASKS.clear()
+
+
+def test_cutover_interrupted_after_copy_is_completed_by_the_next_start(pg, bot, monkeypatch):
+    import glob
+    owner = "f" * 64
+    asyncio.run(tg_state.open_ask("qmid", "runM", owner, 555, "سؤال", None, 600))  # SQLite
+    path = tg_state.sqlite_path()
+    monkeypatch.setattr(store, "URL", pg.url)
+    monkeypatch.setattr(store, "KEY", pg.key)
+    pg.psql("delete from public.telegram_state")
+    tg_state.reset()
+    tg_state.ARMED.add("cutover.after_copy")
+    try:
+        with pytest.raises(tg_state.Crash):  # died after copying, before verifying and renaming
+            asyncio.run(tg_state.get_ask("qmid", owner))
+        assert os.path.exists(path)  # the source is still there
+        tg_state.reset()  # next start: copies again (existing keys kept), verifies, renames
+        assert asyncio.run(tg_state.get_ask("qmid", owner))["open"]
+        assert not os.path.exists(path) and glob.glob(path + ".migrated-*")
+        assert pg.psql("select count(*) from public.telegram_state where key = 'ask:qmid'") == "1"
+    finally:
+        tg_state.ARMED.clear()
+        tg_state.reset()

@@ -38,6 +38,8 @@ def restart():
     main.RUNS.clear()
     main.TASKS.clear()
     tg_state.reset()
+    tg_state.ARMED.clear()
+    telegram.INSTANCE = "proc-" + __import__("secrets").token_hex(4)  # a new process has a new instance id
 
 
 def rows(kind=None):
@@ -87,11 +89,14 @@ def _cb(c, secret, n, data, user=555):
 def _no_launch(monkeypatch):
     started = []
 
-    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None):
+    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None,
+                          run_id=None, gate=None):
         started.append(req.goal)
 
         class R:
-            id = f"run{len(started)}"
+            id = run_id or f"run{len(started)}"
+        if gate:
+            await gate(R)
         return R()
     monkeypatch.setattr(main, "launch", fake_launch)
     return started
@@ -218,7 +223,9 @@ def test_redelivered_update_after_restart_does_not_start_the_task_twice(bot, mon
     assert _update(c, secret, 10, "اكتب رسالة ترحيب قصيرة لعملاء المتجر").status_code == 200
     assert len(started) == 1 and telegram.STATS["duplicates"] >= 1
     u = [r for r in rows("update") if r["key"].endswith(":10")][0]
-    assert u["status"] == "done" and u["run_id"] == "run1"
+    w = rows("watch")
+    assert u["status"] == "done" and u["sealed"] is None  # processed: the stored copy of the message is erased
+    assert len(w) == 1 and u["run_id"] == w[0]["run_id"] and w[0]["status"] == "running"
 
 
 def test_concurrent_redeliveries_start_one_task(bot, monkeypatch):
@@ -238,19 +245,29 @@ def test_concurrent_redeliveries_start_one_task(bot, monkeypatch):
     assert codes == [200] * 8 and len(started) == 1
 
 
-def test_update_claimed_by_a_dead_process_is_reported_once_and_not_replayed(bot, monkeypatch):
+def test_update_left_unfinished_by_a_dead_process_is_processed_from_the_inbox_once(bot, monkeypatch):
+    """Before the correction such an update was only reported ("send it again"); now its stored copy is processed by
+    the next process, once, without the owner resending anything."""
     c = TestClient(app)
     secret = _setup(c, bot)
     _pair(c, secret)
     started = _no_launch(monkeypatch)
-    asyncio.run(tg_state.claim_update(telegram._bot(), 500, "message"))  # claimed, then the process died
-    asyncio.run(tg_state.claim_update(telegram._bot(), 501, "message"))
-    asyncio.run(tg_state.mark_update(telegram._bot(), 501, "launching"))  # died while starting a run
+    upd = {"update_id": 500, "message": _msg(500, "اكتب خطة تسويق لمتجر العطور")}
+    asyncio.run(tg_state.receive_update(telegram._bot(), 500, "message", upd))  # stored and acked, then died
+    k501 = tg_state.ukey(telegram._bot(), 501)
+    asyncio.run(tg_state.receive_update(telegram._bot(), 501, "message",
+                                        {"update_id": 501, "message": _msg(501, "حلل منافسي المتجر")}))
+    asyncio.run(tg_state.lease_update(k501, "dead-process"))  # was being processed when the process died
+    assert "العطور".encode() not in db_bytes()  # stored sealed
     restart()
-    out = asyncio.run(telegram.recover(started_at=time.time() + 1))
-    assert out["updates"] == 2 and started == []
-    assert "لن أعيد تنفيذها تلقائيًا" in bot.texts() and "قد تكون بدأت" in bot.texts()
-    assert asyncio.run(telegram.recover(started_at=time.time() + 1))["updates"] == 0  # told once
+    out = asyncio.run(telegram.recover())
+    assert out["updates"] == 2 and sorted(started) == sorted(["اكتب خطة تسويق لمتجر العطور", "حلل منافسي المتجر"])
+    assert {r["status"] for r in rows("update") if r["key"].endswith((":500", ":501"))} == {"done"}
+    assert "أعد إرسالها" not in bot.texts()
+    restart()
+    assert asyncio.run(telegram.recover())["updates"] == 0 and len(started) == 2  # never twice
+    assert _update(TestClient(app), secret, 500, "اكتب خطة تسويق لمتجر العطور").status_code == 200
+    assert len(started) == 2
 
 
 # ------------------------------------------------------------------ confirmations: clarification and plan approval
@@ -281,6 +298,8 @@ def test_clarification_answers_survive_restart_and_apply_to_the_resumed_run(bot)
     assert resumed.clarification["answers"] == {"subject": "قهوة مختصة", "budget": "خمسون ألف ريال"}
     assert not resumed.clarification["assume"] and resumed.clarification["restored_from"] == "runC"
     assert "استخدمتُ إجاباتك المحفوظة" in bot.texts() and len(bot.sent()) == n + 1  # no question asked again
+    assert rows("clarify")[0]["status"] == "decided"  # not applied until the run saved it
+    asyncio.run(telegram._report(resumed, lk, {"type": "clarification_answered", "persisted": True}, True))
     assert rows("clarify")[0]["status"] == "applied"
 
 
@@ -408,8 +427,10 @@ def test_concurrent_answers_one_winner_and_no_lost_clarification_update(bot):
         assert res.count(True) == 1
         a = await tg_state.get_ask("qc", owner)
         assert a["answer"] == f"جواب {res.index(True)}"
-        res = await asyncio.gather(*[tg_state.claim_update("1", 9, "message") for _ in range(20)])
+        res = await asyncio.gather(*[tg_state.receive_update("1", 9, "message", {"update_id": 9}) for _ in range(20)])
         assert res.count(True) == 1
+        leases = await asyncio.gather(*[tg_state.lease_update(tg_state.ukey("1", 9), f"w{i}") for i in range(20)])
+        assert sum(1 for x in leases if x) == 1  # one worker processes it
         rev = await tg_state.set_pending(555, owner, {"kind": "clarify", "run": "runX", "questions": []}, 600, answers={})
         both = await asyncio.gather(tg_state.save_pending_answers(555, owner, rev, {"subject": "أ"}),
                                     tg_state.save_pending_answers(555, owner, rev, {"budget": "ب"}))
@@ -445,7 +466,10 @@ def test_ttl_expires_open_items_keeps_evidence_and_deletes_only_tokens(bot, monk
     monkeypatch.setattr(tg_state, "now", lambda: clock["t"])
 
     async def go():
-        await tg_state.claim_update("1", 1, "message")
+        await tg_state.receive_update("1", 1, "message", {"update_id": 1})
+        await tg_state.receive_update("1", 2, "message", {"update_id": 2})  # never processed: must not be deleted
+        await tg_state.lease_update(tg_state.ukey("1", 1), "w")
+        await tg_state.finish_update(tg_state.ukey("1", 1), "done")
         await tg_state.open_ask("qt", "runT", owner, 555, "سؤال", None, 60)
         await tg_state.set_pending(555, owner, {"kind": "ask", "qid": "qt", "run": "runT"}, 60)
         await tg_state.open_ask("qd", "runT", owner, 555, "سؤال آخر", None, 60)
@@ -459,10 +483,11 @@ def test_ttl_expires_open_items_keeps_evidence_and_deletes_only_tokens(bot, monk
         assert r["expired"] >= 2
         clock["t"] += tg_state.UPDATE_TTL + tg_state.KEEP_CLOSED
         r = await tg_state.cleanup()
-        assert r["deleted"] >= 3  # the update token, the pending pointer and the pairing code
+        assert r["deleted"] >= 3  # the processed update, the pending pointer and the pairing code
     asyncio.run(go())
     left = {r["key"]: r["status"] for r in rows()}
-    assert left == {"ask:qt": "expired", "ask:qd": "answered"}  # the run's questions stay as evidence
+    # the run's questions stay as evidence; an update never processed stays until it is
+    assert left == {"ask:qt": "expired", "ask:qd": "answered", "upd:1:2": "received"}
 
 
 # ------------------------------------------------------------------ store outage
@@ -481,10 +506,14 @@ def test_store_outage_fails_closed_then_recovers_without_duplicates(bot, monkeyp
             raise httpx.ConnectError("db down")
         q = dict(request.url.params)
         if request.method == "POST":
-            row = json.loads(request.content)
-            if row["key"] in table and "merge-duplicates" not in request.headers.get("prefer", ""):
-                return httpx.Response(409, json={"code": "23505"})
-            table[row["key"]] = {**table.get(row["key"], {}), **row}
+            body = json.loads(request.content)
+            prefer = request.headers.get("prefer", "")
+            for row in body if isinstance(body, list) else [body]:
+                if row["key"] in table and "ignore-duplicates" in prefer:
+                    continue
+                if row["key"] in table and "merge-duplicates" not in prefer:
+                    return httpx.Response(409, json={"code": "23505"})
+                table[row["key"]] = {**table.get(row["key"], {}), **row}
             return httpx.Response(201)
 
         def match(r):
@@ -523,15 +552,17 @@ def test_store_outage_fails_closed_then_recovers_without_duplicates(bot, monkeyp
     assert _update(c, secret, 91, "جواب").status_code == 503 and len(started) == 1
 
 
-def test_missing_table_uses_sqlite_and_says_why(monkeypatch):
+def test_missing_table_uses_sqlite_and_says_why(bot, monkeypatch):  # bot: vault key configured
     def pgrst(request):
         return httpx.Response(404, json={"code": "42P01", "message": "relation does not exist"})
     monkeypatch.setattr(store, "URL", "https://db.example")
     monkeypatch.setattr(store, "KEY", "k")
     monkeypatch.setattr(tg_state, "TRANSPORT", httpx.MockTransport(pgrst))
     tg_state.reset()
-    assert asyncio.run(tg_state.claim_update("1", 1, "message"))
-    assert tg_state.health() == {"backend": "sqlite", "reason": "migration_003_not_applied", "last_error": None}
+    assert asyncio.run(tg_state.receive_update("1", 1, "message", {"update_id": 1}))
+    h = tg_state.health()
+    assert {k: h[k] for k in ("backend", "reason", "last_error")} == {"backend": "sqlite", "reason": "migration_003_not_applied", "last_error": None}
+    assert set(h["sqlite_storage"]) == {"mount", "fstype", "persistent"}  # where the file lives (evidence)
     assert TestClient(app).get("/health").json()["telegram_state"]["backend"] == "sqlite"
 
 

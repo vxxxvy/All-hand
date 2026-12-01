@@ -170,7 +170,10 @@ class Stack:
 
             def log_message(self, *a):
                 pass
-        self.proxy = ThreadingHTTPServer(("127.0.0.1", self.proxy_port), H)
+        class Srv(ThreadingHTTPServer):
+            request_queue_size = 256  # the default (5) resets connections under the concurrency tests' bursts
+            daemon_threads = True
+        self.proxy = Srv(("127.0.0.1", self.proxy_port), H)
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
 
     @property

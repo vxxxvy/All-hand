@@ -25,9 +25,27 @@ own HKDF info, the row key bound as associated data) and stored only as cipherte
 Isolation: every read and write that belongs to a conversation is filtered by the owner (hash) and, where it applies,
 the chat id. A row of one owner is never returned to, or changed by, another.
 
-Retention: open rows past their expiry become "expired" (kept). Only dedupe tokens (kind update), consumed pairing
-codes and closed pending pointers are deleted after their retention. Agent questions, plan decisions, clarification
-decisions and result deliveries are evidence of a run and are never deleted here.
+Inbox (kind update): the whole Telegram update is stored sealed before the webhook answers 200, with a status
+received -> processing (leased, attempts counted) -> done | failed. An update whose processing was cut by a crash is
+processed again from this copy (no manual resend). Every step it triggers is idempotent on the update key: the task it
+starts has a run id derived from that key, the answer it records carries that key, the reply it sends is an outbox row
+keyed by it. The sealed copy is erased when the update is done or failed.
+
+Outbox (kind outbox): messages that must arrive (results, answers' receipts, recovery notices) are rows first
+(pending -> sending [leased] -> sent | dead), and are marked sent only after Telegram answered ok. Retries with
+backoff. Limit, stated plainly: the Bot API has no idempotency key, so a crash after Telegram accepted a message and
+before "sent" is written makes it be sent again (at-least-once). It is never marked sent without Telegram's ok.
+
+Watch (kind watch): registered before a Telegram task is launched -> running (claimed by the run itself before it does
+anything; a second claim fails, so a run id executes once) -> result_queued -> delivered, or interrupted_notified.
+
+Cutover: when the Postgres table becomes available and a SQLite file from an earlier fallback exists, its rows are
+copied into Postgres (existing keys kept), checked, and only then the file is renamed (kept as evidence). If that
+fails, the store is Unavailable: SQLite is never silently ignored.
+
+Retention: open rows past their expiry become "expired" (kept). Only finished inbox rows, consumed pairing codes and
+closed pending pointers are deleted after their retention. Agent questions, plan decisions, clarification decisions,
+deliveries and outbox rows are evidence of a run and are never deleted here.
 """
 from __future__ import annotations
 
@@ -38,6 +56,7 @@ import hashlib
 import json
 import os
 import secrets
+import signal
 import sqlite3
 import threading
 import time
@@ -45,17 +64,36 @@ import time
 import httpx
 
 TABLE = "telegram_state"
-KINDS = ("update", "pair", "pending", "ask", "plan", "clarify", "watch")
-COLS = ("key", "kind", "owner", "chat_id", "run_id", "status", "payload", "sealed", "rev",
+KINDS = ("update", "pair", "pending", "ask", "plan", "clarify", "watch", "outbox")
+COLS = ("key", "kind", "owner", "chat_id", "run_id", "status", "payload", "sealed", "rev", "attempts", "next_at",
         "created_at", "updated_at", "expires_at")
 UPDATE_TTL = 7 * 86400  # Telegram retries an update for at most 24 hours; the dedupe token lives a week
 KEEP_CLOSED = 7 * 86400  # closed pending pointers / used pairing codes are deleted after this
 EVIDENCE_TTL = 400 * 86400  # rows kept as evidence get a far expiry only so "open" ones end as "expired"
 KEY_INFO = b"agos-telegram-state-v1"
 OPEN = "open"
+LEASE = 120  # seconds an update or an outbox message is held by the worker processing it
+MAX_ATTEMPTS = 3  # an update that failed this many times is given up (owner told), never looped on
+OUT_MAX_ATTEMPTS = 8  # outbox: retries with backoff, then "dead" (kept, visible in /health)
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests only
-_STATE = {"backend": None, "reason": None, "last_error": None, "checked_at": 0.0}
+_STATE = {"backend": None, "reason": None, "last_error": None, "checked_at": 0.0, "cutover": None}
 _SQL_LOCK = threading.Lock()
+
+
+class Crash(BaseException):
+    """Fault injection (tests): the process "dies" at a named point. BaseException, so no handler swallows it."""
+
+
+ARMED: set = set()  # in-process tests arm points here; a child process uses AGOS_CRASH_AT (real SIGKILL)
+
+
+def crashpoint(name: str) -> None:
+    """No-op unless a test armed `name`. AGOS_CRASH_AT=<name> kills the process with SIGKILL at that exact point."""
+    if os.environ.get("AGOS_CRASH_AT") == name:
+        os.kill(os.getpid(), signal.SIGKILL)
+    if name in ARMED:
+        ARMED.discard(name)
+        raise Crash(name)
 
 
 class Unavailable(Exception):
@@ -134,6 +172,8 @@ create table if not exists telegram_state (
   payload text not null default '{}',
   sealed text,
   rev text not null,
+  attempts integer not null default 0,
+  next_at text,
   created_at text not null,
   updated_at text not null,
   expires_at text
@@ -141,6 +181,7 @@ create table if not exists telegram_state (
 create index if not exists telegram_state_kind_status on telegram_state (kind, status);
 create index if not exists telegram_state_run on telegram_state (run_id);
 create index if not exists telegram_state_expires on telegram_state (expires_at);
+create index if not exists telegram_state_due on telegram_state (kind, status, next_at);
 """
 
 
@@ -175,6 +216,10 @@ class SQLiteBackend:
         d = os.path.dirname(path) or "."
         os.makedirs(d, mode=0o700, exist_ok=True)
         with self._conn() as c:
+            have = {r[1] for r in c.execute("pragma table_info(telegram_state)")}
+            if have and "attempts" not in have:  # a file written by the first version of this module
+                c.execute("alter table telegram_state add column attempts integer not null default 0")
+                c.execute("alter table telegram_state add column next_at text")
             c.executescript(SQLITE_DDL)
         try:
             os.chmod(path, 0o600)
@@ -261,6 +306,27 @@ class SQLiteBackend:
         w, a = _where(filters)
         return await asyncio.to_thread(self._run, lambda c: c.execute(f"delete from telegram_state{w}", a).rowcount)
 
+    def all_rows(self) -> list[dict]:
+        def fn(c):
+            return [self._out(x) for x in c.execute("select * from telegram_state order by created_at").fetchall()]
+        return self._run(fn)
+
+    def retire(self, tag: str) -> list[str]:
+        """Move the file (and its WAL) aside after a cutover: kept as evidence, no longer read."""
+        c = sqlite3.connect(self.path, timeout=10)
+        try:
+            c.execute("pragma wal_checkpoint(truncate)")
+        finally:
+            c.close()
+        moved = []
+        for suffix in ("", "-wal", "-shm"):
+            src = self.path + suffix
+            if os.path.exists(src):
+                dst = f"{self.path}.{tag}{suffix}"
+                os.replace(src, dst)
+                moved.append(dst)
+        return moved
+
 
 class PostgRESTBackend:
     """public.telegram_state through PostgREST, the same endpoint and key as app/store.py."""
@@ -339,6 +405,19 @@ class PostgRESTBackend:
             raise Unavailable(f"postgrest: HTTP {r.status_code}")
         return r.json()
 
+    async def insert_many(self, rows: list[dict]) -> None:
+        """Insert, keeping any row whose key already exists (cutover: idempotent if repeated)."""
+        for i in range(0, len(rows), 200):
+            r = await self._req("POST", json_body=rows[i:i + 200], prefer="resolution=ignore-duplicates,return=minimal")
+            if r.status_code >= 300:
+                raise Unavailable(f"postgrest: HTTP {r.status_code}")
+
+    async def keys(self, keys: list[str]) -> set:
+        out = set()
+        for i in range(0, len(keys), 100):
+            out |= {x["key"] for x in await self.select({"key": ("in", keys[i:i + 100])}, limit=100)}
+        return out
+
     async def delete(self, filters: dict) -> int:
         if not filters:
             raise ValueError("unfiltered delete")
@@ -359,9 +438,26 @@ def _missing_table(r: httpx.Response) -> bool:
 _BACKEND: dict = {}
 
 
+_LOCKS: dict = {}
+
+
 async def backend():
     """The store for this process. Chosen once (and again after reset()); an outage raises Unavailable and is
     retried on the next call rather than switching stores."""
+    b = _BACKEND.get("b")
+    if b is not None:
+        return b
+    loop = asyncio.get_running_loop()
+    lock = _LOCKS.get(id(loop))
+    if lock is None or _LOCKS.get("loop") is not loop:
+        _LOCKS.clear()
+        lock = _LOCKS[id(loop)] = asyncio.Lock()
+        _LOCKS["loop"] = loop
+    async with lock:  # one selection (and one cutover) at a time
+        return await _select()
+
+
+async def _select():
     b = _BACKEND.get("b")
     if b is not None:
         return b
@@ -377,6 +473,12 @@ async def backend():
             _STATE.update(last_error=str(e), checked_at=now())
             raise
         else:
+            try:  # rows of an earlier SQLite fallback move first; on failure neither store is used (fail closed)
+                await _cutover(pg)
+            except Exception as e:  # noqa: BLE001
+                err = str(e) if isinstance(e, Unavailable) else f"cutover: {type(e).__name__}"
+                _STATE.update(last_error=err, checked_at=now(), cutover={"blocked": err, "at": iso(now())})
+                raise Unavailable(err) from None
             b = pg
             _STATE.update(backend="postgres", reason=None)
     else:
@@ -386,14 +488,63 @@ async def backend():
     return b
 
 
+async def _cutover(pg: "PostgRESTBackend") -> None:
+    """SQLite -> Postgres. Copy every row of the fallback file (existing Postgres keys win: a repeated cutover after a
+    crash changes nothing), verify each key is in Postgres, then rename the file. Any failure raises Unavailable."""
+    path = sqlite_path()
+    if not os.path.exists(path):
+        return
+    lite = SQLiteBackend(path)
+    try:
+        rows = await asyncio.to_thread(lite.all_rows)
+    except Unavailable:
+        raise
+    active = [r for r in rows if r["status"] in ACTIVE.get(r["kind"], ())]
+    if rows:
+        await pg.insert_many([{k: r.get(k) for k in COLS} for r in rows])
+        crashpoint("cutover.after_copy")
+        missing = set(r["key"] for r in rows) - await pg.keys([r["key"] for r in rows])
+        if missing:
+            raise Unavailable(f"cutover: {len(missing)} rows not in postgres")
+    tag = "migrated-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    moved = await asyncio.to_thread(lite.retire, tag)
+    _STATE["cutover"] = {"rows": len(rows), "active": len(active), "at": iso(now()), "kept_as": moved[:1]}
+
+
+ACTIVE = {"update": ("received", "processing"), "pending": (OPEN,), "pair": (OPEN,), "ask": (OPEN,),
+          "plan": (OPEN, "decided"), "clarify": ("decided",), "watch": ("registered", "running", "result_queued"),
+          "outbox": ("pending", "sending")}
+
+
 def reset() -> None:
     """Forget the chosen backend (tests; a process restart does the same)."""
     _BACKEND.clear()
-    _STATE.update(backend=None, reason=None, last_error=None, checked_at=0.0)
+    _STATE.update(backend=None, reason=None, last_error=None, checked_at=0.0, cutover=None)
+
+
+def storage_of(path: str) -> dict:
+    """Which mount holds `path` (from /proc/self/mountinfo): an overlay/tmpfs root means the file dies with the
+    container; a bind mount or volume survives it. Evidence for /health, not a guess."""
+    best, path = None, os.path.realpath(os.path.dirname(path) or ".")
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                a, b = line.split(" - ", 1)
+                mp, fstype = a.split()[4], b.split()[0]
+                if (path == mp or path.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) > len(best[0])):
+                    best = (mp, fstype)
+    except (OSError, ValueError, IndexError):
+        return {"mount": None, "fstype": None, "persistent": None}
+    if not best:
+        return {"mount": None, "fstype": None, "persistent": None}
+    return {"mount": best[0], "fstype": best[1], "persistent": best[1] not in ("overlay", "tmpfs", "ramfs")}
 
 
 def health() -> dict:
-    return {k: _STATE[k] for k in ("backend", "reason", "last_error")}
+    out = {k: _STATE[k] for k in ("backend", "reason", "last_error", "cutover")}
+    if _STATE["backend"] == "sqlite":
+        out["sqlite_storage"] = storage_of(sqlite_path())
+    return out
 
 
 async def _call(op: str, *a, **k):
@@ -409,11 +560,13 @@ async def _call(op: str, *a, **k):
 
 
 def _row(key: str, kind: str, status: str, *, owner: str = "", chat_id: int | None = None, run_id: str | None = None,
-         payload: dict | None = None, sealed: str | None = None, ttl: float | None = None) -> dict:
+         payload: dict | None = None, sealed: str | None = None, ttl: float | None = None,
+         next_at: float | None = None) -> dict:
     t = now()
     return {"key": key, "kind": kind, "owner": owner or "", "chat_id": chat_id, "run_id": run_id, "status": status,
-            "payload": payload or {}, "sealed": sealed, "rev": secrets.token_hex(8), "created_at": iso(t),
-            "updated_at": iso(t), "expires_at": iso(t + ttl) if ttl else None}
+            "payload": payload or {}, "sealed": sealed, "rev": secrets.token_hex(8), "attempts": 0,
+            "next_at": iso(next_at) if next_at else None, "created_at": iso(t), "updated_at": iso(t),
+            "expires_at": iso(t + ttl) if ttl else None}
 
 
 def _changes(status: str | None = None, **kw) -> dict:
@@ -434,27 +587,78 @@ async def _get(key: str, **eq) -> dict | None:
     return rows[0] if rows else None
 
 
-# ------------------------------------------------------------------ updates (exactly-once processing of a Telegram update)
-async def claim_update(bot: str, update_id: int, kind: str) -> bool:
-    """True the first time this update is seen (it is now recorded as being processed); False for a redelivery."""
-    return await _call("insert", _row(f"upd:{bot}:{update_id}", "update", "claimed", payload={"kind": kind},
-                                      ttl=UPDATE_TTL))
+# ------------------------------------------------------------------ inbox: every Telegram update, kept until processed
+def ukey(bot: str, update_id: int) -> str:
+    return f"upd:{bot}:{update_id}"
 
 
-async def mark_update(bot: str, update_id: int, status: str, run_id: str | None = None, expect: tuple | None = None) -> bool:
-    f = {"key": f"upd:{bot}:{update_id}"}
-    if expect:
-        f["status"] = ("in", list(expect))
-    ch = _changes(status)
+async def receive_update(bot: str, update_id: int, kind: str, body: dict) -> bool:
+    """Store the update (sealed) before Telegram is told "ok". True the first time; False for a redelivery."""
+    k = ukey(bot, update_id)
+    return await _call("insert", _row(k, "update", "received", payload={"kind": kind}, sealed=seal(body, k),
+                                      ttl=UPDATE_TTL, next_at=now()))
+
+
+async def get_update(key: str) -> dict | None:
+    return await _get(key)
+
+
+async def lease_update(key: str, holder: str, force: bool = False) -> dict | None:
+    """Take the update for processing. Returns {"body", "attempts", "route"} or None (finished, or held by a live
+    worker). `force`: the holder is a process that no longer exists (startup recovery). After MAX_ATTEMPTS it is
+    given up: {"failed": True}."""
+    row = await _get(key)
+    if not row or row["status"] not in ("received", "processing"):
+        return None
+    if row["status"] == "processing" and not force and (epoch(row.get("next_at")) or 0) > now():
+        return None
+    p = dict(row.get("payload") or {})
+    if int(row.get("attempts") or 0) >= MAX_ATTEMPTS:
+        done = await _call("update", {"key": key, "rev": row["rev"]}, _changes("failed", sealed=None,
+                                                                             payload={**p, "reason": "attempts"}))
+        return {"failed": True, "attempts": row["attempts"]} if done else None
+    ch = _changes("processing", attempts=int(row.get("attempts") or 0) + 1, next_at=iso(now() + LEASE),
+                  payload={**p, "holder": holder})
+    if not await _call("update", {"key": key, "rev": row["rev"]}, ch):
+        return None  # another worker took it first
+    return {"body": unseal(row.get("sealed"), key), "attempts": ch["attempts"], "route": p.get("route")}
+
+
+async def set_route(key: str, route: dict) -> dict:
+    """What this update was found to be (e.g. the answer to question X), decided once. A re-processing of the same
+    update follows the recorded route, even if the state it was decided from has changed since."""
+    for _ in range(5):
+        row = await _get(key)
+        if not row:
+            raise Unavailable("update row missing")
+        p = dict(row.get("payload") or {})
+        if "route" in p:
+            return p["route"]
+        if await _call("update", {"key": key, "rev": row["rev"]}, _changes(payload={**p, "route": route})):
+            return route
+    raise Unavailable("route: too many concurrent changes")
+
+
+async def finish_update(key: str, status: str, run_id: str | None = None) -> bool:
+    """processing -> done | failed. The sealed copy of the update is erased."""
+    ch = _changes(status, sealed=None)
     if run_id:
         ch["run_id"] = run_id
-    return bool(await _call("update", f, ch))
+    return bool(await _call("update", {"key": key, "status": "processing"}, ch))
 
 
-async def unfinished_updates(before: float) -> list[dict]:
-    """Updates claimed by a process that stopped before finishing them (claimed before `before`)."""
-    return await _call("select", {"kind": "update", "status": ("in", ["claimed", "launching"]),
-                                  "created_at": ("lt", iso(before))})
+async def note_update(key: str, run_id: str) -> None:
+    await _call("update", {"key": key}, _changes(run_id=run_id))
+
+
+async def release_update(key: str, delay: float) -> bool:
+    """processing -> received, to be taken again after `delay` (the store or a dependency was unavailable)."""
+    return bool(await _call("update", {"key": key, "status": "processing"},
+                            _changes("received", next_at=iso(now() + delay))))
+
+
+async def unfinished_updates() -> list[dict]:
+    return await _call("select", {"kind": "update", "status": ("in", ["received", "processing"])}, limit=500)
 
 
 # ------------------------------------------------------------------ pairing codes (stored as a hash)
@@ -463,10 +667,20 @@ async def put_pair(sha: str, owner: str, memory_space: str | None, ttl: float) -
     await _call("upsert", _row(f"pair:{sha}", "pair", OPEN, owner=owner, payload={"memory_space": memory_space}, ttl=ttl))
 
 
-async def consume_pair(sha: str) -> dict | None:
-    """The pairing request for this code if it is still open and not expired; it can be used once."""
-    rows = await _call("update", {"key": f"pair:{sha}", "status": OPEN, "expires_at": ("gt", iso(now()))},
-                       _changes("consumed"))
+async def consume_pair(sha: str, by: str | None = None) -> dict | None:
+    """The pairing request for this code if it is still open and not expired; it can be used once. The same update
+    processed again (`by`, after a crash) gets the same answer."""
+    k = f"pair:{sha}"
+    if by:
+        row = await _get(k)
+        if row and row["status"] == "consumed" and (row.get("payload") or {}).get("by") == by:
+            return row
+        if not row or not _live(row):
+            return None
+        rows = await _call("update", {"key": k, "status": OPEN, "rev": row["rev"], "expires_at": ("gt", iso(now()))},
+                           _changes("consumed", payload={**(row.get("payload") or {}), "by": by}))
+        return rows[0] if rows else None
+    rows = await _call("update", {"key": k, "status": OPEN, "expires_at": ("gt", iso(now()))}, _changes("consumed"))
     return rows[0] if rows else None
 
 
@@ -545,10 +759,13 @@ async def get_ask(qid: str, owner: str) -> dict | None:
 
 
 async def answer_ask(qid: str, owner: str, text: str | None = None, vault_name: str | None = None,
-                     channel: str = "telegram") -> bool:
-    """Record the owner's answer. True only if this call closed an open, unexpired question (once)."""
-    payload_extra = {"answered_via": channel, "vault_name": vault_name}
+                     channel: str = "telegram", by: str | None = None) -> bool:
+    """Record the owner's answer. True only if this call closed an open, unexpired question (once), or if the same
+    update (`by`) recorded it before a crash (re-processing is idempotent)."""
+    payload_extra = {"answered_via": channel, "vault_name": vault_name, "by": by}
     row = await _get(_akey(qid), owner=owner)
+    if row and by and row["status"] == "answered" and (row.get("payload") or {}).get("by") == by:
+        return True
     if not _live(row):
         return False
     ch = _changes("answered", payload={**row["payload"], **payload_extra},
@@ -583,7 +800,8 @@ async def asks_for_run(run_id: str, owner: str) -> list[dict]:
 
 # ------------------------------------------------------------------ plan approval and intake clarification decisions
 async def open_plan(run_id: str, owner: str, chat_id: int, fingerprint: str) -> None:
-    await _call("upsert", _row(f"plan:{run_id}", "plan", OPEN, owner=owner, chat_id=chat_id, run_id=run_id,
+    """Once per run: a decision already saved on it is never reopened (e.g. a watcher replaying the events)."""
+    await _call("insert", _row(f"plan:{run_id}", "plan", OPEN, owner=owner, chat_id=chat_id, run_id=run_id,
                                payload={"fingerprint": fingerprint}, ttl=EVIDENCE_TTL))
 
 
@@ -592,10 +810,15 @@ async def get_plan(run_id: str, owner: str) -> dict | None:
     return {**row["payload"], "status": row["status"], "rev": row["rev"]} if row else None
 
 
-async def decide_plan(run_id: str, owner: str, decision: dict) -> bool:
+async def decide_plan(run_id: str, owner: str, decision: dict, by: str | None = None) -> bool:
+    """open -> decided (the saved decision is the truth; "applied" only after the run saved it). Idempotent for the
+    same update (`by`)."""
     row = await _get(f"plan:{run_id}", owner=owner)
+    if row and by and row["status"] in ("decided", "applied") and ((row.get("payload") or {}).get("decision") or {}).get("by") == by:
+        return True
     if not row or row["status"] != OPEN:
         return False
+    decision = {**decision, "by": by}
     rows = await _call("update", {"key": f"plan:{run_id}", "owner": owner, "status": OPEN, "rev": row["rev"]},
                        _changes("decided", payload={**row["payload"], "decision": decision}))
     return bool(rows)
@@ -613,17 +836,21 @@ async def saved_plan_decision(run_ids: list[str], owner: str, fingerprint: str) 
     """A decision the owner made on this same plan (same tasks) in an earlier run of this lineage, not applied yet."""
     if not run_ids:
         return None
-    for row in reversed(await _call("select", {"kind": "plan", "owner": owner, "status": "decided",
+    # "applied" too: a rejected plan whose run stopped after saving the rejection is rejected again, never re-asked
+    # into running (and an approved one that was saved is not waiting for approval at all: main.launch)
+    for row in reversed(await _call("select", {"kind": "plan", "owner": owner, "status": ("in", ["decided", "applied"]),
                                                "run_id": ("in", run_ids)})):
         p = row.get("payload") or {}
-        if p.get("fingerprint") == fingerprint and p.get("decision"):
+        if p.get("fingerprint") == fingerprint and p.get("decision") and (
+                row["status"] == "decided" or p["decision"].get("action") == "reject"):
             return {"run": row["run_id"], **p["decision"]}
     return None
 
 
 async def save_clarify(run_id: str, owner: str, chat_id: int, decision: dict, status: str = "decided") -> None:
+    """Once per run (insert): the same answers processed again after a crash do not reset an applied decision."""
     k = f"clarify:{run_id}"
-    await _call("upsert", _row(k, "clarify", status, owner=owner, chat_id=chat_id, run_id=run_id,
+    await _call("insert", _row(k, "clarify", status, owner=owner, chat_id=chat_id, run_id=run_id,
                                sealed=seal(decision, k), ttl=EVIDENCE_TTL))
 
 
@@ -646,36 +873,123 @@ async def mark_applied(kind: str, run_id: str, applied_to: str) -> bool:
                             _changes("applied", payload={**(row.get("payload") or {}), "applied_to": applied_to})))
 
 
-# ------------------------------------------------------------------ result delivery (the durable side of the run watcher)
+# ------------------------------------------------------------------ watch: which chat waits for which run's result
+async def register_watch(run_id: str, owner: str, chat_id: int, verbose: bool, origin: str | None = None) -> dict:
+    """Before a Telegram task is launched: the record recovery needs exists first. Returns the row (an existing one
+    is kept, so a re-processed update sees how far the first attempt got)."""
+    await _call("insert", _row(f"watch:{run_id}", "watch", "registered", owner=owner, chat_id=chat_id, run_id=run_id,
+                               payload={"verbose": verbose, "origin": origin}, ttl=EVIDENCE_TTL))
+    return await _get(f"watch:{run_id}")
+
+
+async def start_watch(run_id: str) -> bool:
+    """registered -> running, claimed by the run itself before its first step. False: it was started already (by an
+    earlier attempt or process), so this one must not execute."""
+    return bool(await _call("update", {"key": f"watch:{run_id}", "status": "registered"}, _changes("running")))
+
+
 async def watch(run_id: str, owner: str, chat_id: int, verbose: bool) -> None:
-    await _call("insert", _row(f"watch:{run_id}", "watch", "watching", owner=owner, chat_id=chat_id, run_id=run_id,
+    """A run not started from Telegram (web, auto-resume): followed from the moment the watcher sees it."""
+    await _call("insert", _row(f"watch:{run_id}", "watch", "running", owner=owner, chat_id=chat_id, run_id=run_id,
                                payload={"verbose": verbose}, ttl=EVIDENCE_TTL))
 
 
-async def claim_delivery(run_id: str, status: str, run_status: str | None = None) -> bool:
-    """watching -> status, once. The caller sends the message only if this returns True (no double delivery)."""
+async def set_watch(run_id: str, status: str, expect: tuple, **payload) -> bool:
     row = await _get(f"watch:{run_id}")
-    if not row or row["status"] != "watching":
+    if not row or row["status"] not in expect:
         return False
-    p = {**(row.get("payload") or {}), "run_status": run_status}
-    return bool(await _call("update", {"key": f"watch:{run_id}", "status": "watching", "rev": row["rev"]},
-                            _changes(status, payload=p)))
+    p = {**(row.get("payload") or {}), **payload}
+    return bool(await _call("update", {"key": row["key"], "rev": row["rev"]}, _changes(status, payload=p)))
 
 
 async def open_watches() -> list[dict]:
-    return await _call("select", {"kind": "watch", "status": "watching"})
+    return await _call("select", {"kind": "watch", "status": ("in", ["registered", "running", "result_queued"])},
+                       limit=500)
 
 
 async def get_watch(run_id: str) -> dict | None:
     return await _get(f"watch:{run_id}")
 
 
+# ------------------------------------------------------------------ outbox: messages that must arrive
+def okey(idem: str) -> str:
+    return f"out:{idem}"
+
+
+async def enqueue(idem: str, owner: str, chat_id: int, run_id: str | None, method: str, content: dict) -> bool:
+    """A message to send, stored (sealed) before any attempt. Same `idem` twice: one row, one message."""
+    k = okey(idem)
+    return await _call("insert", _row(k, "outbox", "pending", owner=owner, chat_id=chat_id, run_id=run_id,
+                                      payload={"method": method}, sealed=seal(content, k), ttl=EVIDENCE_TTL,
+                                      next_at=now()))
+
+
+async def due_outbox(limit: int = 50) -> list[dict]:
+    rows = await _call("select", {"kind": "outbox", "status": ("in", ["pending", "sending"])}, limit=limit)
+    t = now()
+    return [r for r in rows if (epoch(r.get("next_at")) or 0) <= t]
+
+
+async def lease_out(key: str, holder: str = "") -> dict | None:
+    """pending (due) or sending with an expired lease (the sender died) -> sending. Returns the content to send."""
+    row = await _get(key)
+    if not row or row["status"] not in ("pending", "sending") or (epoch(row.get("next_at")) or 0) > now():
+        return None
+    ch = _changes("sending", attempts=int(row.get("attempts") or 0) + 1, next_at=iso(now() + LEASE),
+                  payload={**(row.get("payload") or {}), "holder": holder})
+    rows = await _call("update", {"key": key, "rev": row["rev"]}, ch)
+    if not rows:
+        return None
+    return {"key": key, "rev": ch["rev"], "chat_id": row["chat_id"], "run_id": row.get("run_id"),
+            "method": (row.get("payload") or {}).get("method"), "attempts": ch["attempts"],
+            "content": unseal(row.get("sealed"), key)}
+
+
+async def requeue_orphans(holder: str) -> int:
+    """Startup: messages a dead process was sending (lease held by another instance) are due again now. Telegram may
+    or may not have received them: at least once (see app/telegram.py)."""
+    n = 0
+    for r in await _call("select", {"kind": "outbox", "status": "sending"}, limit=500):
+        if (r.get("payload") or {}).get("holder") != holder:
+            n += len(await _call("update", {"key": r["key"], "rev": r["rev"]}, _changes("pending", next_at=iso(now()))))
+    return n
+
+
+async def out_sent(key: str, rev: str, result: dict) -> bool:
+    """sending -> sent, only with Telegram's ok in hand. The sealed content is erased."""
+    row = await _get(key)
+    p = {**((row or {}).get("payload") or {}), **result, "sent_at": now()}
+    return bool(await _call("update", {"key": key, "status": "sending", "rev": rev},
+                            _changes("sent", sealed=None, payload=p)))
+
+
+async def out_failed(key: str, rev: str, error: str, attempts: int) -> str | None:
+    dead = attempts >= OUT_MAX_ATTEMPTS
+    row = await _get(key)
+    p = {**((row or {}).get("payload") or {}), "last_error": error[:200]}
+    ch = _changes("dead" if dead else "pending", payload=p, next_at=iso(now() + min(300, 2 ** attempts)))
+    rows = await _call("update", {"key": key, "status": "sending", "rev": rev}, ch)
+    return ch["status"] if rows else None
+
+
+async def outbox_for_run(run_id: str) -> list[dict]:
+    return await _call("select", {"kind": "outbox", "run_id": run_id}, limit=50)
+
+
+async def outbox_counts() -> dict:
+    out = {}
+    for st in ("pending", "sending", "dead"):
+        out[st] = len(await _call("select", {"kind": "outbox", "status": st}, limit=500))
+    return out
+
+
 # ------------------------------------------------------------------ retention
 async def cleanup() -> dict:
-    """Open rows past their expiry -> expired (kept). Delete only dedupe tokens and closed pointers past retention."""
+    """Open rows past their expiry -> expired (kept). Delete only finished inbox rows and closed pointers past
+    retention. Unfinished inbox rows, outbox rows and run evidence are never deleted here."""
     t = iso(now())
     expired = len(await _call("update", {"status": OPEN, "expires_at": ("lt", t)}, _changes("expired")))
-    deleted = await _call("delete", {"kind": "update", "expires_at": ("lt", t)})
+    deleted = await _call("delete", {"kind": "update", "status": ("in", ["done", "failed"]), "expires_at": ("lt", t)})
     old = iso(now() - KEEP_CLOSED)
     deleted += await _call("delete", {"kind": ("in", ["pending", "pair"]), "status": ("in", [
         "closed", "consumed", "superseded", "expired", "answered", "cancelled", "unlinked"]), "updated_at": ("lt", old)})
