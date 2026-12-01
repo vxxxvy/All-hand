@@ -1,0 +1,337 @@
+"""Migration 005 (memory idempotency) against a real Postgres + pgvector + PostgREST, started by tests/pg_stack.py.
+
+What must hold whatever the network does: one fact is stored once when the same batch is retried, when the client
+disconnects mid-save and retries, when concurrent writers store the same fact, and when a run is resumed after a
+partial failure (stored but not indexed). Same words from another source or subject stay two facts. After every
+save the vector and graph index are read back (verify) and match the stored rows.
+"""
+import asyncio
+import os
+import subprocess
+import threading
+
+import httpx
+import pytest
+
+from app import memory, store
+from app import memory_hybrid as mh
+from tests import pg_stack
+
+PG_BIN, REST_BIN = pg_stack.binaries()
+if not (PG_BIN and REST_BIN):
+    if os.environ.get("AGOS_REQUIRE_PG_IT") == "1":
+        raise RuntimeError("AGOS_REQUIRE_PG_IT=1 but Postgres/PostgREST binaries were not found")
+    pytest.skip("Postgres/PostgREST binaries not available", allow_module_level=True)
+
+SPACE = "idem_pg_A_0123456789abcdef"
+OTHER = "idem_pg_B_0123456789abcdef"
+
+
+@pytest.fixture(scope="module")
+def pg(tmp_path_factory):
+    s = pg_stack.Stack(str(tmp_path_factory.mktemp("pgidem")))
+    s.init()
+    if s.psql("select count(*) from pg_available_extensions where name = 'vector'") != "1":
+        s.stop()
+        if os.environ.get("AGOS_REQUIRE_PG_IT") == "1":
+            raise RuntimeError("AGOS_REQUIRE_PG_IT=1 but the pgvector extension is not installed")
+        pytest.skip("pgvector not installed")
+    s.psql("insert into public.memories (id, space, kind, content, importance) "
+           "values ('legacy1', 'legacy_space', 'finding', 'صف قديم قبل 005', 3)")
+    s.migrate("004_memory_hybrid.sql")
+    s.migrate("005_memory_idempotency.sql")
+    s.start_rest()
+    _wait_rpc(s, 200)
+    yield s
+    s.stop()
+
+
+@pytest.fixture
+def use_pg(pg, monkeypatch):
+    monkeypatch.setattr(store, "URL", pg.url)
+    monkeypatch.setattr(store, "KEY", pg.key)
+    pg.psql("delete from public.memories where space <> 'legacy_space'")
+    mh.HYBRID._probe.update(at=0.0, ok=False, reason="not checked")
+    memory.STORE.idempotent = None
+    yield pg
+    mh.HYBRID._probe.update(at=0.0, ok=False, reason="not checked")
+    memory.STORE.idempotent = None
+
+
+def _item(i, content, subject=None, kind="finding", nature="user_stated", run_id=None):
+    return memory.normalise({"id": i, "kind": kind, "nature": nature, "subject": subject, "content": content,
+                             "evidence": None, "run_id": run_id, "importance": 3, "created_at": 1.0})
+
+
+def _count(pg, table, where="true"):
+    return int(pg.psql(f"select count(*) from public.{table} where {where}"))
+
+
+def _wait_for(fn, timeout):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        if fn():
+            return
+        time.sleep(0.1)
+    raise AssertionError("condition never held")
+
+
+def _wait_rpc(pg, status, timeout=20):
+    """Until PostgREST's schema cache knows (200) or forgot (404) agos_memory_add, stable for one second."""
+    import time
+    end, since = time.time() + timeout, None
+    while time.time() < end:
+        try:
+            ok = httpx.post(f"{pg.url}/rest/v1/rpc/agos_memory_add", json={"p_space": "x", "p_rows": []}, timeout=5,
+                            headers={"Authorization": f"Bearer {pg.key}", "apikey": pg.key}).status_code == status
+        except httpx.HTTPError:
+            ok = False
+        since = (since or time.time()) if ok else None
+        if since and time.time() - since >= 1.0:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"agos_memory_add never answered {status}")
+
+
+def _mine(pg):
+    return f"space = '{memory.space_hash(SPACE)}'"
+
+
+class ExtractLLM:
+    """The extraction model: what it answers, and how many times it was asked."""
+
+    def __init__(self, add, summary="ملخص المهمة: خطة تسويق لمتجر نفحة"):
+        self.add, self.summary, self.calls = add, summary, 0
+
+    async def chat_json(self, *a, **k):
+        self.calls += 1
+        return {"task_summary": self.summary, "add": self.add, "supersede": []}
+
+
+GOAL = "ميزانيتي للتسويق 5000 ريال لمتجر نفحة، اكتب خطة"
+FACT = {"kind": "project", "nature": "user_stated", "subject": "متجر نفحة", "content": "ميزانية التسويق 5000 ريال",
+        "evidence": "ميزانيتي للتسويق 5000 ريال", "entities": [{"type": "org", "name": "متجر نفحة"}], "relations": []}
+
+
+# ------------------------------------------------------------------ migration
+def test_migration_is_additive_idempotent_reversible_and_service_role_only(pg):
+    pg.migrate("005_memory_idempotency.sql")  # twice: no error, nothing duplicated
+    assert pg.psql("select content_key is null from public.memories where id = 'legacy1'") == "t"  # row untouched
+    acl = pg.psql("select array_to_string(proacl, ',') from pg_proc where proname = 'agos_memory_add'")
+    assert "service_role=X" in acl and "anon" not in acl and not acl.startswith("=X") and ",=X" not in acl
+    n = _count(pg, "memories")
+    pg.migrate("005_memory_idempotency.down.sql")
+    assert _count(pg, "memories") == n
+    assert pg.psql("select count(*) from information_schema.columns where table_name = 'memories' "
+                   "and column_name = 'content_key'") == "0"
+    assert pg.psql("select count(*) from pg_proc where proname in ('agos_memory_add','agos_memory_release_key')") == "0"
+    pg.migrate("005_memory_idempotency.sql")
+    _wait_rpc(pg, 200)
+
+
+# ------------------------------------------------------------------ retries, disconnects, concurrency
+async def test_the_same_batch_sent_again_and_again_is_stored_once(use_pg):
+    pg = use_pg
+    batch = [_item("a1", "ميزانية التسويق 5000 ريال", subject="متجر نفحة"), _item("a2", "The printer needs toner")]
+    first = await memory.STORE.add(SPACE, [dict(i) for i in batch])
+    assert memory.STORE.idempotent is True and all(v["inserted"] for v in first.values())
+    for _ in range(4):
+        again = await memory.STORE.add(SPACE, [dict(i) for i in batch])
+        assert again == {"a1": {"id": "a1", "inserted": False}, "a2": {"id": "a2", "inserted": False}}
+    assert _count(pg, "memories", _mine(pg)) == 2
+
+
+async def test_same_fact_under_another_id_maps_to_the_stored_row(use_pg):
+    pg = use_pg
+    await memory.STORE.add(SPACE, [_item("b1", "ميزانية التسويق 5000 ريال", subject="متجر نفحة")])
+    # another run, other wording of the whitespace/diacritics: the same fact
+    got = await memory.STORE.add(SPACE, [_item("b2", "  ميزانيةُ التسويق   5000 ريال ", subject="متجر نفحة")])
+    assert got == {"b2": {"id": "b1", "inserted": False}}
+    assert _count(pg, "memories", _mine(pg)) == 1
+
+
+async def test_same_words_from_another_source_or_subject_are_different_facts(use_pg):
+    """Text alone never decides: nature and subject are part of the identity."""
+    pg = use_pg
+    got = await memory.STORE.add(SPACE, [
+        _item("c1", "الميزانية 5000 ريال", subject="متجر نفحة", nature="user_stated"),
+        _item("c2", "الميزانية 5000 ريال", subject="متجر نفحة", nature="assumption"),
+        _item("c3", "الميزانية 5000 ريال", subject="مقهى الواحة", nature="user_stated")])
+    assert all(v["inserted"] for v in got.values()) and _count(pg, "memories", _mine(pg)) == 3
+
+
+async def test_spaces_never_share_identities(use_pg):
+    pg = use_pg
+    await memory.STORE.add(SPACE, [_item("d1", "حقيقة مشتركة")])
+    got = await memory.STORE.add(OTHER, [_item("d2", "حقيقة مشتركة")])
+    assert got == {"d2": {"id": "d2", "inserted": True}}
+    with pytest.raises(memory.MemoryUnavailable, match="taken outside this space"):  # an id from another space
+        await memory.STORE.add(OTHER, [_item("d1", "نص آخر تمامًا")])
+    assert pg.psql("select space from public.memories where id = 'd1'") == memory.space_hash(SPACE)
+
+
+def test_concurrent_writers_of_the_same_fact_store_one_row(use_pg):
+    pg = use_pg
+    results, errors = [], []
+
+    def writer(n):
+        try:
+            results.append(asyncio.run(memory.STORE.add(SPACE, [_item(f"w{n}", "موعد الإطلاق 1 يناير",
+                                                                      subject="متجر نفحة", run_id=f"run{n}")])))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+    ts = [threading.Thread(target=writer, args=(n,)) for n in range(12)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert not errors, errors
+    ids = {v["id"] for r in results for v in r.values()}
+    assert len(results) == 12 and len(ids) == 1  # everyone got the same row
+    assert sum(v["inserted"] for r in results for v in r.values()) == 1
+    assert _count(pg, "memories", _mine(pg)) == 1
+
+
+async def test_disconnect_during_save_then_retry_stores_once(use_pg, monkeypatch):
+    """The client gives up while the database is still committing (the write is blocked behind a lock): the save
+    completes server-side or not at all, and the retry finds it instead of storing it again."""
+    pg = use_pg
+    lock = subprocess.Popen([pg._pg("psql"), "-X", "-h", "127.0.0.1", "-p", str(pg.pg_port), "-U", "agos_admin", "-d", "agos", "-qAt",
+                             "-c", "begin; lock table public.memories in exclusive mode; select pg_sleep(4); commit;"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        _wait_for(lambda: pg.psql("select count(*) from pg_locks l join pg_class c on c.oid = l.relation "
+                                    "where c.relname = 'memories' and l.mode = 'ExclusiveLock' and l.granted") == "1", 10)
+        real = httpx.AsyncClient
+        monkeypatch.setattr(memory.httpx, "AsyncClient", lambda **k: real(**{**k, "timeout": 1.0}))
+        with pytest.raises(httpx.TimeoutException):
+            await memory.STORE.add(SPACE, [_item("e1", "عدد الموظفين 7", subject="متجر نفحة")])
+        monkeypatch.setattr(memory.httpx, "AsyncClient", real)
+    finally:
+        assert lock.wait(20) == 0, lock.stderr.read()
+    got = await memory.STORE.add(SPACE, [_item("e1", "عدد الموظفين 7", subject="متجر نفحة")])
+    _wait_for(lambda: _count(pg, "memories", _mine(pg)) == 1, 10)
+    assert got["e1"]["id"] == "e1"
+    assert _count(pg, "memories", _mine(pg)) == 1
+
+
+# ------------------------------------------------------------------ runs: resume after partial failure
+async def test_a_resumed_run_does_not_extract_again_and_repairs_the_index(use_pg, monkeypatch):
+    pg = use_pg
+    llm = ExtractLLM([FACT])
+    real = mh.PostgrestBackend.put_edges
+
+    async def broken(self, space, edges):
+        raise httpx.ConnectError("db gone")
+    monkeypatch.setattr(mh.PostgrestBackend, "put_edges", broken)
+    res = await memory.extract_and_save(llm, SPACE, "run-1", GOAL, "الخطة...", [])
+    assert len(res["saved"]) == 2 and res["resumed"] is False
+    assert res["graph"]["verified"]["ok"] is False  # stored, not fully indexed: not reported as indexed
+    stored = _count(pg, "memories", _mine(pg))
+    assert stored == 2
+
+    monkeypatch.setattr(mh.PostgrestBackend, "put_edges", real)
+    llm2 = ExtractLLM([{**FACT, "content": "الميزانية المخصصة للتسويق خمسة آلاف"}], summary="صياغة أخرى للملخص")
+    res2 = await memory.extract_and_save(llm2, SPACE, "run-1", GOAL, "الخطة...", [])
+    assert res2["resumed"] is True and llm2.calls == 0  # the model is not asked again
+    assert {i["id"] for i in res2["saved"]} == {i["id"] for i in res["saved"]}
+    assert _count(pg, "memories", _mine(pg)) == stored
+    assert res2["graph"]["verified"]["ok"] is True, res2["graph"]
+
+
+async def test_the_same_fact_from_a_later_run_is_reaffirmed_not_duplicated(use_pg):
+    pg = use_pg
+    r1 = await memory.extract_and_save(ExtractLLM([FACT]), SPACE, "run-1", GOAL, "...", [])
+    existing = await memory.STORE.list(SPACE)
+    r2 = await memory.extract_and_save(ExtractLLM([FACT], summary="ملخص آخر"), SPACE, "run-2", GOAL, "...", existing)
+    fact_id = next(i["id"] for i in r1["saved"] if i["kind"] == "project")
+    assert [x["id"] for x in r2["reaffirmed"]] == [fact_id]
+    assert _count(pg, "memories", _mine(pg) + " and kind = 'project'") == 1
+    assert _count(pg, "memories", _mine(pg) + " and kind = 'task'") == 2  # two runs, two summaries
+
+
+async def test_concurrent_runs_with_the_same_fact_store_it_once(use_pg):
+    pg = use_pg
+    runs = await asyncio.gather(*(memory.extract_and_save(ExtractLLM([FACT], summary=f"ملخص {n}"), SPACE, f"run-{n}",
+                                                          GOAL, "...", []) for n in range(6)))
+    assert _count(pg, "memories", _mine(pg) + " and kind = 'project'") == 1
+    assert sum(1 for r in runs for i in r["saved"] if i["kind"] == "project") == 1
+    assert sum(len(r["reaffirmed"]) for r in runs) == 5
+
+
+async def test_one_extraction_never_stores_the_same_wording_twice(use_pg):
+    """Production 2026-11-25 (run 6e07e45b): the task summary and a decision had identical text."""
+    pg = use_pg
+    same = "اعتماد الخطة الأولى للإطلاق"
+    res = await memory.extract_and_save(ExtractLLM([{"kind": "decision", "nature": "user_stated", "subject": None,
+                                                     "content": same, "evidence": same}], summary=same),
+                                        SPACE, "run-1", "قررت " + same, "...", [])
+    assert [(i["kind"], i["nature"]) for i in res["saved"]] == [("decision", "user_stated")]
+    assert _count(pg, "memories", _mine(pg)) == 1
+
+
+# ------------------------------------------------------------------ edits and lifecycle
+async def test_edit_updates_identity_and_refuses_to_duplicate_another_item(use_pg):
+    pg = use_pg
+    await memory.STORE.add(SPACE, [_item("f1", "المورد الرئيسي شركة الريف", nature="user_confirmed"),
+                                   _item("f2", "المورد البديل شركة السهل", nature="user_confirmed")])
+    with pytest.raises(memory.MemoryDuplicate):
+        await memory.STORE.update(SPACE, "f2", {"content": "المورد الرئيسي شركة الريف", "nature": "user_confirmed"})
+    assert pg.psql("select content from public.memories where id = 'f2'") == "المورد البديل شركة السهل"
+    item = await memory.STORE.update(SPACE, "f2", {"content": "المورد البديل شركة الجبل", "nature": "user_confirmed"})
+    assert item["content"] == "المورد البديل شركة الجبل"
+    key = memory.identity(_item("x", "المورد البديل شركة الجبل", nature="user_confirmed"))
+    assert pg.psql("select content_key from public.memories where id = 'f2'") == key
+    sha = pg.psql(f"select content_sha from public.memory_vectors where item_id = 'f2'")
+    assert sha == mh._sha(mh.item_text(item))  # the vector follows the edit
+
+
+async def test_a_superseded_fact_releases_its_identity(use_pg):
+    pg = use_pg
+    sh = memory.space_hash(SPACE)
+    await memory.STORE.add(SPACE, [_item("g1", "السعر 20 ريال", subject="منتج أ")])
+    await memory.STORE.add(SPACE, [_item("g2", "السعر 25 ريال", subject="منتج أ")])
+    assert await mh.HYBRID.supersede(sh, ["g1"], "g2")
+    assert pg.psql("select status || '|' || coalesce(content_key, 'null') from public.memories where id = 'g1'") == \
+        "superseded|null"
+    got = await memory.STORE.add(SPACE, [_item("g3", "السعر 20 ريال", subject="منتج أ")])  # the old price again
+    assert got == {"g3": {"id": "g3", "inserted": True}}
+
+
+# ------------------------------------------------------------------ graph / vector consistency
+async def test_graph_and_vectors_match_the_stored_rows(use_pg):
+    pg = use_pg
+    sh = memory.space_hash(SPACE)
+    res = await memory.extract_and_save(ExtractLLM([FACT]), SPACE, "run-1", GOAL, "...", [])
+    ver = res["graph"]["verified"]
+    assert ver["ok"] is True and ver["vectors"] == ver["items"] == 2, ver
+    assert _count(pg, "memory_vectors", f"space = '{sh}'") == _count(pg, "memories", _mine(pg))
+    # every entity endpoint of an item's edges exists; no vector without its row
+    assert _count(pg, "memory_edges e", f"e.space = '{sh}' and ((e.src_kind = 'entity' and not exists (select 1 from "
+                  "public.memory_entities x where x.id = e.src)) or (e.dst_kind = 'entity' and not exists (select 1 "
+                  "from public.memory_entities x where x.id = e.dst)))") == 0
+    assert _count(pg, "memory_vectors v", "not exists (select 1 from public.memories m where m.id = v.item_id)") == 0
+    # a vector of stale text is detected and repaired by backfill
+    pg.psql(f"update public.memory_vectors set content_sha = 'stale' where space = '{sh}'")
+    assert (await mh.HYBRID.verify(sh, await memory.STORE.list(SPACE)))["ok"] is False
+    out = await mh.backfill(sh)
+    r = out["result"][sh[:12]]
+    assert r["before"]["ok"] is False and r["after"]["ok"] is True, r
+
+
+# ------------------------------------------------------------------ without 005
+async def test_without_005_a_retry_still_cannot_duplicate(use_pg):
+    pg = use_pg
+    pg.migrate("005_memory_idempotency.down.sql")
+    try:
+        _wait_rpc(pg, 404)
+        batch = [_item("h1", "حقيقة قبل 005")]
+        assert await memory.STORE.add(SPACE, [dict(i) for i in batch]) == {"h1": {"id": "h1", "inserted": True}}
+        assert memory.STORE.idempotent is False
+        assert await memory.STORE.add(SPACE, [dict(i) for i in batch]) == {"h1": {"id": "h1", "inserted": False}}
+        assert _count(pg, "memories", _mine(pg)) == 1
+    finally:
+        pg.migrate("005_memory_idempotency.sql")
+        _wait_rpc(pg, 200)
+        memory.STORE.idempotent = None

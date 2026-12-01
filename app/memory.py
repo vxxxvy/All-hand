@@ -13,7 +13,6 @@ import hashlib
 import math
 import re
 import time
-import uuid
 from collections import Counter
 
 import os
@@ -131,11 +130,42 @@ class MemoryUnavailable(RuntimeError):
     """The memory backend refused or failed. Always surfaced to the user; never swallowed."""
 
 
+class MemoryDuplicate(ValueError):
+    """An edit would make an item state exactly what another active item already states."""
+
+
+def identity(it: dict) -> str:
+    """What makes two items the same fact: who asserted it (nature), what it is about (subject key) and the exact
+    normalised wording. Not a similarity: same words from another source or about another subject stay distinct."""
+    it = normalise(dict(it))
+    return hybrid._sha(f"{it['nature']}|{subject_key(it.get('subject'))}|{hybrid.norm_text(it.get('content') or '')}")[:32]
+
+
+def stable_id(space: str, run_id: str | None, key: str) -> str:
+    """Deterministic id: a retried or resumed run produces the same ids for the same facts."""
+    return hybrid._sha(f"{space_hash(space)}|{run_id or ''}|{key}")[:16]
+
+
+def dedupe_batch(items: list[dict]) -> list[dict]:
+    """One extraction must not store the same wording twice (production 2026-11-25: a decision and the task
+    summary with identical text). Same normalised content within one batch: keep the most trusted item."""
+    best: dict[str, dict] = {}
+    for it in items:
+        k = hybrid.norm_text(it.get("content") or "")
+        cur = best.get(k)
+        if cur is None or (TRUST[normalise(dict(it))["nature"]], it["kind"] != "task") > \
+                (TRUST[normalise(dict(cur))["nature"]], cur["kind"] != "task"):
+            best[k] = it
+    keep = {id(v) for v in best.values()}
+    return [it for it in items if id(it) in keep]
+
+
 class MemoryStore:
     """Supabase table public.memories when configured, otherwise process memory."""
 
     def __init__(self):
         self._mem: dict[str, list[dict]] = {}
+        self.idempotent: bool | None = None  # agos_memory_add (migration 005) present; None = not known yet
 
     def _h(self):
         return {"apikey": sb.KEY, "Authorization": f"Bearer {sb.KEY}", "Content-Type": "application/json"}
@@ -169,19 +199,67 @@ class MemoryStore:
             normalise(row)
         return rows
 
-    async def add(self, space: str, items: list[dict]):
+    async def add(self, space: str, items: list[dict]) -> dict[str, dict]:
+        """Store a batch once. Returns, per requested id, {"id": the stored id, "inserted": bool}: inserted False
+        means the same fact (identity(): nature + subject + normalised content) or the same id (a retry) was
+        already stored, and `id` is that row's. Postgres with 005: one atomic call (agos_memory_add), concurrent
+        writers of the same fact serialise on the unique index. Without 005: deterministic ids + on_conflict=id,
+        so a retry of the same run still cannot duplicate. Raises MemoryUnavailable, never reports a write that
+        did not happen."""
         if not items:
-            return
+            return {}
         sh = space_hash(space)
+        for i in items:
+            i.setdefault("content_key", identity(i))
         if not sb.enabled():
-            self._mem.setdefault(sh, []).extend(items)
-            return
-        rows = [{**{k: i.get(k) for k in ("id", "kind", "content", "run_id", "importance") + META}, "space": sh,
+            mem = self._mem.setdefault(sh, [])
+            out = {}
+            for i in items:
+                same = next((m for m in mem if m["id"] == i["id"] or (m.get("status", "active") == "active"
+                                                                        and m.get("content_key") == i["content_key"])), None)
+                if same is None:
+                    mem.append(i)
+                out[i["id"]] = {"id": (same or i)["id"], "inserted": same is None}
+            return out
+        rows = [{**{k: i.get(k) for k in ("id", "kind", "content", "run_id", "importance", "content_key") + META},
                  "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(i["created_at"]))} for i in items]
         async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.post(f"{sb.URL}/rest/v1/{TABLE}", headers={**self._h(), "Prefer": "return=minimal"}, json=rows)
+            if self.idempotent is not False:
+                r = await c.post(f"{sb.URL}/rest/v1/rpc/agos_memory_add", headers=self._h(),
+                                 json={"p_space": sh, "p_rows": rows})
+                if r.status_code == 200:
+                    self.idempotent = True
+                    return {x["req_id"]: {"id": x["id"], "inserted": x["inserted"]} for x in r.json()}
+                if r.status_code == 404 and ("PGRST202" in r.text or "agos_memory_add" in r.text):
+                    self.idempotent = False  # 005 not applied: the fallback below
+                else:
+                    raise MemoryUnavailable(f"memory add failed: {r.status_code} {r.text[:200]}")
+            legacy = [{k: v for k, v in row.items() if k != "content_key"} | {"space": sh} for row in rows]
+            r = await c.post(f"{sb.URL}/rest/v1/{TABLE}?on_conflict=id", json=legacy,
+                             headers={**self._h(), "Prefer": "resolution=ignore-duplicates,return=representation"})
         if r.status_code >= 300:
             raise MemoryUnavailable(f"memory add failed: {r.status_code} {r.text[:200]}")
+        stored = {x["id"] for x in r.json()}
+        return {i["id"]: {"id": i["id"], "inserted": i["id"] in stored} for i in items}
+
+    async def by_run(self, space: str, run_id: str) -> list[dict]:
+        """Every item (any status) a run already stored: what a resumed or retried run must not extract again."""
+        sh = space_hash(space)
+        if not run_id:
+            return []
+        if not sb.enabled():
+            return [normalise(dict(i)) for i in self._mem.get(sh, []) if i.get("run_id") == run_id]
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
+                            params={"space": f"eq.{sh}", "run_id": f"eq.{run_id}", "order": "created_at.asc",
+                                    "select": "id,kind,content,run_id,importance,created_at," + ",".join(META)})
+        if r.status_code != 200:
+            raise MemoryUnavailable(f"memory read failed: {r.status_code} {r.text[:200]}")
+        rows = r.json()
+        for row in rows:
+            row["created_at"] = _epoch(row["created_at"])
+            normalise(row)
+        return rows
 
     async def delete(self, space: str, ids: list[str]) -> int:
         if isinstance(ids, str):
@@ -211,19 +289,36 @@ class MemoryStore:
         if not sb.enabled():
             for it in self._mem.get(sh, []):
                 if it["id"] == item_id:
-                    it.update(changes)
+                    key = identity({**it, **changes})
+                    if any(o is not it and o.get("status", "active") == "active" and o.get("content_key") == key
+                           for o in self._mem[sh]):
+                        raise MemoryDuplicate(item_id)
+                    it.update(changes, content_key=key)
                     await hybrid.HYBRID.index(sh, [dict(it)])  # edited text: new vector, new links
                     return normalise(dict(it))
             return None
         async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.patch(f"{sb.URL}/rest/v1/{TABLE}", headers={**self._h(), "Prefer": "return=representation"},
-                              params={"space": f"eq.{sh}", "id": f"eq.{item_id}"}, json=changes)
+            params = {"space": f"eq.{sh}", "id": f"eq.{item_id}"}
+            r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
+                            params={**params, "select": "kind,content," + ",".join(META)})
+            if r.status_code != 200:
+                raise MemoryUnavailable(f"memory update failed: {r.status_code} {r.text[:200]}")
+            if not r.json():
+                return None
+            body = {**changes, "content_key": identity({**r.json()[0], **changes})}
+            hdr = {**self._h(), "Prefer": "return=representation"}
+            r = await c.patch(f"{sb.URL}/rest/v1/{TABLE}", headers=hdr, params=params, json=body)
+            if r.status_code == 400 and "content_key" in r.text:  # 005 not applied
+                r = await c.patch(f"{sb.URL}/rest/v1/{TABLE}", headers=hdr, params=params, json=changes)
+        if r.status_code == 409:  # 23505: another active item already states exactly this
+            raise MemoryDuplicate(item_id)
         if r.status_code != 200:
             raise MemoryUnavailable(f"memory update failed: {r.status_code} {r.text[:200]}")
         if not r.json():
             return None
         row = r.json()[0]
         row.pop("space", None)
+        row.pop("content_key", None)
         row["created_at"] = _epoch(row["created_at"])
         await hybrid.HYBRID.index(sh, [dict(row)])  # edited text: new vector, new links
         return normalise(row)
@@ -567,7 +662,17 @@ def can_supersede(new: dict, old: dict) -> bool:
 
 async def extract_and_save(llm: LLM, space: str, run_id: str, goal: str, result: str,
                            existing: list[dict], scenario: bool = False) -> dict:
+    """Distil a finished run into memory, at most once per run. A resumed or retried run (restart, disconnect,
+    partial failure) finds what it already stored and only repairs the index: the model is not asked again (its
+    answer would differ and duplicate the facts in other words)."""
     existing = [normalise(dict(i)) for i in existing]
+    sh = space_hash(space)
+    prior = await STORE.by_run(space, run_id)
+    if prior:
+        graph = await hybrid.HYBRID.index(sh, [i for i in prior if i.get("status", "active") == "active"] or prior)
+        graph.setdefault("verified", await hybrid.HYBRID.verify(sh, prior))
+        return {"saved": prior, "superseded": [], "scenario": any(i["nature"] == "scenario" for i in prior),
+                "conflicts": [], "graph": graph, "resumed": True, "reaffirmed": []}
     related = [it for s, it in rank(goal + " " + result[:1500], existing)[:15] if s > 0]
     mem_list = "\n".join(f"{it['id']} [{it['nature']}{' · ' + it['subject'] if it.get('subject') else ''}]: {it['content']}"
                          for it in related) or "(فارغة)"
@@ -590,9 +695,15 @@ async def extract_and_save(llm: LLM, space: str, run_id: str, goal: str, result:
             new.append(c)
             proposals.append((c, {"entities": a.get("entities") if isinstance(a.get("entities"), list) else [],
                                   "relations": a.get("relations") if isinstance(a.get("relations"), list) else []}))
+    new = dedupe_batch(new)
     for it in new:
-        it.update(id=uuid.uuid4().hex[:16], run_id=run_id, created_at=now, source_goal=src)
-    hints = {c["id"]: h for c, h in proposals}
+        it.update(run_id=run_id, created_at=now, source_goal=src)
+        it["content_key"] = identity(it)
+        it["id"] = stable_id(space, run_id, it["content_key"])
+    known = {identity(i): i["id"] for i in existing}
+    reaffirmed = [{"id": known[n["content_key"]], "content": n["content"][:200]} for n in new if n["content_key"] in known]
+    new = [n for n in new if n["content_key"] not in known]  # already an active fact: not stored twice
+    hints = {c["id"]: h for c, h in proposals if c in new}
     by_id = {it["id"]: it for it in existing}
     sup = []
     for i in (out.get("supersede") or []):
@@ -600,11 +711,21 @@ async def extract_and_save(llm: LLM, space: str, run_id: str, goal: str, result:
         # a supersede is honoured only if some new item about the same thing is allowed to replace it
         if old and any(n["kind"] != "task" and can_supersede(n, old) for n in new):
             sup.append(old["id"])
-    await STORE.add(space, new)
-    sh = space_hash(space)
+    stored = await STORE.add(space, new)  # raises if not stored: nothing below runs on an unsaved fact
+    fresh = []
+    for n in new:  # a concurrent writer may have stored the same fact first: refer to its row
+        got = stored.get(n["id"]) or {"id": n["id"], "inserted": False}
+        if got["inserted"]:
+            fresh.append(n)
+        elif got["id"] != n["id"]:
+            reaffirmed.append({"id": got["id"], "content": n["content"][:200]})
+    new = fresh
     graph = await hybrid.HYBRID.index(sh, new, hints)
+    graph.setdefault("verified", await hybrid.HYBRID.verify(sh, new))  # index() reads back what it wrote
     conflicts = await hybrid.HYBRID.conflicts(sh, new, [i for i in existing if i["id"] not in sup])
     replacement = next((n["id"] for n in new if n["kind"] != "task"), None)
+    if sup and not replacement:
+        sup = []  # the replacement already existed (reaffirmed) or was not stored: keep the old item active
     if sup and not await hybrid.HYBRID.supersede(sh, sup, replacement):
         await STORE.delete(space, sup)  # no lifecycle (migration 004 not applied): the old behaviour
     overflow = len(existing) - len(sup) + len(new) - MAX_ITEMS
@@ -613,4 +734,5 @@ async def extract_and_save(llm: LLM, space: str, run_id: str, goal: str, result:
                           key=lambda i: (TRUST[i["nature"]], int(i.get("importance") or 3),
                                          float(i.get("created_at") or 0)))[:overflow]
         await STORE.delete(space, [i["id"] for i in keep_out])
-    return {"saved": new, "superseded": sup, "scenario": scenario, "conflicts": conflicts, "graph": graph}
+    return {"saved": new, "superseded": sup, "scenario": scenario, "conflicts": conflicts, "graph": graph,
+            "resumed": False, "reaffirmed": reaffirmed}

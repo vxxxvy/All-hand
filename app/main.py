@@ -705,7 +705,10 @@ async def memory_edit(item_id: str, body: MemoryEdit, x_memory_space: str | None
         changes["nature"] = body.nature
     if not changes:
         raise HTTPException(400, "لا يوجد تعديل.")
-    item = await memory.STORE.update(space, item_id, changes)
+    try:
+        item = await memory.STORE.update(space, item_id, changes)
+    except memory.MemoryDuplicate:
+        raise HTTPException(409, "عنصر آخر نشط في الذاكرة يقول الشيء نفسه بالضبط.") from None
     if not item:
         raise HTTPException(404, "العنصر غير موجود.")
     return item

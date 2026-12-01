@@ -968,7 +968,14 @@ class Orchestrator:
             return
         r.memory["saved"], r.memory["superseded"] = res["saved"], res["superseded"]
         r.memory["conflicts"], r.memory["graph"] = res.get("conflicts") or [], res.get("graph") or {}
+        r.memory["resumed"], r.memory["reaffirmed"] = bool(res.get("resumed")), res.get("reaffirmed") or []
+        ver = r.memory["graph"].get("verified") or {}
+        if res["saved"] and not ver.get("ok"):  # stored, but the vector/graph index was not read back intact
+            r.memory["error"] = f"index: {(ver.get('reason') or r.memory['graph'].get('error') or 'not verified')[:200]}"
+            await r.emit("memory_error", {"stage": "index", "error": r.memory["error"], "verified": ver})
         await r.emit("memory_saved", {"count": len(res["saved"]), "superseded": len(res["superseded"]),
+                                      "resumed": r.memory["resumed"], "reaffirmed": len(r.memory["reaffirmed"]),
+                                      "verified": bool(ver.get("ok")),
                                       "conflicts": len(r.memory["conflicts"]), "graph": r.memory["graph"],
                                       "scenario": res.get("scenario", False),
                                       "items": [{"kind": i["kind"], "nature": i["nature"], "subject": i.get("subject"),
