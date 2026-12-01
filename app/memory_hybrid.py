@@ -535,10 +535,12 @@ class Hybrid:
             await b.put_entities(space, list({e["id"]: e for e in all_ents}.values()))
             await b.put_edges(space, list({e["id"]: e for e in all_edges}.values()))
             self.stats["indexed"] += len(items)
-            return {"indexed": len(items), "entities": len(all_ents), "edges": len(all_edges)}
         except Exception as e:  # noqa: BLE001
             self._err(e)
-            return {"indexed": 0, "error": self.stats["last_error"]}
+            return {"indexed": 0, "error": self.stats["last_error"],
+                    "verified": {"ok": False, "reason": self.stats["last_error"], "items": len(items)}}
+        ver = await self.verify(space, items, {e["id"] for e in all_ents}, {e["id"] for e in all_edges})
+        return {"indexed": len(items), "entities": len(all_ents), "edges": len(all_edges), "verified": ver}
 
     async def _vectors(self, b, space, items) -> int:
         e = embedder()
@@ -552,6 +554,37 @@ class Hybrid:
         await b.put_vectors(space, [{"item_id": i["id"], "model": e.name, "embedding": v, "content_sha": _sha(item_text(i))}
                                     for i, v in zip(todo, vecs)])
         return len(todo)
+
+    async def verify(self, space: str, items: list[dict], want_entities: set | None = None,
+                     want_edges: set | None = None) -> dict:
+        """Read back what index() wrote: every item has a vector of its current text (when an embedder is on) and
+        every item-asserted edge points at a stored entity or item. {"ok", "items", "vectors", "missing", "dangling"}.
+        A save is reported as indexed only when this holds; otherwise /health and the run show it and the next
+        recall or `backfill` repairs it (index() is idempotent: same ids, upserts)."""
+        items = [i for i in items if i.get("id") and i.get("kind") != "note"]
+        b = await self.ready()
+        if b is None:
+            return {"ok": False, "reason": self._probe["reason"], "items": len(items)}
+        try:
+            e = embedder()
+            missing = []
+            if e is not None and items:
+                have = await b.vector_shas(space, e.name, [i["id"] for i in items])
+                missing = [i["id"] for i in items if have.get(i["id"]) != _sha(item_text(i))]
+            ids = {i["id"] for i in items}
+            ents = {x["id"] for x in await b.entities(space)}
+            edges = await b.edges(space, 5000)
+            dangling = [x["id"] for x in edges if x.get("item_id") in ids and any(
+                kind == "entity" and node not in ents
+                for node, kind in ((x["src"], x["src_kind"]), (x["dst"], x["dst_kind"])))]
+            have_edges = {x["id"] for x in edges}
+            missing += [f"entity:{x}" for x in sorted((want_entities or set()) - ents)]
+            missing += [f"edge:{x}" for x in sorted((want_edges or set()) - have_edges)]
+        except Exception as ex:  # noqa: BLE001
+            self._err(ex)
+            return {"ok": False, "reason": self.stats["last_error"], "items": len(items)}
+        return {"ok": not missing and not dangling, "items": len(items), "vectors": len(items) - len(missing),
+                "missing": missing[:20], "dangling": dangling[:20]}
 
     async def supersede(self, space: str, old_ids: list[str], new_id: str | None) -> bool:
         """Keep superseded items (status + an edge to the replacement). False: lifecycle unavailable, the caller
@@ -693,9 +726,11 @@ async def backfill(space: str | None = None) -> dict:
     for sp in spaces:
         items = await STORE.list_hashed(sp)
         res = {"indexed": 0}
+        res["before"] = await HYBRID.verify(sp, items)
         for k in range(0, len(items), BACKFILL_BATCH):
             part = await HYBRID.index(sp, items[k:k + BACKFILL_BATCH])
             res["indexed"] += part.get("indexed", 0)
+        res["after"] = await HYBRID.verify(sp, items)
         done[sp[:12]] = res
     return {"spaces": len(spaces), "result": done, "status": HYBRID.status()}
 
