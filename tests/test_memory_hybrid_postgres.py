@@ -203,3 +203,42 @@ async def test_backfill_indexes_items_stored_before_the_migration(use_pg):
     assert _count(use_pg, "memory_vectors", "item_id = 'bf1'") == 1
     assert "spaces" in out and out["status"]["backend"] == "postgres"
     json.dumps(out)
+
+
+def test_migration_applies_when_pgvector_lives_in_the_extensions_schema(pg):
+    """Production layout (Supabase-style): `vector` installed in schema `extensions`, not `public`. The first
+    production attempt failed here (`type "vector" does not exist` inside agos_memory_match, whose search_path was
+    pinned to public) and rolled back; this reproduces that layout in a separate database and runs both RPCs."""
+    db = "agos_ext_layout"
+    pg.psql(f"drop database if exists {db}", db="postgres")
+    pg.psql(f"create database {db}", db="postgres")
+    try:
+        pg.psql("create schema extensions; create extension vector schema extensions;", db=db)
+        for m in ("001_baseline.sql", "002_memory_provenance.sql", "004_memory_hybrid.sql", "004_memory_hybrid.sql"):
+            pg.psql(file=os.path.join(pg_stack.ROOT, "migrations", m), db=db)
+        assert pg.psql("select n.nspname from pg_extension e join pg_namespace n on n.oid = e.extnamespace "
+                       "where e.extname = 'vector'", db=db) == "extensions"
+        vec = "[" + ",".join(["0"] * 383 + ["1"]) + "]"
+        pg.psql("insert into public.memories (id, space, kind, content, importance) values ('x1', 's', 'finding', 'م', 3);"
+                f"insert into public.memory_vectors (item_id, space, model, embedding, content_sha) values ('x1', 's', 'm', '{vec}', 'h');"
+                "insert into public.memory_edges (id, space, src, src_kind, rel, dst, dst_kind, item_id) "
+                "values ('e1', 's', 'a', 'entity', 'about', 'b', 'entity', 'x1')", db=db)
+        assert pg.psql(f"select item_id || ':' || round(score::numeric, 3) from "
+                       f"public.agos_memory_match('s', 'm', '{vec}', 5)", db=db) == "x1:1.000"
+        assert pg.psql("select node from public.agos_memory_neighbors('s', array['a'], 2)", db=db) == "b"
+    finally:
+        pg.psql(f"drop database if exists {db}", db="postgres")
+
+
+def test_migration_refuses_clearly_when_pgvector_is_in_an_unexpected_schema(pg):
+    db = "agos_odd_layout"
+    pg.psql(f"drop database if exists {db}", db="postgres")
+    pg.psql(f"create database {db}", db="postgres")
+    try:
+        pg.psql("create schema odd; create extension vector schema odd;", db=db)
+        for m in ("001_baseline.sql", "002_memory_provenance.sql"):
+            pg.psql(file=os.path.join(pg_stack.ROOT, "migrations", m), db=db)
+        with pytest.raises(RuntimeError, match="installed in schema odd"):
+            pg.psql(file=os.path.join(pg_stack.ROOT, "migrations", "004_memory_hybrid.sql"), db=db)
+    finally:
+        pg.psql(f"drop database if exists {db}", db="postgres")

@@ -17,6 +17,8 @@
   - التوافق: الكود الجديد بلا 004 يبقى على BM25 و`/health` ← `memory.hybrid.reason = "migration_004_not_applied"`. الكود القديم يتجاهل الجداول والأعمدة. بعد التطبيق: `python -m app.memory_hybrid backfill` (اختياري؛ وإلا يتم تدريجيًا).
   - الصلاحيات: مثل 003 (RLS بلا سياسات، سحب من PUBLIC، service_role: select/insert/update/delete والتنفيذ للدالتين فقط، anon وauthenticated لا شيء).
   - التراجع: `004_memory_hybrid.down.sql` يحذف ما أنشأته 004 فقط (الجداول الثلاثة والدالتين والأعمدة الثلاثة). لا يحذف امتداد `vector`. يُفقد بالتراجع: المتجهات والرسم وتاريخ العناصر المستبدلة (الصفوف `superseded` تبقى في `memories` لكن تعود مرئية لأن عمود الحالة يُحذف؛ لذلك يتوقف التراجع إن وُجدت صفوف مستبدلة، والقرار للمالك: حذفها بعد نسخة احتياطية، أو القبول صراحة بـ `set agos.rollback_keep_superseded = 'on';` في الجلسة نفسها).
+  - مكان الامتداد: في الإنتاج (نمط Supabase) يكون `vector` في المخطط `extensions` لا `public`. الملف يضبط `search_path = public, extensions` لجلسته، والدالتان تثبتان المسار نفسه، ويرفض الملف برسالة واضحة إن كان الامتداد في مخطط آخر. المحاولة الأولى على الإنتاج (1 ديسمبر 2026) فشلت هنا (`type "vector" does not exist`) وتراجعت كاملة لأنها نُفذت في معاملة واحدة (`psql -1`)؛ الاختبار `test_migration_applies_when_pgvector_lives_in_the_extensions_schema` يعيد هذا الترتيب.
+  - التطبيق على الإنتاج: `psql -v ON_ERROR_STOP=1 -1 < migrations/004_memory_hybrid.sql` (معاملة واحدة: كل شيء أو لا شيء).
   - الاختبار: `tests/test_memory_hybrid_postgres.py` على Postgres + pgvector + PostgREST 12.2.3 حقيقيين: تطبيق مرتين، تراجع، تطبيق من جديد، الصلاحيات، عزل المساحات عبر الدالتين، الحذف المتسلسل، حد العمق، والسلوك بلا 004.
 
 **قاعدة:** لا يُطبق أي ملف على قاعدة الإنتاج دون موافقة المالك الصريحة.
