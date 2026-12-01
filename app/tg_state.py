@@ -113,6 +113,12 @@ def iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
 
 
+def due(v, t: float | None = None) -> bool:
+    """A stored time has come. Stored times are rounded to the microsecond (iso), so "now" written and read back
+    can be up to 0.5 us later than the float it came from: allow 1 ms."""
+    return (epoch(v) or 0) <= (now() if t is None else t) + 0.001
+
+
 def epoch(v) -> float | None:
     if v in (None, ""):
         return None
@@ -610,7 +616,7 @@ async def lease_update(key: str, holder: str, force: bool = False) -> dict | Non
     row = await _get(key)
     if not row or row["status"] not in ("received", "processing"):
         return None
-    if row["status"] == "processing" and not force and (epoch(row.get("next_at")) or 0) > now():
+    if row["status"] == "processing" and not force and not due(row.get("next_at")):
         return None
     p = dict(row.get("payload") or {})
     if int(row.get("attempts") or 0) >= MAX_ATTEMPTS:
@@ -927,13 +933,13 @@ async def enqueue(idem: str, owner: str, chat_id: int, run_id: str | None, metho
 async def due_outbox(limit: int = 50) -> list[dict]:
     rows = await _call("select", {"kind": "outbox", "status": ("in", ["pending", "sending"])}, limit=limit)
     t = now()
-    return [r for r in rows if (epoch(r.get("next_at")) or 0) <= t]
+    return [r for r in rows if due(r.get("next_at"), t)]
 
 
 async def lease_out(key: str, holder: str = "") -> dict | None:
     """pending (due) or sending with an expired lease (the sender died) -> sending. Returns the content to send."""
     row = await _get(key)
-    if not row or row["status"] not in ("pending", "sending") or (epoch(row.get("next_at")) or 0) > now():
+    if not row or row["status"] not in ("pending", "sending") or not due(row.get("next_at")):
         return None
     ch = _changes("sending", attempts=int(row.get("attempts") or 0) + 1, next_at=iso(now() + LEASE),
                   payload={**(row.get("payload") or {}), "holder": holder})

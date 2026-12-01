@@ -471,3 +471,14 @@ def test_cutover_failure_refuses_both_stores_and_keeps_the_sqlite_file(bot, monk
     with pytest.raises(tg_state.Unavailable):
         asyncio.run(tg_state.get_ask("qx", owner))  # not "no such question" from an empty Postgres
     assert os.path.exists(path) and tg_state.health()["backend"] != "postgres"
+
+
+def test_a_time_written_as_now_is_due_now_even_when_microsecond_rounding_moves_it_later(bot, monkeypatch):
+    t = next(x for x in (1796100000.0 + i * 1.3e-7 for i in range(1, 200))
+             if tg_state.epoch(tg_state.iso(x)) > x)  # this float is stored rounded UP
+    assert tg_state.due(tg_state.iso(t), t)
+    _c, _s, lk = _linked(bot)
+    monkeypatch.setattr(tg_state, "now", lambda: t)  # the clock does not move between enqueue and send
+    asyncio.run(tg_state.enqueue("m-round", lk["owner"], 555, None, "sendMessage", {"text": "رسالة د"}))
+    asyncio.run(telegram._send_out(tg_state.okey("m-round")))
+    assert out("m-round")["status"] == "sent" and bot.texts().count("رسالة د") == 1
