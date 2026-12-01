@@ -55,6 +55,26 @@ async def load(run_id: str) -> dict | None:
         return None
 
 
+class Unreachable(Exception):
+    """The store could not be read: unknown, which is not the same as "no such run"."""
+
+
+async def load_checked(run_id: str) -> dict | None:
+    """Like load(), but a store that cannot be read raises Unreachable instead of looking like a missing run.
+    Recovery decisions (start a run again or not) must never be taken on a guess."""
+    if not enabled():
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"id": f"eq.{run_id}", "select": "data"})
+        if r.status_code != 200:
+            raise Unreachable(f"HTTP {r.status_code}")
+        rows = r.json()
+        return rows[0]["data"] if rows else None
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        raise Unreachable(type(e).__name__) from None
+
+
 async def list_for_owner(owner: str, limit: int = LIST_LIMIT) -> list[dict] | None:
     """Summaries of the owner's stored runs, newest first. None means history could not be read."""
     if not enabled():

@@ -127,13 +127,14 @@ class DeletingBot(FakeBot):
 def test_password_in_chat_goes_to_the_account_not_to_a_task(env, monkeypatch):
     fb = DeletingBot()
     monkeypatch.setattr(telegram, "TRANSPORT", httpx.MockTransport(fb.handler))
-    for d in (telegram._PAIR, telegram._PENDING, telegram._ASKS, telegram._WATCH):
-        d.clear()
-    telegram._SEEN.clear()
+    telegram._WAITERS.clear()
+    telegram._WATCH.clear()
     started = []
 
     async def no_launch(*a, **kw):
         started.append(1)
+        if kw.get("gate"):
+            await kw["gate"](type("R", (), {"id": kw.get("run_id")}))
     monkeypatch.setattr(main, "launch", no_launch)
     c = TestClient(app)
     secret = _setup(c, fb)
@@ -154,9 +155,8 @@ def test_password_in_chat_goes_to_the_account_not_to_a_task(env, monkeypatch):
 def test_undeleted_message_is_reported_honestly(env, monkeypatch):
     fb = FakeBot()  # deleteMessage answers without result=True
     monkeypatch.setattr(telegram, "TRANSPORT", httpx.MockTransport(fb.handler))
-    for d in (telegram._PAIR, telegram._PENDING, telegram._ASKS, telegram._WATCH):
-        d.clear()
-    telegram._SEEN.clear()
+    telegram._WAITERS.clear()
+    telegram._WATCH.clear()
     c = TestClient(app)
     secret = _setup(c, fb)
     _pair(c, secret)

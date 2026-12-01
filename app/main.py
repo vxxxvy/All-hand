@@ -49,8 +49,11 @@ async def lifespan(_app):
     from . import monitor, resumer
     mon = asyncio.create_task(monitor.loop()) if os.environ.get("AGOS_MONITOR") == "1" else None
     res = asyncio.create_task(resumer.loop()) if resumer.enabled() else None
+    # Telegram state is durable (app/tg_state.py): deliver what an earlier process left unsent, expire old rows
+    # and keep the inbox / outbox moving (re-processes unfinished updates, retries unsent messages)
+    tgr = asyncio.create_task(telegram_api.recover_loop()) if telegram_api.enabled() else None
     yield
-    for t in (mon, res):
+    for t in (mon, res, tgr):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
@@ -224,6 +227,7 @@ def _running() -> int:
 async def health():
     return {"status": "ok", "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
+            "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets
             "search": {k: v for k, v in tools.STATS.items()},  # counters and the last provider error (no secrets)
             "providers": tools.registry.health(),
             "models": providers.status(), "auto_resume": _resumer_status(),  # the free-first model router: configured providers, paid rule (no secrets)
@@ -303,16 +307,30 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
 
 
 async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | None = None, prev: dict | None = None,
-                 source: str = "web", llm_factory=None) -> Run:
+                 source: str = "web", llm_factory=None, run_id: str | None = None, gate=None, on_start=None) -> Run:
     """Start a run and return it. One entry point for every channel (web, Telegram, the auto-resumer), so a run
-    started from the phone or resumed by the server is the same run, with the same owner, history and checks."""
+    started from the phone or resumed by the server is the same run, with the same owner, history and checks.
+    `run_id`: a caller-chosen id (Telegram derives it from the update, so a re-processed update names the same run).
+    `gate`: async (run) -> bool, awaited inside the run's task before its first save and before any step; False means
+    "already started elsewhere / cannot be recorded": the run is dropped without saving or executing anything.
+    `on_start`: async (run, saved) -> bool, awaited after the first save and before the first step (Telegram records
+    there that the run began executing); False: the run is dropped before executing anything."""
     owner_level = bool(getattr(cfg, "owner", cfg.provider == "platform"))  # platform key or the owner's router
     cap = 500 if owner_level else {"free": 25}.get(cfg.provider, DEFAULT_MAX_AGENTS)
     run = Run(goal=prior["goal"] if prior else req.goal.strip(), llm_public=cfg.public(), max_agents=min(req.max_agents or cap, cap),
               can_exec=owner_level or ident is not None,
-              memory_space=req.memory_space, owner=owner, approve_plan=req.approve_plan and not prior, clarify=req.clarify,
+              memory_space=req.memory_space, owner=owner, clarify=req.clarify,
+              # a resumed run reuses its plan without asking again, unless that plan was waiting for the owner's
+              # approval when the run stopped (restart): then the approval is still required
+              # (a saved rejection or timeout is not an approval: that plan is asked again, never run)
+              approve_plan=(req.approve_plan and not prior) or bool(
+                  prior and prior.get("approve_plan")
+                  and (prior.get("plan_decision") or {}).get("action") != "approve"),
               scenario=req.scenario or any(bool(d and d.get("scenario")) for d in (prior, prev)))  # tests stay tests
+    if run_id:
+        run.id = run_id
     if prior:  # resume keeps the conversation it belonged to
+        run.resumed_from = prior.get("id")  # saved owner answers/decisions of that run apply here (app/telegram.py)
         run.follow_up_of, run.thread_id, run.context = prior.get("follow_up_of"), prior.get("thread_id"), prior.get("context") or ""
         run.goal_checks = prior.get("goal_checks")
         run.prior_check = prior.get("prior_check")
@@ -356,6 +374,17 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
 
     async def go():
         from . import sandbox
+        if gate is not None:
+            try:
+                ok = await gate(run)
+            except Exception:  # noqa: BLE001 - an unrecordable start is not a start
+                ok = False
+            if not ok:
+                if RUNS.get(run.id) is run:
+                    RUNS.pop(run.id)
+                TASKS.pop(run.id, None)
+                return
+            started_hooks()
         sandbox.WORKSPACE.set(sandbox.workspace_for(run.id))  # every tool call of this run uses its own workspace
         exec_guard.IDENTITY.set(ident)  # who the run's code execution is charged to (None: no code tools)
         from . import approvals
@@ -370,9 +399,19 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
             llm.on_switch = switched
         if prior and hasattr(getattr(llm, "usage", None), "load"):  # a resumed run continues the count of the run it resumes
             llm.usage.load(prior.get("usage"))
-        beat = asyncio.create_task(heartbeat()) if store.enabled() else None
+        beat = None
         try:
-            await persist()  # visible in history (and detectable as interrupted) from the first second
+            saved = await persist()  # visible in history (and detectable as interrupted) from the first second
+            if on_start is not None:  # the caller records "executing" durably first; if it cannot, nothing executes
+                try:
+                    go_on = await on_start(run, saved)
+                except Exception:  # noqa: BLE001
+                    go_on = False
+                if not go_on:
+                    if RUNS.get(run.id) is run:
+                        RUNS.pop(run.id)
+                    return
+            beat = asyncio.create_task(heartbeat()) if store.enabled() else None
             await Orchestrator(run, llm, persist=persist if store.enabled() else None,
                                prior=prior).execute()
         finally:
@@ -384,13 +423,17 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
     run.source = source
     if prior and source == "auto_resume":
         run.auto_resumes = int(prior.get("auto_resumes") or 0) + 1
-    if prior and store.enabled():  # the stopped run now points to the run that continues it (no double resume)
-        asyncio.create_task(_mark_resumed(prior, run.id))
-    for hook in list(LAUNCH_HOOKS):
-        try:
-            hook(run, source)
-        except Exception:  # noqa: BLE001 - a channel's hook must never stop a run from starting
-            pass
+
+    def started_hooks():
+        if prior and store.enabled():  # the stopped run now points to the run that continues it (no double resume)
+            asyncio.create_task(_mark_resumed(prior, run.id))
+        for hook in list(LAUNCH_HOOKS):
+            try:
+                hook(run, source)
+            except Exception:  # noqa: BLE001 - a channel's hook must never stop a run from starting
+                pass
+    if gate is None:  # gated runs tell the hooks only once the gate let them start
+        started_hooks()
     TASKS[run.id] = asyncio.create_task(go())
     return run
 
@@ -546,13 +589,9 @@ class OwnerAnswer(BaseModel):
 @app.post("/api/runs/{run_id}/answer")
 async def answer_run(run_id: str, a: OwnerAnswer, x_client_key: str | None = Header(default=None)):
     """The owner answers an agent's question (ask_owner) from the web page instead of Telegram."""
-    _live(run_id, _owner(x_client_key))
-    q = telegram_api._ASKS.get(a.qid)
-    if not q or q["run"] != run_id or q["future"].done():
-        raise HTTPException(409, "لا يوجد سؤال ينتظر إجابتك بهذا المعرف.")
-    if q.get("sensitive"):
-        raise HTTPException(400, "هذا سؤال عن قيمة حساسة؛ أرسلها عبر Telegram لتُحفظ في الخزنة.")
-    telegram_api._answer_ask(a.qid, a.text.strip())
+    owner = _owner(x_client_key)
+    _live(run_id, owner)
+    await telegram_api.answer_from_web(run_id, a.qid, owner, a.text.strip())  # saved durably before the agent wakes
     return {"ok": True}
 
 

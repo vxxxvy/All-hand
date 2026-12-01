@@ -43,6 +43,7 @@ class Run:
     thread_id: str | None = None  # first run of the conversation; every follow-up shares it
     context: str = ""  # what the previous run produced, given to the planner (kept so resume rebuilds it)
     resumed: dict | None = None  # {"from": run id, "reused": [task ids]} when continuing a stopped run
+    resumed_from: str | None = None  # id of the stopped run this one continues (set at launch, before any step)
     approve_plan: bool = False  # pause after planning until the owner approves, edits or rejects the plan
     awaiting: str | None = None  # "plan" or "clarification" while waiting for the owner (status stays "running")
     clarify: bool = True  # ask the owner when the request leaves out what the team cannot work without (app/intake.py)
@@ -109,7 +110,7 @@ class Run:
     def full(self) -> dict:
         return {**self.summary(), "llm": self.llm_public, "max_agents": self.max_agents, "tasks": self.tasks,
                 "result": self.result, "verdict": self.verdict, "memory": self.memory, "usage": self.usage, "error": self.error, "saved": self.saved,
-                "resumed": self.resumed, "approve_plan": self.approve_plan, "brief": self.brief, "plan_decision": self.plan_decision, "context": self.context, "scenario": self.scenario, "goal_checks": self.goal_checks,
+                "resumed": self.resumed, "resumed_from": self.resumed_from, "approve_plan": self.approve_plan, "brief": self.brief, "plan_decision": self.plan_decision, "context": self.context, "scenario": self.scenario, "goal_checks": self.goal_checks,
                 "research": self.research, "prior_check": self.prior_check, "research_state": self.research_state,
                 "research_gate": self.research_gate, "pause": self.pause, "checkpoint": self.checkpoint,
                 "reviews": self.reviews, "report": self.report, "files": self.files, "deliverable": self.deliverable,
@@ -911,6 +912,12 @@ class Orchestrator:
         r = self.run
         p = await self._reuse_plan() if depth == 0 and self.prior else None
         if p:
+            if r.approve_plan and not (p["simple"] and len(p["tasks"]) == 1):
+                # the stopped run was still waiting for the owner's approval of this plan: it is not run without it
+                kept = await self._await_approval(p["tasks"])
+                if not kept:
+                    return {"ok": False, "output": "رفضتَ الخطة، فلم يُنفَّذ شيء.", "rejected": True}
+                p = {**p, "tasks": kept}
             return await self._continue(goal, p)
         if depth == 0 and r.delta and r._base:
             p = await self._delta_plan()
@@ -1003,7 +1010,10 @@ class Orchestrator:
             return False
         r.goal, record = intake.apply_answers(r.goal, r.brief, c.get("answers") or {}, bool(c.get("assume")))
         r.brief = {**r.brief, "resolved": record}
-        await r.emit("clarification_answered", record)
+        # saved before it is reported as applied: the owner's saved answers stay "decided" (re-applicable on resume)
+        # until the run itself has recorded them (app/telegram.py marks them applied on this event)
+        persisted = await self.persist() if self.persist else None
+        await r.emit("clarification_answered", {**record, "persisted": persisted})
         return not record["unanswered"]
 
     async def _await_approval(self, tasks: list[dict]) -> list[dict]:
@@ -1021,7 +1031,9 @@ class Orchestrator:
         finally:
             r.awaiting = None
         d = r.plan_decision or {}
-        await r.emit("plan_decision", {k: d.get(k) for k in ("action", "dropped", "note")})
+        # the decision is saved with the run before it is reported: only then is the owner's saved decision "applied"
+        persisted = await self.persist() if self.persist else None
+        await r.emit("plan_decision", {**{k: d.get(k) for k in ("action", "dropped", "note")}, "persisted": persisted})
         if d.get("action") != "approve":
             for t in tasks:
                 t["status"] = "skipped"

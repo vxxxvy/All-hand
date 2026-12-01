@@ -51,9 +51,8 @@ def bot(tmp_path, monkeypatch):
     admin._FAILS.clear()
     fb = FakeBot()
     monkeypatch.setattr(telegram, "TRANSPORT", httpx.MockTransport(fb.handler))
-    for d in (telegram._PAIR, telegram._PENDING, telegram._ASKS, telegram._WATCH):
-        d.clear()
-    telegram._SEEN.clear()
+    telegram._WAITERS.clear()
+    telegram._WATCH.clear()
     return fb
 
 
@@ -126,9 +125,16 @@ def test_owner_message_starts_a_run_with_free_router(bot, monkeypatch):
     class R:
         id = "run123"
 
-    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web"):
-        seen.update(goal=req.goal, owner=owner, cfg=cfg, source=source)
-        return R()
+    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", run_id=None, gate=None,
+                          on_start=None):
+        seen.update(goal=req.goal, owner=owner, cfg=cfg, source=source, run_id=run_id)
+        r = R()
+        r.id = run_id or r.id
+        if gate:
+            await gate(r)
+        if on_start:
+            await on_start(r, False)
+        return r
 
     monkeypatch.setattr(main, "launch", fake_launch)
     _update(c, secret, 10, "حلل سوق القهوة في جدة")
@@ -136,7 +142,7 @@ def test_owner_message_starts_a_run_with_free_router(bot, monkeypatch):
     assert seen["owner"] == hashlib.sha256(OWNER_KEY.encode()).hexdigest()
     from app import providers
     assert isinstance(seen["cfg"], providers.RouterConfig)
-    assert "run123" in bot.texts()
+    assert seen["run_id"] and seen["run_id"] in bot.texts()  # the run id is derived from the update
     n = len(bot.sent())
     _update(c, secret, 10, "حلل سوق القهوة في جدة")  # the same update again: ignored
     assert len(bot.sent()) == n
@@ -256,7 +262,7 @@ def test_finished_run_sends_answer_and_report_file(bot):
         def full(self):
             return {"id": self.id}
 
-    asyncio.run(telegram._report(FakeRun(), 555, {"type": "run_finished"}, True))
+    asyncio.run(telegram._report(FakeRun(), {"chat_id": 555, "owner": "o"}, {"type": "run_finished"}, True))
     assert "الخلاصة" in bot.texts() and ("sendDocument", {"_multipart": True}) in bot.calls
 
 

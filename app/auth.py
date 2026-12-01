@@ -205,8 +205,11 @@ async def request_code(body: RequestIn, request: Request):
         raise HTTPException(429, f"أُرسل رمز قبل قليل. انتظر {wait} ثانية قبل طلب رمز جديد.")
     code = f"{secrets.randbelow(10**6):06d}"
     salt = secrets.token_hex(8)
-    r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
-                                       "إن لم تطلبه فتجاهل هذه الرسالة.")
+    try:  # through the outbox like every message; a code Telegram refuses now is cancelled, never sent late
+        r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
+                                          "إن لم تطلبه فتجاهل هذه الرسالة.", idem=f"otp:{salt}", retry=False)
+    except telegram.tg_state.Unavailable:
+        raise HTTPException(503, "تعذر إرسال الرمز الآن. حاول بعد دقيقة.") from None
     if not r.get("ok"):
         bot = bot_username()
         if "chat not found" in str(r.get("description", "")).lower() or "blocked" in str(r.get("description", "")).lower():
