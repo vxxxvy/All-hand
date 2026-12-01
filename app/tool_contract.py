@@ -37,7 +37,9 @@ ERROR_MARK = "خطأ"
 PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
-STATUSES = ("ok", "error", "timeout", "invalid_input", "limit", "refused", "pending")
+STATUSES = ("ok", "error", "timeout", "invalid_input", "limit", "refused", "pending",
+            "replayed",  # an external action already done by this run chain: its recorded answer (app/effects.py)
+            "in_doubt")  # an external action started before a stop, outcome unknown: not repeated
 
 
 @dataclass(frozen=True)
@@ -337,7 +339,7 @@ def stats() -> dict[str, dict]:
     for r in usage(limit=KEEP):
         s = out.setdefault(r.get("tool", "?"), {"calls": 0, "ok": 0, "failed": 0, "retried": 0, "ms_total": 0})
         s["calls"] += 1
-        s["ok" if r.get("status") in ("ok", "pending") else "failed"] += 1
+        s["ok" if r.get("status") in ("ok", "pending", "replayed") else "failed"] += 1
         s["retried"] += int(r.get("attempts", 1) > 1)
         s["ms_total"] += int(r.get("ms") or 0)
     for s in out.values():
@@ -395,7 +397,45 @@ async def run(spec, args, runner) -> str:
     if n > c.limits.max_calls_per_run:
         return done("limit", f"{ERROR_MARK}: بلغت الأداة {spec.name} حدها في هذه المهمة ({c.limits.max_calls_per_run} "
                     "استدعاء). لم يُنفَّذ شيء؛ أكمل بما لديك.", error="per-run limit")
+    from . import effects  # noqa: PLC0415
+    led = None
+    if effects.guarded(spec):  # an external action inside a run chain: at most once across resumes (app/effects.py)
+        try:
+            led = await effects.begin(spec, entry["in_sha"], run_id, entry["task"],
+                                      effects.next_slot(entry["task"], spec.name))
+        except Exception as e:  # noqa: BLE001  cannot record the intent: do not act (fail closed)
+            effects.STATE["errors"] += 1
+            return done("refused", f"{ERROR_MARK}: تعذّر تسجيل الإجراء الخارجي {spec.name} في سجل الآثار قبل تنفيذه، فلم يُنفَّذ "
+                        "(لا يُنفَّذ إجراء خارجي لا يمكن منع تكراره). أكمل دونه واذكر ذلك.", error=f"ledger: {type(e).__name__}")
+        if led["state"] == "done":
+            note = "" if led.get("same_input") else (
+                f"\n[تنبيه: هذا الإجراء ({spec.name}) نفّذته هذه المهمة سابقًا قبل الاستئناف بمدخلات أخرى؛ لم يُنفَّذ "
+                "مرة ثانية، وهذه نتيجته المسجلة. لا تكرره بصيغة أخرى.]")
+            return done("replayed", led["result"] + note, ledger=led["key"][:16])
+        if led["state"] == "in_doubt":
+            return done("in_doubt", f"{ERROR_MARK}: الإجراء الخارجي {spec.name} بهذه المدخلات نفسها بدأ سابقًا في هذه المهمة "
+                        "(قبل انقطاع أو في عملية أخرى) ونتيجته غير معروفة، فلم يُكرَّر حتى لا يحدث مرتين. لا تقل إنه نُفّذ ولا إنه "
+                        "لم يُنفَّذ؛ اذكر في إجابتك أنه يحتاج تحقق المالك.", ledger=led["key"][:16])
     attempts = max(1, c.retry.attempts if c.idempotent else 1)
+    text, status, facts = "", "error", {}
+    try:
+        text, status, facts = await _attempts(spec, c, args, runner, entry, attempts)
+    except asyncio.CancelledError:
+        if led:  # stopped mid-call: whether it happened is unknown
+            await asyncio.shield(effects.finish(led["key"], "cancelled", ""))
+        done("error", "", error="cancelled")
+        raise
+    if led:
+        ambiguous = status == "error" and (bool(facts.get("exception")) or spec.is_mcp)
+        try:
+            await effects.finish(led["key"], "unknown" if ambiguous else status, text)
+        except Exception:  # noqa: BLE001  the row stays "started": a later attempt treats it as unknown (never repeats)
+            effects.STATE["errors"] += 1
+    return done(status, text, **({"facts": facts} if facts else {}),
+                **({"error": text[:240]} if status not in ("ok", "pending") else {}))
+
+
+async def _attempts(spec, c, args, runner, entry, attempts):
     text, status, facts = "", "error", {}
     for k in range(1, attempts + 1):
         entry["attempts"] = k
@@ -405,7 +445,6 @@ async def run(spec, args, runner) -> str:
             text, status, facts = (f"{ERROR_MARK}: انتهت مهلة الأداة {spec.name} ({int(c.timeout_s)} ث) دون نتيجة.",
                                    "timeout", {})
         except asyncio.CancelledError:
-            done("error", "", error="cancelled")
             raise
         except Exception as e:  # noqa: BLE001  a tool bug never crashes the agent; it is a logged failure
             text, status, facts = f"{ERROR_MARK}: فشلت الأداة {spec.name} ({type(e).__name__}).", "error", {"exception": type(e).__name__}
@@ -415,8 +454,7 @@ async def run(spec, args, runner) -> str:
         if status in ("ok", "pending") or not retryable or k == attempts:
             break
         await asyncio.sleep(c.retry.backoff_s * (2 ** (k - 1)) * backoff_scale())
-    return done(status, text, **({"facts": facts} if facts else {}),
-                **({"error": text[:240]} if status not in ("ok", "pending") else {}))
+    return text, status, facts
 
 
 # ------------------------------------------------------------------ manifest

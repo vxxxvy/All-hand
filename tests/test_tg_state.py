@@ -381,6 +381,7 @@ def test_launch_requires_approval_again_only_for_an_undecided_plan(monkeypatch):
     monkeypatch.setattr(store, "enabled", lambda: False)
 
     async def go(prior):
+        store._CLAIMS.clear()  # each scenario continues the same stopped run anew (one claim per world)
         run = await main.launch(main.RunRequest(goal="هدف أصلي"), "x", cfg, prior=prior, llm_factory=lambda c: CountingLLM())
         main.TASKS[run.id].cancel()
         return run

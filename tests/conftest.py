@@ -34,6 +34,18 @@ def _research_manager_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _own_run_effects(tmp_path, monkeypatch):
+    """The side-effect ledger (app/effects.py) and the in-process continuation claims are per test."""
+    from app import effects, store
+    monkeypatch.setenv("AGOS_EFFECTS_PATH", str(tmp_path / "effects" / "run_effects.sqlite3"))
+    effects.reset()
+    store._CLAIMS.clear()
+    yield
+    effects.reset()
+    store._CLAIMS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _own_telegram_state(tmp_path, monkeypatch):
     """Durable Telegram state (app/tg_state.py) goes to this test's own file, never to /data or another test's."""
     from app import telegram, tg_state

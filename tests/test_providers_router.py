@@ -146,7 +146,7 @@ def test_check_once_resumes_once_and_marks_the_prior(monkeypatch):
              "pause": {"resume_after": NOW - 3600}, "tasks": {}, "events": []}
     db = {"abcabcabcabc": dict(prior)}
 
-    async def list_paused(limit=20):
+    async def list_paused(limit=20, interrupted=False):
         return [{"id": k, "status": v["status"], "pause": v.get("pause"), "llm": v.get("llm"),
                  "resumed_by": v.get("resumed_by")} for k, v in db.items() if v["status"].startswith("paused")]
 
@@ -156,6 +156,13 @@ def test_check_once_resumes_once_and_marks_the_prior(monkeypatch):
     async def save(d):
         db[d["id"]] = {**db.get(d["id"], {}), **d}
         return True
+
+    async def claim(prior_id, new_id):  # the conditional update of store.claim_continuation
+        if db[prior_id].get("resumed_by") not in (None, new_id):
+            return False
+        db[prior_id]["resumed_by"] = new_id
+        return True
+    monkeypatch.setattr(store, "claim_continuation", claim)
     monkeypatch.setattr(store, "list_paused", list_paused)
     monkeypatch.setattr(store, "load", load)
     monkeypatch.setattr(store, "save", save)

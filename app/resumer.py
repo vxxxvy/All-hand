@@ -16,6 +16,13 @@ What is resumed (all of these must hold):
 - one automatic resume at a time: at most one per check, and none while an earlier automatic resume still runs.
   Order: fewest automatic resumes first, then the most recent pause, so a fresh task is not starved by old ones.
 
+Interrupted runs (opt-in, AGOS_AUTO_RESUME_INTERRUPTED=1): a run stopped by a deploy/restart (status interrupted),
+or whose process died (status running but no heartbeat for store.STALE seconds and not live here), is continued
+the same way after INTERRUPTED_GRACE_S. Telegram runs are left to the Telegram watcher (it relaunches them in their
+chat). Repeating is safe: the continuation is claimed atomically (store.claim_continuation: one winner), the plan,
+reviewed outputs and memory are reused, and an external action already started by the chain is never repeated
+(app/effects.py: a recorded result is replayed, an unknown one is reported, not redone).
+
 The resumed run is an ordinary resume (same as the web "continue" button): it reuses the plan, the research, every
 reviewed output, and continues the usage count. Memory is not attached (the memory id lives in the owner's browser).
 """
@@ -29,6 +36,7 @@ INTERVAL = int(os.environ.get("AUTO_RESUME_INTERVAL_S", "60"))
 DELAY = float(os.environ.get("AUTO_RESUME_DELAY_S", "600"))  # after the reset time: let the quota really come back
 RETRY_NO_TIME_S = float(os.environ.get("AUTO_RESUME_NO_TIME_S", "1800"))
 MAX_CHAIN = int(os.environ.get("AUTO_RESUME_MAX", "6"))
+INTERRUPTED_GRACE_S = float(os.environ.get("AUTO_RESUME_INTERRUPTED_GRACE_S", "120"))
 STATE = {"checks": 0, "resumed": [], "skipped": {}, "last_error": ""}
 
 
@@ -36,18 +44,31 @@ def enabled() -> bool:
     return os.environ.get("AGOS_AUTO_RESUME") == "1"
 
 
-def due(row: dict, now: float | None = None) -> tuple[bool, str]:
-    """Is this stored paused run due for an automatic resume? (pure; used by the loop and tests)"""
+def interrupted_enabled() -> bool:
+    return enabled() and os.environ.get("AGOS_AUTO_RESUME_INTERRUPTED") == "1"
+
+
+def due(row: dict, now: float | None = None, live: bool = False) -> tuple[bool, str]:
+    """Is this stored stopped run due for an automatic resume? (pure; used by the loop and tests)"""
+    from . import store
     now = now or time.time()
     if row.get("resumed_by"):
         return False, "already_resumed"
     if row.get("auto_resume") is False:
         return False, "opted_out"
-    if row.get("status") not in ("paused_quota", "paused_provider"):
-        return False, "not_paused"
+    status = store.effective_status(row, live, now) if row.get("status") == "running" else row.get("status")
+    if status not in ("paused_quota", "paused_provider", "interrupted"):
+        return False, "live" if status == "running" else "not_paused"
     prov = (row.get("llm") or {}).get("provider")
     if prov not in ("free", "auto", "platform"):
         return False, "needs_user_key"
+    if status == "interrupted":
+        if not interrupted_enabled():
+            return False, "interrupted_off"
+        if row.get("source") == "telegram":
+            return False, "telegram_watch"
+        since = float(row.get("heartbeat_at") or row.get("created_at") or 0)
+        return (True, "interrupted") if now >= since + INTERRUPTED_GRACE_S else (False, "not_yet")
     p = row.get("pause") or {}
     at = float(p.get("resume_after") or 0) or (float(p.get("at") or 0) + RETRY_NO_TIME_S)
     if now < at + (DELAY if p.get("resume_after") else 0):
@@ -93,7 +114,7 @@ async def check_once(now: float | None = None) -> list[str]:
     from . import main, store
     now = now or time.time()
     STATE["checks"] += 1
-    rows = await store.list_paused()
+    rows = await (store.list_paused(interrupted=True) if interrupted_enabled() else store.list_paused())
     if rows is None:
         STATE["last_error"] = "history_unavailable"
         return []
@@ -103,7 +124,7 @@ async def check_once(now: float | None = None) -> list[str]:
     if _auto_running(main):
         return []
     for row in _order(rows):
-        ok, why = due(row, now)
+        ok, why = due(row, now, live=row.get("id") in main.TASKS and not main.TASKS[row["id"]].done())
         if ok and (row.get("llm") or {}).get("provider") == "free" and hold and now < hold + DELAY:
             ok, why = False, "quota_hold"
         if not ok:
@@ -123,6 +144,9 @@ async def check_once(now: float | None = None) -> list[str]:
             prior = await main._resumable(row["id"], data["owner"])
             req = main.RunRequest(goal=prior["goal"], resume_from=row["id"])
             run = await main.launch(req, data["owner"], cfg, prior=prior, source="auto_resume")
+        except main.ContinuationTaken:  # another process claimed it first: nothing ran here
+            STATE["skipped"][row["id"]] = "already_resumed"
+            continue
         except Exception as e:  # noqa: BLE001 - one bad row must not stop the others
             STATE["skipped"][row["id"]] = "error:" + type(e).__name__
             continue
@@ -143,7 +167,7 @@ async def loop() -> None:
 
 
 def status() -> dict:
-    return {"enabled": enabled(), "interval_s": INTERVAL, "delay_s": DELAY, "max_chain": MAX_CHAIN,
+    return {"enabled": enabled(), "interrupted": interrupted_enabled(), "interval_s": INTERVAL, "delay_s": DELAY, "max_chain": MAX_CHAIN,
             "checks": STATE["checks"], "resumed": STATE["resumed"][-5:], "last_error": STATE["last_error"],
             "free_hold_until": STATE.get("free_hold_until", 0),
             "waiting": dict(list(STATE["skipped"].items())[-10:])}
