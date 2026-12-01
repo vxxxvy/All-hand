@@ -33,9 +33,11 @@ sudo bash deploy/p1_1_verify.sh grants
 
 **المقبول:**
 
-- `table=public.telegram_state`، و`rls=true`، و`policies=0`.
-- الدور الذي يستخدمه PostgREST مع مفتاح الخدمة يملك select/insert/update/delete.
-- `anon` و`authenticated` لا يملكان شيئًا.
+- `table=telegram_state` (أو `table=public.telegram_state` حسب search_path)، و`rls=true`، و`policies=0`.
+- في «full ACL»: لا سطر `PUBLIC`، ولا يظهر لـ service_role إلا DELETE,INSERT,SELECT,UPDATE.
+- الدور الذي يستخدمه PostgREST مع مفتاح الخدمة يملك select/insert/update/delete فقط، أي `truncate=false` و`references=false` و`trigger=false`.
+- `anon` و`authenticated` لا يملكان شيئًا: كل القيم `false`، وهي صلاحيات فعلية تشمل الموروث من PUBLIC ومن عضوية الأدوار.
+- `public_privileges=none`: لا صلاحية ممنوحة لـ PUBLIC، لأن ما يُمنح لـ PUBLIC يرثه كل دور.
 
 إن كان دور مفتاح الخدمة في هذا الخادم باسم آخر غير `service_role` فسيظهر ذلك هنا. في هذه الحالة يجب منحه الصلاحيات الأربع صراحة بموافقة المالك، لا افتراضها.
 

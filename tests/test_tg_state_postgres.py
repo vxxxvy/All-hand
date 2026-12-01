@@ -458,29 +458,79 @@ def _recreate_003(pg, defaults: str):
     pg.wait_status("telegram_state", 200)
 
 
-RESTORE_DEFAULTS = ("alter default privileges in schema public revoke all on tables from service_role, anon, authenticated;"
+RESTORE_DEFAULTS = ("alter default privileges in schema public revoke all on tables "
+                    "from service_role, anon, authenticated, public;"
                     "alter default privileges in schema public grant all on tables to service_role;")
+PRIVS7 = ("DELETE", "INSERT", "REFERENCES", "SELECT", "TRIGGER", "TRUNCATE", "UPDATE")
+ALL7 = ",".join(PRIVS7)  # what information_schema.role_table_grants can list
 
 
-@pytest.mark.parametrize("defaults", ["wider", "none"])
+def _all_privs(pg):
+    """Every table privilege this server has: Postgres 17 added MAINTAIN (vacuum/analyze/reindex...)."""
+    v = int(pg.psql("show server_version_num"))
+    return tuple(sorted(PRIVS7 + (("MAINTAIN",) if v >= 170000 else ())))
+NOBODY = "agos_grants_nobody"  # a role with no grant and no membership: it can only have what PUBLIC has
+
+
+def _effective(pg, table, role):
+    """Effective privileges (has_table_privilege): direct grants plus everything inherited from PUBLIC and from
+    role membership -- not just the rows information_schema lists for the role itself."""
+    cols = " || ".join(f"case when has_table_privilege('{role}', 'public.{table}', '{p}') then '{p},' else '' end"
+                       for p in _all_privs(pg))
+    return pg.psql(f"select rtrim({cols}, ',')")
+
+
+def _public_acl(pg, table):
+    """Privileges granted to PUBLIC (grantee 0 in the table's ACL)."""
+    return pg.psql("select coalesce(string_agg(a.privilege_type, ',' order by a.privilege_type), '') from pg_class c, "
+                   "aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a "
+                   f"where c.oid = 'public.{table}'::regclass and a.grantee = 0")
+
+
+def _roles(pg):
+    pg.psql("do $$ begin if not exists (select 1 from pg_roles where rolname = 'authenticated') then "
+            "create role authenticated nologin; end if; "
+            f"if not exists (select 1 from pg_roles where rolname = '{NOBODY}') then create role {NOBODY} nologin; "
+            "end if; end $$;")
+
+
+DEFAULTS = {
+    "wider": "alter default privileges in schema public grant all on tables to service_role, anon, authenticated;",
+    "public": "alter default privileges in schema public grant all on tables to public;",
+    "wider+public": "alter default privileges in schema public grant all on tables "
+                    "to service_role, anon, authenticated, public;",
+    "none": "alter default privileges in schema public revoke all on tables "
+            "from service_role, anon, authenticated, public;",
+}
+
+
+@pytest.mark.parametrize("defaults", list(DEFAULTS))
 def test_migration_grants_service_role_exactly_four_privileges_whatever_the_defaults(pg, defaults):
     """`wider`: default privileges give service_role, anon and authenticated ALL (truncate, references, trigger
-    included) on new tables. `none`: no default privileges at all. Either way 003 alone leaves service_role with
-    exactly select/insert/update/delete and anon/authenticated with nothing; PostgREST and the app's probe agree."""
-    pg.psql("do $$ begin if not exists (select 1 from pg_roles where rolname = 'authenticated') then "
-            "create role authenticated nologin; end if; end $$;")
-    sql = ("alter default privileges in schema public grant all on tables to service_role, anon, authenticated;"
-           if defaults == "wider" else
-           "alter default privileges in schema public revoke all on tables from service_role, anon, authenticated;")
+    included) on new tables. `public`: they give ALL to PUBLIC, which every role inherits. `wider+public`: both.
+    `none`: no default privileges at all. Whatever the defaults, 003 alone leaves PUBLIC with nothing, service_role
+    with exactly select/insert/update/delete as *effective* privileges (inherited ones included), and anon,
+    authenticated and a role with no grant at all with no effective privilege; PostgREST and the app's probe agree."""
+    _roles(pg)
+    ALL = ",".join(_all_privs(pg))
     try:
-        _recreate_003(pg, sql)
-        if defaults == "wider":  # the defaults really were wider: a table created alongside shows them
-            pg.psql("create table public.grants_witness (x int)")
-            assert _privs_of(pg, "grants_witness", "service_role") == \
-                "DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
-            assert _privs_of(pg, "grants_witness", "anon") != ""
+        _recreate_003(pg, DEFAULTS[defaults])
+        pg.psql("create table public.grants_witness (x int)")  # the defaults really are what the case says
+        if "wider" in defaults:
+            assert _privs_of(pg, "grants_witness", "service_role") == ALL7
+            assert _privs_of(pg, "grants_witness", "anon") == ALL7
+        if "public" in defaults:
+            assert _public_acl(pg, "grants_witness") == ALL
+            assert _effective(pg, "grants_witness", NOBODY) == ALL  # inherited through PUBLIC alone
+            assert _effective(pg, "grants_witness", "authenticated") == ALL
+        if defaults == "none":
+            assert _public_acl(pg, "grants_witness") == "" and _effective(pg, "grants_witness", "anon") == ""
+        assert _public_acl(pg, "telegram_state") == ""
         assert _privs(pg, "service_role") == "DELETE,INSERT,SELECT,UPDATE"
+        assert _effective(pg, "telegram_state", "service_role") == "DELETE,INSERT,SELECT,UPDATE"
         assert _privs(pg, "anon") == "" and _privs(pg, "authenticated") == ""
+        for role in ("anon", "authenticated", NOBODY):
+            assert _effective(pg, "telegram_state", role) == "", role
         anon = pg_stack._jwt(pg.jwt_secret, "anon")
         r = httpx.get(f"{pg.url}/rest/v1/telegram_state", headers={"Authorization": f"Bearer {anon}", "apikey": anon},
                       timeout=5)
@@ -498,23 +548,47 @@ def _privs_of(pg, table, role):
                    f"and table_name = '{table}' and grantee = '{role}'")
 
 
+def _apply_without(pg, tmp_path, line, defaults):
+    src = open(os.path.join(pg_stack.ROOT, "migrations", "003_telegram_state.sql")).read()
+    assert src.count(line) == 1
+    f = tmp_path / "003_without_line.sql"
+    f.write_text(src.replace(line, ""))
+    pg.migrate("003_telegram_state.down.sql")
+    pg.wait_status("telegram_state", 404)
+    pg.psql(defaults)
+    pg.psql(file=str(f))
+
+
 def test_without_the_revoke_the_wider_defaults_would_leak_into_service_role(pg, tmp_path):
     """The control experiment: the same migration with its `revoke all ... from service_role` line removed, under
     wider default privileges, leaves service_role with more than the four (so the revoke is what makes it exact)."""
-    src = open(os.path.join(pg_stack.ROOT, "migrations", "003_telegram_state.sql")).read()
-    line = "    revoke all on table public.telegram_state from service_role;\n"
-    assert src.count(line) == 1
-    f = tmp_path / "003_without_revoke.sql"
-    f.write_text(src.replace(line, ""))
     try:
-        pg.migrate("003_telegram_state.down.sql")
-        pg.wait_status("telegram_state", 404)
-        pg.psql("alter default privileges in schema public grant all on tables to service_role;")
-        pg.psql(file=str(f))
-        assert _privs(pg, "service_role") == "DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+        _apply_without(pg, tmp_path, "    revoke all on table public.telegram_state from service_role;\n",
+                       "alter default privileges in schema public grant all on tables to service_role;")
+        assert _privs(pg, "service_role") == ALL7
     finally:
         _recreate_003(pg, RESTORE_DEFAULTS)
         assert _privs(pg, "service_role") == "DELETE,INSERT,SELECT,UPDATE"
+
+
+def test_without_the_public_revoke_public_defaults_would_leak_into_every_role(pg, tmp_path):
+    """The control experiment for PUBLIC: without `revoke all ... from public`, default privileges granting ALL to
+    PUBLIC stay on the table, and anon, authenticated, a role with no grant, and service_role (beyond its four) all
+    inherit them -- truncate included, which RLS does not filter. The named-role revokes alone do not prevent it."""
+    _roles(pg)
+    ALL = ",".join(_all_privs(pg))
+    try:
+        _apply_without(pg, tmp_path, "revoke all on table public.telegram_state from public;\n",
+                       DEFAULTS["public"])
+        assert _public_acl(pg, "telegram_state") == ALL
+        assert _privs(pg, "anon") == "" and _privs(pg, "authenticated") == ""  # nothing direct: the leak is inherited
+        for role in ("anon", "authenticated", NOBODY, "service_role"):
+            assert _effective(pg, "telegram_state", role) == ALL, role
+    finally:
+        _recreate_003(pg, RESTORE_DEFAULTS)
+        assert _public_acl(pg, "telegram_state") == ""
+        assert _effective(pg, "telegram_state", "anon") == ""
+        assert _effective(pg, "telegram_state", "service_role") == "DELETE,INSERT,SELECT,UPDATE"
 
 
 def test_pg_a_live_lease_is_not_taken_and_a_renewal_defeats_a_stale_takeover(use_pg, bot):

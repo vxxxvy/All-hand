@@ -53,7 +53,19 @@ grants() {
     || ' insert=' || has_table_privilege(r.rolname, 'public.telegram_state', 'insert')
     || ' update=' || has_table_privilege(r.rolname, 'public.telegram_state', 'update')
     || ' delete=' || has_table_privilege(r.rolname, 'public.telegram_state', 'delete')
+    || ' truncate=' || has_table_privilege(r.rolname, 'public.telegram_state', 'truncate')
+    || ' references=' || has_table_privilege(r.rolname, 'public.telegram_state', 'references')
+    || ' trigger=' || has_table_privilege(r.rolname, 'public.telegram_state', 'trigger')
     from pg_roles r where r.rolname in ('service_role', 'anon', 'authenticated', 'authenticator') order by 1"
+  echo "## full ACL of public.telegram_state (every grantee and privilege, MAINTAIN included on Postgres 17+)"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end
+    || ': ' || string_agg(a.privilege_type, ',' order by a.privilege_type)
+    from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+    where c.oid = 'public.telegram_state'::regclass group by a.grantee order by 1"
+  echo "## privileges granted to PUBLIC (inherited by every role; must be none)"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select 'public_privileges=' || coalesce(string_agg(a.privilege_type, ',' order by a.privilege_type), 'none')
+    from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+    where c.oid = 'public.telegram_state'::regclass and a.grantee = 0"
 }
 
 probe() {

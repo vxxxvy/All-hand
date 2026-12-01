@@ -42,7 +42,11 @@ alter table public.telegram_state enable row level security;
 -- read or write. Grants are explicit, not left to the database's defaults: the role PostgREST uses with the service
 -- key (service_role, which bypasses RLS) gets exactly select/insert/update/delete -- everything it may have received
 -- through default privileges (truncate, references, trigger, ...) is revoked first; the public roles get nothing.
--- Each role is touched only if it exists, so the migration also applies on a plain Postgres.
+-- PUBLIC is revoked too: a grant to PUBLIC is inherited by every role (anon, authenticated and service_role
+-- included), so revoking only the named roles would leave whatever default privileges gave PUBLIC in place.
+-- PUBLIC always exists; each named role is touched only if it exists, so the migration also applies on a plain
+-- Postgres.
+revoke all on table public.telegram_state from public;
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'service_role') then
