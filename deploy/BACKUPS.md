@@ -4,7 +4,10 @@ The `backup` compose service runs `deploy/db-backup.sh`. It uses the same `pgvec
 
 | What | Where (on the server) | How often | Retention |
 |---|---|---|---|
-| Full DB dump (`pg_dump -Fc`), checked with `pg_restore --list` before it counts | `/opt/agos-project/backups/db/agos_<UTC>.dump` | at start, then every 24 h | newest 14 |
+| Full DB dump (`pg_dump -Fc`, every schema), checked with `pg_restore --list` before it counts | `/opt/agos-project/backups/db/agos_<UTC>.dump` | at start, then every 24 h | newest 14 sets |
+| Roles the grants refer to (`pg_dumpall --roles-only --no-role-passwords`) | `backups/db/roles_<UTC>.sql` | same | same |
+| Manifest (rows + content hash per table, indexes, constraints, policies, functions, ACLs, extensions, roles, database settings), taken in the dump's snapshot | `backups/db/manifest_<UTC>.tsv` | same | same |
+| sha256 of every file of the set (written last: complete set) | `backups/db/agos_<UTC>.sha256` | same | same |
 | Vault and requests files (copied still encrypted) | `/opt/agos-project/backups/db/vault_<UTC>.tar` | same | newest 14 |
 | Last result | `/opt/agos-project/backups/db/STATUS` | every run | — |
 
@@ -20,6 +23,7 @@ The vault copy can only be decrypted with `AGOS_BYOK_KEK` from `/opt/agos-projec
     entrypoint: ["sh", "/script/db-backup.sh"]
     volumes:
       - ./app-src/deploy/db-backup.sh:/script/db-backup.sh:ro
+      - ./app-src/deploy/backup-manifest.sql:/script/backup-manifest.sql:ro   # without it: dump + roles only, STATUS manifest=no
       - ./backups:/backups
       - ./data/vault:/vault:ro
       - ./data/backup-status:/status   # STATUS copy only, read by the app monitor
@@ -27,6 +31,45 @@ The vault copy can only be decrypted with `AGOS_BYOK_KEK` from `/opt/agos-projec
 ```
 
 The app mounts `./data/backup-status:/backup-status:ro` and sets `BACKUP_STATUS_PATH=/backup-status/STATUS`, so the monitor alerts when a backup fails or is older than 30 hours.
+
+## Why roles, manifest and `--create` (2026-12-01 findings)
+
+- The dump alone cannot be restored into an empty server: every GRANT to `anon`, `authenticated` and `service_role`
+  failed (26 errors in the first drill) because roles are cluster objects that `pg_dump` never writes.
+- `ALTER DATABASE agos SET search_path = public, extensions` lives on the database, not in the schema dump; only
+  `pg_restore --create` brings it back. Without it the copy looked complete but the manifest showed `dbsetting: 1 in
+  backup, 0 restored`.
+- The manifest is taken inside the dump's snapshot (`pg_export_snapshot` + `pg_dump --snapshot`), so writes during the
+  backup cannot make an honest copy look different.
+- Schema privileges are compared by meaning (grantee and privilege), because `public` is owned by `agos_admin` on the
+  production cluster and by `pg_database_owner` on a database created since PG 15: identical access, different text.
+
+## Restore drill (no approval needed: nothing in production is touched)
+
+```bash
+cd /opt/agos-project
+sudo bash app-src/deploy/restore-check.sh                 # latest set in backups/db
+sudo bash app-src/deploy/restore-check.sh backups/db 20261201T051348Z
+```
+It starts an empty `pgvector/pgvector:pg17` container with **no network**, checks every sha256, applies the roles,
+runs `pg_restore --create --exit-on-error`, recomputes the manifest on the copy and `diff`s it with the set's own.
+Receipt: `receipts/restore_<set>_<UTC>.txt` and its `.sha256`; exit 0 only on `RESULT OK`. The container is removed.
+Tested in CI by `tests/test_backup_restore_postgres.py` (good set, set without roles, flipped byte, existing target
+database, old compose without manifest, writes during the backup, the `public` owner case, the full off-server round
+trip). First production drill: set `20261201T122621Z`, 357 facts identical, receipt sha256
+`f71f5c9408952730986937a41a63e1f075c1e0fbbcad4c8d4da94cb049ebcc03`.
+
+## Disaster restore onto a new, empty server (owner's decision)
+
+1. Start the stack's `db` service on the new host (empty volume) and stop `app` and `rest`.
+2. `sudo bash app-src/deploy/restore-check.sh` there first: proves the set before anything else.
+3. Into the real db: `psql -U agos_admin -d postgres -f roles_<ts>.sql` (only "already exists" errors are expected),
+   then `pg_restore --create --no-owner --exit-on-error -U agos_admin -d postgres agos_<ts>.dump`. If `db/init` already
+   created the `agos` database, drop it first (empty volume only) or the restore refuses.
+4. Roles come without passwords: `alter role authenticator password '<value from infra.env>'`.
+5. Run `deploy/backup-manifest.sql` on the restored db and `diff` with `manifest_<ts>.tsv`; must be identical.
+6. Start `rest`, then `app`; check `/health` and `deploy/p1_1_verify.sh grants`.
+Rollback of a failed attempt: it was an empty server; recreate the volume and start again from step 1.
 
 ## Restore (needs the owner's approval: it replaces production data)
 
