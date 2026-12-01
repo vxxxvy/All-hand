@@ -46,6 +46,29 @@ def _own_run_effects(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_fake_server_outlives_its_test():
+    """Fake Telegram servers of the process tests (tests/test_tg_restart_process.py, also used by the Postgres
+    tests) are shut down after each test, even a failed one; none may be left serving."""
+    yield
+    import sys
+    # pytest loads the module as `test_tg_restart_process` (no tests/__init__.py); the Postgres tests import it again
+    # as `tests.test_tg_restart_process`: two module objects, two LIVE lists, both are cleaned
+    for name in ("test_tg_restart_process", "tests.test_tg_restart_process"):
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        for app_ in mod.App.LIVE:  # a test that failed before its kill9(): its process must not reach the next test
+            if app_.proc and app_.proc.poll() is None:
+                app_.proc.kill()
+                app_.proc.wait(10)
+        mod.App.LIVE.clear()
+        for fake in list(mod.FakeTelegram.LIVE):
+            fake.close()
+    import threading
+    assert not [t.name for t in threading.enumerate() if t.name.startswith("fake-telegram:")]
+
+
+@pytest.fixture(autouse=True)
 def _own_telegram_state(tmp_path, monkeypatch):
     """Durable Telegram state (app/tg_state.py) goes to this test's own file, never to /data or another test's."""
     from app import telegram, tg_state

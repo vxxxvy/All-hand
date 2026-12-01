@@ -537,7 +537,7 @@ def test_migration_grants_service_role_exactly_four_privileges_whatever_the_defa
                       timeout=5)
         assert r.status_code in (401, 403) and r.json().get("code") == "42501"  # permission denied
         r = asyncio.run(tg_state.probe(url=pg.url, key=pg.key))  # the app's write/read/update/delete, service key
-        assert r["ok"] and r["backend"] == "postgres", r["error"]
+        assert r["ok"] and r["backend"] == "postgres", f"{r['error']}\n{pg.diagnose()}"
     finally:
         pg.psql("drop table if exists public.grants_witness")
         _recreate_003(pg, RESTORE_DEFAULTS)

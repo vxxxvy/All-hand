@@ -31,6 +31,8 @@ def _port() -> int:
 
 
 class FakeTelegram:
+    LIVE: list = []  # every started fake; tests/conftest.py closes them after each test (no server outlives its test)
+
     def __init__(self, slow: str | None = None, delay: float = 0.0):
         """`slow`: a sendMessage whose text contains it is answered only after `delay` seconds (a slow Telegram)."""
         self.calls: list = []
@@ -67,7 +69,17 @@ class FakeTelegram:
                 pass
         self.port = _port()
         self.srv = ThreadingHTTPServer(("127.0.0.1", self.port), H)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.srv.daemon_threads = True
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True, name=f"fake-telegram:{self.port}")
+        self.thread.start()
+        FakeTelegram.LIVE.append(self)
+
+    def close(self) -> None:
+        if self in FakeTelegram.LIVE:
+            FakeTelegram.LIVE.remove(self)
+            self.srv.shutdown()
+            self.srv.server_close()
+            self.thread.join(5)
 
     def texts(self) -> str:
         return " ".join(b.get("text", "") for m, b in self.calls if m == "sendMessage")
@@ -97,6 +109,8 @@ LAUNCH = ("import os, sys, uvicorn\n"
 
 
 class App:
+    LIVE: list = []  # started app processes; tests/conftest.py kills any still alive after its test
+
     def __init__(self, env: dict, tg: FakeTelegram):
         self.env, self.tg, self.proc, self.port = env, tg, None, None
 
@@ -105,6 +119,7 @@ class App:
         self.port = _port()
         self.proc = subprocess.Popen([sys.executable, "-c", LAUNCH, f"http://127.0.0.1:{self.tg.port}", str(self.port)],
                                      cwd=ROOT, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        App.LIVE.append(self)
         end = time.time() + 30
         while time.time() < end:
             try:
@@ -209,7 +224,7 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     h = httpx.get(d.url + "/health", timeout=5).json()
     assert h["telegram_state"]["backend"] == "sqlite" and h["telegram_state"]["reason"] == "no_database_configured"
     d.kill9()
-    tg.srv.shutdown()
+    tg.close()
 
 
 # ------------------------------------------------------------------ kill -9 at the armed loss windows (AGOS_CRASH_AT)
@@ -257,7 +272,7 @@ def test_kill9_right_after_the_update_is_stored_it_is_processed_by_the_next_proc
     assert tg.texts().count("AGOS يعمل") == 1
     c.kill9()
     assert [r["status"] for r in _state(env, "update") if r["key"].endswith(":2")] == ["done"]
-    tg.srv.shutdown()
+    tg.close()
 
 
 def test_kill9_after_the_watch_is_registered_starts_the_task_once(env, monkeypatch):
@@ -280,7 +295,7 @@ def test_kill9_after_the_watch_is_registered_starts_the_task_once(env, monkeypat
     _wait(lambda: False, 1.5)
     d.kill9()
     assert len(_state(env, "watch")) == 1 and tg.texts().count("استلمتُ المهمة") == 1
-    tg.srv.shutdown()
+    tg.close()
 
 
 def test_kill9_after_telegram_accepted_a_reply_resends_it_once_and_never_marks_unsent_as_sent(env, monkeypatch):
@@ -301,7 +316,7 @@ def test_kill9_after_telegram_accepted_a_reply_resends_it_once_and_never_marks_u
     _wait(lambda: False, 1.5)
     d.kill9()
     assert tg.texts().count("AGOS يعمل") == 2  # bounded
-    tg.srv.shutdown()
+    tg.close()
 
 
 def test_kill9_before_a_reply_is_sent_sends_it_once_after_restart(env, monkeypatch):
@@ -316,7 +331,7 @@ def test_kill9_before_a_reply_is_sent_sends_it_once_after_restart(env, monkeypat
     _wait(lambda: False, 1.0)
     c.kill9()
     assert tg.texts().count("AGOS يعمل") == 1 and {r["status"] for r in _state(env, "outbox")} == {"sent"}
-    tg.srv.shutdown()
+    tg.close()
 
 
 # ------------------------------------------------------------------ the real main.launch: claim -> first save -> executing
