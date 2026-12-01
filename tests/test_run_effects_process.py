@@ -129,8 +129,20 @@ def test_killed_after_the_answer_was_recorded_the_answer_is_replayed(world):
     svc, env, _ = world
     first = _finish(_child(svc, env, "chainR", "run1", "/ok"))
     assert first["status"] == "ok" and first["out"] == 'sent {"id": 1}'
-    r = _finish(_child(svc, env, "chainR", "run2", "/ok", to="a@example.com (reworded)"))
-    assert r["status"] == "replayed" and r["out"].startswith('sent {"id": 1}') and len(svc.got) == 1
+    r = _finish(_child(svc, env, "chainR", "run2", "/ok"))
+    assert r["status"] == "replayed" and r["out"] == 'sent {"id": 1}' and len(svc.got) == 1
+
+
+def test_a_resume_with_another_recipient_is_a_conflict_not_a_replay(world):
+    """The resumed process asks for the same slot with another recipient: nothing is sent, the earlier answer is
+    not reported as this send, the change of recipient is named, and a later call of the tool is held."""
+    svc, env, _ = world
+    _finish(_child(svc, env, "chainX", "run1", "/ok"))
+    r = _finish(_child(svc, env, "chainX", "run2", "/ok", to="b@example.com"))
+    assert r["status"] == "replay_conflict" and len(svc.got) == 1
+    assert not r["out"].startswith("sent") and "اختلاف جوهري في: to" in r["out"]
+    r = _finish(_child(svc, env, "chainX", "run3", "/ok", to="b@example.com"))  # and not on a later resume either
+    assert r["status"] == "replay_conflict" and len(svc.got) == 1
 
 
 def test_a_new_chain_after_the_restart_still_acts(world):

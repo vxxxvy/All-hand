@@ -38,8 +38,10 @@ PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
 STATUSES = ("ok", "error", "timeout", "invalid_input", "limit", "refused", "pending",
-            "replayed",  # an external action already done by this run chain: its recorded answer (app/effects.py)
-            "in_doubt")  # an external action started before a stop, outcome unknown: not repeated
+            "replayed",  # an external action already done by this run chain with this same input: its recorded answer
+            "replay_conflict",  # already done with another input: not repeated, not a success, owner review
+            "in_doubt",  # an external action started before a stop, outcome unknown: not repeated
+            "held")  # this tool's actions in this task wait for the owner's review of an earlier one (app/effects.py)
 
 
 @dataclass(frozen=True)
@@ -402,20 +404,23 @@ async def run(spec, args, runner) -> str:
     if effects.guarded(spec):  # an external action inside a run chain: at most once across resumes (app/effects.py)
         try:
             led = await effects.begin(spec, entry["in_sha"], run_id, entry["task"],
-                                      effects.next_slot(entry["task"], spec.name))
+                                      effects.next_slot(entry["task"], spec.name), args=args)
         except Exception as e:  # noqa: BLE001  cannot record the intent: do not act (fail closed)
             effects.STATE["errors"] += 1
             return done("refused", f"{ERROR_MARK}: تعذّر تسجيل الإجراء الخارجي {spec.name} في سجل الآثار قبل تنفيذه، فلم يُنفَّذ "
                         "(لا يُنفَّذ إجراء خارجي لا يمكن منع تكراره). أكمل دونه واذكر ذلك.", error=f"ledger: {type(e).__name__}")
-        if led["state"] == "done":
-            note = "" if led.get("same_input") else (
-                f"\n[تنبيه: هذا الإجراء ({spec.name}) نفّذته هذه المهمة سابقًا قبل الاستئناف بمدخلات أخرى؛ لم يُنفَّذ "
-                "مرة ثانية، وهذه نتيجته المسجلة. لا تكرره بصيغة أخرى.]")
-            return done("replayed", led["result"] + note, ledger=led["key"][:16])
-        if led["state"] == "in_doubt":
-            return done("in_doubt", f"{ERROR_MARK}: الإجراء الخارجي {spec.name} بهذه المدخلات نفسها بدأ سابقًا في هذه المهمة "
-                        "(قبل انقطاع أو في عملية أخرى) ونتيجته غير معروفة، فلم يُكرَّر حتى لا يحدث مرتين. لا تقل إنه نُفّذ ولا إنه "
-                        "لم يُنفَّذ؛ اذكر في إجابتك أنه يحتاج تحقق المالك.", ledger=led["key"][:16])
+        if led["state"] == "done":  # the same input already acted: its recorded answer is this call's answer
+            return done("replayed", led["result"], ledger=led["key"][:16])
+        if led["state"] in ("conflict", "in_doubt"):
+            req = _file_effect_review(spec, led, run_id, entry["task"])
+            return done("replay_conflict" if led["state"] == "conflict" else "in_doubt", _review_text(spec, led, req),
+                        ledger=led["key"][:16], changed=led["diff"]["changed"][:20],
+                        material=led["diff"]["material"][:20], review=req.get("id", ""))
+        if led["state"] == "held":
+            return done("held", f"{ERROR_MARK}: لم يُنفَّذ {spec.name}: إجراء سابق لهذه الأداة في هذه المهمة ينتظر مراجعة المالك "
+                        "(تعارض في المدخلات أو نتيجة غير معروفة)، فلا يُنفَّذ إجراء آخر منها حتى يقرر المالك. لا تحاول بأداة أو "
+                        "صيغة أخرى؛ اذكر في إجابتك أنه بانتظار المالك.", ledger=led["key"][:16],
+                        held_by=led["row"]["key"][:16])
     attempts = max(1, c.retry.attempts if c.idempotent else 1)
     text, status, facts = "", "error", {}
     try:
@@ -433,6 +438,57 @@ async def run(spec, args, runner) -> str:
             effects.STATE["errors"] += 1
     return done(status, text, **({"facts": facts} if facts else {}),
                 **({"error": text[:240]} if status not in ("ok", "pending") else {}))
+
+
+def _review_text(spec, led: dict, req: dict) -> str:
+    """What the agent (and through it the owner) is told: no new action ran; what the recorded one was; what changed."""
+    d, old = led["diff"], led["row"]
+    mat = [f for f in d["material"] if f != "?"]
+    other = [f for f in d["changed"] if f not in d["material"]]
+    if led["state"] == "conflict":
+        head = (f"{ERROR_MARK}: لم يُنفَّذ {spec.name}. هذه المهمة نفّذت هذا الإجراء سابقًا (قبل الاستئناف) بمدخلات مختلفة، "
+                "فلم يُكرَّر، ولا يُعدّ ما يلي نتيجةً لطلبك الحالي.")
+    else:
+        head = (f"{ERROR_MARK}: لم يُنفَّذ {spec.name}. بدأ هذا الإجراء سابقًا في هذه المهمة (قبل انقطاع أو في عملية أخرى) "
+                "ونتيجته غير معروفة، فلم يُكرَّر حتى لا يحدث مرتين. لا تقل إنه نُفّذ ولا إنه لم يُنفَّذ.")
+    lines = [head]
+    if not d["known"]:
+        lines.append("المدخلات تختلف عن الإجراء المسجل (الحقول المختلفة غير معروفة لأنه سُجّل قبل حفظ بصمات الحقول).")
+    elif mat:
+        lines.append("اختلاف جوهري في: " + "، ".join(mat[:10]) + " (مستلم أو مبلغ أو وجهة أو هدف آخر).")
+    if d["known"] and other:
+        lines.append("واختلاف في: " + "، ".join(other[:10]) + ".")
+    if led["state"] == "conflict" or old.get("result"):
+        lines.append("نتيجة الإجراء السابق المسجلة (للإجراء السابق لا لهذا الطلب): «" + (old.get("result") or "")[:600] + "»")
+    lines.append(("أُحيل إلى مراجعة المالك (" + req["id"] + ")." if req.get("id") else
+                  "يحتاج مراجعة المالك.") + " لا تُعِد المحاولة ولا تنفذه بأداة أو صيغة أخرى؛ اذكر ذلك في إجابتك.")
+    return "\n".join(lines)
+
+
+def _file_effect_review(spec, led: dict, run_id: str, task: str) -> dict:
+    """Once per slot (`first`): an AGOS Request of kind effect.review. Approving it records the owner's review and
+    executes nothing. If it cannot be filed, the ledger's review mark still holds the slot (durable)."""
+    from . import approvals  # noqa: PLC0415
+    if not led.get("first"):  # already filed for this slot: point at it
+        try:
+            return next((r for r in approvals.listing() if r["kind"] == "effect.review"
+                         and r["payload"].get("ledger") == led["key"][:16]), {})
+        except Exception:  # noqa: BLE001
+            return {}
+    d, old = led["diff"], led["row"]
+    try:
+        r = approvals.create("effect.review", f"مراجعة إجراء خارجي لم يُكرَّر: {spec.name}" +
+                             (" — اختلاف في " + "، ".join(d["material"][:4]) if d["material"] else ""), {
+            "tool": spec.name, "side_effect": spec.side_effect, "kind": led["review"]["kind"],
+            "ledger": led["key"][:16], "chain": (old.get("chain") or "")[:64], "task": task[:64],
+            "first_run": (old.get("run_id") or "")[:64], "status": old.get("status", ""),
+            "changed": d["changed"][:50], "material": d["material"][:50], "known": d["known"],
+            "previous_result": (old.get("result") or "")[:2000]}, run_id=run_id, source="effects")
+    except Exception:  # noqa: BLE001  the review mark in the ledger already holds the slot
+        from . import effects  # noqa: PLC0415
+        effects.STATE["errors"] += 1
+        return {}
+    return r
 
 
 async def _attempts(spec, c, args, runner, entry, attempts):

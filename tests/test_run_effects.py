@@ -56,11 +56,24 @@ def attempt(chain, run_id, calls, runner, task="t1"):
 def test_an_action_done_before_a_resume_is_replayed_not_repeated(env):
     remote = Remote()
     a = attempt("chain1", "run1", [(SEND, {"to": "x@y", "body": "مرحبًا"})], remote)
-    b = attempt("chain1", "run2", [(SEND, {"to": "x@y", "body": "أهلًا وسهلًا"})], remote)  # reworded on resume
-    assert a == ["sent #1"] and len(remote.sent) == 1
-    assert b[0].startswith("sent #1") and "لم يُنفَّذ مرة ثانية" in b[0]
+    b = attempt("chain1", "run2", [(SEND, {"to": "x@y", "body": "مرحبًا"})], remote)  # the same call on resume
+    assert a == ["sent #1"] and b == ["sent #1"] and len(remote.sent) == 1
     log = tc.usage(limit=5)
     assert log[0]["status"] == "replayed" and log[1]["status"] == "ok"
+    assert approvals.listing("pending") == []  # an exact replay needs no review
+
+
+def test_a_reworded_action_on_resume_is_not_repeated_and_not_presented_as_its_result(env):
+    """Only the wording changed: still not sent twice, but the earlier answer is not this call's success either."""
+    remote = Remote()
+    attempt("chain1", "run1", [(SEND, {"to": "x@y", "body": "مرحبًا"})], remote)
+    b = attempt("chain1", "run2", [(SEND, {"to": "x@y", "body": "أهلًا وسهلًا"})], remote)  # reworded on resume
+    assert len(remote.sent) == 1
+    assert b[0].startswith(tc.ERROR_MARK) and not b[0].startswith("sent #1")
+    assert "للإجراء السابق لا لهذا الطلب" in b[0] and "sent #1" in b[0]
+    log = tc.usage(limit=1)[0]
+    assert log["status"] == "replay_conflict" and log["changed"] == ["body"] and log["material"] == []
+    assert "اختلاف جوهري" not in b[0] and "واختلاف في: body" in b[0]
 
 
 def test_two_actions_of_one_task_are_two_slots(env):
@@ -184,9 +197,13 @@ def test_a_resumed_run_does_not_file_the_owner_approval_request_twice(env, monke
             return await tools.call_tool("request_email", {"spec": {**mail["spec"], "body": body}}, {"request_email"})
         return asyncio.run(go())
     a = launch_once("run-1", "مرحبًا")
-    b = launch_once("run-2", "مرحبًا بكم")  # the resumed agent rewrote the body
-    assert "بانتظار موافقة المالك" in a and b.startswith(a)
-    assert len(approvals.listing("pending")) == 1
+    same = launch_once("run-2", "مرحبًا")  # the resumed agent asks the same: the same request back
+    assert "بانتظار موافقة المالك" in a and same == a
+    b = launch_once("run-3", "مرحبًا بكم")  # it rewrote the body: not filed again, not presented as filed
+    assert b.startswith(tc.ERROR_MARK) and not b.startswith(a)
+    mails = [r for r in approvals.listing("pending") if r["kind"] == "mail.send"]
+    reviews = [r for r in approvals.listing("pending") if r["kind"] == "effect.review"]
+    assert len(mails) == 1 and len(reviews) == 1 and reviews[0]["payload"]["changed"] == ["spec.body"]
 
 
 def test_resumer_continues_interrupted_and_dead_runs_only_when_enabled(monkeypatch):

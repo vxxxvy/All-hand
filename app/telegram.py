@@ -1448,8 +1448,7 @@ async def _send_requests(cid: int) -> None:
     if not rs:
         await say(cid, "لا توجد طلبات تنتظر موافقتك.")
     for r in rs:
-        await say(cid, f"طلب {r['id']} ({approvals.KINDS.get(r['kind'], r['kind'])}): {r['title']}",
-                   [[("وافق", f"ra:{r['id']}"), ("ارفض", f"rr:{r['id']}")]])
+        await say(cid, f"طلب {r['id']} ({approvals.KINDS.get(r['kind'], r['kind'])}): {r['title']}", _buttons(r))
 
 
 def on_request(r: dict) -> None:
@@ -1458,7 +1457,19 @@ def on_request(r: dict) -> None:
     if enabled() and link():
         asyncio.get_running_loop().create_task(notify_owner(
             f"طلب جديد يحتاج موافقتك ({approvals.KINDS.get(r['kind'], r['kind'])}): {r['title']}",
-            [[("وافق", f"ra:{r['id']}"), ("ارفض", f"rr:{r['id']}")]], idem=f"req:{r['id']}"))
+            _buttons(r), idem=f"req:{r['id']}"))
+
+
+def _review_kinds() -> tuple:
+    from . import approvals
+    return approvals.REVIEW_ONLY
+
+
+def _buttons(r: dict) -> list:
+    from . import approvals
+    if r["kind"] in approvals.REVIEW_ONLY:  # nothing to execute: the owner only records that he reviewed it
+        return [[("راجعته (لا يُنفَّذ شيء)", f"ra:{r['id']}"), ("أغلق", f"rr:{r['id']}")]]
+    return [[("وافق", f"ra:{r['id']}"), ("ارفض", f"rr:{r['id']}")]]
 
 
 async def _decide_request(cid: int, req_id: str, approve: bool) -> None:
@@ -1466,7 +1477,8 @@ async def _decide_request(cid: int, req_id: str, approve: bool) -> None:
     try:
         if approve:
             out = await admin.execute_request(req_id, "telegram")
-            await say(cid, f"نُفذ الطلب {req_id}: {out.get('status', 'done')}.")
+            await say(cid, f"سُجّلت مراجعتك للطلب {req_id}؛ لم يُنفَّذ أي إجراء." if out.get("kind") in _review_kinds()
+                      else f"نُفذ الطلب {req_id}: {out.get('status', 'done')}.")
         else:
             admin.reject_request(req_id, "telegram", "رُفض من Telegram")
             await say(cid, f"رُفض الطلب {req_id}.")

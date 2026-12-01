@@ -26,7 +26,9 @@ import time
 
 RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("approvals_run_id", default="")
 KINDS = {"mail.send": "إرسال بريد", "tool.call": "تشغيل أداة", "browser.session_read": "قراءة بجلسة متصفح مصرّح بها",
-         "whatsapp.send": "رسالة واتساب"}
+         "whatsapp.send": "رسالة واتساب", "effect.review": "مراجعة إجراء خارجي لم يُكرَّر"}
+# Kinds whose approval records the owner's decision and executes nothing (app/effects.py: replay_conflict, in_doubt).
+REVIEW_ONLY = ("effect.review",)
 MAX_TOOL_ARGS = 20_000
 MAX_PENDING, MAX_PER_RUN, KEEP = 50, 3, 500
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
@@ -110,6 +112,19 @@ def validate_tool_call(payload: dict) -> dict:
             "source": str(payload.get("source") or "")[:80], "side_effect": str(payload.get("side_effect") or "")[:20]}
 
 
+def validate_effect_review(payload: dict) -> dict:
+    """An external action that was not repeated and needs the owner: what it was, what changed (field names only)."""
+    if not payload.get("tool") or not payload.get("ledger") or payload.get("kind") not in ("replay_conflict", "in_doubt"):
+        raise ApprovalError("bad_review")
+    names = lambda xs: [str(x)[:120] for x in (xs or [])][:50]  # noqa: E731
+    return {"tool": str(payload["tool"])[:200], "side_effect": str(payload.get("side_effect") or "")[:20],
+            "kind": payload["kind"], "ledger": str(payload["ledger"])[:16], "chain": str(payload.get("chain") or "")[:64],
+            "task": str(payload.get("task") or "")[:64], "first_run": str(payload.get("first_run") or "")[:64],
+            "status": str(payload.get("status") or "")[:20], "changed": names(payload.get("changed")),
+            "material": names(payload.get("material")), "known": bool(payload.get("known")),
+            "previous_result": str(payload.get("previous_result") or "")[:2000]}
+
+
 def create(kind: str, title: str, payload: dict, run_id: str = "", source: str = "agent") -> dict:
     if kind not in KINDS:
         raise ApprovalError("bad_kind")
@@ -120,6 +135,8 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
         payload = browser_sessions.validate_request(payload)
     elif kind == "tool.call":
         payload = validate_tool_call(payload)
+    elif kind == "effect.review":
+        payload = validate_effect_review(payload)
     elif kind == "whatsapp.send":  # cost guard runs before anything is queued (app/whatsapp.py)
         from . import whatsapp
         payload = whatsapp.validate_request(payload)
@@ -135,7 +152,12 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
                 return dict(same, duplicate=True)
         if len(pending) >= MAX_PENDING:
             raise ApprovalError("queue_full")
-        if run_id and sum(1 for r in pending if r.get("run_id") == run_id) >= MAX_PER_RUN:
+        if kind == "effect.review":  # one per ledger slot, however often it is reported
+            same = next((r for r in pending if r["kind"] == kind and r["payload"].get("ledger") == payload["ledger"]), None)
+            if same:
+                return dict(same, duplicate=True)
+        # a review never executes anything: the per-run cap (meant for actions) does not hide it from the owner
+        if kind not in REVIEW_ONLY and run_id and sum(1 for r in pending if r.get("run_id") == run_id) >= MAX_PER_RUN:
             raise ApprovalError("run_limit")
         r = {"id": "req_" + secrets.token_hex(6), "kind": kind, "title": " ".join(str(title).split())[:200],
              "payload": payload, "run_id": run_id[:64], "source": source[:20], "status": "pending",
@@ -222,7 +244,7 @@ ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing
           "no_session": "لا توجد جلسة متصفح مصرّح بها وسارية لهذا النطاق",
           "domain_mismatch": "الرابط خارج نطاقات الجلسة المصرّح بها",
           "bad_tool": "اسم الأداة غير صالح", "bad_args": "مدخلات الأداة يجب أن تكون كائن JSON",
-          "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف"}
+          "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف", "bad_review": "طلب مراجعة غير صالح"}
 
 
 async def request_email(spec) -> str:

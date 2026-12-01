@@ -104,15 +104,15 @@ def test_replay_after_done_and_unknown_after_foreign_start(use_pg, monkeypatch):
         effects.CHAIN.set("chainC")
         a = await effects.begin(Spec(), "s1", "r1", "t1", 1)
         await effects.finish(a["key"], "ok", "أُرسلت الرسالة 42")
-        b = await effects.begin(Spec(), "s2", "r2", "t1", 1)  # resumed agent, other wording: same action
+        b = await effects.begin(Spec(), "s1", "r2", "t1", 1)  # resumed agent, same input: replay
         c = await effects.begin(Spec(), "s1", "r2", "t1", 2)
         monkeypatch.setattr(effects, "HOLDER", "another-process")
         d = await effects.begin(Spec(), "s1", "r3", "t1", 2)  # c's process "died" mid-call
         return a, b, c, d
     a, b, c, d = asyncio.run(go())
     assert a["state"] == "run" and c["state"] == "run"
-    assert b["state"] == "done" and b["result"] == "أُرسلت الرسالة 42" and b["same_input"] is False
-    assert d["state"] == "in_doubt"
+    assert b["state"] == "done" and b["result"] == "أُرسلت الرسالة 42"
+    assert d["state"] == "in_doubt" and d["first"] is True
     rows = json.loads(use_pg.psql("select json_agg(status order by created_at, status) from public.run_effects"))
     assert sorted(rows) == ["done", "unknown"]
 
@@ -175,3 +175,45 @@ def test_list_paused_returns_interrupted_and_running_rows_with_their_heartbeat(u
         assert rows["fxrunn000001"]["source"] == "telegram" and rows["fxrunn000001"]["status"] == "running"
     finally:
         use_pg.psql("delete from public.runs where id like 'fx%'")
+
+
+def test_migration_006_adds_the_review_columns_to_an_earlier_draft_table(pg):
+    """A database that ran 006 before in_fields/review existed gets them by re-running it; its rows are kept."""
+    pg.migrate("006_run_effects.down.sql")
+    pg.psql("create table public.run_effects (key text primary key, chain text not null, run_id text not null, task text,"
+            " tool text not null, side_effect text not null, status text not null, holder text not null default '',"
+            " in_sha text, result text, attempts int not null default 1, created_at timestamptz not null default now(),"
+            " updated_at timestamptz not null default now())")
+    pg.psql("insert into public.run_effects (key, chain, run_id, tool, side_effect, status) "
+            "values ('k-old', 'c', 'r', 't', 'message', 'done')")
+    pg.migrate("006_run_effects.sql")
+    cols = pg.psql("select string_agg(column_name || ':' || data_type, ',' order by column_name) from "
+                   "information_schema.columns where table_name = 'run_effects' and column_name in ('in_fields', 'review')")
+    assert cols == "in_fields:jsonb,review:jsonb"
+    assert pg.psql("select count(*) from public.run_effects where key = 'k-old'") == "1"
+    assert pg.psql("select count(*) from pg_indexes where indexname = 'run_effects_review'") == "1"
+    pg.psql("delete from public.run_effects")
+    pg.wait_status("run_effects", 200)
+
+
+def test_concurrent_conflicting_resumes_mark_the_review_once_and_never_run(use_pg):
+    """Ten resumed launches race on a slot already done, with another input: none runs, exactly one marks the
+    review (so one owner request), and a later slot of that tool and task is held — on the real database."""
+    async def go():
+        effects.CHAIN.set("chainQ")
+        a = await effects.begin(Spec(), "s-old", "r1", "t1", 1, args={"to": "a@x", "amount": 100})
+        await effects.finish(a["key"], "ok", "paid 100 to a@x")
+        outs = await asyncio.gather(*[effects.begin(Spec(), "s-new", f"r{i}", "t1", 1, args={"to": "a@x", "amount": 900})
+                                      for i in range(2, 12)])
+        held = await effects.begin(Spec(), "s-new", "r12", "t1", 2, args={"to": "a@x", "amount": 900})
+        return outs, held
+    outs, held = asyncio.run(go())
+    assert {o["state"] for o in outs} == {"conflict"}
+    assert sum(o["first"] for o in outs) == 1, [o["first"] for o in outs]
+    assert all(o["diff"]["material"] == ["amount"] for o in outs)
+    assert held["state"] == "held"
+    row = json.loads(use_pg.psql("select row_to_json(t) from public.run_effects t where chain = 'chainQ'"))
+    assert row["status"] == "done" and row["result"] == "paid 100 to a@x"  # the recorded action is untouched
+    assert row["review"]["kind"] == "replay_conflict" and row["review"]["material"] == ["amount"]
+    assert set(row["in_fields"]) == {"to", "amount"} and "100" not in json.dumps(row["in_fields"])
+    assert use_pg.psql("select count(*) from public.run_effects where chain = 'chainQ'") == "1"  # held adds no row
