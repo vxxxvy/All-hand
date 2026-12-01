@@ -8,6 +8,9 @@
 # restore; it never lives on the server). Output: <dir>/agos_<ts>.dump and <dir>/vault_<ts>.tar (the vault tar is
 # still encrypted with AGOS_BYOK_KEK, which the owner keeps with the age key).
 #
+# Optional: RESTORE_VERIFY=yes runs deploy/restore-verify.sh on the fetched set against PGHOST/PGPORT/PGUSER (an
+# EMPTY throwaway server): restore under the original name + fact-by-fact comparison with the manifest. This is the
+# proof that the off-server copy restores; it never overwrites an existing database.
 # Optional: RESTORE_INTO_DB=<name> also runs pg_restore into that database using PGHOST/PGUSER/PGPASSWORD, then
 # prints row counts per table. It refuses the production database name (RESTORE_PROD_DB, default agos) unless
 # RESTORE_OWNER_APPROVED=yes, because that replaces production data.
@@ -48,7 +51,13 @@ case "${1:-}" in
     tables=$(pg_restore --list "$dump" | grep -c ' TABLE DATA ') || die "dump not readable by pg_restore"
     if [ -f "$dir/vault_$want.tar" ]; then tar -tf "$dir/vault_$want.tar" >/dev/null || die "vault tar not readable"; fi
     rm -rf "$enc"
+    if [ -f "$dir/agos_$want.sha256" ]; then
+      (cd "$dir" && sha256sum -c "agos_$want.sha256" >/dev/null) || die "decrypted set does not match its own sha256 list"
+    fi
     echo "OK $want dump=$dump tables=$tables"
+    if [ "${RESTORE_VERIFY:-}" = yes ]; then
+      sh "$(dirname "$0")/restore-verify.sh" "$dir" "$want" || die "restore verification failed (see receipt)"
+    fi
     if [ -n "${RESTORE_INTO_DB:-}" ]; then
       pg_restore --clean --if-exists --no-owner --exit-on-error -d "$RESTORE_INTO_DB" "$dump" || die "pg_restore failed"
       psql -X -At -d "$RESTORE_INTO_DB" -c "select format('%I.%I', schemaname, relname) from pg_stat_user_tables order by 1" |

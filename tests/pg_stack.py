@@ -80,6 +80,17 @@ class Stack:
                   "grant all on all tables in schema public to service_role;"
                   "alter default privileges in schema public grant all on tables to service_role;")
 
+    def init_bare(self) -> None:
+        """An empty server (no database, no role but the superuser agos_admin): the target of a restore test."""
+        subprocess.run([self._pg("initdb"), "-D", self.data, "-U", "agos_admin", "--auth=trust", "-E", "UTF8"],
+                       check=True, capture_output=True)
+        self.start_pg()
+
+    def env(self) -> dict:
+        """libpq environment for command-line tools (pg_dump, deploy scripts) pointed at this server."""
+        return {"PGHOST": "127.0.0.1", "PGPORT": str(self.pg_port), "PGUSER": "agos_admin", "PGDATABASE": "agos",
+                "PATH": f"{self.pg_bin}:{os.environ.get('PATH', '')}"}
+
     def start_pg(self) -> None:
         subprocess.run([self._pg("pg_ctl"), "-D", self.data, "-w", "-l", os.path.join(self.work, "pg.log"), "-o",
                         f"-p {self.pg_port} -k {self.work} -c listen_addresses=127.0.0.1", "start"],

@@ -7,7 +7,7 @@ Decision study (free tiers compared, with vendor links): `docs/research/OFFSITE_
 The `offsite` compose service (`deploy/offsite/Dockerfile`, `deploy/offsite-backup.sh`) runs next to `backup`.
 Every `OFFSITE_CHECK_S` (default 900 s) it reads `backups/db/STATUS`. When a new successful dump appears it:
 
-1. encrypts `agos_<ts>.dump` and `vault_<ts>.tar` with **age** to the owner's **public** key(s)
+1. encrypts the whole set (`agos_<ts>.dump`, `roles_<ts>.sql`, `manifest_<ts>.tsv`, `vault_<ts>.tar`, `agos_<ts>.sha256`; older sets: dump + vault) with **age** to the owner's **public** key(s)
    (X25519 + ChaCha20-Poly1305, authenticated, 64 KiB chunks with a final-chunk flag, so truncation is detected).
    The private key is **never on the server**; neither the provider nor the server can read the remote copies.
    The vault tar is also still encrypted with `AGOS_BYOK_KEK` inside, so it is protected twice.
@@ -20,7 +20,9 @@ Every `OFFSITE_CHECK_S` (default 900 s) it reads `backups/db/STATUS`. When a new
    `OK <UTC> uploaded=<ts> sets=N bytes=B pruned=K verify=download`, `FAILED <UTC> <stage>: <error>` or `DISABLED`.
    The app monitor (`/health` → `monitor.components.offsite`) fails if the last result failed or is older than 30 h.
 
-Remote layout: `<remote>/<ts>/{agos_<ts>.dump.age, vault_<ts>.tar.age, SHA256SUMS}`.
+Remote layout: `<remote>/<ts>/{agos_<ts>.dump.age, roles_<ts>.sql.age, manifest_<ts>.tsv.age, vault_<ts>.tar.age, agos_<ts>.sha256.age, SHA256SUMS}`.
+
+Proof that the off-server copy restores: `RESTORE_VERIFY=yes offsite-restore.sh fetch latest <dir>` with PGHOST pointing at an empty throwaway server runs `restore-verify.sh` on the downloaded set (restore + manifest comparison). Covered end to end in `tests/test_backup_restore_postgres.py::test_offsite_round_trip_encrypted_upload_download_decrypt_restore_verify`.
 Without `OFFSITE_REMOTE` the service writes `DISABLED` and sleeps; nothing is uploaded.
 Credentials come only from `offsite.env` (mode 600) as `RCLONE_CONFIG_OFFSITE_*`; every status/error line passes
 through a redactor that masks any credential value, and rclone runs at `--log-level ERROR`.

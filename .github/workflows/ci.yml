@@ -39,7 +39,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri rclone age  # rclone + age: off-server backup tests
       - run: pip install -r requirements-dev.txt
       - name: install PostgREST (pinned version, checksum verified)
         run: |

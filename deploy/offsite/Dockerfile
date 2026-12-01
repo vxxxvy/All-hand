@@ -7,5 +7,5 @@ RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/ap
  && apk add --no-cache rclone age postgresql17-client ca-certificates tzdata \
  && if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^http://#https://#' /etc/apk/repositories; fi \
  && rclone version | head -n 1 && age --version && pg_restore --version
-COPY offsite-backup.sh offsite-restore.sh /script/
+COPY offsite-backup.sh offsite-restore.sh restore-verify.sh backup-manifest.sql /script/
 ENTRYPOINT ["sh", "/script/offsite-backup.sh"]

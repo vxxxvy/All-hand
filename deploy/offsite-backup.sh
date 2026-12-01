@@ -2,7 +2,7 @@
 # AGOS off-server backup (optional; off unless OFFSITE_REMOTE is set). See deploy/OFFSITE.md.
 # Runs as the `offsite` compose service next to `backup` (deploy/db-backup.sh). Every OFFSITE_CHECK_S it reads the
 # local backup STATUS; when a new successful dump appears it:
-#   1. encrypts agos_<ts>.dump and vault_<ts>.tar with age to the owner's PUBLIC key(s) (the private key is never on
+#   1. encrypts the set (agos_<ts>.dump, roles_<ts>.sql, manifest_<ts>.tsv, vault_<ts>.tar, agos_<ts>.sha256) with age to the owner's PUBLIC key(s) (the private key is never on
 #      the server, so neither the provider nor this container can read the copies; the vault tar is also still
 #      encrypted with AGOS_BYOK_KEK inside, so it is protected twice)
 #   2. writes SHA256SUMS of the encrypted files, uploads the files, then SHA256SUMS last (its presence = complete set)
@@ -83,7 +83,8 @@ one() {
   [ -s "$RECIPIENTS" ] || { echo "no age recipients file" > "$err"; fail "config" "$err"; return 1; }
 
   work="$STATE/work/$ts"; rm -rf "$STATE/work"; mkdir -p "$work"
-  for f in "agos_$ts.dump" "vault_$ts.tar"; do
+  # the whole local set: dump, roles, manifest, vault, local sha256 (older sets have only dump + vault)
+  for f in "agos_$ts.dump" "roles_$ts.sql" "manifest_$ts.tsv" "vault_$ts.tar" "agos_$ts.sha256"; do
     [ -f "$SRC/$f" ] || continue
     age -R "$RECIPIENTS" -o "$work/$f.age" "$SRC/$f" 2>"$err" || { fail "encrypt" "$err"; return 1; }
   done
