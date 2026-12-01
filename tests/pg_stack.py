@@ -148,9 +148,61 @@ class Stack:
                 ok = False
             since = (since or time.time()) if ok else None
             if since and time.time() - since >= stable:
+                self.wait_schema_settled()
                 return
             time.sleep(0.1)
-        raise RuntimeError(f"{table} never answered {status}")
+        raise RuntimeError(f"{table} never answered {status}\n{self.diagnose()}")
+
+    # ---------------------------------------------------------- schema cache reloads
+    RECEIVED = "Received a schema cache reload message"
+    LOADED = "Schema cache loaded"
+
+    def rest_log(self) -> str:
+        try:
+            with open(os.path.join(self.work, "rest.log"), errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def wait_schema_settled(self, timeout: float = 60) -> None:
+        """Until every schema cache reload PostgREST was asked for so far has finished.
+
+        A DDL test sends `notify pgrst` and PostgREST reloads asynchronously; a reload can be queued behind another,
+        delayed and it releases the connection pool when it runs. Measured cause of the delay: the schema cache
+        query reads column defaults with pg_get_expr, which takes an AccessShareLock, so it waits behind any lock on
+        an exposed table that has a default (13-14 s behind one held lock on memories; tests/test_pg_stack_settle.py). A table answering the expected status for a second (wait_status) does not prove that no reload
+        is still pending, so the next request of the test could land in one (CI run 46632316118: the probe right after
+        _recreate_003 timed out after 10 s). Deterministic instead: send a marker notification and wait for its own
+        reload to be logged as loaded. Notifications are delivered in order, so every earlier one was received
+        before the marker, and the last reload line being a "loaded" means none is in progress."""
+        start = len(self.rest_log())
+        self.psql("notify pgrst, 'reload schema'")
+        end = time.time() + timeout
+        while time.time() < end:
+            tail = self.rest_log()[start:]
+            got, done = tail.rfind(self.RECEIVED), tail.rfind(self.LOADED)
+            if got >= 0 and done > got:
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"PostgREST schema cache reload did not finish in {timeout}s\n{self.diagnose()}")
+
+    def diagnose(self) -> str:
+        """What the database and PostgREST were doing: attached to integration-test failures."""
+        out = []
+        for name, sql in (
+                ("activity", "select coalesce(json_agg(json_build_object('app', application_name, 'state', state, "
+                             "'wait', wait_event_type || ':' || wait_event, 'query', left(query, 120), "
+                             "'xact_s', extract(epoch from now() - xact_start)::int)), '[]') "
+                             "from pg_stat_activity where datname = 'agos' and pid <> pg_backend_pid()"),
+                ("locks_waiting", "select coalesce(json_agg(json_build_object('rel', relation::regclass::text, "
+                                  "'mode', mode, 'pid', pid)), '[]') from pg_locks where not granted")):
+            try:
+                out.append(f"{name}: {self.psql(sql)}")
+            except Exception as e:  # noqa: BLE001  a diagnostic must not hide the failure it describes
+                out.append(f"{name}: unavailable ({type(e).__name__})")
+        out.append("threads: " + ", ".join(sorted(t.name for t in threading.enumerate())))
+        out.append("rest.log tail:\n" + "\n".join(self.rest_log().splitlines()[-25:]))
+        return "\n".join(out)
 
     def get(self, table: str, params: str = "limit=1") -> httpx.Response:
         return httpx.get(f"{self.url}/rest/v1/{table}?{params}", headers={"Authorization": f"Bearer {self.key}",
