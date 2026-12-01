@@ -383,13 +383,13 @@ def test_cutover_interrupted_after_copy_is_completed_by_the_next_start(pg, bot, 
 # ------------------------------------------------------------------ kill -9 of a real app process, runs + state on PG
 @pytest.fixture
 def pg_env(pg, tmp_path):
-    from tests.test_tg_restart_process import CODE
+    from tests.test_tg_restart_process import CODE, LEASE
     pg.psql("delete from public.telegram_state; delete from public.runs")
     e = {k: v for k, v in os.environ.items() if not k.startswith(("SUPABASE_", "AGOS_"))}
     e.update({"AGOS_VAULT_PATH": str(tmp_path / "v" / "vault.json"), "AGOS_BYOK_KEK": "k" * 48,
               "AGOS_ADMIN_CODE": CODE, "AGOS_PUBLIC_URL": "https://agos.example",
               "AGOS_APPROVALS_PATH": str(tmp_path / "a" / "approvals.json"), "PYTHONPATH": os.getcwd(),
-              "SUPABASE_URL": pg.url, "SUPABASE_SERVICE_KEY": pg.key})
+              "SUPABASE_URL": pg.url, "SUPABASE_SERVICE_KEY": pg.key, "AGOS_TG_LEASE": LEASE})
     return e
 
 
@@ -444,34 +444,95 @@ def test_pg_kill9_after_executing_keeps_the_saved_record_and_offers_resume(pg, p
 
 
 # ------------------------------------------------------------------ grants: explicit, not inherited from defaults
-def test_migration_grants_are_explicit_even_without_default_privileges(pg):
-    """Without any default privileges (and with anon granted everything by default), 003 alone gives service_role
-    exactly select/insert/update/delete on the new table and leaves anon with nothing; PostgREST agrees."""
+def _privs(pg, role):
+    return pg.psql("select coalesce(string_agg(privilege_type, ',' order by privilege_type), '') "
+                   "from information_schema.role_table_grants where table_schema = 'public' "
+                   f"and table_name = 'telegram_state' and grantee = '{role}'")
+
+
+def _recreate_003(pg, defaults: str):
     pg.migrate("003_telegram_state.down.sql")
     pg.wait_status("telegram_state", 404)  # PostgREST saw the drop before the table is created again
-    pg.psql("alter default privileges in schema public revoke all on tables from service_role;"
-            "alter default privileges in schema public grant all on tables to anon;")
+    pg.psql(defaults)
+    pg.migrate("003_telegram_state.sql")
+    pg.wait_status("telegram_state", 200)
+
+
+RESTORE_DEFAULTS = ("alter default privileges in schema public revoke all on tables from service_role, anon, authenticated;"
+                    "alter default privileges in schema public grant all on tables to service_role;")
+
+
+@pytest.mark.parametrize("defaults", ["wider", "none"])
+def test_migration_grants_service_role_exactly_four_privileges_whatever_the_defaults(pg, defaults):
+    """`wider`: default privileges give service_role, anon and authenticated ALL (truncate, references, trigger
+    included) on new tables. `none`: no default privileges at all. Either way 003 alone leaves service_role with
+    exactly select/insert/update/delete and anon/authenticated with nothing; PostgREST and the app's probe agree."""
+    pg.psql("do $$ begin if not exists (select 1 from pg_roles where rolname = 'authenticated') then "
+            "create role authenticated nologin; end if; end $$;")
+    sql = ("alter default privileges in schema public grant all on tables to service_role, anon, authenticated;"
+           if defaults == "wider" else
+           "alter default privileges in schema public revoke all on tables from service_role, anon, authenticated;")
     try:
-        pg.migrate("003_telegram_state.sql")
-        privs = lambda role: pg.psql(  # noqa: E731
-            "select coalesce(string_agg(privilege_type, ',' order by privilege_type), '') "
-            f"from information_schema.role_table_grants where table_name = 'telegram_state' and grantee = '{role}'")
-        assert privs("service_role") == "DELETE,INSERT,SELECT,UPDATE"
-        assert privs("anon") == ""
-        pg.wait_status("telegram_state", 200)
+        _recreate_003(pg, sql)
+        if defaults == "wider":  # the defaults really were wider: a table created alongside shows them
+            pg.psql("create table public.grants_witness (x int)")
+            assert _privs_of(pg, "grants_witness", "service_role") == \
+                "DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+            assert _privs_of(pg, "grants_witness", "anon") != ""
+        assert _privs(pg, "service_role") == "DELETE,INSERT,SELECT,UPDATE"
+        assert _privs(pg, "anon") == "" and _privs(pg, "authenticated") == ""
         anon = pg_stack._jwt(pg.jwt_secret, "anon")
         r = httpx.get(f"{pg.url}/rest/v1/telegram_state", headers={"Authorization": f"Bearer {anon}", "apikey": anon},
                       timeout=5)
         assert r.status_code in (401, 403) and r.json().get("code") == "42501"  # permission denied
-        # the app's own write/read/update/delete with the service key. PostgREST reloads its schema cache
-        # asynchronously after a drop + create; the probe is retried (bounded) until that reload has settled.
-        end = time.time() + 15
-        while True:
-            r = asyncio.run(tg_state.probe(url=pg.url, key=pg.key))
-            if r["ok"] or time.time() > end or "SchemaMissing" not in (r["error"] or ""):
-                break
-            time.sleep(0.25)
-        assert r["ok"] and r["write"] and r["read"] and r["delete"] and r["backend"] == "postgres", r["error"]
+        r = asyncio.run(tg_state.probe(url=pg.url, key=pg.key))  # the app's write/read/update/delete, service key
+        assert r["ok"] and r["backend"] == "postgres", r["error"]
     finally:
-        pg.psql("alter default privileges in schema public grant all on tables to service_role;"
-                "alter default privileges in schema public revoke all on tables from anon;")
+        pg.psql("drop table if exists public.grants_witness")
+        _recreate_003(pg, RESTORE_DEFAULTS)
+
+
+def _privs_of(pg, table, role):
+    return pg.psql("select coalesce(string_agg(privilege_type, ',' order by privilege_type), '') "
+                   "from information_schema.role_table_grants where table_schema = 'public' "
+                   f"and table_name = '{table}' and grantee = '{role}'")
+
+
+def test_without_the_revoke_the_wider_defaults_would_leak_into_service_role(pg, tmp_path):
+    """The control experiment: the same migration with its `revoke all ... from service_role` line removed, under
+    wider default privileges, leaves service_role with more than the four (so the revoke is what makes it exact)."""
+    src = open(os.path.join(pg_stack.ROOT, "migrations", "003_telegram_state.sql")).read()
+    line = "    revoke all on table public.telegram_state from service_role;\n"
+    assert src.count(line) == 1
+    f = tmp_path / "003_without_revoke.sql"
+    f.write_text(src.replace(line, ""))
+    try:
+        pg.migrate("003_telegram_state.down.sql")
+        pg.wait_status("telegram_state", 404)
+        pg.psql("alter default privileges in schema public grant all on tables to service_role;")
+        pg.psql(file=str(f))
+        assert _privs(pg, "service_role") == "DELETE,INSERT,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE"
+    finally:
+        _recreate_003(pg, RESTORE_DEFAULTS)
+        assert _privs(pg, "service_role") == "DELETE,INSERT,SELECT,UPDATE"
+
+
+def test_pg_a_live_lease_is_not_taken_and_a_renewal_defeats_a_stale_takeover(use_pg, bot):
+    """On Postgres + PostgREST: a held lease is refused to another holder; an expired one is taken; a renewal by the
+    holder between the taker's read and its write makes the takeover match nothing (the time filter is atomic)."""
+    async def go():
+        await tg_state.receive_update("b", 91, "message", {"update_id": 91})
+        k = tg_state.ukey("b", 91)
+        assert await tg_state.lease_update(k, "proc-a")
+        assert await tg_state.lease_update(k, "proc-b") is None  # held, not expired
+        use_pg.psql(f"update public.telegram_state set next_at = now() - interval '1 second' where key = '{k}'")
+        stale = await tg_state.get_update(k)
+        assert await tg_state.renew_update(k, "proc-a")
+        b = await tg_state.backend()
+        assert await b.update(tg_state._expired(stale), {"status": "processing"}) == []
+        assert await tg_state.lease_update(k, "proc-b") is None  # renewed: still proc-a's
+        use_pg.psql(f"update public.telegram_state set next_at = now() - interval '1 second' where key = '{k}'")
+        got = await tg_state.lease_update(k, "proc-b")
+        assert got and got["attempts"] == 2
+        return (await tg_state.get_update(k))["payload"]["holder"]
+    assert asyncio.run(go()) == "proc-b"

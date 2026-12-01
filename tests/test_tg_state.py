@@ -29,7 +29,7 @@ def _no_live_runs():
     main.TASKS.clear()
 
 
-def restart():
+def restart(expire: bool = True):
     """What survives a process restart: files and the database. Nothing in memory."""
     for t in list(telegram._WATCH.values()):
         t.cancel()
@@ -41,6 +41,20 @@ def restart():
     tg_state.reset()
     tg_state.ARMED.clear()
     telegram.INSTANCE = "proc-" + __import__("secrets").token_hex(4)  # a new process has a new instance id
+    if expire:
+        expire_leases()
+
+
+def expire_leases():
+    """Time passes: the dead process's leases (inbox, outbox, watch) run out, as they do LEASE seconds after its
+    last renewal. A new process id alone is NOT enough to take its work (that is what a live second instance has)."""
+    past = tg_state.iso(tg_state.now() - 1)
+    b = asyncio.run(tg_state.backend())
+    for kind, st in (("update", "processing"), ("outbox", "sending"), ("watch", "running")):
+        for r in asyncio.run(b.select({"kind": kind, "status": st}, limit=500)):
+            if r.get("next_at") is not None:
+                asyncio.run(b.update({"key": r["key"]}, {"next_at": past}))
+    tg_state.reset()
 
 
 def rows(kind=None):

@@ -40,12 +40,14 @@ create index if not exists telegram_state_due on public.telegram_state (kind, st
 alter table public.telegram_state enable row level security;
 -- RLS is enabled with no policies, like public.runs and public.memories: only the service key (server side) can
 -- read or write. Grants are explicit, not left to the database's defaults: the role PostgREST uses with the service
--- key (service_role, which bypasses RLS) gets exactly select/insert/update/delete; the public roles get nothing.
+-- key (service_role, which bypasses RLS) gets exactly select/insert/update/delete -- everything it may have received
+-- through default privileges (truncate, references, trigger, ...) is revoked first; the public roles get nothing.
 -- Each role is touched only if it exists, so the migration also applies on a plain Postgres.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'service_role') then
     grant usage on schema public to service_role;
+    revoke all on table public.telegram_state from service_role;
     grant select, insert, update, delete on public.telegram_state to service_role;
   end if;
   if exists (select 1 from pg_roles where rolname = 'anon') then

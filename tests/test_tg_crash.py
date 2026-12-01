@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from app import main, store, telegram, tg_state, vault
 from app.main import app
 from tests.test_tg_state import (FakeRun, _msg, _no_live_runs, _sqlite_only, _tasks, db_bytes,  # noqa: F401
+                                 expire_leases,
                                  restart, rows)
 from tests.test_telegram import _pair, _setup, _update, bot  # noqa: F401 (bot is a fixture)
 
@@ -98,7 +99,7 @@ def test_a_store_outage_never_uses_up_attempts_and_never_drops_the_update(bot, m
     monkeypatch.setattr(telegram, "_on_message", boom)
     feed(21, "/status")
     for _ in range(tg_state.MAX_ATTEMPTS + 2):
-        asyncio.run(telegram.process_update(tg_state.ukey(telegram._bot(), 21), force=True))
+        asyncio.run(telegram.process_update(tg_state.ukey(telegram._bot(), 21)))
     r = upd_row(21)
     assert r["status"] == "received" and r["sealed"] and r["attempts"] == 0  # kept whole, attempts refunded
     assert "بعد عدة محاولات" not in bot.texts()
@@ -117,12 +118,12 @@ def test_an_unexpected_error_is_retried_with_the_update_kept_then_given_up_with_
     assert r["status"] == "received" and r["sealed"] and r["attempts"] == 1  # NOT erased on the first failure
     assert json.loads(r["payload"])["last_error"].startswith("KeyError@") and not out(prefix=r["key"])
     for _ in range(tg_state.MAX_ATTEMPTS - 1):
-        asyncio.run(telegram.process_update(r["key"], force=True))
+        asyncio.run(telegram.process_update(r["key"]))
     r = upd_row(22)
     assert len(calls) == tg_state.MAX_ATTEMPTS
     assert r["status"] == "failed" and r["sealed"] is None and json.loads(r["payload"])["reason"].startswith("KeyError@")
     assert out(f"{r['key']}:failed")["status"] == "sent" and bot.texts().count("بعد عدة محاولات") == 1
-    asyncio.run(telegram.process_update(r["key"], force=True))  # finished: nothing more
+    asyncio.run(telegram.process_update(r["key"]))  # finished: nothing more
     assert len(calls) == tg_state.MAX_ATTEMPTS and bot.texts().count("بعد عدة محاولات") == 1
 
 
@@ -248,16 +249,14 @@ def test_crash_during_relaunch_retries_then_gives_up_with_a_notice_never_twice(b
 def test_a_run_whose_executing_mark_cannot_be_written_does_not_execute(bot, monkeypatch):
     _c, _s, lk = _linked(bot)
     started = _no_launch(monkeypatch)
-    real = tg_state.set_watch
+    real = tg_state.mark_executing
 
-    async def down(rid, status, expect, **kw):
-        if kw.get("executing"):
-            raise tg_state.Unavailable("x")
-        return await real(rid, status, expect, **kw)
-    monkeypatch.setattr(tg_state, "set_watch", down)
+    async def down(rid, holder, saved):
+        raise tg_state.Unavailable("x")
+    monkeypatch.setattr(tg_state, "mark_executing", down)
     feed(65, "اكتب خطة تسويق")
     assert started == [] and not _watch_row()[1].get("executing")
-    monkeypatch.setattr(tg_state, "set_watch", real)
+    monkeypatch.setattr(tg_state, "mark_executing", real)
     asyncio.run(telegram.tick())  # the next pass starts it (same id), once
     assert started == ["اكتب خطة تسويق"] and _watch_row()[1]["executing"]
 
@@ -266,6 +265,7 @@ def test_two_recovering_processes_relaunch_the_run_once(bot, monkeypatch):
     _c, _s, lk = _linked(bot)
     _no_launch(monkeypatch)
     feed(66, "اكتب خطة تسويق", crash="launch.after_claim")
+    expire_leases()  # the process that claimed it is gone: its lease ran out
     w = asyncio.run(tg_state.get_watch(_watch_row()[0]["run_id"]))
     assert asyncio.run(tg_state.claim_relaunch(w, "procA")) == 1
     assert asyncio.run(tg_state.claim_relaunch(w, "procB")) is None  # same version read: only one wins
@@ -769,3 +769,123 @@ def test_a_time_written_as_now_is_due_now_even_when_microsecond_rounding_moves_i
     asyncio.run(tg_state.enqueue("m-round", lk["owner"], 555, None, "sendMessage", {"text": "رسالة د"}))
     asyncio.run(telegram._send_out(tg_state.okey("m-round")))
     assert out("m-round")["status"] == "sent" and bot.texts().count("رسالة د") == 1
+
+
+# ------------------------------------------------------------------ a live process's leases are never taken over
+def test_recovery_in_another_process_does_not_take_a_live_inbox_lease(bot):
+    _c, _s, _lk = _linked(bot)
+    asyncio.run(tg_state.receive_update(telegram._bot(), 80, "message", {"update_id": 80, "message": _msg(80, "/status")}))
+    key = tg_state.ukey(telegram._bot(), 80)
+    assert asyncio.run(tg_state.lease_update(key, "proc-live"))  # a live process holds it (lease not expired)
+    restart(expire=False)  # a second instance starts: different id, the first one still alive
+    asyncio.run(telegram.recover())
+    asyncio.run(telegram.tick())
+    u = asyncio.run(tg_state.get_update(key))
+    assert u["status"] == "processing" and u["payload"]["holder"] == "proc-live" and u["attempts"] == 1
+    expire_leases()  # the live one stops renewing (it died): only now is it taken over
+    asyncio.run(telegram.tick())
+    u = asyncio.run(tg_state.get_update(key))
+    assert u["status"] == "done" and u["attempts"] == 2
+
+
+def test_recovery_in_another_process_does_not_requeue_or_send_a_live_outbox_lease(bot):
+    _c, _s, lk = _linked(bot)
+    assert asyncio.run(tg_state.enqueue("live-out", lk["owner"], lk["chat_id"], None, "sendMessage",
+                                        {"text": "رسالة قيد الإرسال", "buttons": None}))
+    assert asyncio.run(tg_state.lease_out("out:live-out", "proc-live"))
+    restart(expire=False)
+    r = asyncio.run(telegram.recover())
+    asyncio.run(telegram.tick())
+    row = asyncio.run(tg_state._get("out:live-out"))
+    assert r["orphans"] == 0 and row["status"] == "sending" and row["payload"]["holder"] == "proc-live"
+    assert "رسالة قيد الإرسال" not in bot.texts()
+    expire_leases()
+    asyncio.run(telegram.tick())
+    assert asyncio.run(tg_state._get("out:live-out"))["status"] == "sent"
+    assert bot.texts().count("رسالة قيد الإرسال") == 1
+
+
+def test_recovery_in_another_process_does_not_relaunch_or_report_a_live_claimed_run(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    _no_launch(monkeypatch)
+    feed(81, "اكتب خطة تسويق", crash="launch.after_claim")  # claimed; its lease is still fresh
+    restart(expire=False)
+    r = asyncio.run(telegram.recover())
+    w, p = _watch_row()
+    assert r["relaunched"] == 0 and r["interrupted"] == 0 and w["status"] == "running" and not p.get("relaunches")
+    assert "توقفت المهمة" not in bot.texts() and "بالمعرّف نفسه" not in bot.texts()
+    expire_leases()
+    assert asyncio.run(telegram.recover())["relaunched"] == 1
+
+
+def test_a_live_holder_renews_its_inbox_lease_beyond_its_length(bot, monkeypatch):
+    _c, _s, _lk = _linked(bot)
+    monkeypatch.setattr(tg_state, "LEASE", 0.3)
+    asyncio.run(tg_state.receive_update(telegram._bot(), 82, "message", {"update_id": 82, "message": _msg(82, "/status")}))
+    key = tg_state.ukey(telegram._bot(), 82)
+
+    async def slow(k, body):
+        await asyncio.sleep(1.2)  # four lease lengths
+        return "done", None
+    monkeypatch.setattr(telegram, "_handle", slow)
+
+    async def go():
+        t = asyncio.create_task(telegram.process_update(key))
+        taken = []
+        for _ in range(10):
+            await asyncio.sleep(0.1)
+            taken.append(await tg_state.lease_update(key, "proc-other"))
+        return await t, taken
+    res, taken = asyncio.run(go())
+    assert res == "done" and taken == [None] * 10
+    assert asyncio.run(tg_state.get_update(key))["attempts"] == 1
+
+
+def test_a_live_sender_renews_its_outbox_lease_during_a_slow_send(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    monkeypatch.setattr(tg_state, "LEASE", 0.3)
+    asyncio.run(tg_state.enqueue("slow-out", lk["owner"], lk["chat_id"], None, "sendMessage",
+                                 {"text": "رسالة بطيئة", "buttons": None}))
+    real = telegram.call
+
+    async def slow_call(method, payload=None, files=None):
+        if method == "sendMessage" and "بطيئة" in (payload or {}).get("text", ""):
+            await asyncio.sleep(1.2)
+        return await real(method, payload, files)
+    monkeypatch.setattr(telegram, "call", slow_call)
+
+    async def go():
+        t = asyncio.create_task(telegram._send_out("out:slow-out"))
+        taken = []
+        for _ in range(10):
+            await asyncio.sleep(0.1)
+            taken.append(await tg_state.lease_out("out:slow-out", "proc-other"))
+        orphans = await tg_state.requeue_orphans("proc-other")
+        return await t, taken, orphans
+    r, taken, orphans = asyncio.run(go())
+    assert r["ok"] and taken == [None] * 10 and orphans == 0
+    assert bot.texts().count("رسالة بطيئة") == 1
+
+
+def test_a_renewal_between_read_and_takeover_makes_the_takeover_match_nothing(bot):
+    _c, _s, _lk = _linked(bot)
+    asyncio.run(tg_state.receive_update(telegram._bot(), 83, "message", {"update_id": 83}))
+    key = tg_state.ukey(telegram._bot(), 83)
+    asyncio.run(tg_state.lease_update(key, "proc-a"))
+    expire_leases()
+    stale = asyncio.run(tg_state.get_update(key))  # the taker read an expired lease ...
+    assert asyncio.run(tg_state.renew_update(key, "proc-a"))  # ... the holder renews (version unchanged) ...
+    b = asyncio.run(tg_state.backend())
+    assert asyncio.run(b.update(tg_state._expired(stale), {"status": "processing"})) == []  # ... the takeover fails
+
+
+def test_after_a_takeover_the_first_claimer_cannot_mark_executing(bot):
+    _c, _s, _lk = _linked(bot)
+    asyncio.run(tg_state.register_watch("run-x", "o", 555, True, intent={"kind": "task", "goal": "g"}))
+    assert asyncio.run(tg_state.start_watch("run-x", "proc-a"))
+    assert asyncio.run(tg_state.claim_relaunch(asyncio.run(tg_state.get_watch("run-x")), "proc-b")) is None  # alive
+    expire_leases()
+    assert asyncio.run(tg_state.claim_relaunch(asyncio.run(tg_state.get_watch("run-x")), "proc-b")) == 1
+    assert asyncio.run(tg_state.mark_executing("run-x", "proc-a", True)) is False  # the slow first one stops
+    assert asyncio.run(tg_state.mark_executing("run-x", "proc-b", True)) is True
+    assert asyncio.run(tg_state.mark_executing("run-x", "proc-b", True)) is False  # once

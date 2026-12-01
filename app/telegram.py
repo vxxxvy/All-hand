@@ -17,8 +17,8 @@ Security
 
 State (app/tg_state.py)
 - Inbox: every update is stored (sealed) before Telegram is told "ok", then processed under a lease. An update whose
-  processing was cut (crash, kill, deploy) is processed again by the next process from the stored copy: the owner
-  never has to send it again. What the update was found to be (a task, the answer to question X, ...) is recorded
+  processing was cut (crash, kill, deploy) is processed again, once its lease has expired, from the stored copy: the
+  owner never has to send it again. What the update was found to be (a task, the answer to question X, ...) is recorded
   once (its route), and every effect is keyed by the update: a task id derived from it, answers and decisions tagged
   with it, replies queued under it. Processing it twice therefore has the effect of processing it once.
 - Answers: saved first (question row), then the chat's pending pointer closed, then the waiting agent woken, then the
@@ -41,6 +41,12 @@ State (app/tg_state.py)
 - Errors while processing an update: a store outage is transient and retried without limit (refunded attempt); any
   other error is retried up to tg_state.MAX_ATTEMPTS; a permanent error (or the attempts exhausted) stores the
   reason, queues a durable failure notice to the owner, and only then marks the update failed and clears its body.
+- Leases (inbox, outbox, a claimed / executing run's watch): work is taken over only once its lease has EXPIRED,
+  never because the holder's process id is not ours. A live holder renews its leases (every LEASE / 4; executing
+  runs through the state loop's heartbeat), so a second instance or a rolling restart takes nothing from a live
+  process; a dead one stops renewing and its work is taken over at most tg_state.LEASE (60 s) later. Takeovers are
+  compare-and-set on the version AND on the lease still being expired, so a renewal racing a takeover wins; a run
+  taken over after its first claimer's lease expired can be marked "executing" by one process only.
 - Approvals and intake answers: the saved decision is the truth; it becomes "applied" only after the run saved it.
 - Process memory holds only wake-up handles (_WAITERS) and watcher tasks (_WATCH); neither is a source of truth.
 - If the store cannot be reached the webhook answers 503 (Telegram delivers the update again later) and no message is
@@ -84,7 +90,8 @@ _WATCH: dict = {}  # run id -> watcher task (its durable side is the "watch" row
 UPDATE: contextvars.ContextVar = contextvars.ContextVar("telegram_update", default=None)  # inbox key being processed
 _BASE: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_base", default=None)  # what replies derive from
 _SEQ: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_seq", default=None)  # position of the reply in it
-INSTANCE = secrets.token_hex(6)  # this process; an inbox lease held by another instance id is a dead process's
+INSTANCE = secrets.token_hex(6)  # this process. Another id on a lease does NOT mean a dead process: only an expired
+# lease does (tg_state.LEASE): a second instance or a rolling restart never takes work from a live one
 RETRY_AFTER = 10  # seconds: an update still "received" this long after arriving is processed by the state loop
 STATE_TICK = 5
 FINAL = ("done", "partial", "failed", "cancelled", "needs_input")
@@ -351,16 +358,42 @@ async def webhook(request: Request, background: BackgroundTasks,
     return {"ok": True}  # answer Telegram at once; the work happens after
 
 
-async def process_update(key: str, force: bool = False) -> str | None:
+async def _keep(renew, every: float):
+    """While the work runs: its lease renewed every `every` seconds, so a live holder never looks dead. Stops when
+    the lease is no longer ours (renew() False); a store outage is retried on the next beat."""
+    while True:
+        await asyncio.sleep(every)
+        try:
+            if not await renew():
+                return
+        except tg_state.Unavailable:
+            STATS["state_errors"] += 1
+
+
+def _keeping(renew) -> asyncio.Task:
+    return asyncio.create_task(_keep(renew, max(0.05, tg_state.LEASE / 4)))
+
+
+async def process_update(key: str) -> str | None:
     """Process one stored update under a lease (once at a time). Returns the final inbox status, or None if another
-    worker holds it / it is finished. Called by the webhook, the state loop and startup recovery alike."""
+    worker holds a lease that has not expired / it is finished. Called by the webhook, the state loop and startup
+    recovery alike; none of them takes a lease that is still held."""
+    me = INSTANCE  # the holder, fixed for the whole lease
     try:
-        got = await tg_state.lease_update(key, INSTANCE, force=force)
+        got = await tg_state.lease_update(key, me)
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
         return None
     if not got:
         return None
+    keep = _keeping(lambda: tg_state.renew_update(key, me))
+    try:
+        return await _process_leased(key, got)
+    finally:
+        keep.cancel()
+
+
+async def _process_leased(key: str, got: dict) -> str | None:
     if got.get("exhausted"):  # MAX_ATTEMPTS used up: given up, and the owner is told (never silently dropped)
         return await _give_up(key, got.get("error") or "attempts")
     if got["attempts"] > 1:
@@ -511,21 +544,31 @@ async def _send_out(key: str, retry: bool = True) -> dict | None:
     """Send one outbox message under a lease. Recorded "sent" only with Telegram's ok in hand; anything else is
     a retry (backoff) and, after OUT_MAX_ATTEMPTS, "dead" (kept, counted in /health). A long message is sent part by
     part, each confirmed part recorded before the next: a retry continues after the last confirmed part."""
+    me = INSTANCE  # the holder, fixed for the whole lease
     try:
-        it = await tg_state.lease_out(key, INSTANCE)
+        it = await tg_state.lease_out(key, me)
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
         return None
     if not it:
         return None
     tg_state.crashpoint("outbox.before_send")
+    cur = {"rev": it["rev"]}  # the version the lease is renewed on (each confirmed part makes a new one)
+    keep = _keeping(lambda: tg_state.renew_out(key, cur["rev"], me))
+    try:
+        return await _send_leased(key, it, retry, cur)
+    finally:
+        keep.cancel()
+
+
+async def _send_leased(key: str, it: dict, retry: bool, cur: dict) -> dict | None:
     c = it["content"] or {}
     rev = it["rev"]
     try:
         if it["method"] == "sendDocument":
             r = await _send_doc(it["chat_id"], c)
         else:
-            r, rev = await _send_parts(key, it, c.get("text") or "", c.get("buttons"))
+            r, rev = await _send_parts(key, it, c.get("text") or "", c.get("buttons"), cur)
         if rev is None:
             return r  # the lease was lost (another sender took over): nothing more is recorded here
         tg_state.crashpoint("outbox.after_send")
@@ -546,7 +589,8 @@ async def _send_out(key: str, retry: bool = True) -> dict | None:
     return r
 
 
-async def _send_parts(key: str, it: dict, text: str, buttons: list | None) -> tuple[dict, str | None]:
+async def _send_parts(key: str, it: dict, text: str, buttons: list | None,
+                      cur: dict | None = None) -> tuple[dict, str | None]:
     """The parts not yet confirmed, in order. Stops at the first part Telegram did not accept. Returns Telegram's
     last answer and the row version to record the outcome on (None: the lease was lost)."""
     parts, rev, out = _parts(text), it["rev"], {}
@@ -561,6 +605,8 @@ async def _send_parts(key: str, it: dict, text: str, buttons: list | None) -> tu
             tg_state.crashpoint("outbox.after_part")
             mid = (out.get("result") or {}).get("message_id") if isinstance(out.get("result"), dict) else None
             rev = await tg_state.out_part(key, rev, n + 1, mid)
+            if cur is not None and rev is not None:
+                cur["rev"] = rev
             if rev is None:
                 return out, None
     return out, rev
@@ -952,7 +998,9 @@ async def _on_start(run, saved: bool) -> bool:
     row (with whether the run record was saved); if it cannot be, the run does not execute (recovery starts it)."""
     tg_state.crashpoint("launch.after_first_save")
     try:
-        ok = await tg_state.set_watch(run.id, "running", ("running",), executing=True, record_saved=bool(saved))
+        # only the holder of the claim may execute: if its lease expired and another process took the run over
+        # (relaunch), this one stops here and the other one runs it
+        ok = await tg_state.mark_executing(run.id, INSTANCE, bool(saved))
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
         return False
@@ -1048,7 +1096,7 @@ async def _watch(run, lk: dict, verbose: bool) -> None:
     q = run.subscribe()
     try:
         try:  # the durable side (Telegram runs: written before the run started; web runs: now)
-            await tg_state.watch(run.id, lk["owner"], cid, verbose)
+            await tg_state.watch(run.id, lk["owner"], cid, verbose, holder=INSTANCE)
         except tg_state.Unavailable:
             STATS["state_errors"] += 1
         for ev in list(run.events):
@@ -1533,9 +1581,9 @@ async def recover() -> dict:
     out["cleanup"] = await tg_state.cleanup()
     out["orphans"] = await tg_state.requeue_orphans(INSTANCE)
     for u in await tg_state.unfinished_updates():
-        holder = (u.get("payload") or {}).get("holder")
-        force = u["status"] == "processing" and holder != INSTANCE  # its holder is a process that no longer runs
-        if await process_update(u["key"], force=force):
+        # a "processing" update is taken only if its lease expired (lease_update decides, atomically); one still
+        # held by a live process, whatever its id, is left to it. An expired one left now is taken by the state loop.
+        if await process_update(u["key"]):
             out["updates"] += 1
     r = await reconcile(lk)
     out["delivered"], out["interrupted"], out["relaunched"] = r["queued"], r["interrupted"], r["relaunched"]
@@ -1563,6 +1611,8 @@ async def reconcile(lk: dict) -> dict:
         live = main.RUNS.get(rid)
         if live is not None and (live.status == "running" or rid in _WATCH):
             continue  # its watcher delivers it
+        if tg_state.watch_held(w, INSTANCE):
+            continue  # another process holds it and is alive (its lease renewed): not ours to judge
         if w["status"] == "registered":
             origin = (w.get("payload") or {}).get("origin")
             u = await tg_state.get_update(origin) if origin else None
@@ -1650,6 +1700,10 @@ async def tick() -> None:
     lk = link() if enabled() else None
     if not lk:
         return
+    from . import main
+    mine = [rid for rid, r in main.RUNS.items() if r.status == "running"] + [r for r in main.TASKS if r not in main.RUNS]
+    if mine:
+        await tg_state.touch_watches(mine, INSTANCE)  # heartbeat: the runs executing here keep their watch lease
     t = tg_state.now()
     for u in await tg_state.unfinished_updates():
         due = tg_state.epoch(u.get("next_at")) or 0
@@ -1684,7 +1738,7 @@ async def recover_loop(tries: int = 10, wait: float = 30) -> None:
             break
         await asyncio.sleep(wait)
     while True:
-        await asyncio.sleep(STATE_TICK)
+        await asyncio.sleep(min(STATE_TICK, tg_state.LEASE / 4))  # often enough to renew the watch leases
         try:
             await tick()
         except tg_state.Unavailable:

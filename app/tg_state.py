@@ -72,7 +72,12 @@ KEEP_CLOSED = 7 * 86400  # closed pending pointers / used pairing codes are dele
 EVIDENCE_TTL = 400 * 86400  # rows kept as evidence get a far expiry only so "open" ones end as "expired"
 KEY_INFO = b"agos-telegram-state-v1"
 OPEN = "open"
-LEASE = 120  # seconds an update or an outbox message is held by the worker processing it
+# Seconds an update, an outbox message or a claimed / executing run is held by the process working on it. A lease is
+# taken over only once it has EXPIRED, never because the holder's process id differs from ours: a second instance
+# or a rolling restart must not take work from a process that is still alive. A live holder renews its leases
+# (every LEASE / 4); a dead one stops renewing and its work is taken over at most LEASE seconds later.
+# AGOS_TG_LEASE exists for tests (short leases); production uses the default.
+LEASE = float(os.environ.get("AGOS_TG_LEASE") or 60)
 MAX_ATTEMPTS = 3  # an update that failed this many times is given up (owner told), never looped on
 OUT_MAX_ATTEMPTS = 8  # outbox: retries with backoff, then "dead" (kept, visible in /health)
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests only
@@ -87,10 +92,19 @@ class Crash(BaseException):
 ARMED: set = set()  # in-process tests arm points here; a child process uses AGOS_CRASH_AT (real SIGKILL)
 
 
+_HITS: dict = {}
+
+
 def crashpoint(name: str) -> None:
-    """No-op unless a test armed `name`. AGOS_CRASH_AT=<name> kills the process with SIGKILL at that exact point."""
-    if os.environ.get("AGOS_CRASH_AT") == name:
+    """No-op unless a test armed `name`. AGOS_CRASH_AT=<name> kills the process with SIGKILL at that exact point;
+    AGOS_CRASH_AT=<name>#<n> at its n-th passage (e.g. after the second part of a long message)."""
+    at = os.environ.get("AGOS_CRASH_AT") or ""
+    if at == name:
         os.kill(os.getpid(), signal.SIGKILL)
+    if at.startswith(name + "#"):
+        _HITS[name] = _HITS.get(name, 0) + 1
+        if str(_HITS[name]) == at.split("#", 1)[1]:
+            os.kill(os.getpid(), signal.SIGKILL)
     if name in ARMED:
         ARMED.discard(name)
         raise Crash(name)
@@ -609,14 +623,22 @@ async def get_update(key: str) -> dict | None:
     return await _get(key)
 
 
-async def lease_update(key: str, holder: str, force: bool = False) -> dict | None:
-    """Take the update for processing. Returns {"body", "attempts", "route"} or None (finished, or held by a live
-    worker). `force`: the holder is a process that no longer exists (startup recovery). After MAX_ATTEMPTS it is
-    given up: {"failed": True}."""
+def _expired(row: dict) -> dict:
+    """The compare-and-set filter of a takeover: the version read AND a lease that is still expired at write time
+    (a renewal in between, by a live holder, makes the takeover match nothing)."""
+    if row.get("next_at") is None:  # a row written before leases existed: never leased, so nothing to renew
+        return {"key": row["key"], "rev": row["rev"], "next_at": ("is", None)}
+    return {"key": row["key"], "rev": row["rev"], "next_at": ("lt", iso(now() + 0.001))}
+
+
+async def lease_update(key: str, holder: str) -> dict | None:
+    """Take the update for processing. Returns {"body", "attempts", "route"} or None (finished, or its lease is held
+    and not expired: whoever holds it is taken to be alive, whatever its process id). After MAX_ATTEMPTS:
+    {"exhausted": True} (the caller gives it up)."""
     row = await _get(key)
     if not row or row["status"] not in ("received", "processing"):
         return None
-    if row["status"] == "processing" and not force and not due(row.get("next_at")):
+    if row["status"] == "processing" and not due(row.get("next_at")):
         return None
     p = dict(row.get("payload") or {})
     if int(row.get("attempts") or 0) >= MAX_ATTEMPTS:
@@ -624,9 +646,20 @@ async def lease_update(key: str, holder: str, force: bool = False) -> dict | Non
         return {"exhausted": True, "attempts": row["attempts"], "error": p.get("last_error")}
     ch = _changes("processing", attempts=int(row.get("attempts") or 0) + 1, next_at=iso(now() + LEASE),
                   payload={**p, "holder": holder})
-    if not await _call("update", {"key": key, "rev": row["rev"]}, ch):
-        return None  # another worker took it first
+    where = _expired(row) if row["status"] == "processing" else {"key": key, "rev": row["rev"]}
+    if not await _call("update", where, ch):
+        return None  # another worker took it first, or its holder renewed the lease meanwhile
     return {"body": unseal(row.get("sealed"), key), "attempts": ch["attempts"], "route": p.get("route")}
+
+
+async def renew_update(key: str, holder: str) -> bool:
+    """The holder is alive: its lease on the update is extended. The version is NOT changed (nothing about the update
+    changed), so it never makes the holder's own compare-and-set steps fail. False: the lease is no longer ours."""
+    row = await _get(key, status="processing")
+    if not row or (row.get("payload") or {}).get("holder") != holder:
+        return False
+    return bool(await _call("update", {"key": key, "status": "processing", "rev": row["rev"]},
+                            {"next_at": iso(now() + LEASE), "updated_at": iso(now())}))
 
 
 async def set_route(key: str, route: dict) -> dict:
@@ -923,23 +956,61 @@ async def start_watch(run_id: str, holder: str = "") -> bool:
         return False
     p = {**(row.get("payload") or {}), "holder": holder, "claimed_at": now()}
     return bool(await _call("update", {"key": row["key"], "status": "registered", "rev": row["rev"]},
-                            _changes("running", payload=p)))
+                            _changes("running", payload=p, next_at=iso(now() + LEASE))))
+
+
+def watch_held(row: dict | None, holder: str) -> bool:
+    """A running watch whose lease another process holds and has not let expire: that process is alive and its run
+    is not ours to relaunch, report as interrupted or deliver."""
+    if not row or row.get("status") != "running":
+        return False
+    return (row.get("payload") or {}).get("holder") != holder and not due(row.get("next_at"))
+
+
+async def mark_executing(run_id: str, holder: str, saved: bool) -> bool:
+    """running -> running + executing, only by the process that holds the claim (compare-and-set). If another
+    process took the run over after this one's lease expired, this one must not execute: False."""
+    row = await _get(f"watch:{run_id}", status="running")
+    p = dict((row or {}).get("payload") or {})
+    if not row or p.get("holder") != holder or p.get("executing"):
+        return False
+    p.update(executing=True, record_saved=bool(saved))
+    return bool(await _call("update", {"key": row["key"], "status": "running", "rev": row["rev"]},
+                            _changes(payload=p, next_at=iso(now() + LEASE))))
+
+
+async def touch_watches(run_ids: list[str], holder: str) -> int:
+    """Heartbeat: the runs this process is executing keep their watch lease (version unchanged)."""
+    n = 0
+    for rid in run_ids:
+        row = await _get(f"watch:{rid}", status="running")
+        if row and (row.get("payload") or {}).get("holder") in (holder, None, ""):
+            n += len(await _call("update", {"key": row["key"], "status": "running", "rev": row["rev"]},
+                                 {"next_at": iso(now() + LEASE), "updated_at": iso(now())}))
+    return n
 
 
 async def claim_relaunch(row: dict, holder: str) -> int | None:
     """A running watch whose process died before the run was durably saved: this process takes it (compare-and-set
     on the version read, so of two recovering processes one wins). Returns the attempt number, or None."""
     p = dict(row.get("payload") or {})
+    own = p.get("holder") == holder  # this very process claimed it and its launch stopped before executing
+    if not own and not due(row.get("next_at")):
+        return None  # the claiming process may still be alive: its lease has not expired
     n = int(p.get("relaunches") or 0) + 1
     p.update(relaunches=n, holder=holder, claimed_at=now())
-    ok = await _call("update", {"key": row["key"], "status": "running", "rev": row["rev"]}, _changes(payload=p))
+    where = {"key": row["key"], "rev": row["rev"]} if own else _expired(row)
+    ok = await _call("update", {**where, "status": "running"},
+                     _changes(payload=p, next_at=iso(now() + LEASE)))
     return n if ok else None
 
 
-async def watch(run_id: str, owner: str, chat_id: int, verbose: bool) -> None:
-    """A run not started from Telegram (web, auto-resume): followed from the moment the watcher sees it."""
+async def watch(run_id: str, owner: str, chat_id: int, verbose: bool, holder: str = "") -> None:
+    """A run not started from Telegram (web, auto-resume): followed from the moment the watcher sees it, by the
+    process running it (its lease, renewed by touch_watches)."""
     await _call("insert", _row(f"watch:{run_id}", "watch", "running", owner=owner, chat_id=chat_id, run_id=run_id,
-                               payload={"verbose": verbose}, ttl=EVIDENCE_TTL))
+                               payload={"verbose": verbose, "holder": holder}, ttl=EVIDENCE_TTL,
+                               next_at=now() + LEASE))
 
 
 async def set_watch(run_id: str, status: str, expect: tuple, **payload) -> bool:
@@ -988,7 +1059,8 @@ async def lease_out(key: str, holder: str = "") -> dict | None:
         return None
     ch = _changes("sending", attempts=int(row.get("attempts") or 0) + 1, next_at=iso(now() + LEASE),
                   payload={**(row.get("payload") or {}), "holder": holder})
-    rows = await _call("update", {"key": key, "rev": row["rev"]}, ch)
+    where = _expired(row) if row["status"] == "sending" else {"key": key, "rev": row["rev"]}
+    rows = await _call("update", where, ch)
     if not rows:
         return None
     return {"key": key, "rev": ch["rev"], "chat_id": row["chat_id"], "run_id": row.get("run_id"),
@@ -1018,13 +1090,23 @@ async def out_cancel(key: str, rev: str, reason: str) -> bool:
                             _changes("cancelled", sealed=None, payload=p)))
 
 
+async def renew_out(key: str, rev: str, holder: str) -> bool:
+    """The sender is alive (a slow upload, a slow Telegram): its lease is extended, version unchanged."""
+    row = await _get(key, status="sending", rev=rev)
+    if not row or (row.get("payload") or {}).get("holder") != holder:
+        return False
+    return bool(await _call("update", {"key": key, "status": "sending", "rev": rev},
+                            {"next_at": iso(now() + LEASE), "updated_at": iso(now())}))
+
+
 async def requeue_orphans(holder: str) -> int:
-    """Startup: messages a dead process was sending (lease held by another instance) are due again now. Telegram may
-    or may not have received them: at least once (see app/telegram.py)."""
+    """Startup: messages whose sender's lease has EXPIRED (it stopped renewing: it is gone) are due again now. A
+    message another process is still sending (lease not expired) is left alone, whatever its process id.
+    Telegram may or may not have received an orphan: at least once (see app/telegram.py)."""
     n = 0
     for r in await _call("select", {"kind": "outbox", "status": "sending"}, limit=500):
-        if (r.get("payload") or {}).get("holder") != holder:
-            n += len(await _call("update", {"key": r["key"], "rev": r["rev"]}, _changes("pending", next_at=iso(now()))))
+        if due(r.get("next_at")):
+            n += len(await _call("update", {**_expired(r), "status": "sending"}, _changes("pending", next_at=iso(now()))))
     return n
 
 
