@@ -33,7 +33,13 @@ def setup_function():
 
 
 def _stored(space=SPACE_A):
-    return [memory.normalise(dict(i)) for i in memory.STORE._mem.get(memory.space_hash(space), [])]
+    """The active items (what the panel lists and recall reads). Superseded ones are kept apart, see _history."""
+    return [memory.normalise(dict(i)) for i in memory.STORE._mem.get(memory.space_hash(space), [])
+            if i.get("status", "active") == "active"]
+
+
+def _history(space=SPACE_A):
+    return [dict(i) for i in memory.STORE._mem.get(memory.space_hash(space), []) if i.get("status") == "superseded"]
 
 
 # ---------- every item: nature, source, date, confidence ----------
@@ -92,6 +98,11 @@ async def test_new_user_statement_replaces_the_conflicting_old_one():
     assert projects == ["مبيعات متجر نفحة الشهرية 55 ألف ريال"]
     ctx = memory.render_context(memory.recall("متجر نفحة", _stored()))
     assert "55" in ctx and "40 ألف ريال" not in ctx
+    # lifecycle (app/memory_hybrid.py): the replaced item is kept as history, linked to what replaced it
+    [hist] = _history()
+    new = [i for i in _stored() if i["kind"] == "project"][0]
+    assert hist["id"] == old["id"] and hist["superseded_by"] == new["id"]
+    assert (await memory.STORE.list(SPACE_A)) and old["id"] not in {i["id"] for i in await memory.STORE.list(SPACE_A)}
 
 
 def test_deleting_an_item_removes_it_from_api_and_recall():

@@ -942,10 +942,15 @@ class Orchestrator:
             r.memory["error"] = f"recall: {str(e)[:200]}"
             await r.emit("memory_error", {"stage": "recall", "error": str(e)[:200]})
             return []
-        r.memory["recalled"] = memory.recall(r.goal, existing, scenario=r.scenario)
+        # one memory layer for the orchestrator and every agent: lexical + vector + graph (app/memory_hybrid.py)
+        signals = await memory.hybrid.HYBRID.signals(memory.space_hash(r.memory_space), r.goal, existing)
+        r.memory["recalled"] = memory.recall(r.goal, existing, scenario=r.scenario, signals=signals)
+        r.memory["hybrid"] = {**(signals.get("_meta") or {}), "backend": memory.hybrid.HYBRID.status()["backend"]}
         await r.emit("memory_recalled", {"count": len(r.memory["recalled"]), "total": len(existing),
+                                         "hybrid": r.memory["hybrid"],
                                          "items": [{"kind": i["kind"], "nature": i["nature"], "subject": i.get("subject"),
-                                                    "content": i["content"][:160]} for i in r.memory["recalled"]]})
+                                                    "content": i["content"][:160], "why": i.get("why")}
+                                                   for i in r.memory["recalled"]]})
         return existing
 
     async def remember(self, existing: list[dict]):
@@ -962,7 +967,9 @@ class Orchestrator:
             await r.emit("memory_error", {"stage": "extract", "error": res["error"][:200]})
             return
         r.memory["saved"], r.memory["superseded"] = res["saved"], res["superseded"]
+        r.memory["conflicts"], r.memory["graph"] = res.get("conflicts") or [], res.get("graph") or {}
         await r.emit("memory_saved", {"count": len(res["saved"]), "superseded": len(res["superseded"]),
+                                      "conflicts": len(r.memory["conflicts"]), "graph": r.memory["graph"],
                                       "scenario": res.get("scenario", False),
                                       "items": [{"kind": i["kind"], "nature": i["nature"], "subject": i.get("subject"),
                                                  "content": i["content"][:160]} for i in res["saved"]]})

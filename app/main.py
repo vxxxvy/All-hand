@@ -223,11 +223,20 @@ def _running() -> int:
     return sum(1 for r in RUNS.values() if r.status == "running")
 
 
+async def _memory_status() -> dict:
+    try:
+        await memory.hybrid.HYBRID.ready()
+    except Exception:  # noqa: BLE001  health must answer
+        pass
+    return {"hybrid": memory.hybrid.HYBRID.status()}
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
             "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets
+            "memory": await _memory_status(),  # hybrid memory: backend, embedder, graph/vector on, counters; no content
             "search": {k: v for k, v in tools.STATS.items()},  # counters and the last provider error (no secrets)
             "providers": tools.registry.health(),
             "models": providers.status(), "auto_resume": _resumer_status(),  # the free-first model router: configured providers, paid rule (no secrets)
@@ -652,6 +661,22 @@ def _space(x_memory_space: str | None) -> str:
 async def memory_list(x_memory_space: str | None = Header(default=None)):
     items = await memory.STORE.list(_space(x_memory_space))
     return {"count": len(items), "items": items}
+
+
+@app.get("/api/memory/graph")
+async def memory_graph(x_memory_space: str | None = Header(default=None)):
+    """The space's knowledge graph: entities and typed edges (app/memory_hybrid.py)."""
+    return await memory.hybrid.HYBRID.graph(memory.space_hash(_space(x_memory_space)))
+
+
+@app.get("/api/memory/search")
+async def memory_search(q: str, x_memory_space: str | None = Header(default=None)):
+    """What recall would hand the planner for this text, and why each item came back (lexical / vector / graph)."""
+    space = _space(x_memory_space)
+    items = await memory.STORE.list(space)
+    signals = await memory.hybrid.HYBRID.signals(memory.space_hash(space), q[:2000], items)
+    return {"items": memory.recall(q[:2000], items, signals=signals), "hybrid": signals.get("_meta") or {},
+            "status": memory.hybrid.HYBRID.status()}
 
 
 @app.delete("/api/memory/{item_id}")

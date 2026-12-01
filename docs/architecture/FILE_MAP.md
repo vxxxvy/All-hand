@@ -16,6 +16,7 @@
 | `app/receipts.py` | سجل الإيصالات: إيصال لكل استدعاء أداة، سلسلة تجزئة SHA-256، بلا تعديل أو حذف، يُحفظ في `runs.data.receipts` ويُستأنف | agents (عبر contextvar)، orchestrator | sensitive | المرحلة أ | — |
 | `app/gates.py` | بوابات حتمية: `pre_tool` (مسار، رابط، حجم) و`post_tool` (ملف كُتب، رمز خروج، pytest/unittest، استيراد، صفحة قُرئت) | agents | — | المرحلة أ | — |
 | `app/verification_chain.py` | المدقق الرئيسي (ادعاءات ↔ إيصالات) والمفتش العام (المبادئ، الإيقاف، حالة التشغيل) | orchestrator | — | المرحلة أ | — |
+| `app/memory_hybrid.py` | ذاكرة هجينة: تضمين (fastembed متعدد اللغات أو hash احتياطي)، رسم معرفي حتمي + اقتراحات مُتحقق منها، مخزن Postgres/pgvector أو محلي، التعارض ودورة الحياة | memory، orchestrator، main | store، fastembed | يعمل محليًا وفي CI؛ 004 غير مطبقة على الإنتاج | `docs/architecture/MEMORY_HYBRID.md` |
 | `app/__init__.py` | حزمة | — | — | فارغ | — |
 | `web/index.html` | الصفحة الوحيدة | المتصفح | app.js، style.css | يعمل | المرحلة 1: هيكل التطبيق وثنائية اللغة |
 | `web/app.js` | الإعدادات في localStorage، الإنشاء، SSE، العرض، الذاكرة | index.html | API | يعمل | تقسيم إلى وحدات، وتوجيه بالمسارات |
