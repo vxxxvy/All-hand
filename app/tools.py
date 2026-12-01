@@ -608,7 +608,7 @@ _STOP = set("في من على إلى عن مع the and for of in to a an سعر"
 
 
 def _terms(query: str) -> list[str]:
-    return [w for w in re.findall(r"[\w\u0600-\u06FF]{3,}", query.lower()) if w not in _STOP]
+    return [w for w in re.findall(r"[\w\u064B-\u065F\u0670]{3,}", query.lower()) if w not in _STOP]
 
 
 def excerpt(text: str, query: str, limit: int = 1400) -> str:

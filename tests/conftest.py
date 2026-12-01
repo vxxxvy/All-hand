@@ -44,3 +44,16 @@ def _own_telegram_state(tmp_path, monkeypatch):
     telegram._PRIOR.clear()
     yield
     tg_state.reset()
+
+
+@pytest.fixture(autouse=True)
+def _hybrid_memory_isolated(monkeypatch):
+    """Vector/graph memory (app/memory_hybrid.py): the deterministic hash embedder and a fresh in-process backend per
+    test. Tests of the neural model opt in themselves (tests/test_memory_hybrid.py, AGOS_REQUIRE_EMBED)."""
+    from app import memory_hybrid
+    monkeypatch.setenv("AGOS_EMBEDDER", "hash")
+    memory_hybrid.reset_embedder()
+    monkeypatch.setattr(memory_hybrid.HYBRID, "_local", memory_hybrid.LocalBackend())
+    memory_hybrid.HYBRID._probe.update(at=0.0, ok=False, reason="not checked")
+    yield
+    memory_hybrid.reset_embedder()

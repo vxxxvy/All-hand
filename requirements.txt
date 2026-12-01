@@ -14,3 +14,6 @@ publicsuffixlist==1.1.2.20261129
 python-pptx==1.0.2
 fpdf2==2.8.5
 uharfbuzz==0.57.0
+# Vector memory (app/memory_hybrid.py): a multilingual sentence model on ONNX Runtime, CPU only. The Docker image
+# bakes the model in; without it the app falls back to a deterministic hash embedder and /health says so.
+fastembed==0.9.1

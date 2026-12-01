@@ -20,6 +20,7 @@ import os
 
 import httpx
 
+from . import memory_hybrid as hybrid
 from . import store as sb
 from .llm import LLM, LLMError
 
@@ -90,7 +91,7 @@ def _norm(word: str) -> str:
 
 def tokens(text: str) -> list[str]:
     out = []
-    for raw in re.findall(r"[\w\u0600-\u06FF]+", text or ""):
+    for raw in re.findall(r"[\w\u064B-\u065F\u0670]+", text or ""):
         if raw.lower() in _STOP or len(raw) < 2:
             continue
         out.append(_norm(raw))
@@ -140,13 +141,22 @@ class MemoryStore:
         return {"apikey": sb.KEY, "Authorization": f"Bearer {sb.KEY}", "Content-Type": "application/json"}
 
     async def list(self, space: str) -> list[dict]:
-        sh = space_hash(space)
+        return await self.list_hashed(space_hash(space))
+
+    async def list_hashed(self, sh: str) -> list[dict]:
+        """Active items of one space (by its hash). Superseded items (migration 004) are kept but not listed."""
         if not sb.enabled():
-            return sorted((normalise(dict(i)) for i in self._mem.get(sh, [])), key=lambda i: -i["created_at"])
+            return sorted((normalise(dict(i)) for i in self._mem.get(sh, []) if i.get("status", "active") == "active"),
+                          key=lambda i: -i["created_at"])
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
                             params={"space": f"eq.{sh}", "order": "created_at.desc", "limit": str(MAX_ITEMS),
+                                    "status": "eq.active",
                                     "select": "id,kind,content,run_id,importance,created_at," + ",".join(META)})
+            if r.status_code == 400 and "does not exist" in r.text:  # 004 not applied: no lifecycle column yet
+                r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
+                                params={"space": f"eq.{sh}", "order": "created_at.desc", "limit": str(MAX_ITEMS),
+                                        "select": "id,kind,content,run_id,importance,created_at," + ",".join(META)})
             if r.status_code == 400 and "does not exist" in r.text:  # table not migrated yet: read legacy rows
                 r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
                                 params={"space": f"eq.{sh}", "order": "created_at.desc", "limit": str(MAX_ITEMS),
@@ -180,6 +190,7 @@ class MemoryStore:
         if not ids:
             return 0
         sh = space_hash(space)
+        await hybrid.HYBRID.forget(sh, ids)  # Postgres: on delete cascade; local backend: explicit
         if not sb.enabled():
             before = len(self._mem.get(sh, []))
             self._mem[sh] = [i for i in self._mem.get(sh, []) if i["id"] not in ids]
@@ -201,6 +212,7 @@ class MemoryStore:
             for it in self._mem.get(sh, []):
                 if it["id"] == item_id:
                     it.update(changes)
+                    await hybrid.HYBRID.index(sh, [dict(it)])  # edited text: new vector, new links
                     return normalise(dict(it))
             return None
         async with httpx.AsyncClient(timeout=15) as c:
@@ -213,10 +225,19 @@ class MemoryStore:
         row = r.json()[0]
         row.pop("space", None)
         row["created_at"] = _epoch(row["created_at"])
+        await hybrid.HYBRID.index(sh, [dict(row)])  # edited text: new vector, new links
         return normalise(row)
+
+    def set_local_status(self, sh: str, item_id: str, status: str, by: str | None) -> bool:
+        for it in self._mem.get(sh, []):
+            if it["id"] == item_id:
+                it["status"], it["superseded_by"] = status, by
+                return True
+        return False
 
     async def clear(self, space: str) -> int:
         sh = space_hash(space)
+        await hybrid.HYBRID.clear(sh)
         if not sb.enabled():
             return len(self._mem.pop(sh, []))
         async with httpx.AsyncClient(timeout=15) as c:
@@ -272,21 +293,54 @@ def _subject_hits(goal: str, items: list[dict]) -> set[str]:
     return hits
 
 
-def recall(goal: str, items: list[dict], scenario: bool = False) -> list[dict]:
+RRF_K = 60  # reciprocal rank fusion constant (Cormack et al. 2009): robust to signals on different scales
+
+
+def fuse(goal: str, items: list[dict], signals: dict, limit: int) -> list[tuple[float, dict]]:
+    """Hybrid ranking: lexical BM25, vector similarity and graph proximity, fused by reciprocal rank. An item enters
+    only through a signal that clears its own threshold (BM25 > 0.5, cosine >= the model's minimum, or a graph path
+    of at most two hops from an entity the goal names). Each returned item carries `why`: which signals found it."""
+    lex = [(sc, it) for sc, it in rank(goal, items) if sc > 0.5]
+    by_id = {it["id"]: it for it in items}
+    vec = sorted(((v["vector"], by_id[i]) for i, v in signals.items() if i in by_id and "vector" in v), key=lambda x: -x[0])
+    gra = sorted(((v["graph"]["hops"], by_id[i]) for i, v in signals.items() if i in by_id and "graph" in v),
+                 key=lambda x: x[0])
+    score: dict[str, float] = {}
+    why: dict[str, dict] = {}
+    for name, lst in (("lexical", lex), ("vector", vec), ("graph", gra)):
+        for r, (val, it) in enumerate(lst):
+            score[it["id"]] = score.get(it["id"], 0.0) + 1.0 / (RRF_K + r + 1)
+            why.setdefault(it["id"], {})[name] = (signals[it["id"]]["graph"] if name == "graph" else round(float(val), 3))
+    out = [(sc, {**by_id[i], "why": why[i]}) for i, sc in score.items()]
+    out.sort(key=lambda x: (-x[0], -int(x[1].get("importance") or 3)))
+    return out[:limit]
+
+
+def recall(goal: str, items: list[dict], scenario: bool = False, signals: dict | None = None) -> list[dict]:
     """Relevant items for this goal, never mixing projects and never letting test data pose as the user's.
 
+    `signals` (app/memory_hybrid.py): vector and graph evidence per item id. Without it recall is lexical only.
+    The isolation rules below apply to every signal: a vector or graph hit from another project or from test data
+    is dropped exactly like a lexical one.
+
     - Scenario items are recalled only when the current request is itself a scenario/test, or names them.
-    - If the goal names a subject, items about *other* subjects are dropped.
+    - If the goal names a subject, items about *other* subjects are dropped, unless the knowledge graph links them
+      to it (at most two hops) and they are not another of the user's projects.
     - If it names none and the user has several projects, we do not guess which one "my project" means.
     """
     items = [normalise(dict(i)) for i in items]
     scenario = scenario or bool(_HYPO.search(goal or ""))
     focus = _subject_hits(goal, items)
+    projects = {subject_key(i.get("subject")) for i in items if i["kind"] == "project" and i.get("subject")}
+    linked = {i for i, v in (signals or {}).items() if isinstance(v, dict) and "graph" in v}
 
     def allowed(it):
         key = subject_key(it.get("subject"))
         if focus and key and key not in focus:
-            return False  # a different project
+            # a different subject: allowed only when the graph links it to what the goal names (a supplier, a
+            # place, a competitor of this project), and never when it is another of the user's projects
+            if key in projects or it["id"] not in linked:
+                return False
         if it["nature"] == "scenario" and not scenario:
             return False  # test data stays out of real work; only a test/hypothetical request may use it
         return True
@@ -295,12 +349,19 @@ def recall(goal: str, items: list[dict], scenario: bool = False) -> list[dict]:
     real_subjects = {subject_key(i.get("subject")) for i in pool
                      if i["kind"] == "project" and i["nature"] in USER_NATURES and subject_key(i.get("subject"))}
     picked: dict[str, dict] = {}
-    for s, it in rank(goal, [i for i in pool if i["kind"] != "task"])[:RECALL_LIMIT]:
-        if s > 0.5:
+    hyb = {k: v for k, v in (signals or {}).items() if not k.startswith("_")}
+    if hyb:
+        for _, it in fuse(goal, [i for i in pool if i["kind"] != "task"], hyb, RECALL_LIMIT):
             picked[it["id"]] = it
-    for s, it in rank(goal, [i for i in pool if i["kind"] == "task"])[:2]:
-        if s > 0.5:
+        for _, it in fuse(goal, [i for i in pool if i["kind"] == "task"], hyb, 2):
             picked[it["id"]] = it
+    else:
+        for s, it in rank(goal, [i for i in pool if i["kind"] != "task"])[:RECALL_LIMIT]:
+            if s > 0.5:
+                picked[it["id"]] = it
+        for s, it in rank(goal, [i for i in pool if i["kind"] == "task"])[:2]:
+            if s > 0.5:
+                picked[it["id"]] = it
     for it in [i for i in pool if i["kind"] == "task"][:RECENT_TASKS]:  # follow-ups ("كمّل"، "طوّرها")
         picked[it["id"]] = it
     for it in sorted((i for i in pool if i["kind"] == "profile" and i["nature"] in USER_NATURES),
@@ -312,6 +373,17 @@ def recall(goal: str, items: list[dict], scenario: bool = False) -> list[dict]:
         for it in sorted(own, key=lambda i: (-int(i.get("importance") or 3), -float(i.get("created_at") or 0)))[:3]:
             picked[it["id"]] = it
     out = list(picked.values())
+    ids = {i["id"] for i in out}
+    clash = [c for c in (signals or {}).get("_conflicts") or [] if c.get("src") in ids or c.get("dst") in ids]
+    if clash:  # a likely contradiction is shown, never silently resolved
+        by = {i["id"]: i for i in pool}
+        pairs = ["«" + by[c["src"]]["content"][:120] + "» مقابل «" + by[c["dst"]]["content"][:120] + "»"
+                 for c in clash if c.get("src") in by and c.get("dst") in by][:3]
+        if pairs:
+            out.append({"id": "_conflict", "kind": "note", "nature": "unverified", "subject": None, "evidence": None,
+                        "source_goal": None, "run_id": None, "importance": 5, "created_at": time.time(),
+                        "content": "في الذاكرة معلومات متعارضة على الأرجح: " + "؛ ".join(pairs)
+                                   + ". لا تعتمد أيًا منها دون تأكيد، واذكر التعارض إن احتجتها."})
     if not focus and len(real_subjects) > 1:
         out = [i for i in out if not (i["kind"] == "project" and subject_key(i.get("subject")))]
         names = sorted({i.get("subject") for i in pool if i["kind"] == "project" and i["nature"] in USER_NATURES
@@ -383,7 +455,9 @@ EXTRACT = """أنت مسؤول ذاكرة المنسق. بعد انتهاء مه
  "scenario": false,
  "add": [{"kind": "profile|project|decision|finding", "nature": "user_stated|external_source|task_output|inferred|assumption|scenario",
           "subject": "اسم قصير للمشروع أو الموضوع الذي تخصه المعلومة، أو null", "evidence": "user_stated: اقتباس حرفي من طلب المستخدم. external_source: رابط المصدر كما ورد في الجواب",
-          "content": "جملة واحدة مستقلة مفهومة وحدها", "importance": 1-5}],
+          "content": "جملة واحدة مستقلة مفهومة وحدها", "importance": 1-5,
+          "entities": [{"name": "اسم كيان ورد في المعلومة", "type": "project|person|organization|place|product|topic"}],
+          "relations": [{"s": "كيان", "r": "علاقة قصيرة مثل يملك أو يقع_في أو ميزانيته", "o": "كيان أو قيمة"}]}],
  "supersede": ["معرفات عناصر قديمة صارت خاطئة أو حلّ محلها عنصر جديد عن نفس الموضوع"]}
 الطبيعة:
 - user_stated: قالها المستخدم صراحة عن نفسه أو مشروعه في طلبه. يجب أن تضع في evidence نصه الحرفي.
@@ -395,7 +469,8 @@ EXTRACT = """أنت مسؤول ذاكرة المنسق. بعد انتهاء مه
 scenario=true إن كان الطلب كله اختبارًا أو مثالًا أو سيناريو افتراضيًا؛ عندها كل العناصر scenario.
 الأنواع: profile = من هو المستخدم نفسه وتفضيلاته (فقط إن قالها هو). project = مشروع أو متجر أو منتج ومعطياته (اسمه، مدينته، ميزانيته) حتى لو كان للمستخدم. decision = قرار اتخذه المستخدم نفسه (توصيات الفريق ليست قرارات). finding = معلومة مفيدة مع مصدرها.
 قواعد: اكتب task_summary وcontent بلغة طلب المستخدم. 0 إلى 6 عناصر، الأهم أولًا. لا تكرر ما في الذاكرة الحالية بنفس المعنى. لا تحفظ معلومات عامة بديهية، ولا تحفظ عبارات «لم نجد / لا تتوفر معلومات».
-لا تحفظ أبدًا مفاتيح أو كلمات مرور أو بيانات دفع أو أرقام هويات. إن شككت في الطبيعة فاختر الأضعف (task_output أو assumption)."""
+لا تحفظ أبدًا مفاتيح أو كلمات مرور أو بيانات دفع أو أرقام هويات. إن شككت في الطبيعة فاختر الأضعف (task_output أو assumption).
+entities وrelations اختيارية: ضع فقط كيانات مذكورة نصًا في المعلومة نفسها (لا تخترع)، وعلاقات بين كيانين منها."""
 
 
 def _clean(text: str) -> str | None:
@@ -406,7 +481,7 @@ def _clean(text: str) -> str | None:
 
 
 def _flat(text: str) -> str:
-    return " ".join(_norm(w) for w in re.findall(r"[\w\u0600-\u06FF]+", text or ""))
+    return " ".join(_norm(w) for w in re.findall(r"[\w\u064B-\u065F\u0670]+", text or ""))
 
 
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
@@ -509,11 +584,15 @@ async def extract_and_save(llm: LLM, space: str, run_id: str, goal: str, result:
     if summary:
         new.append({"kind": "task", "nature": "scenario" if scenario else "task_output", "subject": None,
                     "evidence": None, "content": summary, "importance": 3})
+    proposals = []
     for a in (out.get("add") or [])[:6]:
         if isinstance(a, dict) and (c := classify(a, goal, scenario, result)):
             new.append(c)
+            proposals.append((c, {"entities": a.get("entities") if isinstance(a.get("entities"), list) else [],
+                                  "relations": a.get("relations") if isinstance(a.get("relations"), list) else []}))
     for it in new:
         it.update(id=uuid.uuid4().hex[:16], run_id=run_id, created_at=now, source_goal=src)
+    hints = {c["id"]: h for c, h in proposals}
     by_id = {it["id"]: it for it in existing}
     sup = []
     for i in (out.get("supersede") or []):
@@ -522,11 +601,16 @@ async def extract_and_save(llm: LLM, space: str, run_id: str, goal: str, result:
         if old and any(n["kind"] != "task" and can_supersede(n, old) for n in new):
             sup.append(old["id"])
     await STORE.add(space, new)
-    await STORE.delete(space, sup)
+    sh = space_hash(space)
+    graph = await hybrid.HYBRID.index(sh, new, hints)
+    conflicts = await hybrid.HYBRID.conflicts(sh, new, [i for i in existing if i["id"] not in sup])
+    replacement = next((n["id"] for n in new if n["kind"] != "task"), None)
+    if sup and not await hybrid.HYBRID.supersede(sh, sup, replacement):
+        await STORE.delete(space, sup)  # no lifecycle (migration 004 not applied): the old behaviour
     overflow = len(existing) - len(sup) + len(new) - MAX_ITEMS
     if overflow > 0:  # prune least trusted, least important, oldest first
         keep_out = sorted((i for i in existing if i["id"] not in sup),
                           key=lambda i: (TRUST[i["nature"]], int(i.get("importance") or 3),
                                          float(i.get("created_at") or 0)))[:overflow]
         await STORE.delete(space, [i["id"] for i in keep_out])
-    return {"saved": new, "superseded": sup, "scenario": scenario}
+    return {"saved": new, "superseded": sup, "scenario": scenario, "conflicts": conflicts, "graph": graph}

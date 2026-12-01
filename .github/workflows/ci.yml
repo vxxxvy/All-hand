@@ -52,13 +52,28 @@ jobs:
           tar -xJf postgrest.tar.xz postgrest
           ./postgrest --version | grep -F "${POSTGREST_VERSION}"
           ls /usr/lib/postgresql/*/bin/initdb   # the runner's PostgreSQL server binaries
+      - name: install pgvector for the runner's PostgreSQL (migration 004, tests/test_memory_hybrid_postgres.py)
+        run: |
+          set -euo pipefail
+          v=$(ls /usr/lib/postgresql | sort -n | tail -1)
+          sudo apt-get install -y -qq "postgresql-${v}-pgvector"
+          ls "/usr/share/postgresql/${v}/extension/vector.control"
+      - name: cache the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/models
+          key: fastembed-paraphrase-multilingual-MiniLM-L12-v2-0.9.1
       - run: pytest -q
         env:
           AGOS_REQUIRE_GITLEAKS: "1"   # tests/test_secret_scan.py must run here, never skip
           AGOS_REQUIRE_PG_IT: "1"      # tests/test_tg_state_postgres.py must run here (real Postgres + PostgREST)
           AGOS_IT_POSTGREST_BIN: ${{ runner.temp }}/postgrest/postgrest
+          AGOS_REQUIRE_EMBED: "1"      # tests/test_memory_hybrid.py must load the real embedding model here
+          AGOS_EMBED_CACHE: ${{ runner.temp }}/models
       - run: docker build -t all-hand .
       - name: the image can build every report format (PDF needs its Arabic font)
         run: docker run --rm all-hand python -c "from app import formats; a = formats.available(); print(a); assert all(a.values()); [formats.build(f, '# عنوان\n\n| أ | ب |\n|---|---|\n| 1 | 2 |', 't') for f in ('docx', 'xlsx', 'pptx', 'pdf', 'csv')]"
+      - name: the image loads the baked embedding model offline (vector memory)
+        run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
       - run: docker build -t agos-sandbox sandbox_worker
