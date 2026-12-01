@@ -1,6 +1,14 @@
 # P1-1: فحوصات الإنتاج (يشغّلها المالك فقط)
 
-الحالة الحالية لهذه البنود: **UNVERIFIED**. لا يملك المطوّر وصولًا إلى الخادم، والنتائج أدناه لا تُعدّ مثبتة حتى يرفق المالك ملفات الإيصال.
+الحالة: **production_verified** في 1 ديسمبر 2026، بعد تطبيق 003 بموافقة المالك على الالتزام `a7c7b7e0`. الإيصالات محفوظة على الخادم في `/opt/agos-project/receipts/` (المخرجات وبصماتها):
+
+| الخطوة | الملف | sha256 | النتيجة |
+|---|---|---|---|
+| storage | `p1_1_storage_20261201T120107Z.txt` | `ec0b44a080833d2ff681ad04dbbc3f5f5eacb6c8184951668125add926139360` | `backend=postgres`، `/data/vault` قابل للكتابة |
+| grants | `p1_1_grants_20261201T120133Z.txt` | `09fb90fb4dace90ba59825b734b5d812eb9c18c27d643b54b5c6068231f6331b` | `verdict anon=yes`، `authenticated=yes`، `service_role=yes`، `public_privileges=none` |
+| probe | `p1_1_probe_20261201T120108Z.txt` | `c3b7902c913181b088dd32f45c8e82b2d82690d7a3fc3379615ec9ce5b4fcccb` | كتابة وقراءة وتحديث وحذف `ok=true`، `probe_rows_left=0` |
+
+ملاحظة: أول تشغيل لخطوة grants توقف لأن صورة PostgREST بلا `sh`، فصار السكربت يقرأ `PGRST_DB_ANON_ROLE` وحده من إعداد الحاوية (`docker inspect`). إيصال grants أعلاه من النسخة المصححة.
 
 كل خطوة تكتب مخرجاتها وبصمتها (sha256) في `receipts/p1_1_<step>_<UTC>.txt`. لا يطبع السكربت أي سر، ولا يعيد تشغيل أي حاوية، ولا يغيّر أي إعداد.
 
