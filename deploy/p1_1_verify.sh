@@ -47,16 +47,35 @@ grants() {
   echo "## grants on public.telegram_state"
   dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select grantee || ': ' || string_agg(privilege_type, ',' order by privilege_type)
     from information_schema.role_table_grants where table_schema = 'public' and table_name = 'telegram_state' group by grantee order by grantee"
-  echo "## effective privileges per role (has_table_privilege), bypassrls"
+  # Effective privileges: has_table_privilege counts direct grants plus everything inherited from PUBLIC and from
+  # role membership. The list follows the server: Postgres 17 added MAINTAIN, which an older server rejects.
+  local ver privs eff p
+  ver="$(dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "show server_version_num")"
+  privs="delete insert references select trigger truncate update"
+  [ "$ver" -ge 170000 ] && privs="delete insert maintain references select trigger truncate update"
+  eff="concat_ws(','"
+  for p in $privs; do
+    eff="$eff, case when has_table_privilege(r.oid, 'public.telegram_state', '$p') then upper('$p') end"
+  done
+  eff="$eff)"
+  echo "## effective privileges per role (has_table_privilege: direct + PUBLIC + membership), server_version_num=$ver"
+  echo "## checked: $privs"
   dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select r.rolname || ' bypassrls=' || r.rolbypassrls
-    || ' select=' || has_table_privilege(r.rolname, 'public.telegram_state', 'select')
-    || ' insert=' || has_table_privilege(r.rolname, 'public.telegram_state', 'insert')
-    || ' update=' || has_table_privilege(r.rolname, 'public.telegram_state', 'update')
-    || ' delete=' || has_table_privilege(r.rolname, 'public.telegram_state', 'delete')
-    || ' truncate=' || has_table_privilege(r.rolname, 'public.telegram_state', 'truncate')
-    || ' references=' || has_table_privilege(r.rolname, 'public.telegram_state', 'references')
-    || ' trigger=' || has_table_privilege(r.rolname, 'public.telegram_state', 'trigger')
+    || ' effective=' || coalesce(nullif($eff, ''), 'none')
     from pg_roles r where r.rolname in ('service_role', 'anon', 'authenticated', 'authenticator') order by 1"
+  echo "## role memberships (roles these roles inherit from, transitively)"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "with recursive m(member, granted) as (
+      select r.oid, a.roleid from pg_roles r join pg_auth_members a on a.member = r.oid
+      where r.rolname in ('service_role', 'anon', 'authenticated', 'authenticator')
+      union select m.member, a.roleid from m join pg_auth_members a on a.member = m.granted)
+    select coalesce(string_agg(pg_get_userbyid(member) || ' <- ' || pg_get_userbyid(granted), '; '
+      order by pg_get_userbyid(member), pg_get_userbyid(granted)), 'none') from m"
+  echo "## verdict (yes = as required; NO = a privilege the migration does not allow, or a missing role)"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "with w(rolname, want) as (values
+      ('service_role', 'DELETE,INSERT,SELECT,UPDATE'), ('anon', ''), ('authenticated', ''))
+    select 'verdict ' || w.rolname || '=' || case when r.oid is null then 'MISSING'
+      when $eff = w.want then 'yes' else 'NO effective=' || coalesce(nullif($eff, ''), 'none') end
+    from w left join pg_roles r on r.rolname = w.rolname order by w.rolname"
   echo "## full ACL of public.telegram_state (every grantee and privilege, MAINTAIN included on Postgres 17+)"
   dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end
     || ': ' || string_agg(a.privilege_type, ',' order by a.privilege_type)

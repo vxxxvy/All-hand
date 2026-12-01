@@ -38,6 +38,8 @@ sudo bash deploy/p1_1_verify.sh grants
 - الدور الذي يستخدمه PostgREST مع مفتاح الخدمة يملك select/insert/update/delete فقط، أي `truncate=false` و`references=false` و`trigger=false`.
 - `anon` و`authenticated` لا يملكان شيئًا: كل القيم `false`، وهي صلاحيات فعلية تشمل الموروث من PUBLIC ومن عضوية الأدوار.
 - `public_privileges=none`: لا صلاحية ممنوحة لـ PUBLIC، لأن ما يُمنح لـ PUBLIC يرثه كل دور.
+- أسطر الحكم: `verdict anon=yes`، و`verdict authenticated=yes`، و`verdict service_role=yes`. الصلاحيات المفحوصة تتبع إصدار الخادم (سطر `## checked:`)، وتشمل `maintain` على Postgres 17+.
+- سطر العضويات: يُفضّل أن يكون `none`. إن ظهر دور فيه (`service_role <- X`) ومعه `verdict ...=NO`، فمصدر الصلاحية الزائدة هو منح الدور X عبر العضوية. لا تزيلها Migration 003، ومعالجتها قرار للمالك.
 
 إن كان دور مفتاح الخدمة في هذا الخادم باسم آخر غير `service_role` فسيظهر ذلك هنا. في هذه الحالة يجب منحه الصلاحيات الأربع صراحة بموافقة المالك، لا افتراضها.
 

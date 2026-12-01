@@ -8,6 +8,7 @@ Telegram, including a restart of the app in the middle.
 import asyncio
 import json
 import os
+import subprocess
 import time
 
 import httpx
@@ -589,6 +590,108 @@ def test_without_the_public_revoke_public_defaults_would_leak_into_every_role(pg
         assert _public_acl(pg, "telegram_state") == ""
         assert _effective(pg, "telegram_state", "anon") == ""
         assert _effective(pg, "telegram_state", "service_role") == "DELETE,INSERT,SELECT,UPDATE"
+
+
+# ------------------------------------------------------------------ the owner's `grants` receipt, run for real here
+def _verify_grants(pg) -> str:
+    """Run the `grants` step of deploy/p1_1_verify.sh -- its own SQL, unchanged -- against this database. Only
+    `docker compose exec` is replaced: `dc exec -T <service> <cmd...>` runs <cmd...> here, and psql gets the
+    test server's host/port."""
+    src = open(os.path.join(pg_stack.ROOT, "deploy", "p1_1_verify.sh")).read()
+    body = src[src.index("grants() {"):src.index("probe() {")]
+    sh = ("set -euo pipefail\nDB=db; REST=rest\n"
+          'dc() { shift 2; if [ "$1" = rest ]; then echo PGRST_DB_ANON_ROLE=anon; return; fi; shift; "$@"; }\n'
+          f'psql() {{ "{pg._pg("psql")}" -h 127.0.0.1 -p {pg.pg_port} "$@"; }}\n' + body + "grants\n")
+    r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def _line(out, prefix):
+    [line] = [x for x in out.splitlines() if x.startswith(prefix)]
+    return line
+
+
+EXTRA = "agos_grants_extra"  # an outside role whose membership carries table privileges
+
+
+def _pg_version(pg):
+    return int(pg.psql("show server_version_num"))
+
+
+def _drop_extra(pg):
+    pg.psql(f"do $$ begin if exists (select 1 from pg_roles where rolname = '{EXTRA}') then "
+            f"revoke {EXTRA} from service_role, anon, authenticated; "
+            f"revoke all on public.telegram_state from {EXTRA}; drop role {EXTRA}; end if; end $$;")
+
+
+def test_verify_script_grants_on_a_clean_migration_says_yes_and_checks_maintain(pg):
+    """After 003 alone, the owner's receipt reports service_role with exactly the four effective privileges, anon and
+    authenticated with none, PUBLIC with none, no membership -- and on Postgres 17+ MAINTAIN is among the checked."""
+    _roles(pg)
+    out = _verify_grants(pg)
+    checked = _line(out, "## checked: ")
+    assert ("maintain" in checked) == (_pg_version(pg) >= 170000)
+    assert _line(out, "service_role bypassrls=true").endswith("effective=DELETE,INSERT,SELECT,UPDATE")
+    assert _line(out, "anon bypassrls=").endswith("effective=none")
+    assert _line(out, "authenticated bypassrls=").endswith("effective=none")
+    assert "public_privileges=none" in out
+    for role in ("anon", "authenticated", "service_role"):
+        assert f"verdict {role}=yes" in out, out
+
+
+def test_membership_grants_are_inherited_003_cannot_remove_them_and_the_receipt_shows_them(pg):
+    """A role outside the migration holds ALL on the table and is granted to service_role and anon. The effective
+    privileges (has_table_privilege) include everything it holds, while information_schema still lists only the
+    direct four for service_role and nothing for anon. Re-applying 003 does not remove it: a migration that revokes
+    on the table cannot undo a privilege whose source is another role's grant plus a membership -- that has to be
+    found and fixed by the owner, which is what the receipt's verdict and membership lines are for."""
+    _roles(pg)
+    ALL = ",".join(_all_privs(pg))
+    try:
+        pg.psql(f"create role {EXTRA} nologin; grant all on public.telegram_state to {EXTRA};"
+                f"grant {EXTRA} to service_role; grant {EXTRA} to anon;")
+        assert _effective(pg, "telegram_state", "service_role") == ALL
+        assert _effective(pg, "telegram_state", "anon") == ALL
+        assert _privs(pg, "service_role") == "DELETE,INSERT,SELECT,UPDATE" and _privs(pg, "anon") == ""
+        pg.migrate("003_telegram_state.sql")  # the migration again: the inherited privileges stay
+        assert _effective(pg, "telegram_state", "service_role") == ALL
+        assert _effective(pg, "telegram_state", "anon") == ALL
+        out = _verify_grants(pg)
+        assert f"verdict service_role=NO effective={ALL}" in out
+        assert f"verdict anon=NO effective={ALL}" in out
+        assert "verdict authenticated=yes" in out
+        members = out.split("## role memberships", 1)[1].splitlines()[1]
+        assert f"anon <- {EXTRA}" in members and f"service_role <- {EXTRA}" in members
+        assert f"{EXTRA}: {ALL}" in out  # the full ACL names the source
+        assert "public_privileges=none" in out
+    finally:
+        _drop_extra(pg)
+    assert _effective(pg, "telegram_state", "service_role") == "DELETE,INSERT,SELECT,UPDATE"
+    assert "verdict service_role=yes" in _verify_grants(pg)
+
+
+def test_maintain_inherited_through_membership_is_caught_where_a_seven_privilege_check_says_exact(pg):
+    """The case the seven-privilege check missed: on Postgres 17+, MAINTAIN alone reaches service_role through an
+    outside role. Checking select/insert/update/delete/truncate/references/trigger only would still read "exactly the
+    four"; the receipt's server-dependent list reports MAINTAIN and the verdict is NO."""
+    if _pg_version(pg) < 170000:
+        pytest.skip("MAINTAIN exists from Postgres 17")
+    _roles(pg)
+    try:
+        pg.psql(f"create role {EXTRA} nologin; grant maintain on public.telegram_state to {EXTRA};"
+                f"grant {EXTRA} to service_role;")
+        seven = pg.psql("select concat_ws(',', " + ", ".join(
+            f"case when has_table_privilege('service_role', 'public.telegram_state', '{p}') then '{p}' end"
+            for p in PRIVS7) + ")")
+        assert seven == "DELETE,INSERT,SELECT,UPDATE"  # blind to it
+        assert _effective(pg, "telegram_state", "service_role") == "DELETE,INSERT,MAINTAIN,SELECT,UPDATE"
+        out = _verify_grants(pg)
+        assert _line(out, "service_role bypassrls=").endswith("effective=DELETE,INSERT,MAINTAIN,SELECT,UPDATE")
+        assert "verdict service_role=NO effective=DELETE,INSERT,MAINTAIN,SELECT,UPDATE" in out
+    finally:
+        _drop_extra(pg)
+    assert "verdict service_role=yes" in _verify_grants(pg)
 
 
 def test_pg_a_live_lease_is_not_taken_and_a_renewal_defeats_a_stale_takeover(use_pg, bot):
