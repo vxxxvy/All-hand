@@ -57,3 +57,10 @@ def _hybrid_memory_isolated(monkeypatch):
     memory_hybrid.HYBRID._probe.update(at=0.0, ok=False, reason="not checked")
     yield
     memory_hybrid.reset_embedder()
+def _tool_contract_isolated(monkeypatch):
+    """Per-run call counters and the in-memory usage log are process-wide; retries do not sleep in tests."""
+    from app import tool_contract
+    monkeypatch.setenv("AGOS_TOOL_BACKOFF_SCALE", "0")
+    tool_contract.reset_counts()
+    yield
+    tool_contract.reset_counts()

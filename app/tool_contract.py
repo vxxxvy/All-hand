@@ -1,0 +1,466 @@
+"""The contract of every tool (rule 5: a permanent tool registry), enforced on every call by `tool_registry.call`.
+
+A tool in `tool_registry` declares *who* may run it (tier, side effect, roles). Its contract declares *how* it runs:
+
+| field          | meaning                                                                                    |
+|----------------|--------------------------------------------------------------------------------------------|
+| version        | bumped when the tool's input, output or behaviour changes (the manifest records changes)   |
+| input          | JSON Schema of the canonical input `{<arg>: value}`; validated before anything runs        |
+| output         | what a successful result is, and the deterministic verifier that classifies it             |
+| timeout_s      | hard limit on one attempt (asyncio), above the tool's own internal limits                  |
+| retry          | attempts and backoff, only for idempotent tools and only on transient failures             |
+| limits         | max input bytes, max output characters, max calls of this tool per run                     |
+| auth           | what credential the tool uses, by *name* only (never a value)                              |
+| errors         | the error convention: results starting with «خطأ» are failures; refusals and pending       |
+|                | approvals are classified separately and never retried                                     |
+
+Every call writes one usage entry (tool, version, run, task, agent, status, attempts, duration, input/output hashes,
+sizes, masked error), in memory and in `tool_usage.jsonl` next to the vault (rotated), whether it succeeded, failed,
+timed out, was refused or is waiting for approval. Argument and output *values* are never logged, only their hashes.
+
+The manifest (`manifest()`) is the complete, current list of tools with their contracts and a hash; it is stored in
+`tool_manifest.json`, and every change between two snapshots is written to the tool audit log.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+
+# ------------------------------------------------------------------ the contract
+ERROR_MARK = "خطأ"
+PENDING_MARK = "بانتظار موافقة المالك"
+TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
+                       r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
+STATUSES = ("ok", "error", "timeout", "invalid_input", "limit", "refused", "pending")
+
+
+@dataclass(frozen=True)
+class Retry:
+    attempts: int = 1          # total attempts (1 = no retry)
+    backoff_s: float = 0.0     # wait before attempt k: backoff_s * 2**(k-2)
+    on: tuple = ("transient",)
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_input_bytes: int = 200_000
+    max_output_chars: int = 60_000
+    max_calls_per_run: int = 50
+
+
+@dataclass(frozen=True)
+class Contract:
+    version: str
+    timeout_s: float
+    idempotent: bool
+    retry: Retry = field(default_factory=Retry)
+    limits: Limits = field(default_factory=Limits)
+    auth: dict = field(default_factory=lambda: {"kind": "none"})
+    output: dict = field(default_factory=lambda: {"type": "text", "verifier": "text_not_error"})
+    errors: str = "a result starting with «خطأ» is a failure; the text says why and that nothing (else) was done"
+
+
+def _s(max_len: int, min_len: int = 1) -> dict:
+    return {"type": "string", "minLength": min_len, "maxLength": max_len}
+
+
+READ_RETRY = Retry(attempts=2, backoff_s=1.0)
+_SANDBOX_AUTH = {"kind": "internal", "names": ["AGOS_SANDBOX_URL", "AGOS_SANDBOX_TOKEN"]}
+
+# canonical input schema (after `canonical()`), contract
+BUILTIN: dict[str, tuple[dict, Contract]] = {
+    "ask_owner": ({"type": "object", "required": ["question"], "properties": {
+        "question": _s(2000), "secret_name": {"type": "string", "pattern": r"^[A-Z][A-Z0-9_]{1,63}$"}}},
+        Contract("1", timeout_s=1260, idempotent=False, limits=Limits(4_000, 8_000, 3),
+                 auth={"kind": "owner_channel", "names": ["TELEGRAM_BOT_TOKEN"]},
+                 output={"type": "text", "verifier": "text_not_error", "note": "the owner's reply, or a vault reference"})),
+    "web_search": ({"type": "string", "minLength": 1, "maxLength": 500},
+                   Contract("1", timeout_s=240, idempotent=True, limits=Limits(2_000, 20_000, 30),  # own provider fallback
+                            auth={"kind": "optional_env", "names": ["TAVILY_API_KEY"]},
+                            output={"type": "text", "verifier": "search_results"})),
+    "world_bank": ({"type": "string", "minLength": 2, "maxLength": 200},
+                   Contract("1", timeout_s=45, idempotent=True, retry=READ_RETRY, limits=Limits(1_000, 20_000, 20),
+                            output={"type": "text", "verifier": "text_not_error"})),
+    "research_sources": ({"type": "string", "minLength": 1, "maxLength": 500},
+                         Contract("1", timeout_s=240, idempotent=True, limits=Limits(2_000, 30_000, 20),  # own provider fallback
+                                  auth={"kind": "optional_env", "names": ["GITHUB_TOKEN"]},
+                                  output={"type": "text", "verifier": "search_results"})),
+    "fetch_url": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
+                  Contract("1", timeout_s=120, idempotent=True, retry=READ_RETRY, limits=Limits(4_000, 60_000, 40),
+                           output={"type": "text", "verifier": "page_text"})),
+    "calculate": ({"type": "string", "minLength": 1, "maxLength": 20_000},
+                  Contract("1", timeout_s=15, idempotent=True, limits=Limits(40_000, 20_000, 40),
+                           output={"type": "text", "verifier": "text_not_error"})),
+    "run_python": ({"type": "string", "minLength": 1, "maxLength": 100_000},
+                   Contract("1", timeout_s=60, idempotent=False, limits=Limits(200_000, 20_000, 30), auth=_SANDBOX_AUTH,
+                            output={"type": "text", "verifier": "exit_code"})),
+    "run_shell": ({"type": "string", "minLength": 1, "maxLength": 100_000},
+                  Contract("1", timeout_s=100, idempotent=False, limits=Limits(200_000, 20_000, 30), auth=_SANDBOX_AUTH,
+                           output={"type": "text", "verifier": "exit_code"})),
+    "write_file": ({"type": "object", "required": ["path"], "properties": {
+        "path": _s(240), "content": {"type": "string", "maxLength": 2_000_000}}},
+        Contract("1", timeout_s=30, idempotent=True, limits=Limits(2_100_000, 2_000, 60), auth=_SANDBOX_AUTH,
+                 output={"type": "text", "verifier": "file_written"})),
+    "read_file": ({"type": "string", "minLength": 1, "maxLength": 240},
+                  Contract("1", timeout_s=30, idempotent=True, limits=Limits(1_000, 20_000, 60), auth=_SANDBOX_AUTH,
+                           output={"type": "text", "verifier": "text_not_error"})),
+    "request_email": ({"type": "object", "required": ["to", "subject", "body"], "properties": {
+        "to": _s(320, 3), "subject": _s(300), "body": _s(50_000)}},
+        Contract("1", timeout_s=30, idempotent=False, limits=Limits(60_000, 4_000, 5),
+                 auth={"kind": "owner_approval", "names": ["SMTP (configured by the owner)"]},
+                 output={"type": "text", "verifier": "request_filed"})),
+    "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
+                          Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
+                                   auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
+                                   output={"type": "text", "verifier": "page_text"})),
+}
+OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
+
+
+def mcp_contract(spec) -> Contract:
+    """MCP tools: idempotency is unknown, so never retried; the server's own timeout plus a margin."""
+    from . import mcp_client  # noqa: PLC0415
+    return Contract("server", timeout_s=float(mcp_client.TIMEOUT_S) + 15, idempotent=False,
+                    limits=Limits(100_000, 20_000, 20),
+                    auth={"kind": "mcp_server", "names": [f"server {spec.server} (credentials in the vault)"]},
+                    output={"type": "text", "verifier": "text_not_error", "trust": "untrusted external text"})
+
+
+def contract_of(spec) -> Contract:
+    if spec.is_mcp:
+        return mcp_contract(spec)
+    c = BUILTIN.get(spec.name)
+    if c is None:  # a builtin without a contract: the strictest one (and a test fails)
+        return Contract("missing", timeout_s=30, idempotent=False, limits=Limits(10_000, 10_000, 5))
+    return c[1]
+
+
+def input_schema(spec) -> dict:
+    if spec.is_mcp:
+        return spec.schema or {"type": "object"}
+    return (BUILTIN.get(spec.name) or ({"type": "string", "maxLength": 10_000}, None))[0]
+
+
+# ------------------------------------------------------------------ input
+def canonical(spec, args):
+    """The value the tool really receives, in the same way `tools.call_builtin` reads it (so validation checks what
+    runs, and no previously accepted form is rejected): MCP -> the argument object; builtin -> the single value."""
+    if spec.is_mcp:
+        return args if isinstance(args, dict) else ({} if args in (None, "") else args)
+    name, arg = spec.name, spec.arg
+    if name in OBJECT_INPUT:
+        v = args
+        if isinstance(args, dict) and arg in args and len(args) == 1:
+            v = args[arg]
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                return v
+        return v
+    if isinstance(args, dict):
+        v = args.get(arg)
+        if v is None and len(args) == 1:
+            v = next(iter(args.values()))
+        if v is None and name == "world_bank":
+            v = " ".join(str(args.get(k) or "") for k in ("country", "indicator")).strip() or None
+        return v
+    return args
+
+
+_TYPES = {"string": str, "object": dict, "array": list, "boolean": bool, "integer": int, "number": (int, float)}
+
+
+def validate(schema: dict, value, path: str = "input") -> str | None:
+    """A deterministic subset of JSON Schema: type, required, properties, minLength/maxLength, pattern, enum,
+    minimum/maximum, items. Returns the first violation, in words, or None."""
+    if not isinstance(schema, dict) or not schema:
+        return None
+    t = schema.get("type")
+    if isinstance(t, list):
+        if not any(validate({**schema, "type": x}, value, path) is None for x in t):
+            return f"{path}: النوع يجب أن يكون أحد {t}"
+        return None
+    if t:
+        py = _TYPES.get(t)
+        if py and (not isinstance(value, py) or (t in ("integer", "number") and isinstance(value, bool))):
+            return f"{path}: النوع يجب أن يكون {t}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{path}: قيمة غير مسموحة"
+    if isinstance(value, str):
+        if len(value.strip()) < int(schema.get("minLength", 0)):
+            return f"{path}: فارغ أو أقصر من {schema['minLength']}"
+        if "maxLength" in schema and len(value) > int(schema["maxLength"]):
+            return f"{path}: أطول من {schema['maxLength']} حرفًا"
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            return f"{path}: الصيغة غير صحيحة"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return f"{path}: أصغر من {schema['minimum']}"
+        if "maximum" in schema and value > schema["maximum"]:
+            return f"{path}: أكبر من {schema['maximum']}"
+    if isinstance(value, dict):
+        for k in schema.get("required") or []:
+            if k not in value or value[k] is None:
+                return f"{path}.{k}: مطلوب"
+        for k, sub in (schema.get("properties") or {}).items():
+            if k in value and value[k] is not None:
+                err = validate(sub, value[k], f"{path}.{k}")
+                if err:
+                    return err
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for i, x in enumerate(value[:200]):
+            err = validate(schema["items"], x, f"{path}[{i}]")
+            if err:
+                return err
+    return None
+
+
+def size_of(args) -> int:
+    try:
+        return len(json.dumps(args, ensure_ascii=False, default=str).encode())
+    except (TypeError, ValueError):
+        return len(str(args).encode())
+
+
+# ------------------------------------------------------------------ output
+def classify(result: str) -> str:
+    r = (result or "").lstrip()
+    if r.startswith(PENDING_MARK):
+        return "pending"
+    if r.startswith(ERROR_MARK):
+        return "error"
+    return "ok"
+
+
+def verify_output(spec, contract: Contract, result) -> tuple[str, str, dict]:
+    """(result text, status, facts). Deterministic: no model. Non-text results are converted; an empty success is a
+    failure; over-long output is cut at the contract's limit and says so."""
+    facts: dict = {}
+    if not isinstance(result, str):
+        result = json.dumps(result, ensure_ascii=False, default=str) if result is not None else ""
+        facts["coerced"] = True
+    status = classify(result)
+    if status == "ok" and not result.strip():
+        return f"{ERROR_MARK}: الأداة {spec.name} أعادت نتيجة فارغة.", "error", {**facts, "empty": True}
+    v = contract.output.get("verifier")
+    if status == "ok" and v == "file_written" and not re.search(r"كُتب|written", result):
+        status, facts["unverified"] = "error", "no write confirmation"
+        result = f"{ERROR_MARK}: لم يؤكد بيئة التنفيذ كتابة الملف. النص: {result[:300]}"
+    if status == "ok" and v == "request_filed" and not re.search(r"طلب|request", result, re.I):
+        status, facts["unverified"] = "error", "no request id"
+    cap = contract.limits.max_output_chars
+    if len(result) > cap:
+        facts["truncated_from"] = len(result)
+        result = result[:cap] + f"\n...[قُطعت النتيجة عند {cap} حرفًا وفق عقد الأداة]"
+    return result, status, facts
+
+
+# ------------------------------------------------------------------ usage log (durable)
+_LOCK = threading.Lock()
+_MEM: list[dict] = []
+KEEP = 2000
+ROTATE_BYTES = 5_000_000
+_CALLS: dict[tuple[str, str], int] = {}
+
+
+def _dir() -> str:
+    from . import tool_registry  # noqa: PLC0415
+    return tool_registry._dir()
+
+
+def usage_path() -> str:
+    return os.path.join(_dir(), "tool_usage.jsonl")
+
+
+def manifest_path() -> str:
+    return os.path.join(_dir(), "tool_manifest.json")
+
+
+def _sha(x) -> str:
+    try:
+        s = x if isinstance(x, str) else json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        s = str(x)
+    return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def log_usage(entry: dict) -> dict:
+    from . import receipts, tool_registry  # noqa: PLC0415
+    if entry.get("error"):
+        entry["error"] = receipts._mask(str(entry["error"]))[:240]
+    with _LOCK:
+        _MEM.append(entry)
+        del _MEM[:-KEEP]
+        if tool_registry.writable():
+            p = usage_path()
+            try:
+                if os.path.exists(p) and os.path.getsize(p) > ROTATE_BYTES:
+                    os.replace(p, p + ".1")
+                fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except OSError:
+                entry["durable"] = False
+    return entry
+
+
+def usage(limit: int = 200, tool: str | None = None) -> list[dict]:
+    from . import tool_registry  # noqa: PLC0415
+    rows: list[dict] = []
+    p = usage_path()
+    if tool_registry.writable() and os.path.exists(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                for line in f.readlines()[-max(limit * 5, 1000):]:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            rows = list(_MEM)
+    else:
+        rows = list(_MEM)
+    if tool:
+        rows = [r for r in rows if r.get("tool") == tool]
+    return list(reversed(rows[-limit:]))
+
+
+def stats() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for r in usage(limit=KEEP):
+        s = out.setdefault(r.get("tool", "?"), {"calls": 0, "ok": 0, "failed": 0, "retried": 0, "ms_total": 0})
+        s["calls"] += 1
+        s["ok" if r.get("status") in ("ok", "pending") else "failed"] += 1
+        s["retried"] += int(r.get("attempts", 1) > 1)
+        s["ms_total"] += int(r.get("ms") or 0)
+    for s in out.values():
+        s["avg_ms"] = s.pop("ms_total") // max(s["calls"], 1)
+    return out
+
+
+def count_call(run_id: str, tool: str) -> int:
+    with _LOCK:
+        k = (run_id or "adhoc", tool)
+        _CALLS[k] = _CALLS.get(k, 0) + 1
+        if len(_CALLS) > 50_000:
+            _CALLS.clear()
+        return _CALLS[k]
+
+
+def reset_counts() -> None:
+    with _LOCK:
+        _CALLS.clear()
+        _MEM.clear()
+
+
+# ------------------------------------------------------------------ the guarded call
+def backoff_scale() -> float:
+    try:
+        return float(os.environ.get("AGOS_TOOL_BACKOFF_SCALE", "1"))
+    except ValueError:
+        return 1.0
+
+
+async def run(spec, args, runner) -> str:
+    """Validate, limit, run with timeout and retry, verify, log. `runner(spec, args)` is the tier decision already
+    made by the registry (execute or file an approval)."""
+    from . import approvals, receipts  # noqa: PLC0415
+    c = contract_of(spec)
+    run_id = approvals.RUN_ID.get() or ""
+    entry = {"at": round(time.time(), 3), "tool": spec.name, "version": c.version, "run_id": run_id[:64],
+             "task": (receipts.TASK.get() or "")[:64], "agent": (receipts.AGENT.get() or "")[:64],
+             "in_sha": _sha(args), "in_bytes": size_of(args), "attempts": 0}
+    t0 = time.monotonic()
+
+    def done(status, text, **kw):
+        entry.update(status=status, ms=int((time.monotonic() - t0) * 1000), out_sha=_sha(text), out_chars=len(text), **kw)
+        log_usage(entry)
+        return text
+
+    if entry["in_bytes"] > c.limits.max_input_bytes:
+        return done("invalid_input", f"{ERROR_MARK}: مدخل الأداة {spec.name} أكبر من حدها ({c.limits.max_input_bytes} بايت). "
+                    "لم يُنفَّذ شيء.", error="input too large")
+    err = validate(input_schema(spec), canonical(spec, args))
+    if err:
+        return done("invalid_input", f"{ERROR_MARK}: مدخل الأداة {spec.name} لا يطابق مخططها ({err}). لم يُنفَّذ شيء؛ "
+                    "صحّح المدخل وفق وصف الأداة.", error=err)
+    n = count_call(run_id, spec.name)
+    if n > c.limits.max_calls_per_run:
+        return done("limit", f"{ERROR_MARK}: بلغت الأداة {spec.name} حدها في هذه المهمة ({c.limits.max_calls_per_run} "
+                    "استدعاء). لم يُنفَّذ شيء؛ أكمل بما لديك.", error="per-run limit")
+    attempts = max(1, c.retry.attempts if c.idempotent else 1)
+    text, status, facts = "", "error", {}
+    for k in range(1, attempts + 1):
+        entry["attempts"] = k
+        try:
+            raw = await asyncio.wait_for(runner(spec, args), timeout=c.timeout_s)
+        except asyncio.TimeoutError:
+            text, status, facts = (f"{ERROR_MARK}: انتهت مهلة الأداة {spec.name} ({int(c.timeout_s)} ث) دون نتيجة.",
+                                   "timeout", {})
+        except asyncio.CancelledError:
+            done("error", "", error="cancelled")
+            raise
+        except Exception as e:  # noqa: BLE001  a tool bug never crashes the agent; it is a logged failure
+            text, status, facts = f"{ERROR_MARK}: فشلت الأداة {spec.name} ({type(e).__name__}).", "error", {"exception": type(e).__name__}
+        else:
+            text, status, facts = verify_output(spec, c, raw)
+        retryable = status == "timeout" or (status == "error" and bool(TRANSIENT.search(text[:500])))
+        if status in ("ok", "pending") or not retryable or k == attempts:
+            break
+        await asyncio.sleep(c.retry.backoff_s * (2 ** (k - 1)) * backoff_scale())
+    return done(status, text, **({"facts": facts} if facts else {}),
+                **({"error": text[:240]} if status not in ("ok", "pending") else {}))
+
+
+# ------------------------------------------------------------------ manifest
+REQUIRED = ("name", "description", "source", "input_schema", "output", "tier", "side_effect", "roles", "limits",
+            "timeout_s", "retry", "auth", "errors", "version", "usage_log", "verification")
+
+
+def entry_of(spec, eff) -> dict:
+    c = contract_of(spec)
+    return {"name": spec.name, "description": spec.description[:1000], "source": spec.source,
+            "input_schema": input_schema(spec), "output": c.output, "tier": eff.tier, "side_effect": eff.side_effect,
+            "roles": sorted(eff.roles), "limits": asdict(c.limits), "timeout_s": c.timeout_s,
+            "retry": {**asdict(c.retry), "attempts": c.retry.attempts if c.idempotent else 1}, "idempotent": c.idempotent,
+            "auth": c.auth, "errors": c.errors, "version": c.version, "usage_log": "tool_usage.jsonl",
+            "verification": ["tool_contract.verify_output:" + str(c.output.get("verifier")), "gates.post_tool",
+                             "receipts.record"]}
+
+
+def manifest() -> dict:
+    from . import tool_registry as reg  # noqa: PLC0415
+    ovs = reg.overrides()
+    tools = {n: entry_of(s, reg.effective(s, ovs.get(n) or {})) for n, s in sorted(reg.all_tools().items())}
+    body = json.dumps(tools, ensure_ascii=False, sort_keys=True, default=str)
+    # the JSON form (tuples become lists): what is stored is exactly what is compared on the next start
+    return {"sha256": hashlib.sha256(body.encode()).hexdigest(), "count": len(tools), "tools": json.loads(body)}
+
+
+def snapshot() -> dict:
+    """Store the current manifest; write every difference from the previous one to the tool audit log."""
+    from . import tool_registry as reg  # noqa: PLC0415
+    m = manifest()
+    if not reg.writable():
+        return {"stored": False, "sha256": m["sha256"], "changes": []}
+    with _LOCK:
+        prev = reg.read_json(manifest_path(), {})
+        if prev.get("sha256") == m["sha256"]:
+            return {"stored": True, "sha256": m["sha256"], "changes": []}
+        old = prev.get("tools") or {}
+        changes = ([{"tool": n, "change": "added"} for n in m["tools"] if n not in old]
+                   + [{"tool": n, "change": "removed"} for n in old if n not in m["tools"]]
+                   + [{"tool": n, "change": "changed", "fields": sorted(k for k in m["tools"][n]
+                                                                        if m["tools"][n].get(k) != old[n].get(k))}
+                      for n in m["tools"] if n in old and m["tools"][n] != old[n]])
+        reg.write_json(manifest_path(), {**m, "at": int(time.time())})
+    for ch in changes[:200]:
+        reg.audit("contract_" + ch["change"], ch["tool"], "system", ",".join(ch.get("fields") or []), run_id="")
+    return {"stored": True, "sha256": m["sha256"], "changes": changes}

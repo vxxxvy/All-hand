@@ -52,6 +52,11 @@ async def lifespan(_app):
     # Telegram state is durable (app/tg_state.py): deliver what an earlier process left unsent, expire old rows
     # and keep the inbox / outbox moving (re-processes unfinished updates, retries unsent messages)
     tgr = asyncio.create_task(telegram_api.recover_loop()) if telegram_api.enabled() else None
+    try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
+        from . import tool_contract
+        tool_contract.snapshot()
+    except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
+        print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
     yield
     for t in (mon, res, tgr):
         if t:

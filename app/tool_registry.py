@@ -382,16 +382,26 @@ def _refused(name: str, allowed) -> str:
 
 
 async def call(name: str, args, allowed) -> str:
+    """The one gate: name and role, then tier, then the tool's contract (app/tool_contract.py: input schema, limits,
+    timeout, retry, output verification, usage log). Every outcome, including refusals, is logged."""
+    from . import tool_contract
     spec = get(name) if isinstance(name, str) else None
     if spec is None or name not in allowed:
+        tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
+                                 "detail": "unknown" if spec is None else "role", "attempts": 0})
         return _refused(name, allowed)
     eff = effective(spec)
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, "agent", "", args if isinstance(args, (dict, str)) else None)
+        tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused", "detail": "forbidden",
+                                 "attempts": 0})
         return f"خطأ: الأداة '{name}' محظورة بقرار المالك ولا يمكن تشغيلها. أكمل دونها واذكر ذلك في إجابتك."
     if eff.tier == "approval" and not spec.native_approval:
-        return file_request(eff, args)
-    return await execute(eff, args)
+        async def runner(s, a):
+            return file_request(s, a)
+    else:
+        runner = execute
+    return await tool_contract.run(eff, args, runner)
 
 
 def _as_args(spec: ToolSpec, args) -> dict:
@@ -458,7 +468,8 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     t1 = sandbox.WORKSPACE.set(p.get("workspace") or "adhoc")
     t2 = approvals.RUN_ID.set(req.get("run_id", ""))
     try:
-        out = await execute(eff, args)
+        from . import tool_contract
+        out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
     finally:
         sandbox.WORKSPACE.reset(t1)
         approvals.RUN_ID.reset(t2)

@@ -40,6 +40,38 @@ once) and `tool_registry.execute_approved` re-checks that the tool still exists,
 args still match their sha, then executes exactly those arguments once and records done/failed. The result is shown to
 the owner; it is not fed back into the (already finished) run.
 
+## Tool contracts (`app/tool_contract.py`)
+
+The tier says *who* may run a tool; the contract says *how* it runs. Every call (direct, or after the owner approves)
+goes through `tool_contract.run` after the tier decision:
+
+1. **Input**: the size limit (`max_input_bytes`), then a deterministic JSON-Schema subset (type, required, properties,
+   min/maxLength, pattern, enum, minimum/maximum, items) on the *canonical* input — the exact value the tool receives,
+   read the same way `tools.call_builtin` reads it, so every previously accepted form (`{"query": ..}`, a bare string,
+   a single other key, a JSON string for object tools) still works. A violation runs nothing and says which field.
+2. **Per-run limit** (`max_calls_per_run`), counted per run id and tool.
+3. **Timeout** (`timeout_s`, `asyncio.wait_for`), set above the tool's own internal limits.
+4. **Retry**: only idempotent tools (`fetch_url`, `world_bank`), only on transient failures (timeout, 429, 5xx,
+   connection errors), exponential backoff. Search tools are not retried here: they already fall back across
+   providers. MCP tools are never retried (idempotency unknown). Pending approvals and refusals are never retried.
+5. **Output verification** (no model): non-text is converted, an empty success is a failure, `write_file` must carry
+   the sandbox's write confirmation, output longer than `max_output_chars` is cut and says so. Then, in the agent,
+   `gates.post_tool` and `receipts.record` (unchanged).
+6. **Usage log**: one entry per call in `tool_usage.jsonl` next to the vault (0600, rotated at 5 MB) and in memory:
+   tool, contract version, run, task, agent, status (`ok, error, timeout, invalid_input, limit, refused, pending`),
+   attempts, duration, input/output sha256 prefixes and sizes, masked error. Never argument or output values.
+
+`auth` names the credential a tool uses (`TAVILY_API_KEY`, the sandbox token, the owner channel, an approved browser
+session, an MCP server's vault entry) — names only.
+
+The **manifest** (`GET /api/admin/tools/manifest`) is every tool with its full contract and a sha256. It is stored in
+`tool_manifest.json` at startup and on every manifest read; each difference from the previous snapshot (tool added,
+removed, or which fields changed) is written to the tool audit log (`contract_added|removed|changed`).
+`GET /api/admin/tools/usage?tool=&limit=` returns the log and per-tool totals (calls, ok, failed, retried, avg ms).
+
+A test fails if a builtin has no contract, if any manifest entry misses one of the required fields, or if a
+non-idempotent tool is retried.
+
 ## Owner overrides
 
 Stored in `tool_policy.json` next to the vault (`AGOS_TOOLS_DIR`, default `dirname(AGOS_VAULT_PATH)` = `/data/vault`),

@@ -17,7 +17,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import mcp_client, tool_registry
+from . import mcp_client, tool_contract, tool_registry
 from .admin import require_admin
 
 router = APIRouter()
@@ -65,6 +65,22 @@ async def tools_list(request: Request, x_admin_code: str | None = Header(None)):
     require_admin(request, x_admin_code)
     return {"tools": tool_registry.listing(), "tiers": tool_registry.TIER_AR, "side_effects": tool_registry.SIDE_AR,
             "never_auto": list(tool_registry.NEVER_AUTO), "writable": tool_registry.writable()}
+
+
+@router.get("/api/admin/tools/manifest")
+async def tools_manifest(request: Request, x_admin_code: str | None = Header(None)):
+    """Every tool with its full contract (schema, limits, timeout, retry, auth by name, verification) and a hash."""
+    require_admin(request, x_admin_code)
+    return {**tool_contract.manifest(), "snapshot": tool_contract.snapshot()}
+
+
+@router.get("/api/admin/tools/usage")
+async def tools_usage(request: Request, limit: int = 200, tool: str | None = None,
+                      x_admin_code: str | None = Header(None)):
+    """The durable usage log (hashes and sizes, never argument values) and per-tool totals."""
+    require_admin(request, x_admin_code)
+    return {"usage": tool_contract.usage(max(1, min(limit, 1000)), tool), "stats": tool_contract.stats(),
+            "durable": tool_registry.writable()}
 
 
 @router.get("/api/admin/tools/audit")
