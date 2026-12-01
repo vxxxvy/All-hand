@@ -192,7 +192,10 @@ def test_this_repository_is_clean_with_the_reviewed_ignore_list(tmp_path, mode):
     _need_gitleaks()
     if mode == "git":
         _need_full_history()
-    code, out, err, findings = _scan(mode, ROOT, tmp_path / "report.json")
+        source = ROOT
+    else:
+        source = _copy_git_file_set(tmp_path / "files", drop_ignore_file=False)
+    code, out, err, findings = _scan(mode, source, tmp_path / "report.json")
     assert code == 0, [f["Fingerprint"] for f in findings] or err[-2000:]
 
 
@@ -230,19 +233,26 @@ def history_without_ignore_file(tmp_path):
         subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, capture_output=True)
 
 
-@pytest.fixture
-def files_without_ignore_file(tmp_path):
-    """A copy of the CURRENT working tree (tracked + untracked, not ignored, uncommitted edits
-    included) without .gitleaksignore, for the current-files scan."""
+def _copy_git_file_set(dst: Path, *, drop_ignore_file: bool) -> Path:
+    """Copy the files git sees in the working tree (tracked + untracked, minus .gitignore'd,
+    uncommitted edits included) to dst. That is what a clean CI checkout holds when the
+    `secret scan, current files` step runs, before pytest writes __pycache__ (bytecode keeps
+    constant-folded strings, so scanning it would be noise, not the repository)."""
     out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                          cwd=ROOT, check=True, capture_output=True).stdout.decode()
-    dst = tmp_path / "files"
     for rel in filter(None, out.split("\0")):
         src = ROOT / rel
-        if rel == ".gitleaksignore" or not src.is_file() or src.is_symlink():
+        if (drop_ignore_file and rel == ".gitleaksignore") or not src.is_file() or src.is_symlink():
             continue
         (dst / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst / rel)
+    return dst
+
+
+@pytest.fixture
+def files_without_ignore_file(tmp_path):
+    """The current file set without .gitleaksignore, for the unfiltered current-files scan."""
+    dst = _copy_git_file_set(tmp_path / "files", drop_ignore_file=True)
     assert not (dst / ".gitleaksignore").exists()
     return dst
 
