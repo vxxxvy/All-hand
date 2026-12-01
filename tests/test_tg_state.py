@@ -6,6 +6,7 @@ a real second process; tests/test_tg_state_postgres.py runs the store against re
 """
 import asyncio
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -90,13 +91,15 @@ def _no_launch(monkeypatch):
     started = []
 
     async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None,
-                          run_id=None, gate=None):
+                          run_id=None, gate=None, on_start=None):
         started.append(req.goal)
 
         class R:
             id = run_id or f"run{len(started)}"
         if gate:
             await gate(R)
+        if on_start:
+            await on_start(R, False)
         return R()
     monkeypatch.setattr(main, "launch", fake_launch)
     return started
@@ -580,6 +583,7 @@ def test_result_of_a_run_finished_before_restart_is_delivered_once(bot, monkeypa
         return stored.get(rid)
     monkeypatch.setattr(store, "enabled", lambda: True)
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)
     asyncio.run(tg_state.watch("runD", lk["owner"], 555, True))
     asyncio.run(tg_state.watch("runI", lk["owner"], 555, True))
     monkeypatch.setattr(tg_state, "backend", _sqlite_only)
@@ -613,3 +617,24 @@ def test_live_result_is_not_sent_twice_by_two_watchers(bot):
     asyncio.run(telegram._deliver(Done(), 555))
     asyncio.run(telegram._deliver(Done(), 555))
     assert bot.texts().count("انتهت المهمة runF") == 1
+
+
+def test_probe_writes_reads_updates_and_deletes_one_row_and_reports_no_secret(bot, monkeypatch):
+    import subprocess
+    import sys
+    r = asyncio.run(tg_state.probe())
+    assert r["ok"] and r["backend"] == "sqlite" and r["error"] is None
+    assert asyncio.run(tg_state.get_update(r["key"])) is None  # gone
+    env = {**os.environ, "SUPABASE_URL": "", "SUPABASE_SERVICE_KEY": ""}
+    p = subprocess.run([sys.executable, "-m", "app.tg_state", "probe"], capture_output=True, text=True, env=env)
+    assert p.returncode == 0 and json.loads(p.stdout)["ok"] is True
+    assert "KEK" not in p.stdout and os.environ.get("AGOS_BYOK_KEK", "-") not in p.stdout
+
+
+def test_owner_verification_script_is_read_only_apart_from_the_probe_row():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    s = "\n".join(x for x in open(os.path.join(root, "deploy", "p1_1_verify.sh")).read().splitlines()
+                  if not x.lstrip().startswith("#"))  # the commands, not the comments
+    for bad in ("down", "prune", "restart", " rm ", "up -d", "stop", "iptables", "ufw", "drop ", "delete from",
+                "alter ", "grant ", "revoke ", "003_telegram_state"):
+        assert bad not in s.lower(), bad

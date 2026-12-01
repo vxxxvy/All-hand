@@ -27,9 +27,11 @@ def _no_launch(monkeypatch):
     started = []
 
     async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None,
-                          run_id=None, gate=None):
+                          run_id=None, gate=None, on_start=None):
         r = FakeRun(run_id or f"run{len(started) + 1}", owner)
         if gate and not await gate(r):
+            return r
+        if on_start and not await on_start(r, False):
             return r
         started.append(req.goal)
         main.RUNS[r.id] = r
@@ -88,19 +90,303 @@ def test_crash_after_receive_before_processing_the_message_is_processed_after_re
     assert bot.texts().count("AGOS يعمل") == n + 1  # processed once
 
 
-def test_update_that_keeps_failing_is_given_up_and_the_owner_is_told(bot, monkeypatch):
+def test_a_store_outage_never_uses_up_attempts_and_never_drops_the_update(bot, monkeypatch):
     _c, _s, lk = _linked(bot)
 
     async def boom(*a, **k):
         raise tg_state.Unavailable("x")
     monkeypatch.setattr(telegram, "_on_message", boom)
-    feed(21, "/status")  # store "unavailable" mid-way: released for a retry, not lost
-    assert upd_row(21)["status"] == "received"
-    for _ in range(tg_state.MAX_ATTEMPTS):
+    feed(21, "/status")
+    for _ in range(tg_state.MAX_ATTEMPTS + 2):
         asyncio.run(telegram.process_update(tg_state.ukey(telegram._bot(), 21), force=True))
     r = upd_row(21)
-    assert r["status"] == "failed" and r["sealed"] is None
-    assert "بعد عدة محاولات" in bot.texts()
+    assert r["status"] == "received" and r["sealed"] and r["attempts"] == 0  # kept whole, attempts refunded
+    assert "بعد عدة محاولات" not in bot.texts()
+
+
+def test_an_unexpected_error_is_retried_with_the_update_kept_then_given_up_with_a_notice(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    calls = []
+
+    async def boom(*a, **k):
+        calls.append(1)
+        raise KeyError("x")  # a bug, not the store
+    monkeypatch.setattr(telegram, "_on_message", boom)
+    feed(22, "/status")
+    r = upd_row(22)
+    assert r["status"] == "received" and r["sealed"] and r["attempts"] == 1  # NOT erased on the first failure
+    assert json.loads(r["payload"])["last_error"].startswith("KeyError@") and not out(prefix=r["key"])
+    for _ in range(tg_state.MAX_ATTEMPTS - 1):
+        asyncio.run(telegram.process_update(r["key"], force=True))
+    r = upd_row(22)
+    assert len(calls) == tg_state.MAX_ATTEMPTS
+    assert r["status"] == "failed" and r["sealed"] is None and json.loads(r["payload"])["reason"].startswith("KeyError@")
+    assert out(f"{r['key']}:failed")["status"] == "sent" and bot.texts().count("بعد عدة محاولات") == 1
+    asyncio.run(telegram.process_update(r["key"], force=True))  # finished: nothing more
+    assert len(calls) == tg_state.MAX_ATTEMPTS and bot.texts().count("بعد عدة محاولات") == 1
+
+
+def test_a_permanent_error_is_final_at_once_with_the_notice_queued_before_the_copy_is_erased(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+
+    async def bad(*a, **k):
+        raise telegram.Permanent("unusable")
+    monkeypatch.setattr(telegram, "_on_message", bad)
+    feed(23, "/status", crash="inbox.after_failure_notice")  # died after queuing the notice, before erasing
+    r = upd_row(23)
+    assert r["status"] == "processing" and r["sealed"]  # nothing erased yet
+    assert out(f"{r['key']}:failed")["status"] == "sent"
+    restart()
+    monkeypatch.setattr(telegram, "_on_message", bad)
+    recover()
+    r = upd_row(23)
+    assert r["status"] == "failed" and r["sealed"] is None and "permanent" in json.loads(r["payload"])["reason"]
+    assert bot.texts().count("بعد عدة محاولات") == 1  # the notice once, across the crash
+
+
+# ------------------------------------------------------------------ claim -> first save -> executing (the blocker window)
+def _watch_row():
+    [w] = rows("watch")
+    return w, json.loads(w["payload"])
+
+
+@pytest.mark.parametrize("point", ["launch.after_claim", "launch.after_first_save"])
+def test_crash_after_the_claim_before_the_run_executed_starts_the_same_run_again(bot, monkeypatch, point):
+    _c, _s, lk = _linked(bot)
+    started = _no_launch(monkeypatch)
+    feed(60, "اكتب خطة تسويق", crash=point)
+    w, p = _watch_row()
+    assert started == [] and w["status"] == "running" and not p.get("executing")  # claimed, nothing executed
+    rid = w["run_id"]
+    restart()
+    started = _no_launch(monkeypatch)
+    r = recover()
+    assert r["relaunched"] == 1 and started == ["اكتب خطة تسويق"]  # started again, from the stored intent
+    w, p = _watch_row()
+    assert w["run_id"] == rid and p["executing"] and p["relaunches"] == 1  # the same run id, now executing
+    assert rid in main.RUNS and bot.texts().count("بدأتُها الآن بالمعرّف نفسه") == 1
+    assert bot.texts().count("استلمتُ المهمة") == 1  # the replayed update acknowledges once
+    restart()
+    started = _no_launch(monkeypatch)
+    r = recover()  # executing now: never started a second time
+    assert started == [] and r["relaunched"] == 0
+
+
+def test_crash_after_executing_is_recorded_is_never_started_twice_and_the_notice_is_truthful(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    started = _no_launch(monkeypatch)
+    feed(61, "اكتب خطة تسويق", crash="launch.after_executing")
+    w, p = _watch_row()
+    assert p["executing"] and p["record_saved"] is False
+    restart()
+    started = _no_launch(monkeypatch)
+    r = recover()
+    assert started == [] and r["relaunched"] == 0 and r["interrupted"] == 1
+    t = bot.texts()
+    assert "لم يُحفظ لها سجل" in t and "العمل المنجز محفوظ" not in t  # no record: it does not claim one
+    assert not [b for b in bot.sent() if b.get("reply_markup") and f"rs:{w['run_id']}" in json.dumps(b)]
+
+
+def test_with_a_saved_record_and_progress_it_is_resumable_not_restarted(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    started = _no_launch(monkeypatch)
+    feed(62, "اكتب خطة تسويق", crash="launch.after_claim")
+    w, _p = _watch_row()
+    rec = {"id": w["run_id"], "owner": lk["owner"], "status": "running", "heartbeat_at": time.time() - 999,
+           "events": [{"type": "run_started"}], "tasks": {}}
+
+    async def load(rid):
+        return rec if rid == w["run_id"] else None
+    restart()
+    started = _no_launch(monkeypatch)
+    monkeypatch.setattr(store, "enabled", lambda: True)
+    monkeypatch.setattr(tg_state, "backend", _sqlite_only)
+    monkeypatch.setattr(store, "load_checked", load)
+    r = recover()
+    assert started == [] and r["relaunched"] == 0 and "العمل المنجز محفوظ" in bot.texts()
+
+
+def test_an_unreadable_run_store_decides_nothing(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    _no_launch(monkeypatch)
+    feed(63, "اكتب خطة تسويق", crash="launch.after_claim")
+    restart()
+    started = _no_launch(monkeypatch)
+
+    async def down(rid):
+        raise store.Unreachable("x")
+    monkeypatch.setattr(store, "enabled", lambda: True)
+    monkeypatch.setattr(tg_state, "backend", _sqlite_only)
+    monkeypatch.setattr(store, "load_checked", down)
+    r = recover()
+    assert started == [] and r["relaunched"] == 0 and r["interrupted"] == 0
+    assert _watch_row()[0]["status"] == "running"  # untouched: decided once the store answers
+    monkeypatch.setattr(store, "load_checked", lambda rid: asyncio.sleep(0, None))
+    asyncio.run(telegram.tick())
+    assert started == ["اكتب خطة تسويق"]
+
+
+def test_crash_during_relaunch_retries_then_gives_up_with_a_notice_never_twice(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    _no_launch(monkeypatch)
+    feed(64, "اكتب خطة تسويق", crash="launch.after_claim")
+    for _ in range(telegram.MAX_RELAUNCHES):
+        restart()
+        started = _no_launch(monkeypatch)
+        tg_state.ARMED.add("relaunch.after_claim")
+        with pytest.raises(tg_state.Crash):
+            recover()
+        assert started == []
+    restart()
+    started = _no_launch(monkeypatch)
+    recover()
+    w, p = _watch_row()
+    assert started == [] and w["status"] == "abandoned" and w["sealed"] is None
+    assert bot.texts().count("تعذر بدء المهمة") == 1
+
+
+def test_a_run_whose_executing_mark_cannot_be_written_does_not_execute(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    started = _no_launch(monkeypatch)
+    real = tg_state.set_watch
+
+    async def down(rid, status, expect, **kw):
+        if kw.get("executing"):
+            raise tg_state.Unavailable("x")
+        return await real(rid, status, expect, **kw)
+    monkeypatch.setattr(tg_state, "set_watch", down)
+    feed(65, "اكتب خطة تسويق")
+    assert started == [] and not _watch_row()[1].get("executing")
+    monkeypatch.setattr(tg_state, "set_watch", real)
+    asyncio.run(telegram.tick())  # the next pass starts it (same id), once
+    assert started == ["اكتب خطة تسويق"] and _watch_row()[1]["executing"]
+
+
+def test_two_recovering_processes_relaunch_the_run_once(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    _no_launch(monkeypatch)
+    feed(66, "اكتب خطة تسويق", crash="launch.after_claim")
+    w = asyncio.run(tg_state.get_watch(_watch_row()[0]["run_id"]))
+    assert asyncio.run(tg_state.claim_relaunch(w, "procA")) == 1
+    assert asyncio.run(tg_state.claim_relaunch(w, "procB")) is None  # same version read: only one wins
+
+
+# ------------------------------------------------------------------ every message goes through the outbox
+def test_no_message_is_sent_outside_the_outbox():
+    import pathlib
+    import re as _re
+    src = (pathlib.Path(__file__).parent.parent / "app" / "telegram.py").read_text()
+    funcs = {}
+    for m in _re.finditer(r"^(?:async )?def (\w+)", src, _re.M):
+        funcs[m.start()] = m.group(1)
+    starts = sorted(funcs)
+
+    def owner_of(i):
+        return funcs[max(x for x in starts if x <= i)]
+    hits = {owner_of(m.start()) for m in _re.finditer(r'call\("send(Message|Document)"', src)}
+    assert hits == {"_send_parts", "_send_doc"}  # only the outbox sender talks to Telegram
+    for f in ("app/auth.py", "app/monitor.py", "app/main.py", "app/approvals.py"):
+        t = (pathlib.Path(__file__).parent.parent / f).read_text()
+        assert "sendMessage" not in t and "sendDocument" not in t
+
+
+def test_run_event_messages_are_keyed_by_the_run_and_event_and_never_repeated(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    run = FakeRun("runE", lk["owner"])
+    ev = {"type": "task_finished", "task": "t1", "status": "done", "seq": 7}
+    run.tasks = {"t1": {"id": "t1", "title": "جمع الأسعار"}}
+    asyncio.run(telegram._report_durably(run, lk, ev, True))
+    asyncio.run(telegram._report_durably(run, lk, ev, True))  # a second watcher / a retry
+    assert out("ev:runE:a0:7:r1")["status"] == "sent" and bot.texts().count("أُنجزت المهمة الفرعية t1") == 1
+
+
+def test_a_message_that_cannot_be_stored_is_not_sent(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    n = len(bot.sent())
+
+    async def down(*a, **k):
+        raise tg_state.Unavailable("x")
+    monkeypatch.setattr(tg_state, "enqueue", down)
+    with pytest.raises(tg_state.Unavailable):
+        asyncio.run(telegram.say(555, "رسالة لن تُرسل", idem="k1"))
+    assert asyncio.run(telegram.notify_owner("تنبيه")) is False
+    run = FakeRun("runF", lk["owner"])
+    monkeypatch.setattr(telegram, "STATE_TICK", 0)
+    monkeypatch.setattr(telegram, "WATCH_RETRIES", 2)
+    asyncio.run(telegram._report_durably(run, lk, {"type": "provider_switched", "to": "x", "seq": 1}, True))
+    assert len(bot.sent()) == n  # nothing reached Telegram directly
+
+
+def test_an_agent_question_that_cannot_be_queued_is_not_sent_and_the_agent_is_told(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    run = FakeRun("runQ", lk["owner"])
+    main.RUNS["runQ"] = run
+    n = len(bot.sent())
+    real = tg_state.enqueue
+
+    async def down(idem, *a, **k):
+        if idem.startswith("ask:"):
+            raise tg_state.Unavailable("x")
+        return await real(idem, *a, **k)
+    monkeypatch.setattr(tg_state, "enqueue", down)
+    ans = asyncio.run(telegram.ask("runQ", "ما الميزانية؟"))
+    assert "تعذر إرسال السؤال" in ans and len(bot.sent()) == n
+    assert [a["status"] for a in asyncio.run(tg_state.asks_for_run("runQ", lk["owner"]))] == ["cancelled"]
+
+
+def test_a_login_code_telegram_refuses_is_cancelled_not_sent_late(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    monkeypatch.setattr(telegram, "TRANSPORT", httpx.MockTransport(
+        lambda r: httpx.Response(400, json={"ok": False, "description": "Bad Request: chat not found"})))
+    r = asyncio.run(telegram.send(555, "رمز الدخول إلى AGOS: 123456", idem="otp:s1", retry=False))
+    row = out("otp:s1")
+    assert r["ok"] is False and row["status"] == "cancelled" and row["sealed"] is None
+    assert asyncio.run(telegram.flush_outbox()) == 0
+
+
+# ------------------------------------------------------------------ long messages: confirmed parts are not re-sent
+def _long():
+    return "أ" * telegram.MSG_LIMIT + "ب" * telegram.MSG_LIMIT + "ج" * 10
+
+
+def _parts_sent(bot, ch):
+    return sum(1 for b in bot.sent() if b.get("text", "").startswith(ch))
+
+
+def test_a_rejected_part_is_retried_without_resending_the_parts_already_accepted(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    real, fails = bot.handler, {"n": 1}
+
+    def flaky(request):
+        body = json.loads(request.content) if request.content else {}
+        if request.url.path.endswith("/sendMessage") and body.get("text", "").startswith("ب") and fails["n"]:
+            fails["n"] -= 1
+            return httpx.Response(429, json={"ok": False, "description": "Too Many Requests"})
+        return real(request)
+    monkeypatch.setattr(telegram, "TRANSPORT", httpx.MockTransport(flaky))
+    clock = {"t": time.time()}
+    monkeypatch.setattr(tg_state, "now", lambda: clock["t"])
+    asyncio.run(telegram.say(555, _long(), idem="long1"))
+    r = out("long1")
+    assert r["status"] == "pending" and json.loads(r["payload"])["parts_done"] == 1
+    clock["t"] += 5
+    assert asyncio.run(telegram.flush_outbox()) == 1
+    assert out("long1")["status"] == "sent"
+    assert (_parts_sent(bot, "أ"), _parts_sent(bot, "ب"), _parts_sent(bot, "ج")) == (1, 1, 1)
+
+
+def test_crash_between_parts_resends_at_most_that_one_part(bot, monkeypatch):
+    _c, _s, lk = _linked(bot)
+    tg_state.ARMED.add("outbox.after_part")  # part 1 accepted, died before recording it
+    with pytest.raises(tg_state.Crash):
+        asyncio.run(telegram.say(555, _long(), idem="long2"))
+    restart()
+    recover()
+    assert out("long2")["status"] == "sent"
+    assert (_parts_sent(bot, "أ"), _parts_sent(bot, "ب"), _parts_sent(bot, "ج")) == (2, 1, 1)  # the documented limit
+    restart()
+    recover()
+    assert (_parts_sent(bot, "أ"), _parts_sent(bot, "ب"), _parts_sent(bot, "ج")) == (2, 1, 1)
 
 
 # ------------------------------------------------------------------ task launch
@@ -358,6 +644,7 @@ def test_crash_after_run_finished_before_result_queued_delivers_once(bot, monkey
         return data if rid == "runD" else None
     monkeypatch.setattr(store, "enabled", lambda: True)
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)
     monkeypatch.setattr(tg_state, "backend", _sqlite_only)
     asyncio.run(tg_state.watch("runD", lk["owner"], 555, True))
     tg_state.ARMED.add("deliver.after_enqueue")

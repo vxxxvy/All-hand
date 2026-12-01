@@ -304,3 +304,49 @@ def test_kill9_before_a_reply_is_sent_sends_it_once_after_restart(env, monkeypat
     c.kill9()
     assert tg.texts().count("AGOS يعمل") == 1 and {r["status"] for r in _state(env, "outbox")} == {"sent"}
     tg.srv.shutdown()
+
+
+# ------------------------------------------------------------------ the real main.launch: claim -> first save -> executing
+def _watch(env):
+    [w] = _state(env, "watch")
+    return w, json.loads(w["payload"])
+
+
+@pytest.mark.parametrize("point", ["launch.after_claim", "launch.after_first_save"])
+def test_kill9_after_the_claim_before_executing_runs_the_same_task_once_after_restart(env, monkeypatch, point):
+    tg = FakeTelegram()
+    secret = _linked_app(env, tg, monkeypatch)
+    b = App(_crashing(env, point), tg).start()  # the real main.launch (only the model is a stub)
+    assert b.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200
+    b.died_by_itself()
+    w, p = _watch(env)
+    assert w["status"] == "running" and not p.get("executing") and "انتهت المهمة" not in tg.texts()
+    rid = w["run_id"]
+    c = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert _wait(lambda: "انتهت المهمة" in tg.texts(), 20)
+    _wait(lambda: False, 1.0)
+    c.kill9()
+    w, p = _watch(env)
+    assert w["run_id"] == rid and w["status"] == "delivered" and p["relaunches"] == 1 and p["executing"]
+    t = tg.texts()
+    assert t.count(f"انتهت المهمة {rid}") == 1 and t.count("استلمتُ المهمة") == 1 and t.count("بالمعرّف نفسه") == 1
+    d = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()  # once more: nothing is started or sent again
+    assert d.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200
+    _wait(lambda: False, 1.5)
+    d.kill9()
+    assert tg.texts().count(f"انتهت المهمة {rid}") == 1 and len(_state(env, "watch")) == 1
+
+
+def test_kill9_after_executing_began_is_not_run_twice_and_the_notice_does_not_claim_a_record(env, monkeypatch):
+    tg = FakeTelegram()
+    secret = _linked_app(env, tg, monkeypatch)
+    b = App(_crashing(env, "launch.after_executing"), tg).start()
+    assert b.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200
+    b.died_by_itself()
+    c = App({**env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert _wait(lambda: "لم يُحفظ لها سجل" in tg.texts(), 20)
+    _wait(lambda: False, 1.5)
+    c.kill9()
+    w, p = _watch(env)
+    assert w["status"] == "interrupted_notified" and not p.get("relaunches")
+    assert "انتهت المهمة" not in tg.texts() and "العمل المنجز محفوظ" not in tg.texts()

@@ -125,12 +125,15 @@ def test_owner_message_starts_a_run_with_free_router(bot, monkeypatch):
     class R:
         id = "run123"
 
-    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", run_id=None, gate=None):
+    async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", run_id=None, gate=None,
+                          on_start=None):
         seen.update(goal=req.goal, owner=owner, cfg=cfg, source=source, run_id=run_id)
         r = R()
         r.id = run_id or r.id
         if gate:
             await gate(r)
+        if on_start:
+            await on_start(r, False)
         return r
 
     monkeypatch.setattr(main, "launch", fake_launch)

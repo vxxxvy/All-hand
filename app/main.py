@@ -307,12 +307,14 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
 
 
 async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | None = None, prev: dict | None = None,
-                 source: str = "web", llm_factory=None, run_id: str | None = None, gate=None) -> Run:
+                 source: str = "web", llm_factory=None, run_id: str | None = None, gate=None, on_start=None) -> Run:
     """Start a run and return it. One entry point for every channel (web, Telegram, the auto-resumer), so a run
     started from the phone or resumed by the server is the same run, with the same owner, history and checks.
     `run_id`: a caller-chosen id (Telegram derives it from the update, so a re-processed update names the same run).
     `gate`: async (run) -> bool, awaited inside the run's task before its first save and before any step; False means
-    "already started elsewhere / cannot be recorded": the run is dropped without saving or executing anything."""
+    "already started elsewhere / cannot be recorded": the run is dropped without saving or executing anything.
+    `on_start`: async (run, saved) -> bool, awaited after the first save and before the first step (Telegram records
+    there that the run began executing); False: the run is dropped before executing anything."""
     owner_level = bool(getattr(cfg, "owner", cfg.provider == "platform"))  # platform key or the owner's router
     cap = 500 if owner_level else {"free": 25}.get(cfg.provider, DEFAULT_MAX_AGENTS)
     run = Run(goal=prior["goal"] if prior else req.goal.strip(), llm_public=cfg.public(), max_agents=min(req.max_agents or cap, cap),
@@ -397,9 +399,19 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
             llm.on_switch = switched
         if prior and hasattr(getattr(llm, "usage", None), "load"):  # a resumed run continues the count of the run it resumes
             llm.usage.load(prior.get("usage"))
-        beat = asyncio.create_task(heartbeat()) if store.enabled() else None
+        beat = None
         try:
-            await persist()  # visible in history (and detectable as interrupted) from the first second
+            saved = await persist()  # visible in history (and detectable as interrupted) from the first second
+            if on_start is not None:  # the caller records "executing" durably first; if it cannot, nothing executes
+                try:
+                    go_on = await on_start(run, saved)
+                except Exception:  # noqa: BLE001
+                    go_on = False
+                if not go_on:
+                    if RUNS.get(run.id) is run:
+                        RUNS.pop(run.id)
+                    return
+            beat = asyncio.create_task(heartbeat()) if store.enabled() else None
             await Orchestrator(run, llm, persist=persist if store.enabled() else None,
                                prior=prior).execute()
         finally:

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# P1-1 production evidence for the owner. Run on the server from /opt/agos-project (compose project "agos").
+#
+#   sudo bash deploy/p1_1_verify.sh storage   # read-only, before or without migration 003
+#   sudo bash deploy/p1_1_verify.sh grants    # read-only, only AFTER the owner has applied 003
+#   sudo bash deploy/p1_1_verify.sh probe     # writes + deletes ONE throw-away row "probe:<ms>", only after 003
+#
+# Nothing here restarts a container, changes a setting or touches a production row (the probe row is created and
+# deleted by the app itself and expires in 10 minutes in any case). No secret is printed: only mount points,
+# role names, privileges and the app's JSON receipt. Every run writes its output and its sha256 to
+# ./receipts/p1_1_<step>_<UTC>.txt so the result can be attached to the PR as a verifiable receipt.
+set -euo pipefail
+cd "${AGOS_DIR:-/opt/agos-project}"
+STEP="${1:-}"
+APP="${AGOS_APP_SERVICE:-app}"
+DB="${AGOS_DB_SERVICE:-db}"
+REST="${AGOS_REST_SERVICE:-rest}"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p receipts
+OUT="receipts/p1_1_${STEP:-none}_${TS}.txt"
+dc() { docker compose -p agos "$@"; }
+
+storage() {
+  local cid
+  cid="$(dc ps -q "$APP")"
+  echo "## container"; docker inspect "$cid" --format '{{.Name}} image={{.Config.Image}} started={{.State.StartedAt}}'
+  echo "## mounts (docker inspect)"; docker inspect "$cid" --format '{{json .Mounts}}'
+  echo "## env AGOS_TG_STATE_PATH / AGOS_VAULT_PATH (paths only)"
+  dc exec -T "$APP" sh -c 'echo "AGOS_TG_STATE_PATH=${AGOS_TG_STATE_PATH:-<unset>}"; echo "AGOS_VAULT_PATH=${AGOS_VAULT_PATH:-<unset>}"'
+  local dir
+  dir="$(dc exec -T "$APP" python -c 'import os; from app import tg_state; print(os.path.dirname(tg_state.sqlite_path()))')"
+  echo "## findmnt -T $dir (inside the app container)"
+  dc exec -T "$APP" sh -c "findmnt -T '$dir' || cat /proc/self/mountinfo | grep -F ' $dir ' || true"
+  echo "## writable by the app user"
+  dc exec -T "$APP" sh -c "id; test -w '$dir' && echo writable=yes || echo writable=NO"
+  echo "## /health -> telegram_state"
+  dc exec -T "$APP" python -c 'import json, os, urllib.request; h = json.load(urllib.request.urlopen("http://127.0.0.1:%s/health" % os.environ.get("PORT", "8000"), timeout=10)); print(json.dumps(h.get("telegram_state"), ensure_ascii=False))'
+}
+
+grants() {
+  echo "## PostgREST anon role (db-anon-role)"
+  dc exec -T "$REST" sh -c 'echo "PGRST_DB_ANON_ROLE=${PGRST_DB_ANON_ROLE:-<unset>}"'
+  echo "## table, RLS, policies"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select 'table=' || coalesce(to_regclass('public.telegram_state')::text, 'MISSING'),
+    'rls=' || (select relrowsecurity from pg_class where oid = 'public.telegram_state'::regclass),
+    'policies=' || (select count(*) from pg_policies where schemaname = 'public' and tablename = 'telegram_state')"
+  echo "## grants on public.telegram_state"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select grantee || ': ' || string_agg(privilege_type, ',' order by privilege_type)
+    from information_schema.role_table_grants where table_schema = 'public' and table_name = 'telegram_state' group by grantee order by grantee"
+  echo "## effective privileges per role (has_table_privilege), bypassrls"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select r.rolname || ' bypassrls=' || r.rolbypassrls
+    || ' select=' || has_table_privilege(r.rolname, 'public.telegram_state', 'select')
+    || ' insert=' || has_table_privilege(r.rolname, 'public.telegram_state', 'insert')
+    || ' update=' || has_table_privilege(r.rolname, 'public.telegram_state', 'update')
+    || ' delete=' || has_table_privilege(r.rolname, 'public.telegram_state', 'delete')
+    from pg_roles r where r.rolname in ('service_role', 'anon', 'authenticated', 'authenticator') order by 1"
+}
+
+probe() {
+  echo "## app probe with the production configuration (write/read/update/delete one row, then gone)"
+  dc exec -T "$APP" python -m app.tg_state probe
+  echo "## the probe row is gone"
+  dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select 'probe_rows_left=' || count(*) from public.telegram_state where key like 'probe:%'"
+}
+
+case "$STEP" in
+  storage|grants|probe) ;;
+  *) echo "usage: $0 storage|grants|probe" >&2; exit 2 ;;
+esac
+{ echo "# P1-1 $STEP $TS host=$(hostname) commit=$(git rev-parse HEAD 2>/dev/null || echo n/a)"; "$STEP"; } 2>&1 | tee "$OUT"
+sha256sum "$OUT" | tee "$OUT.sha256"

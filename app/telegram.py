@@ -24,12 +24,23 @@ State (app/tg_state.py)
 - Answers: saved first (question row), then the chat's pending pointer closed, then the waiting agent woken, then the
   owner told. A crash between any two steps is completed by re-processing; the pointer never closes before the
   answer exists (a stale open pointer is closed on the next read).
-- Tasks: the watch row (where the result goes) is written before the run is started, and the run claims it
-  (registered -> running) before its first step; if the row cannot be written, nothing starts.
-- Outbox: replies to an update and every result are queued rows, sent with retries; "sent" is recorded only after
-  Telegram answered ok. Guarantee: at least once, de-duplicated per message key. Telegram has no idempotency key, so
-  a crash after Telegram accepted a message but before "sent" was saved sends that one message again (bounded: one
-  message, once per such crash). Never: a message recorded as sent that Telegram did not accept.
+- Tasks: the watch row (where the result goes, and the sealed launch intent: goal / resume source) is written before
+  the run is started; if it cannot be written, nothing starts. Then: claim (registered -> running, CAS) -> the run
+  record saved (first persist) -> "executing" marked on the watch -> the first step. A crash before "executing" is
+  recovered by starting the same run id again from the stored intent (claim_relaunch: one process wins, at most
+  MAX_RELAUNCHES); a crash after it is never re-executed automatically: the owner is told, with a resume button only
+  if a run record exists, and honestly without one otherwise.
+- Outbox only: every outgoing message (replies, agent questions, progress, results, approvals, OTP) is a queued row
+  first, under a stable key (update key + sequence, run id + event seq, question id, request id ...); if it cannot be
+  queued it is not sent, and the work that wanted to send it stays recoverable (update released, event retried).
+  "sent" is recorded only after Telegram answered ok. A long text is split; each part accepted by Telegram is
+  recorded (parts_done) before the next one is sent, so a retry resumes after the last accepted part. Guarantee: at
+  least once per part. Telegram has no idempotency key: a crash after Telegram accepted a part but before it was
+  recorded sends that one part again (bounded: one part, once per such crash). Never: a message or part recorded as
+  sent that Telegram did not accept.
+- Errors while processing an update: a store outage is transient and retried without limit (refunded attempt); any
+  other error is retried up to tg_state.MAX_ATTEMPTS; a permanent error (or the attempts exhausted) stores the
+  reason, queues a durable failure notice to the owner, and only then marks the update failed and clears its body.
 - Approvals and intake answers: the saved decision is the truth; it becomes "applied" only after the run saved it.
 - Process memory holds only wake-up handles (_WAITERS) and watcher tasks (_WATCH); neither is a source of truth.
 - If the store cannot be reached the webhook answers 503 (Telegram delivers the update again later) and no message is
@@ -71,14 +82,16 @@ PROTECTED = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "TELEGRAM_LINK", "
 _WAITERS: dict = {}  # question id -> asyncio future of the agent waiting in this process (not the question itself)
 _WATCH: dict = {}  # run id -> watcher task (its durable side is the "watch" row)
 UPDATE: contextvars.ContextVar = contextvars.ContextVar("telegram_update", default=None)  # inbox key being processed
-_SEQ: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_seq", default=None)  # replies of that update
+_BASE: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_base", default=None)  # what replies derive from
+_SEQ: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_seq", default=None)  # position of the reply in it
 INSTANCE = secrets.token_hex(6)  # this process; an inbox lease held by another instance id is a dead process's
 RETRY_AFTER = 10  # seconds: an update still "received" this long after arriving is processed by the state loop
 STATE_TICK = 5
 FINAL = ("done", "partial", "failed", "cancelled", "needs_input")
 LOG = logging.getLogger("agos.telegram")
 STATS = {"update_errors": 0, "received": 0, "rejected": 0, "sent": 0, "send_errors": 0, "runs_started": 0, "secrets_stored": 0,
-         "duplicates": 0, "state_errors": 0, "recovered": 0, "replayed": 0, "outbox_retries": 0}
+         "duplicates": 0, "state_errors": 0, "recovered": 0, "replayed": 0, "outbox_retries": 0, "relaunched": 0,
+         "update_failures": 0, "unkeyed_messages": 0}
 STATE_DOWN = "لم أستطع الوصول إلى سجل المحادثة الدائم الآن، فلم أعالج رسالتك. أعد إرسالها بعد قليل."
 
 
@@ -144,25 +157,33 @@ async def call(method: str, payload: dict | None = None, files: dict | None = No
     return body
 
 
-async def send(chat_id: int, text: str, buttons: list | None = None) -> dict:
-    """One message (long texts are split). Buttons: [[(label, callback_data), ...], ...] on the last part."""
-    parts = [text[i:i + MSG_LIMIT] for i in range(0, max(1, len(text)), MSG_LIMIT)] or [""]
-    out = {}
-    for n, part in enumerate(parts[:6]):
-        p = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
-        if buttons and n == len(parts[:6]) - 1:
-            p["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
-        out = await call("sendMessage", p)
-        if out.get("ok"):
-            STATS["sent"] += 1
-    return out
+async def send(chat_id: int, text: str, buttons: list | None = None, idem: str | None = None,
+               retry: bool = True, run_id: str | None = None) -> dict:
+    """One message (long texts are split; buttons [[(label, callback_data), ...], ...] on the last part). Like every
+    outgoing message it goes through the outbox: stored first, sent, recorded "sent" only on Telegram's ok, retried
+    otherwise. `idem`: its stable key (the same key twice = one message). `retry=False`: a message that must not
+    arrive late (a login code): if Telegram refuses it now it is cancelled, not retried. Raises tg_state.Unavailable
+    if it cannot be stored: then nothing is sent."""
+    if not idem:
+        STATS["unkeyed_messages"] += 1  # durable and retried, but not de-duplicated against a caller's retry
+        idem = "x:" + secrets.token_hex(8)
+    lk = link() if enabled() else None
+    await tg_state.enqueue(idem, (lk or {}).get("owner") or "", chat_id, run_id, "sendMessage",
+                           {"text": text, "buttons": buttons})
+    return await _send_out(tg_state.okey(idem), retry=retry) or {"ok": None}
 
 
-async def notify_owner(text: str, buttons: list | None = None) -> bool:
+async def notify_owner(text: str, buttons: list | None = None, idem: str | None = None) -> bool:
+    """A message to the owner from outside a conversation (alerts, new requests). True only if Telegram accepted
+    it now; otherwise it stays queued and is retried. Never sent if it could not be stored."""
     lk = link() if enabled() else None
     if not lk:
         return False
-    return bool((await send(lk["chat_id"], text, buttons)).get("ok"))
+    try:
+        return (await send(lk["chat_id"], text, buttons, idem=idem)).get("ok") is True
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return False
 
 
 # ------------------------------------------------------------------ admin API
@@ -340,50 +361,88 @@ async def process_update(key: str, force: bool = False) -> str | None:
         return None
     if not got:
         return None
-    if got.get("failed"):  # failed MAX_ATTEMPTS times: given up, and the owner is told (never silently dropped)
-        lk = link() if enabled() else None
-        if lk:
-            await _enqueue_send(f"{key}:gaveup", lk, "تعذر علي معالجة رسالة منك بعد عدة محاولات، فتوقفت عن "
-                                                     "إعادة المحاولة. أعد إرسالها إن كانت ما زالت مطلوبة.")
-        return "failed"
+    if got.get("exhausted"):  # MAX_ATTEMPTS used up: given up, and the owner is told (never silently dropped)
+        return await _give_up(key, got.get("error") or "attempts")
     if got["attempts"] > 1:
         STATS["replayed"] += 1
-    final = await _handle(key, got.get("body") or {})
-    if final == "retry":
+    if got.get("body") is None:  # the stored copy cannot be read (key changed, row damaged): retrying cannot help
+        return await _give_up(key, "permanent: stored update unreadable")
+    kind, reason = await _handle(key, got["body"])
+    if kind == "done":
+        try:
+            await tg_state.finish_update(key, "done")
+        except tg_state.Unavailable:
+            STATS["state_errors"] += 1  # processed; re-processing it is idempotent
+        return "done"
+    outage = reason == STORE_DOWN  # the store itself: not the update's fault, does not use up an attempt
+    if kind == "permanent" or (not outage and got["attempts"] >= tg_state.MAX_ATTEMPTS):
+        return await _give_up(key, reason)
+    try:  # transient (a dependency or the store, a bug a deploy may fix): kept whole and taken again later
+        await tg_state.release_update(key, RETRY_AFTER * got["attempts"], error=reason, refund=outage)
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1  # the lease expires; the state loop takes it again
+    return "received"
+
+
+class Permanent(Exception):
+    """An update that can never be processed (retrying cannot change the outcome)."""
+
+
+STORE_DOWN = "state store unavailable"
+
+
+async def _give_up(key: str, reason: str) -> str:
+    """Final failure: the reason is recorded and the owner's notice is queued in the outbox BEFORE the stored update
+    is marked failed and its sealed copy erased. If the notice cannot be stored, nothing is erased (retried later)."""
+    STATS["update_failures"] += 1
+    lk = link() if enabled() else None
+    try:
+        if lk:
+            await send(lk["chat_id"], "تعذر علي معالجة رسالة منك بعد عدة محاولات، فتوقفت عن إعادة المحاولة. "
+                                      "أعد إرسالها إن كانت ما زالت مطلوبة.", idem=f"{key}:failed")
+        tg_state.crashpoint("inbox.after_failure_notice")
+        await tg_state.fail_update(key, reason)
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
         try:
             await tg_state.release_update(key, RETRY_AFTER)
         except tg_state.Unavailable:
-            STATS["state_errors"] += 1  # the lease expires; the state loop takes it again
+            pass
         return "received"
-    try:
-        await tg_state.finish_update(key, final)
-    except tg_state.Unavailable:
-        STATS["state_errors"] += 1  # processed; re-processing it is idempotent
-    return final
+    return "failed"
 
 
-async def _handle(key: str | None, upd: dict) -> str:
-    tok, stok = UPDATE.set(key), _SEQ.set([0])
+def _where(e: BaseException) -> str:
+    tb = e.__traceback__
+    while tb and tb.tb_next:
+        tb = tb.tb_next
+    # the type and the code line only: an exception message could quote the owner's text
+    return f"{type(e).__name__}@{tb.tb_lineno if tb else '?'}"
+
+
+async def _handle(key: str | None, upd: dict) -> tuple[str, str | None]:
+    """("done" | "transient" | "permanent", reason). Store outages, network errors and unexpected exceptions are
+    transient (retried up to MAX_ATTEMPTS, the stored update kept); Permanent is final at once."""
+    tok, toks = UPDATE.set(key), _scope(key)
     try:
         if "callback_query" in upd:
             await _on_callback(upd["callback_query"])
         elif "message" in upd:
             await _on_message(upd["message"])
-        return "done"
+        return "done", None
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
-        return "retry"  # the store went away mid-way: the stored update is processed again later
+        return "transient", STORE_DOWN
+    except Permanent as e:
+        STATS["update_errors"] += 1
+        return "permanent", "permanent: " + _where(e)
     except Exception as e:  # noqa: BLE001 - one bad update must not break the bot
         STATS["update_errors"] += 1
-        tb = e.__traceback__
-        while tb and tb.tb_next:
-            tb = tb.tb_next
-        # the type and the code line only: an exception message could quote the owner's text
-        LOG.warning("telegram update failed: %s at line %s", type(e).__name__, tb.tb_lineno if tb else "?")
-        return "failed"
+        LOG.warning("telegram update failed: %s", _where(e))
+        return "transient", _where(e)
     finally:
         UPDATE.reset(tok)
-        _SEQ.reset(stok)
+        _unscope(toks)
 
 
 async def handle_update(upd: dict) -> None:
@@ -415,38 +474,43 @@ async def _route(compute) -> dict:
 
 # ------------------------------------------------------------------ replies (outbox)
 def _idem() -> str | None:
-    key, seq = UPDATE.get(), _SEQ.get()
-    if not key or seq is None:
+    base, seq = _BASE.get(), _SEQ.get()
+    if not base or seq is None:
         return None
     seq[0] += 1
-    return f"{key}:r{seq[0]}"
+    return f"{base}:r{seq[0]}"
+
+
+def _scope(base: str | None):
+    """Messages sent from here on are keyed by `base` (an inbox update, or a run event) and their position."""
+    return _BASE.set(base), _SEQ.set([0] if base else None)
+
+
+def _unscope(toks) -> None:
+    _BASE.reset(toks[0])
+    _SEQ.reset(toks[1])
 
 
 async def say(cid: int, text: str, buttons: list | None = None, idem: str | None = None) -> dict:
-    """A reply. While an update is processed it goes through the outbox under a key derived from the update and the
-    reply's position, so a re-processed update does not repeat replies already sent. Outside an update: sent now."""
-    idem = idem or _idem()
-    lk = link() if enabled() else None
-    if not idem or not lk:
-        return await send(cid, text, buttons)
-    try:
-        await tg_state.enqueue(idem, lk["owner"], cid, None, "sendMessage", {"text": text, "buttons": buttons})
-    except tg_state.Unavailable:
-        STATS["state_errors"] += 1
-        return await send(cid, text, buttons)
-    return await _send_out(tg_state.okey(idem)) or {"ok": None}
+    """A message in a conversation. Its outbox key is given, or derived from what is being processed: the update
+    (a re-processed update repeats no reply already sent) or the run event (a second watcher or recovery repeats
+    nothing). If it cannot be stored it is not sent: Unavailable propagates and the caller's work is retried."""
+    return await send(cid, text, buttons, idem=idem or _idem())
 
 
 async def _enqueue_send(idem: str, lk: dict, text: str, buttons: list | None = None, run_id: str | None = None,
                         cid: int | None = None) -> None:
-    await tg_state.enqueue(idem, lk["owner"], lk["chat_id"] if cid is None else cid, run_id, "sendMessage",
-                           {"text": text, "buttons": buttons})
-    await _send_out(tg_state.okey(idem))
+    await send(lk["chat_id"] if cid is None else cid, text, buttons, idem=idem, run_id=run_id)
 
 
-async def _send_out(key: str) -> dict | None:
+def _parts(text: str) -> list[str]:
+    return [text[i:i + MSG_LIMIT] for i in range(0, max(1, len(text)), MSG_LIMIT)][:6] or [""]
+
+
+async def _send_out(key: str, retry: bool = True) -> dict | None:
     """Send one outbox message under a lease. Recorded "sent" only with Telegram's ok in hand; anything else is
-    a retry (backoff) and, after OUT_MAX_ATTEMPTS, "dead" (kept, counted in /health)."""
+    a retry (backoff) and, after OUT_MAX_ATTEMPTS, "dead" (kept, counted in /health). A long message is sent part by
+    part, each confirmed part recorded before the next: a retry continues after the last confirmed part."""
     try:
         it = await tg_state.lease_out(key, INSTANCE)
     except tg_state.Unavailable:
@@ -456,38 +520,50 @@ async def _send_out(key: str) -> dict | None:
         return None
     tg_state.crashpoint("outbox.before_send")
     c = it["content"] or {}
-    if it["method"] == "sendDocument":
-        r = await _send_doc(it["chat_id"], c)
-    else:
-        r = await _send_parts(it["chat_id"], c.get("text") or "", c.get("buttons"))
-    tg_state.crashpoint("outbox.after_send")
+    rev = it["rev"]
     try:
+        if it["method"] == "sendDocument":
+            r = await _send_doc(it["chat_id"], c)
+        else:
+            r, rev = await _send_parts(key, it, c.get("text") or "", c.get("buttons"))
+        if rev is None:
+            return r  # the lease was lost (another sender took over): nothing more is recorded here
+        tg_state.crashpoint("outbox.after_send")
         if r.get("ok") is True:
-            await tg_state.out_sent(key, it["rev"], {"message_id": (r.get("result") or {}).get("message_id")
-                                                     if isinstance(r.get("result"), dict) else None})
+            STATS["sent"] += 1
+            await tg_state.out_sent(key, rev, {"message_id": (r.get("result") or {}).get("message_id")
+                                               if isinstance(r.get("result"), dict) else None})
+        elif not retry:
+            await tg_state.out_cancel(key, rev, str(r.get("description") or "not ok"))
         else:
             STATS["outbox_retries"] += 1
-            await tg_state.out_failed(key, it["rev"], str(r.get("description") or "not ok"), it["attempts"])
+            await tg_state.out_failed(key, rev, str(r.get("description") or "not ok"), it["attempts"])
         if it.get("run_id"):
             await _maybe_delivered(it["run_id"])
     except tg_state.Unavailable:
         STATS["state_errors"] += 1  # the lease expires and the message is retried (at least once)
+        return None
     return r
 
 
-async def _send_parts(chat_id: int, text: str, buttons: list | None) -> dict:
-    """Like send(), but stops at the first part Telegram did not accept (the whole message is then retried)."""
-    parts = [text[i:i + MSG_LIMIT] for i in range(0, max(1, len(text)), MSG_LIMIT)][:6] or [""]
-    out = {}
-    for n, part in enumerate(parts):
-        p = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
+async def _send_parts(key: str, it: dict, text: str, buttons: list | None) -> tuple[dict, str | None]:
+    """The parts not yet confirmed, in order. Stops at the first part Telegram did not accept. Returns Telegram's
+    last answer and the row version to record the outcome on (None: the lease was lost)."""
+    parts, rev, out = _parts(text), it["rev"], {}
+    for n in range(min(it.get("parts_done") or 0, len(parts) - 1), len(parts)):
+        p = {"chat_id": it["chat_id"], "text": parts[n], "disable_web_page_preview": True}
         if buttons and n == len(parts) - 1:
             p["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
         out = await call("sendMessage", p)
         if out.get("ok") is not True:
-            return out
-        STATS["sent"] += 1
-    return out
+            return out, rev
+        if n < len(parts) - 1:
+            tg_state.crashpoint("outbox.after_part")
+            mid = (out.get("result") or {}).get("message_id") if isinstance(out.get("result"), dict) else None
+            rev = await tg_state.out_part(key, rev, n + 1, mid)
+            if rev is None:
+                return out, None
+    return out, rev
 
 
 async def flush_outbox() -> int:
@@ -816,20 +892,30 @@ def _run_id_for(kind: str) -> str | None:
     return hashlib.sha256(f"{key}|{kind}".encode()).hexdigest()[:12] if key else None
 
 
-async def _launch_once(cid: int, lk: dict, kind: str, make):
-    """Start at most one run for the update being processed. The watch row (where the result goes) is written
-    first; the run claims it (registered -> running) inside its own task before any step. Returns (run, state):
-    "started", "duplicate" (an earlier attempt started it), or raises Unavailable (nothing started; retried)."""
+# Lifecycle of a Telegram-started run (the watch row is its recovery record):
+#   registered (intent sealed in the row) -> claimed by the run's task: running (holder = this process)
+#   -> first save of the run record -> "executing" recorded in the watch row -> the run executes.
+# A process that dies after the claim and before "executing" leaves a run that did nothing durable: recovery starts
+# it again from the intent, under the same run id (claim_relaunch: one recovering process wins). After "executing"
+# it is never started again automatically: the owner is told, truthfully, whether its record was saved.
+MAX_RELAUNCHES = 2
+
+
+async def _launch_once(cid: int, lk: dict, kind: str, make, intent: dict | None = None):
+    """Start at most one run for the update being processed. The watch row (where the result goes, and what to
+    start) is written first; the run claims it (registered -> running) inside its own task before any step.
+    Returns (run, state): "started", "duplicate" (an earlier attempt started it), or raises Unavailable (nothing
+    started; retried)."""
     from . import main
     rid = _run_id_for(kind)
     if rid is None:  # not from a stored update (direct internal call): no recovery record to key it on
-        return await make(None, None), "started"
+        return await make(None, None, None), "started"
     if rid in main.RUNS:
         return main.RUNS[rid], "duplicate"
     w = await tg_state.get_watch(rid)
     if w and w["status"] != "registered":
         return None, "duplicate"  # started by an earlier attempt (that process died: reconciled from the watch row)
-    await tg_state.register_watch(rid, lk["owner"], cid, True, origin=UPDATE.get())
+    await tg_state.register_watch(rid, lk["owner"], cid, True, origin=UPDATE.get(), intent=intent)
     tg_state.crashpoint("launch.after_register")
     fut = asyncio.get_running_loop().create_future()
     here = asyncio.current_task()
@@ -837,15 +923,17 @@ async def _launch_once(cid: int, lk: dict, kind: str, make):
     async def gate(run) -> bool:
         if asyncio.current_task() is not here:  # the run's own task: its messages are not replies to this update
             UPDATE.set(None)
-            _SEQ.set(None)
+            _scope(None)
         try:
-            ok = await tg_state.start_watch(run.id)
+            ok = await tg_state.start_watch(run.id, INSTANCE)
         except tg_state.Unavailable:
             ok = None
+        if ok:
+            tg_state.crashpoint("launch.after_claim")
         if not fut.done():
             fut.set_result(ok)
         return bool(ok)
-    run = await make(rid, gate)
+    run = await make(rid, gate, _on_start)
     try:  # the gate is the first thing the run's task does
         res = await asyncio.wait_for(asyncio.shield(fut), 30)
     except asyncio.TimeoutError:
@@ -859,21 +947,55 @@ async def _launch_once(cid: int, lk: dict, kind: str, make):
     return run, "started"
 
 
+async def _on_start(run, saved: bool) -> bool:
+    """main.launch on_start: after the run's first save, before its first step. "executing" is recorded in the watch
+    row (with whether the run record was saved); if it cannot be, the run does not execute (recovery starts it)."""
+    tg_state.crashpoint("launch.after_first_save")
+    try:
+        ok = await tg_state.set_watch(run.id, "running", ("running",), executing=True, record_saved=bool(saved))
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return False
+    tg_state.crashpoint("launch.after_executing")
+    return ok
+
+
+def _maker(lk: dict, intent: dict):
+    """How to start what `intent` says (a new task, or the resumption of a stopped run). The same function serves
+    the first start and a recovery start, so both start the same thing."""
+    from . import main
+    cfg = _cfg(lk)
+    if intent["kind"] == "task":
+        req = main.RunRequest(goal=intent["goal"][:20000], memory_space=intent.get("memory_space"),
+                              approve_plan=bool(intent.get("approve_plan")))
+
+        async def make(rid, gate, on_start):
+            return await main.launch(req, lk["owner"], cfg, source="telegram", run_id=rid, gate=gate,
+                                     on_start=on_start)
+        return make
+
+    async def make(rid, gate, on_start):
+        prior = await main._resumable(intent["from"], lk["owner"])
+        return await main.launch(main.RunRequest(goal=prior["goal"], resume_from=intent["from"],
+                                                 memory_space=lk.get("memory_space")),
+                                 lk["owner"], cfg, prior=prior, source="telegram", run_id=rid, gate=gate,
+                                 on_start=on_start)
+    return make
+
+
 async def start_task(cid: int, lk: dict, goal: str):
     from . import main
     if main._running() >= main.MAX_CONCURRENT_RUNS:
         await say(cid, "الخادم مشغول بمهام أخرى الآن؛ أرسل المهمة بعد قليل.")
         return None
+    intent = {"kind": "task", "goal": goal[:20000], "memory_space": lk.get("memory_space"),
+              "approve_plan": bool(lk.get("approve_plan"))}
     try:
-        cfg = _cfg(lk)
+        make = _maker(lk, intent)
     except Exception as e:  # noqa: BLE001
         await say(cid, f"لا يمكن البدء: {e}")
         return None
-    req = main.RunRequest(goal=goal[:20000], memory_space=lk.get("memory_space"), approve_plan=bool(lk.get("approve_plan")))
-
-    async def make(rid, gate):
-        return await main.launch(req, lk["owner"], cfg, source="telegram", run_id=rid, gate=gate)
-    run, state = await _launch_once(cid, lk, "task", make)
+    run, state = await _launch_once(cid, lk, "task", make, intent)
     if UPDATE.get():
         try:
             await tg_state.note_update(UPDATE.get(), _run_id_for("task"))
@@ -887,14 +1009,9 @@ async def start_task(cid: int, lk: dict, goal: str):
 async def resume_task(cid: int, lk: dict, run_id: str):
     from . import main
     try:
-        prior = await main._resumable(run_id, lk["owner"])
-        cfg = _cfg(lk)
-
-        async def make(rid, gate):
-            return await main.launch(main.RunRequest(goal=prior["goal"], resume_from=run_id,
-                                                     memory_space=lk.get("memory_space")),
-                                     lk["owner"], cfg, prior=prior, source="telegram", run_id=rid, gate=gate)
-        run, state = await _launch_once(cid, lk, f"resume:{run_id}", make)
+        await main._resumable(run_id, lk["owner"])  # checked before anything is registered
+        intent = {"kind": "resume", "from": run_id}
+        run, state = await _launch_once(cid, lk, f"resume:{run_id}", _maker(lk, intent), intent)
     except tg_state.Unavailable:
         raise
     except HTTPException as e:
@@ -921,10 +1038,13 @@ def on_launch(run, source: str) -> None:
     _WATCH[run.id] = asyncio.create_task(_watch(run, lk, verbose=source in ("telegram", "auto_resume")))
 
 
+WATCH_RETRIES = 30  # an event whose messages cannot be stored is retried this many times (STATE_TICK apart)
+
+
 async def _watch(run, lk: dict, verbose: bool) -> None:
     cid = lk["chat_id"]
     UPDATE.set(None)  # this task's messages are not replies to the update that may have started the run
-    _SEQ.set(None)
+    _scope(None)
     q = run.subscribe()
     try:
         try:  # the durable side (Telegram runs: written before the run started; web runs: now)
@@ -932,15 +1052,33 @@ async def _watch(run, lk: dict, verbose: bool) -> None:
         except tg_state.Unavailable:
             STATS["state_errors"] += 1
         for ev in list(run.events):
-            await _report(run, lk, ev, verbose)
+            await _report_durably(run, lk, ev, verbose)
         while True:
             ev = await q.get()
-            await _report(run, lk, ev, verbose)
+            await _report_durably(run, lk, ev, verbose)
             if ev["type"] in ("run_finished",):
                 return
     finally:
         run.unsubscribe(q)
         _WATCH.pop(run.id, None)
+
+
+async def _report_durably(run, lk: dict, ev: dict, verbose: bool) -> None:
+    """One run event to the owner. Its messages are keyed by the run, the event and their position in it (a second
+    watcher or a retry repeats none of them). Nothing is sent unless it is stored first: while the store is down the
+    event is retried; the final result is also queued by the state loop from the watch row."""
+    toks = _scope(f"ev:{run.id}:a{getattr(run, 'tg_attempt', 0)}:{ev.get('seq', ev.get('type'))}")
+    try:
+        for n in range(WATCH_RETRIES):
+            try:
+                await _report(run, lk, ev, verbose)
+                return
+            except tg_state.Unavailable:
+                STATS["state_errors"] += 1
+                _SEQ.get()[0] = 0  # the same messages, under the same keys
+                await asyncio.sleep(STATE_TICK)
+    finally:
+        _unscope(toks)
 
 
 def _lineage(run) -> list[str]:
@@ -1272,7 +1410,7 @@ def on_request(r: dict) -> None:
     if enabled() and link():
         asyncio.get_running_loop().create_task(notify_owner(
             f"طلب جديد يحتاج موافقتك ({approvals.KINDS.get(r['kind'], r['kind'])}): {r['title']}",
-            [[("وافق", f"ra:{r['id']}"), ("ارفض", f"rr:{r['id']}")]]))
+            [[("وافق", f"ra:{r['id']}"), ("ارفض", f"rr:{r['id']}")]], idem=f"req:{r['id']}"))
 
 
 async def _decide_request(cid: int, req_id: str, approve: bool) -> None:
@@ -1348,11 +1486,20 @@ async def ask(run_id: str, question: str, sensitive_name: str | None = None) -> 
             return "تعذر حفظ السؤال في سجل المحادثة الآن؛ تابع بافتراض موسوم واذكره في ناتجك."
         await run.emit("owner_question", {"qid": qid, "question": question[:600], "channel": "telegram",
                                           "sensitive": bool(sensitive_name)})
-        if sensitive_name:
-            await say(cid, f"سؤال من فريق المهمة {run_id}: {question[:600]}\n\nأرسل القيمة في رسالة واحدة؛ ستُحفظ في الخزنة باسم "
-                            f"{sensitive_name} وتُحذف رسالتك، ولن يراها أي وكيل.")
-        else:
-            await say(cid, f"سؤال من فريق المهمة {run_id}:\n{question[:600]}\n\nاكتب ردك هنا.")
+        try:
+            if sensitive_name:
+                await say(cid, f"سؤال من فريق المهمة {run_id}: {question[:600]}\n\nأرسل القيمة في رسالة واحدة؛ ستُحفظ في "
+                               f"الخزنة باسم {sensitive_name} وتُحذف رسالتك، ولن يراها أي وكيل.", idem=f"ask:{qid}")
+            else:
+                await say(cid, f"سؤال من فريق المهمة {run_id}:\n{question[:600]}\n\nاكتب ردك هنا.", idem=f"ask:{qid}")
+        except tg_state.Unavailable:  # the question could not be queued: it was not sent, so nobody can answer it
+            STATS["state_errors"] += 1
+            try:
+                await tg_state.end_ask(qid, "cancelled")
+            except tg_state.Unavailable:
+                pass
+            await run.emit("owner_answer_timeout", {"qid": qid})
+            return "تعذر إرسال السؤال إلى المالك الآن؛ تابع بافتراض موسوم واذكره في ناتجك."
         try:
             answer = await asyncio.wait_for(fut, ASK_TIMEOUT)
             await run.emit("owner_answered", {"qid": qid, "sensitive": bool(sensitive_name)})
@@ -1391,18 +1538,24 @@ async def recover() -> dict:
         if await process_update(u["key"], force=force):
             out["updates"] += 1
     r = await reconcile(lk)
-    out["delivered"], out["interrupted"] = r["queued"], r["interrupted"]
+    out["delivered"], out["interrupted"], out["relaunched"] = r["queued"], r["interrupted"], r["relaunched"]
     out["sent"] = await flush_outbox()
     STATS["recovered"] += out["updates"] + out["delivered"] + out["interrupted"]
     return out
 
 
+def _progress(data: dict | None) -> bool:
+    """The stored run record holds something done (an event, a task, an end), not only its first save."""
+    return bool(data) and bool(data.get("events") or data.get("tasks") or data.get("finished_at"))
+
+
 async def reconcile(lk: dict) -> dict:
     """Every open watch whose run is not running here: a finished run's result is queued (keyed by the run: never
-    twice); an interrupted one gets one notice with a resume button; a watch registered by an update that ended
-    without starting its run is closed."""
+    twice); a run claimed by a process that died before it executed anything durable is started again (same id);
+    an interrupted one gets one notice (a resume button only if its record was saved); a watch registered by an
+    update that ended without starting its run is closed."""
     from . import main, store
-    out = {"queued": 0, "interrupted": 0}
+    out = {"queued": 0, "interrupted": 0, "relaunched": 0}
     for w in await tg_state.open_watches():
         rid = w["run_id"]
         if w.get("owner") != lk["owner"]:
@@ -1422,22 +1575,73 @@ async def reconcile(lk: dict) -> dict:
         if live is not None:
             data, st = None, live.status
         else:
-            data = await store.load(rid) if store.enabled() else None
+            try:
+                data = await store.load_checked(rid) if store.enabled() else None
+            except store.Unreachable:
+                continue  # unknown is not "missing": decided on a later pass, never on a guess
             st = store.effective_status(data, live=False) if data else None
+            p = w.get("payload") or {}
+            if w["status"] == "running" and p.get("intent") and not p.get("executing") and not _progress(data) \
+                    and (p.get("holder") != INSTANCE or rid not in main.TASKS):
+                await _relaunch(w, lk)
+                out["relaunched"] += 1
+                continue
         if st in FINAL:
             await _queue_result(live if live is not None else _Stored(data, st), lk, w["chat_id"])
             out["queued"] += 1
         elif st in ("paused_quota", "paused_provider"):
             await tg_state.set_watch(rid, "paused", ("running",), run_status=st)
         else:
-            waiting = [a for a in await tg_state.asks_for_run(rid, lk["owner"]) if a["status"] == "open"]
-            note = "\nسؤال الفريق لك ما زال محفوظًا؛ إجابتك تُحفظ وتُستخدم عند الاستكمال." if waiting else ""
-            await tg_state.enqueue(f"intr:{rid}", lk["owner"], w["chat_id"], None, "sendMessage", {
-                "text": f"توقفت المهمة {rid} بإعادة تشغيل الخادم. العمل المنجز محفوظ ولن يُعاد.{note}",
-                "buttons": [[("استكمل الآن", f"rs:{rid}")]]})
+            if data:  # its record exists: what it did is saved and it can be resumed from there
+                waiting = [a for a in await tg_state.asks_for_run(rid, lk["owner"]) if a["status"] == "open"]
+                note = "\nسؤال الفريق لك ما زال محفوظًا؛ إجابتك تُحفظ وتُستخدم عند الاستكمال." if waiting else ""
+                msg = {"text": f"توقفت المهمة {rid} بإعادة تشغيل الخادم. العمل المنجز محفوظ ولن يُعاد.{note}",
+                       "buttons": [[("استكمل الآن", f"rs:{rid}")]]}
+            else:  # it had begun executing but no record of it was saved: say so, and do not run it a second time
+                msg = {"text": f"توقفت المهمة {rid} بإعادة تشغيل الخادم بعد أن بدأت التنفيذ، ولم يُحفظ لها سجل يمكن "
+                               "الاستكمال منه. لم أُعد تشغيلها تلقائيًا حتى لا يتكرر ما نُفذ منها؛ أرسلها من جديد إن "
+                               "كانت ما زالت مطلوبة.", "buttons": None}
+            await tg_state.enqueue(f"intr:{rid}", lk["owner"], w["chat_id"], None, "sendMessage", msg)
             await tg_state.set_watch(rid, "interrupted_notified", ("running",), run_status=st)
             out["interrupted"] += 1
     return out
+
+
+async def _relaunch(w: dict, lk: dict) -> None:
+    """Start again, under the same id, a run whose process died after claiming it and before it executed anything
+    durable. The claim is a compare-and-set on the watch row: of two recovering processes, one starts it."""
+    from . import main
+    rid, intent = w["run_id"], tg_state.watch_intent(w)
+    n = int((w.get("payload") or {}).get("relaunches") or 0)
+    if intent is None or n >= MAX_RELAUNCHES:
+        if await tg_state.set_watch(rid, "abandoned", ("running",), reason="relaunch limit" if intent else "no intent"):
+            await tg_state.enqueue(f"abandon:{rid}", lk["owner"], w["chat_id"], None, "sendMessage", {
+                "text": f"تعذر بدء المهمة {rid} بعد إعادة تشغيل الخادم. لم يُنفذ منها شيء؛ أرسلها من جديد.",
+                "buttons": None})
+        return
+    if rid in main.RUNS:
+        return
+    attempt = await tg_state.claim_relaunch(w, INSTANCE)
+    if attempt is None:
+        return  # another process took it
+    tg_state.crashpoint("relaunch.after_claim")
+    UPDATE.set(None)
+    _scope(None)
+    try:
+        make = _maker(lk, intent)
+        run = await make(rid, None, _on_start)  # claimed above: no gate
+    except Exception as e:  # noqa: BLE001 - e.g. the run to resume is no longer resumable
+        LOG.warning("telegram relaunch failed: %s", _where(e))
+        await tg_state.set_watch(rid, "abandoned", ("running",), reason=_where(e))
+        await tg_state.enqueue(f"abandon:{rid}", lk["owner"], w["chat_id"], None, "sendMessage", {
+            "text": f"تعذر بدء المهمة {rid} بعد إعادة تشغيل الخادم. لم يُنفذ منها شيء؛ أرسلها من جديد.",
+            "buttons": None})
+        return
+    run.tg_attempt = attempt  # its messages are keyed apart from the attempt that died
+    STATS["relaunched"] += 1
+    await tg_state.enqueue(f"relaunch:{rid}:{attempt}", lk["owner"], w["chat_id"], None, "sendMessage", {
+        "text": f"أُعيد تشغيل الخادم قبل أن تبدأ المهمة {rid} فعليًا، فبدأتُها الآن بالمعرّف نفسه. لم يُنفذ منها شيء "
+                "قبل ذلك، فلا تكرار.", "buttons": None})
 
 
 async def tick() -> None:

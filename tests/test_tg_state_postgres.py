@@ -10,6 +10,7 @@ import json
 import os
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -153,13 +154,15 @@ def test_database_outage_fails_closed_and_reconnects_without_duplicates(use_pg, 
     started = []
 
     async def fake_launch(req, owner, cfg, ident=None, prior=None, prev=None, source="web", llm_factory=None,
-                          run_id=None, gate=None):
+                          run_id=None, gate=None, on_start=None):
         started.append(req.goal)
 
         class R:
             id = run_id or f"runO{len(started)}"
         if gate:
             await gate(R)
+        if on_start:
+            await on_start(R, False)
         return R()
     monkeypatch.setattr(main, "launch", fake_launch)
     use_pg.stop_pg()  # kill -9 equivalent for the database (immediate shutdown)
@@ -375,3 +378,100 @@ def test_cutover_interrupted_after_copy_is_completed_by_the_next_start(pg, bot, 
     finally:
         tg_state.ARMED.clear()
         tg_state.reset()
+
+
+# ------------------------------------------------------------------ kill -9 of a real app process, runs + state on PG
+@pytest.fixture
+def pg_env(pg, tmp_path):
+    from tests.test_tg_restart_process import CODE
+    pg.psql("delete from public.telegram_state; delete from public.runs")
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("SUPABASE_", "AGOS_"))}
+    e.update({"AGOS_VAULT_PATH": str(tmp_path / "v" / "vault.json"), "AGOS_BYOK_KEK": "k" * 48,
+              "AGOS_ADMIN_CODE": CODE, "AGOS_PUBLIC_URL": "https://agos.example",
+              "AGOS_APPROVALS_PATH": str(tmp_path / "a" / "approvals.json"), "PYTHONPATH": os.getcwd(),
+              "SUPABASE_URL": pg.url, "SUPABASE_SERVICE_KEY": pg.key})
+    return e
+
+
+def _pg_watch(pg):
+    [w] = _rows(pg, "kind = 'watch'")
+    return w, w["payload"]
+
+
+def _runs(pg, rid):
+    return int(pg.psql(f"select count(*) from public.runs where id = '{rid}'"))
+
+
+@pytest.mark.parametrize("point", ["launch.after_claim", "launch.after_first_save"])
+def test_pg_kill9_between_claim_and_executing_relaunches_the_same_run_once(pg, pg_env, monkeypatch, point):
+    from tests.test_tg_restart_process import App, FakeTelegram, _crashing, _linked_app
+    from tests.test_tg_restart_process import _wait as wait
+    tg = FakeTelegram()
+    secret = _linked_app(pg_env, tg, monkeypatch)
+    b = App(_crashing(pg_env, point), tg).start()
+    assert b.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200
+    b.died_by_itself()
+    w, p = _pg_watch(pg)
+    rid = w["run_id"]
+    assert w["status"] == "running" and not p.get("executing")
+    assert _runs(pg, rid) == (0 if point == "launch.after_claim" else 1)  # no record yet / a record without progress
+    c = App({**pg_env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert wait(lambda: f"انتهت المهمة {rid}" in tg.texts(), 20)
+    wait(lambda: False, 1.0)
+    c.kill9()
+    w, p = _pg_watch(pg)
+    assert w["status"] == "delivered" and p["relaunches"] == 1 and _runs(pg, rid) == 1  # same id, one row
+    assert tg.texts().count(f"انتهت المهمة {rid}") == 1 and tg.texts().count("استلمتُ المهمة") == 1
+
+
+def test_pg_kill9_after_executing_keeps_the_saved_record_and_offers_resume(pg, pg_env, monkeypatch):
+    from tests.test_tg_restart_process import App, FakeTelegram, _crashing, _linked_app
+    from tests.test_tg_restart_process import _wait as wait
+    tg = FakeTelegram()
+    secret = _linked_app(pg_env, tg, monkeypatch)
+    b = App(_crashing(pg_env, "launch.after_executing"), tg).start()
+    assert b.update(secret, 2, "اكتب رسالة ترحيب").status_code == 200
+    b.died_by_itself()
+    rid = _pg_watch(pg)[0]["run_id"]
+    assert _runs(pg, rid) == 1
+    c = App({**pg_env, "AGOS_TEST_STUB_LLM": "1"}, tg).start()
+    assert wait(lambda: any(m == "sendMessage" and f"rs:{rid}" in json.dumps(bd) for m, bd in tg.calls), 20)
+    wait(lambda: False, 1.0)
+    c.kill9()
+    w, p = _pg_watch(pg)
+    assert w["status"] == "interrupted_notified" and not p.get("relaunches") and _runs(pg, rid) == 1
+    assert "انتهت المهمة" not in tg.texts() and "لم يُحفظ لها سجل" not in tg.texts()
+
+
+# ------------------------------------------------------------------ grants: explicit, not inherited from defaults
+def test_migration_grants_are_explicit_even_without_default_privileges(pg):
+    """Without any default privileges (and with anon granted everything by default), 003 alone gives service_role
+    exactly select/insert/update/delete on the new table and leaves anon with nothing; PostgREST agrees."""
+    pg.migrate("003_telegram_state.down.sql")
+    pg.wait_status("telegram_state", 404)  # PostgREST saw the drop before the table is created again
+    pg.psql("alter default privileges in schema public revoke all on tables from service_role;"
+            "alter default privileges in schema public grant all on tables to anon;")
+    try:
+        pg.migrate("003_telegram_state.sql")
+        privs = lambda role: pg.psql(  # noqa: E731
+            "select coalesce(string_agg(privilege_type, ',' order by privilege_type), '') "
+            f"from information_schema.role_table_grants where table_name = 'telegram_state' and grantee = '{role}'")
+        assert privs("service_role") == "DELETE,INSERT,SELECT,UPDATE"
+        assert privs("anon") == ""
+        pg.wait_status("telegram_state", 200)
+        anon = pg_stack._jwt(pg.jwt_secret, "anon")
+        r = httpx.get(f"{pg.url}/rest/v1/telegram_state", headers={"Authorization": f"Bearer {anon}", "apikey": anon},
+                      timeout=5)
+        assert r.status_code in (401, 403) and r.json().get("code") == "42501"  # permission denied
+        # the app's own write/read/update/delete with the service key. PostgREST reloads its schema cache
+        # asynchronously after a drop + create; the probe is retried (bounded) until that reload has settled.
+        end = time.time() + 15
+        while True:
+            r = asyncio.run(tg_state.probe(url=pg.url, key=pg.key))
+            if r["ok"] or time.time() > end or "SchemaMissing" not in (r["error"] or ""):
+                break
+            time.sleep(0.25)
+        assert r["ok"] and r["write"] and r["read"] and r["delete"] and r["backend"] == "postgres", r["error"]
+    finally:
+        pg.psql("alter default privileges in schema public grant all on tables to service_role;"
+                "alter default privileges in schema public revoke all on tables from anon;")

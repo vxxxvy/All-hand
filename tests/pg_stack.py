@@ -126,15 +126,19 @@ class Stack:
             time.sleep(0.2)
         raise RuntimeError("postgrest not ready")
 
-    def wait_status(self, table: str, status: int, timeout: float = 20) -> None:
-        end = time.time() + timeout
+    def wait_status(self, table: str, status: int, timeout: float = 20, stable: float = 1.0) -> None:
+        """Until PostgREST answers `status` for `table` continuously for `stable` seconds: its schema cache reload
+        after a drop + create is asynchronous and was seen to flip back once right after the first good answer."""
+        end, since = time.time() + timeout, None
         while time.time() < end:
             try:
-                if self.get(table).status_code == status:
-                    return
+                ok = self.get(table).status_code == status
             except httpx.HTTPError:
-                pass
-            time.sleep(0.2)
+                ok = False
+            since = (since or time.time()) if ok else None
+            if since and time.time() - since >= stable:
+                return
+            time.sleep(0.1)
         raise RuntimeError(f"{table} never answered {status}")
 
     def get(self, table: str, params: str = "limit=1") -> httpx.Response:

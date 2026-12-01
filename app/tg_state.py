@@ -620,9 +620,8 @@ async def lease_update(key: str, holder: str, force: bool = False) -> dict | Non
         return None
     p = dict(row.get("payload") or {})
     if int(row.get("attempts") or 0) >= MAX_ATTEMPTS:
-        done = await _call("update", {"key": key, "rev": row["rev"]}, _changes("failed", sealed=None,
-                                                                             payload={**p, "reason": "attempts"}))
-        return {"failed": True, "attempts": row["attempts"]} if done else None
+        # given up, but nothing is erased here: the caller queues the owner's notice first, then fail_update()
+        return {"exhausted": True, "attempts": row["attempts"], "error": p.get("last_error")}
     ch = _changes("processing", attempts=int(row.get("attempts") or 0) + 1, next_at=iso(now() + LEASE),
                   payload={**p, "holder": holder})
     if not await _call("update", {"key": key, "rev": row["rev"]}, ch):
@@ -646,21 +645,38 @@ async def set_route(key: str, route: dict) -> dict:
 
 
 async def finish_update(key: str, status: str, run_id: str | None = None) -> bool:
-    """processing -> done | failed. The sealed copy of the update is erased."""
+    """processing -> done. The sealed copy of the update is erased. (A failure goes through fail_update.)"""
     ch = _changes(status, sealed=None)
     if run_id:
         ch["run_id"] = run_id
     return bool(await _call("update", {"key": key, "status": "processing"}, ch))
 
 
+async def fail_update(key: str, reason: str) -> bool:
+    """received | processing -> failed, with the reason (exception type and code line, never the owner's text).
+    Called only after the owner's notice is in the outbox; only then is the sealed copy erased."""
+    row = await _get(key)
+    if not row or row["status"] not in ("received", "processing"):
+        return False
+    p = {**(row.get("payload") or {}), "reason": reason[:200]}
+    return bool(await _call("update", {"key": key, "rev": row["rev"]}, _changes("failed", sealed=None, payload=p)))
+
+
 async def note_update(key: str, run_id: str) -> None:
     await _call("update", {"key": key}, _changes(run_id=run_id))
 
 
-async def release_update(key: str, delay: float) -> bool:
-    """processing -> received, to be taken again after `delay` (the store or a dependency was unavailable)."""
-    return bool(await _call("update", {"key": key, "status": "processing"},
-                            _changes("received", next_at=iso(now() + delay))))
+async def release_update(key: str, delay: float, error: str | None = None, refund: bool = False) -> bool:
+    """processing -> received, to be taken again after `delay` (a transient failure). The sealed copy is kept;
+    `error` (type and code line only) is recorded."""
+    row = await _get(key, status="processing")
+    if not row:
+        return False
+    p = {**(row.get("payload") or {}), **({"last_error": error[:200]} if error else {})}
+    ch = _changes("received", next_at=iso(now() + delay), payload=p)
+    if refund:  # `refund`: the attempt failed for a reason outside the update (the store was down): not counted
+        ch["attempts"] = max(0, int(row.get("attempts") or 0) - 1)
+    return bool(await _call("update", {"key": key, "rev": row["rev"]}, ch))
 
 
 async def unfinished_updates() -> list[dict]:
@@ -880,18 +896,44 @@ async def mark_applied(kind: str, run_id: str, applied_to: str) -> bool:
 
 
 # ------------------------------------------------------------------ watch: which chat waits for which run's result
-async def register_watch(run_id: str, owner: str, chat_id: int, verbose: bool, origin: str | None = None) -> dict:
-    """Before a Telegram task is launched: the record recovery needs exists first. Returns the row (an existing one
-    is kept, so a re-processed update sees how far the first attempt got)."""
-    await _call("insert", _row(f"watch:{run_id}", "watch", "registered", owner=owner, chat_id=chat_id, run_id=run_id,
-                               payload={"verbose": verbose, "origin": origin}, ttl=EVIDENCE_TTL))
-    return await _get(f"watch:{run_id}")
+async def register_watch(run_id: str, owner: str, chat_id: int, verbose: bool, origin: str | None = None,
+                         intent: dict | None = None) -> dict:
+    """Before a Telegram task is launched: the record recovery needs exists first, with the launch intent (what to
+    start: the goal or the run to resume; sealed, the goal is the owner's text). With it, recovery can start the
+    same run (same id) if the process dies after the claim and before the run itself was durably saved. Returns the
+    row (an existing one is kept, so a re-processed update sees how far the first attempt got)."""
+    k = f"watch:{run_id}"
+    await _call("insert", _row(k, "watch", "registered", owner=owner, chat_id=chat_id, run_id=run_id,
+                               payload={"verbose": verbose, "origin": origin, "intent": bool(intent)},
+                               sealed=seal(intent, k) if intent else None, ttl=EVIDENCE_TTL))
+    return await _get(k)
 
 
-async def start_watch(run_id: str) -> bool:
-    """registered -> running, claimed by the run itself before its first step. False: it was started already (by an
-    earlier attempt or process), so this one must not execute."""
-    return bool(await _call("update", {"key": f"watch:{run_id}", "status": "registered"}, _changes("running")))
+def watch_intent(row: dict | None) -> dict | None:
+    if not row or not row.get("sealed"):
+        return None
+    return unseal(row["sealed"], row["key"])
+
+
+async def start_watch(run_id: str, holder: str = "") -> bool:
+    """registered -> running, claimed by the run itself before its first step (holder = the claiming process).
+    False: it was started already (by an earlier attempt or process), so this one must not execute."""
+    row = await _get(f"watch:{run_id}", status="registered")
+    if not row:
+        return False
+    p = {**(row.get("payload") or {}), "holder": holder, "claimed_at": now()}
+    return bool(await _call("update", {"key": row["key"], "status": "registered", "rev": row["rev"]},
+                            _changes("running", payload=p)))
+
+
+async def claim_relaunch(row: dict, holder: str) -> int | None:
+    """A running watch whose process died before the run was durably saved: this process takes it (compare-and-set
+    on the version read, so of two recovering processes one wins). Returns the attempt number, or None."""
+    p = dict(row.get("payload") or {})
+    n = int(p.get("relaunches") or 0) + 1
+    p.update(relaunches=n, holder=holder, claimed_at=now())
+    ok = await _call("update", {"key": row["key"], "status": "running", "rev": row["rev"]}, _changes(payload=p))
+    return n if ok else None
 
 
 async def watch(run_id: str, owner: str, chat_id: int, verbose: bool) -> None:
@@ -905,7 +947,10 @@ async def set_watch(run_id: str, status: str, expect: tuple, **payload) -> bool:
     if not row or row["status"] not in expect:
         return False
     p = {**(row.get("payload") or {}), **payload}
-    return bool(await _call("update", {"key": row["key"], "rev": row["rev"]}, _changes(status, payload=p)))
+    ch = _changes(status, payload=p)
+    if status not in ("registered", "running"):
+        ch["sealed"] = None  # the launch intent is needed only until the run is started and saved
+    return bool(await _call("update", {"key": row["key"], "rev": row["rev"]}, ch))
 
 
 async def open_watches() -> list[dict]:
@@ -948,7 +993,29 @@ async def lease_out(key: str, holder: str = "") -> dict | None:
         return None
     return {"key": key, "rev": ch["rev"], "chat_id": row["chat_id"], "run_id": row.get("run_id"),
             "method": (row.get("payload") or {}).get("method"), "attempts": ch["attempts"],
+            "parts_done": int((row.get("payload") or {}).get("parts_done") or 0),
             "content": unseal(row.get("sealed"), key)}
+
+
+async def out_part(key: str, rev: str, done: int, message_id) -> str | None:
+    """One part of a long message was accepted by Telegram: recorded before the next part is sent, so a retry
+    starts after it (never re-sends a confirmed part). Returns the new version, or None (the lease was lost)."""
+    row = await _get(key, status="sending", rev=rev)
+    if not row:
+        return None
+    p = dict(row.get("payload") or {})
+    p.update(parts_done=done, part_ids=[*(p.get("part_ids") or []), message_id])
+    ch = _changes(payload=p, next_at=iso(now() + LEASE))
+    return ch["rev"] if await _call("update", {"key": key, "status": "sending", "rev": rev}, ch) else None
+
+
+async def out_cancel(key: str, rev: str, reason: str) -> bool:
+    """sending -> cancelled: a message that must not arrive late (a login code the caller reported as not sent).
+    The sealed content is erased."""
+    row = await _get(key)
+    p = {**((row or {}).get("payload") or {}), "last_error": reason[:200]}
+    return bool(await _call("update", {"key": key, "status": "sending", "rev": rev},
+                            _changes("cancelled", sealed=None, payload=p)))
 
 
 async def requeue_orphans(holder: str) -> int:
@@ -1000,3 +1067,35 @@ async def cleanup() -> dict:
     deleted += await _call("delete", {"kind": ("in", ["pending", "pair"]), "status": ("in", [
         "closed", "consumed", "superseded", "expired", "answered", "cancelled", "unlinked"]), "updated_at": ("lt", old)})
     return {"expired": expired, "deleted": deleted}
+
+
+# ------------------------------------------------------------------ production probe (owner-run, read/write receipt)
+async def probe(url: str | None = None, key: str | None = None) -> dict:
+    """Write, read, update and delete one throw-away row with the app's own configuration (or the given endpoint),
+    straight on the chosen store, no fallback. Returns a receipt; never contains the key or any stored secret.
+    The row is an "update" row in status "probe" with a short expiry, so cleanup() removes it even if a step fails."""
+    from . import store
+    url, key = url or store.URL, key or store.KEY
+    b = PostgRESTBackend(url, key) if (url and key) else SQLiteBackend(sqlite_path())
+    k = f"probe:{int(now() * 1000)}"
+    out = {"backend": b.name, "key": k, "write": False, "read": False, "update": False, "delete": False,
+           "ok": False, "error": None, "at": iso(now())}
+    row = {**_row(k, "update", "probe"), "expires_at": iso(now() + 600)}
+    try:
+        out["write"] = bool(await b.insert(row))
+        out["read"] = [r["key"] for r in await b.select({"key": k})] == [k]
+        out["update"] = len(await b.update({"key": k, "status": "probe"}, _changes("done"))) == 1
+        out["delete"] = await b.delete({"key": k}) == 1
+        out["ok"] = all(out[s] for s in ("write", "read", "update", "delete"))
+    except (Unavailable, _SchemaMissing) as e:
+        out["error"] = f"{type(e).__name__}: {e}"[:200]
+    return out
+
+
+if __name__ == "__main__":  # python -m app.tg_state probe
+    import sys
+    if sys.argv[1:] != ["probe"]:
+        sys.exit("usage: python -m app.tg_state probe")
+    r = asyncio.run(probe())
+    print(json.dumps(r, ensure_ascii=False))
+    sys.exit(0 if r["ok"] else 1)
