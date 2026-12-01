@@ -39,7 +39,11 @@ storage() {
 
 grants() {
   echo "## PostgREST anon role (db-anon-role)"
-  dc exec -T "$REST" sh -c 'echo "PGRST_DB_ANON_ROLE=${PGRST_DB_ANON_ROLE:-<unset>}"'
+  # the PostgREST image has no shell, so read the one variable from the container config (no other value printed)
+  local rid line
+  rid="$(dc ps -q "$REST")"
+  line="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$rid" | grep '^PGRST_DB_ANON_ROLE=' || true)"
+  echo "${line:-PGRST_DB_ANON_ROLE=<unset>}"
   echo "## table, RLS, policies"
   dc exec -T "$DB" psql -U agos_admin -d agos -X -At -c "select 'table=' || coalesce(to_regclass('public.telegram_state')::text, 'MISSING'),
     'rls=' || (select relrowsecurity from pg_class where oid = 'public.telegram_state'::regclass),
@@ -105,5 +109,5 @@ case "$STEP" in
   storage|grants|probe) ;;
   *) echo "usage: $0 storage|grants|probe" >&2; exit 2 ;;
 esac
-{ echo "# P1-1 $STEP $TS host=$(hostname) commit=$(git rev-parse HEAD 2>/dev/null || echo n/a)"; "$STEP"; } 2>&1 | tee "$OUT"
+{ echo "# P1-1 $STEP $TS host=$(hostname) commit=$(git -C app-src rev-parse HEAD 2>/dev/null || git rev-parse HEAD 2>/dev/null || echo n/a)"; "$STEP"; } 2>&1 | tee "$OUT"
 sha256sum "$OUT" | tee "$OUT.sha256"
