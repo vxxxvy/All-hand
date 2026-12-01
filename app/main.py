@@ -70,7 +70,7 @@ async def shutdown_runs(wait: float = 10):
     """Mark live runs interrupted, stop them, and save them as interrupted (never as user-cancelled)."""
     live = [r for r in RUNS.values() if r.status == "running"]
     for run in live:
-        run.status = "interrupted"
+        run.set_status("interrupted", "server shutdown (deploy/restart): stopped by the process, not the user")
     tasks = [TASKS[r.id] for r in live if r.id in TASKS]
     for t in tasks:
         t.cancel()
@@ -253,7 +253,15 @@ async def health():
             "telegram": telegram_api.status(),
             "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
-            "exec_guard": exec_guard.status()}
+            "exec_guard": exec_guard.status(), "effects": await _effects_health()}
+
+
+async def _effects_health() -> dict:
+    from . import effects
+    try:
+        return effects.health()
+    except Exception as e:  # noqa: BLE001  health must answer
+        return {"error": type(e).__name__}
 
 
 def _resumer_status() -> dict:
@@ -316,7 +324,11 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
         raise HTTPException(409, "انتظر حتى تنتهي المهمة السابقة ثم تابع.")
     # ALLOW_CODE_EXEC=1 no longer opens code execution to everyone: it needs the owner or an owner-issued token
     ident = exec_guard.identify(request, "platform" if getattr(cfg, "owner", False) else cfg.provider, x_exec_token, x_admin_code) if exec_guard.active() else None
-    run = await launch(req, owner, cfg, ident=ident, prior=prior, prev=prev, source="web")
+    try:
+        run = await launch(req, owner, cfg, ident=ident, prior=prior, prev=prev, source="web")
+    except ContinuationTaken:
+        latest = await store.load(req.resume_from) or {}
+        raise HTTPException(409, f"هذه المهمة تُستكمل بالفعل في {latest.get('resumed_by') or 'مهمة أخرى'}.") from None
     return {"id": run.id, "status": run.status}
 
 
@@ -343,6 +355,9 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
               scenario=req.scenario or any(bool(d and d.get("scenario")) for d in (prior, prev)))  # tests stay tests
     if run_id:
         run.id = run_id
+    run.chain = (prior.get("chain") or prior.get("id")) if prior else run.id  # the side-effect ledger key (app/effects.py)
+    if prior and gate is None and not await store.claim_continuation(prior["id"], run.id):
+        raise ContinuationTaken(prior["id"])  # another run already continues it: nothing starts, nothing is saved
     if prior:  # resume keeps the conversation it belonged to
         run.resumed_from = prior.get("id")  # saved owner answers/decisions of that run apply here (app/telegram.py)
         run.follow_up_of, run.thread_id, run.context = prior.get("follow_up_of"), prior.get("thread_id"), prior.get("context") or ""
@@ -398,8 +413,15 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
                     RUNS.pop(run.id)
                 TASKS.pop(run.id, None)
                 return
+            if prior and not await store.claim_continuation(prior["id"], run.id):
+                if RUNS.get(run.id) is run:  # gated (Telegram): continued elsewhere meanwhile, drop like a refused gate
+                    RUNS.pop(run.id)
+                TASKS.pop(run.id, None)
+                return
             started_hooks()
         sandbox.WORKSPACE.set(sandbox.workspace_for(run.id))  # every tool call of this run uses its own workspace
+        from . import effects
+        effects.start(run.chain)  # external actions of this run are recorded under its chain (at most once)
         exec_guard.IDENTITY.set(ident)  # who the run's code execution is charged to (None: no code tools)
         from . import approvals
         approvals.RUN_ID.set(run.id)  # requests filed by this run's agents carry its id
@@ -438,9 +460,7 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
     if prior and source == "auto_resume":
         run.auto_resumes = int(prior.get("auto_resumes") or 0) + 1
 
-    def started_hooks():
-        if prior and store.enabled():  # the stopped run now points to the run that continues it (no double resume)
-            asyncio.create_task(_mark_resumed(prior, run.id))
+    def started_hooks():  # (the stopped run already points to this one: claim_continuation, before any step)
         for hook in list(LAUNCH_HOOKS):
             try:
                 hook(run, source)
@@ -456,11 +476,8 @@ LAUNCH_HOOKS: list = [telegram_api.on_launch]  # callables(run, source) told abo
 approvals.HOOKS.append(telegram_api.on_request)
 
 
-async def _mark_resumed(prior: dict, new_id: str) -> None:
-    data = await store.load(prior["id"])
-    if data and not data.get("resumed_by"):
-        data["resumed_by"] = new_id
-        await store.save(data)
+class ContinuationTaken(RuntimeError):
+    """The stopped run is already continued by another run (claim_continuation lost)."""
 
 
 @app.get("/api/runs")

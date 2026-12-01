@@ -588,6 +588,7 @@ def test_a_saved_rejection_is_never_turned_into_execution_by_a_resume(monkeypatc
 
     async def go(prior):
         from tests.test_resume import CountingLLM
+        store._CLAIMS.clear()  # each scenario continues the same stopped run anew (one claim per world)
         run = await main.launch(main.RunRequest(goal="هدف"), "x", cfg, prior=prior, llm_factory=lambda c: CountingLLM())
         main.TASKS[run.id].cancel()
         return run

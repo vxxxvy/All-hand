@@ -86,6 +86,33 @@ class Run:
     _ledger: "receipts.Ledger | None" = field(default=None, repr=False)
     _subs: list = field(default_factory=list, repr=False)
     _decision: asyncio.Event | None = field(default=None, repr=False)
+    chain: str = ""  # the first run of its resume chain (itself if not a continuation): the side-effect ledger key
+    transitions: list = field(default_factory=list)  # every status change: {"at", "from", "to", "reason"}
+    why: str = field(default="", repr=False)  # reason for the next status change (consumed by it)
+
+    def __setattr__(self, name, value):
+        if name == "status":
+            old = self.__dict__.get("status")
+            if old != value:
+                tr = self.__dict__.get("transitions")
+                if tr is None:  # dataclass __init__: transitions is assigned after status
+                    self.__dict__["_first"] = value
+                else:
+                    tr.append({"at": round(time.time(), 3), "from": old, "to": value,
+                               "reason": (self.__dict__.get("why") or "")[:300]})
+                    del tr[:-200]
+                    self.__dict__["why"] = ""
+        object.__setattr__(self, name, value)
+
+    def __post_init__(self):
+        if not self.transitions:
+            self.transitions.append({"at": round(self.created_at, 3), "from": None,
+                                     "to": self.__dict__.pop("_first", self.status), "reason": "created"})
+        self.chain = self.chain or self.id
+
+    def set_status(self, status: str, reason: str) -> None:
+        self.why = reason
+        self.status = status
 
     async def emit(self, type_: str, data: dict):
         ev = {"seq": len(self.events), "t": round(time.time() - self.created_at, 2), "type": type_, **data}
@@ -118,6 +145,7 @@ class Run:
                 "research_gate": self.research_gate, "pause": self.pause, "checkpoint": self.checkpoint,
                 "reviews": self.reviews, "report": self.report, "files": self.files, "deliverable": self.deliverable,
                 "delta": self.delta, "source": self.source, "auto_resumes": self.auto_resumes,
+                "chain": self.chain, "transitions": self.transitions,
                 "receipts": self._ledger.export() if self._ledger is not None else self.receipts,
                 "events": self.events}
 
@@ -720,7 +748,7 @@ class Orchestrator:
                     await r.emit("intake_brief", {k: r.brief[k] for k in ("kind", "stated", "missing", "blocking")})
                 if r.brief and r.brief.get("blocking") and "resolved" not in r.brief and r.clarify:
                     if not await self._await_clarification():
-                        r.status = "needs_input"
+                        r.set_status("needs_input", "the request lacks essentials and the owner did not answer")
                         r.result = ("لم يبدأ العمل: الطلب ينقصه ما لا يمكن العمل دونه ("
                                     + "، ".join(intake.LABEL[k] for k in r.brief["blocking"]) +
                                     "). أضف هذه المعلومات إلى الطلب وابدأ من جديد، أو اختر المتابعة بافتراضات موسومة.")
@@ -800,17 +828,18 @@ class Orchestrator:
                 else:
                     with llm_phase("memory"):
                         await self.remember(existing)  # before status flips, so clients see saved memory with the result
-            r.status = status
+            r.set_status(status, f"finished: {status}" + (f" ({'; '.join(map(str, why[:3]))[:200]})" if why else ""))
         except ModelPaused as e:
             await self._paused(e)
         except asyncio.CancelledError:
             if r.status == "interrupted":  # server shutdown, not the user
                 await r.emit("run_interrupted", {})
             else:
-                r.status = "cancelled"
+                r.set_status("cancelled", r.why or "cancelled by the user")
                 await r.emit("run_cancelled", {})
         except Exception as e:  # noqa: BLE001
-            r.status, r.error = "failed", str(e)
+            r.error = str(e)
+            r.set_status("failed", f"error: {type(e).__name__}: {str(e)[:200]}")
             await r.emit("run_error", {"error": str(e)})
         finally:
             r.usage = self.llm.usage.as_dict()
@@ -851,7 +880,7 @@ class Orchestrator:
         """The model stopped answering (quota spent, provider down, key refused). Nothing done so far is lost: the
         run keeps its plan, research, every agent's output and review, and waits to be resumed from this point."""
         r = self.run
-        r.status = "paused_quota" if e.kind in ("quota_exhausted",) else "paused_provider"
+        r.set_status("paused_quota" if e.kind in ("quota_exhausted",) else "paused_provider", f"model paused: {e.kind}")
         done = [t["id"] for t in r.tasks.values() if t.get("status") == "done"]
         usage = getattr(self.llm, "usage", None)
         r.pause = {"kind": e.kind, "http_status": e.status, "phase": (getattr(usage, "last_error", None) or {}).get("phase"),
