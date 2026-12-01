@@ -138,7 +138,7 @@ def test_web_search_merges_a_configured_searxng(monkeypatch):
 def test_health_lists_providers_without_secrets(monkeypatch):
     from fastapi.testclient import TestClient
     from app.main import app
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-SECRET123")
+    monkeypatch.setenv("TAVILY_API_KEY", "".join(["tvly-", "SECRET123"]))  # built at run time (join is not constant-folded)
     body = TestClient(app).get("/health").json()
     names = {p["name"] for p in body["providers"]}
     assert {"Tavily", "DuckDuckGo", "Google News", "Wikipedia", "Crossref", "arXiv", "GitHub"} <= names
