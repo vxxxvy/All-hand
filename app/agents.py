@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
+from . import gates, receipts
 from .llm import LLM, LLMError, ModelPaused, looks_truncated
 from .tools import EXEC_TOOLS, READ_MARK, TOOLS, call_tool, exec_allowed, fetch_meta, search_meta
 
@@ -202,6 +203,14 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
             searched = True
             await emit("tool_call", {"tool": name, "input": args, "why": msg.get("why", "")})
             via = None
+            gate_ok, gate_why = gates.pre_tool(name, args)
+            if not gate_ok:  # deterministic pre-tool gate: nothing runs (docs/architecture/VERIFICATION_CHAIN.md)
+                rec = receipts.record("gate_refused", name, False, args, gate_why, {"ok": False, "gate": "pre_tool", "reason": gate_why})
+                await emit("gate_refused", {"tool": name, "reason": gate_why, "receipt": rec["id"] if rec else None})
+                messages += [{"role": "assistant", "content": json.dumps(msg, ensure_ascii=False)},
+                             {"role": "user", "content": f"رفضت بوابة ما قبل الأداة استدعاء {name}: {gate_why}. لم يُنفَّذ شيء؛ "
+                                                         "صحّح المدخل أو أكمل دونه، ولا تدّعِ أنه نُفّذ.\n\nتابع وفق البروتوكول."}]
+                continue
             if tool is not None:  # the run's research manager: same reader, one opening per URL, ledger events
                 result, via = await tool(name, args, allowed)
             else:
@@ -218,6 +227,12 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
                 meta = {"read": [result[len(READ_MARK):].split("]", 1)[0]]}
             if via is not None and name != "fetch_url":
                 meta["read"] = list(via)  # only what the manager really opened and extracted
+            facts = gates.post_tool(name, args, result)
+            if meta.get("read") is not None:
+                facts["urls"] = list(meta.get("read") or [])
+            rec = receipts.record("tool", name, facts["ok"], args, result, facts)
+            if rec:
+                meta["receipt"] = rec["id"]
             await emit("tool_result", {"tool": name, "preview": result[:400], **meta})
             for u in meta.get("read") or []:
                 if u not in read:

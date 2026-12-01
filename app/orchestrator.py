@@ -16,7 +16,8 @@ from .research import evidence
 from .research import manager as research_manager
 from .research import quality_gate
 from .research import relevance as research_relevance
-from . import assumptions, export, final_review, finmodel, intake, memory, quality
+from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts
+from . import verification_chain as chain
 from . import report as report_mod
 from .agents import ROLES, run_agent
 from .tools import EXEC_TOOLS
@@ -81,6 +82,8 @@ class Run:
     memory: dict = field(default_factory=lambda: {"enabled": False, "recalled": [], "saved": [], "superseded": []})
     error: str = ""
     finished_at: float | None = None
+    receipts: list = field(default_factory=list)  # the stored Receipt Ledger (hash-chained; app/receipts.py)
+    _ledger: "receipts.Ledger | None" = field(default=None, repr=False)
     _subs: list = field(default_factory=list, repr=False)
     _decision: asyncio.Event | None = field(default=None, repr=False)
 
@@ -115,6 +118,7 @@ class Run:
                 "research_gate": self.research_gate, "pause": self.pause, "checkpoint": self.checkpoint,
                 "reviews": self.reviews, "report": self.report, "files": self.files, "deliverable": self.deliverable,
                 "delta": self.delta, "source": self.source, "auto_resumes": self.auto_resumes,
+                "receipts": self._ledger.export() if self._ledger is not None else self.receipts,
                 "events": self.events}
 
 
@@ -620,6 +624,43 @@ class Orchestrator:
         self.research_prior: dict | None = None  # a delta follow-up's research, reused as is (nothing reopened)
         if prior:  # reviews of unchanged inputs stay valid across a resume
             run.reviews = {**(prior.get("reviews") or {}), **run.reviews}
+        self.ledger_broken: int | None = None  # seq where a stored receipt chain was found broken
+        stored = run.receipts or (prior or {}).get("receipts") or []
+        try:  # a resumed run continues the same chain, after checking it
+            run._ledger = receipts.Ledger(run.id, stored)
+        except receipts.LedgerBroken:
+            run._ledger = receipts.Ledger(run.id)
+            self.ledger_broken = next((k for k, x in enumerate(stored, 1) if receipts.digest(x) != x.get("hash")), 1)
+        self.ledger = run._ledger
+
+    def _run_read(self) -> list[str]:
+        """Every page the run really read: agent tool results and pages the research manager opened."""
+        out = []
+        for e in self.run.events:
+            if e.get("type") == "tool_result":
+                out += list(e.get("read") or [])
+            elif e.get("type") == "evidence" and e.get("stage") == "opened" and not e.get("failure") and e.get("url"):
+                out.append(e["url"])
+        return list(dict.fromkeys(out))
+
+    def chain_ok(self) -> bool:
+        return self.ledger_broken is None and self.ledger.verify()[0]
+
+    async def chain_review(self, t: dict, v: dict, output: str, read: list | None, agent_id: str, role) -> dict:
+        """Levels 3 and 4 after the Supervisor (docs/architecture/VERIFICATION_CHAIN.md)."""
+        task_recs = self.ledger.for_task(t["id"])
+        code = bool(set(role.tools) & set(EXEC_TOOLS)) or None
+        aud = chain.audit(output, task_recs, read or [], self.ledger.all(), self._run_read(), code=code)
+        previous = [((a.get("verdict") or {}).get("chain") or {}).get("chief_auditor") for a in t["attempts"]
+                    if (a.get("verdict") or {}).get("chain")]
+        insp = chain.inspect(v, aud, task_recs, self.chain_ok(), previous, output)
+        out = chain.combine(v, aud, insp, {"agent": agent_id, "receipts": [x["id"] for x in task_recs][-20:]})
+        await self.run.emit("chain_verdict", {"task": t["id"], "agent": agent_id, "supervisor": bool(v.get("pass")),
+                                               "chief_auditor": aud["pass"], "inspector_general": insp["pass"],
+                                               "unsupported": [c["why"] for c in aud["unsupported"]][:6],
+                                               "violations": insp["violations"], "halt": insp["halt"],
+                                               "claims_checked": len(aud["claims"]), "receipts": len(task_recs)})
+        return out
 
     async def mark(self, phase: str, next_step: str, save: bool = True, **extra):
         """Record where the run is and save it. Called after each phase or task that succeeds, so a stop at any
@@ -667,6 +708,9 @@ class Orchestrator:
 
     async def execute(self):
         r = self.run
+        receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
+        if self.ledger_broken is not None:
+            await r.emit("receipts_broken", {"at": self.ledger_broken})
         try:
             await r.emit("run_started", {"goal": r.goal, "llm": r.llm_public, "max_agents": r.max_agents,
                                          "memory": bool(r.memory_space)})
@@ -722,8 +766,9 @@ class Orchestrator:
                 led = evidence.build(r.events, r.result or "")
                 r.research_gate = quality_gate.evaluate(r.research_state, led, r.result or "")
                 await r.emit("research_gate", {k: r.research_gate[k] for k in ("verdict", "gaps", "checks")})
-                if status == "done" and r.research_gate["verdict"] != "sufficient":
-                    # research that ran without error is not research that sufficed
+                if status in ("done", "partial") and r.research_gate["verdict"] != "sufficient":
+                    # research that ran without error is not research that sufficed (reported even when another
+                    # level already made the run partial: the owner sees every reason, not only the first)
                     status = "partial"
                     r.verdict = {**r.verdict, "pass": False, "research_gate": r.research_gate["verdict"],
                                  "issues": ["أدلة البحث غير كافية لهذا الطلب: " + "؛ ".join(r.research_gate["gaps"][:6])]
@@ -733,6 +778,18 @@ class Orchestrator:
                 status = "partial"
                 r.verdict = {**r.verdict, "pass": False, "issues": ["لم تُقرأ أي صفحة مصدر فعليًا في مهام البحث؛ الأرقام غير مثبتة."]
                              + list(r.verdict.get("issues") or [])}
+            status, why = chain.inspect_run(status, r.tasks, r.verdict, self.ledger.summary())
+            if self.ledger_broken is not None and status == "done":
+                status, why = "partial", [f"سجل الإيصالات المحفوظ تالف عند الإيصال {self.ledger_broken}"]
+            r.verdict = {**r.verdict, "receipts_summary": self.ledger.summary()}
+            failures = chain.failure_report(r.tasks)
+            if failures:  # each failed task with its reasons and the receipts of its attempts
+                r.verdict["failure_report"] = failures
+                r.verdict["issues"] = list(r.verdict.get("issues") or []) + [
+                    f"المهمة {f['task']} ({f['status']}، {f['attempts']} محاولة): {f['reasons'][0]}" for f in failures[:6]]
+            if why:  # the Inspector General does not let an unproven success through
+                r.verdict = {**r.verdict, "pass": False, "issues": [f"المفتش العام: {x}" for x in why[:6]] + list(r.verdict.get("issues") or [])}
+                await r.emit("inspector_run", {"status": status, "reasons": why[:10]})
             if r.result and not out.get("rejected"):
                 status = await self.deliver(status)
             bad_figures = [i for i in r.verdict.get("plausibility") or [] if i.get("severity") == "error"]
@@ -778,6 +835,8 @@ class Orchestrator:
         except Exception as e:  # noqa: BLE001  a broken export must not lose the report itself
             ok, rec, content = False, {"name": name, "error": f"{type(e).__name__}: {str(e)[:200]}"}, ""
         rec["verified"] = ok
+        receipts.record("deliverable", "export", ok, name, content, {"ok": ok, "files": [{"path": name, "bytes": rec.get("bytes")}],
+                                                                      "sha256": rec.get("sha256")})
         r.files = [rec]
         r.deliverable = content if ok else ""
         await r.emit("file_created" if ok else "file_failed", {k: rec.get(k) for k in ("name", "bytes", "sha256", "verified", "error")})
@@ -1264,6 +1323,7 @@ class Orchestrator:
                 v = self.apply_stale(v, t["output"])
                 if fin:
                     v = finmodel.verdict(v, fin)
+                v = await self.chain_review(t, v, t["output"], read, agent_id, role)
             t["attempts"].append({"agent": agent_id, "steps": res["steps"], "confidence": res["confidence"],
                                   "sources": res["sources"], "read": res.get("read") or [], "verdict": v,
                                   "output": t["output"]})
@@ -1274,6 +1334,10 @@ class Orchestrator:
                 await self.mark("analysis", f"tasks pending: {self._pending_ids()}")
                 return
             feedback = feedback_of(v)
+            if v.get("halt"):  # the Inspector General stopped it: the same unsupported claim again, or a broken ledger
+                await r.emit("inspector_halt", {"task": t["id"], "attempts": attempt,
+                                                "violations": ((v.get("chain") or {}).get("inspector_general") or {}).get("violations")})
+                break
             if not improving(t["attempts"]):
                 await r.emit("retries_stopped", {"task": t["id"], "attempts": attempt,
                                                  "reason": "لم يتحسن تقييم المدقق في المحاولة الأخيرة؛ إعادة المحاولة لن تغير النتيجة غالبًا"})
@@ -1339,6 +1403,8 @@ class Orchestrator:
             async def hook(name, args, allowed, _t=t["id"]):
                 return await self.rm.agent_tool(name, args, allowed, _t)
         self.step = f"agent:{t['id']}:{attempt}"
+        receipts.TASK.set(t["id"])  # every receipt written during this agent's tool calls belongs to this task
+        receipts.AGENT.set(agent_id)
         try:
             with llm_phase("analysis"):
                 res = await run_agent(self.llm, role, instr, ctx, emit, r.can_exec, tool=hook)
@@ -1426,7 +1492,16 @@ class Orchestrator:
                  "issues": list(v.get("issues") or []) + ["الجواب مقطوع قبل اكتماله (ينتهي وسط جدول أو جملة)."]}
         v = quality.apply_rejected(v, self.reused_rejected(answer))
         p = await quality.check_plausibility(self.llm, answer)
-        return {**quality.apply_plausibility(v, p), "figures_checked": {"issues": p.get("issues") or [], "figures": p.get("figures") or {}}}
+        v = {**quality.apply_plausibility(v, p), "figures_checked": {"issues": p.get("issues") or [], "figures": p.get("figures") or {}}}
+        everything = self.ledger.all()  # the final answer is audited against every receipt of the run
+        aud = chain.audit(answer, everything, self._run_read(), everything, self._run_read(),
+                          code=any(x.get("tool") in EXEC_TOOLS for x in everything) or None)
+        insp = chain.inspect(v, aud, everything, self.chain_ok(), None, answer)
+        await r.emit("chain_verdict", {"task": "final", "supervisor": bool(v.get("pass")), "chief_auditor": aud["pass"],
+                                       "inspector_general": insp["pass"], "unsupported": [c["why"] for c in aud["unsupported"]][:6],
+                                       "violations": insp["violations"], "claims_checked": len(aud["claims"]),
+                                       "receipts": len(everything)})
+        return chain.combine(v, aud, insp, {"agent": "synthesis", "receipts": len(everything)})
 
     async def _save_section(self, sec: dict):
         r = self.run

@@ -13,6 +13,9 @@
 | `app/tools.py` | `web_search` (Tavily ← Brave ← DDG ← Wikipedia)، و`fetch_url` مع فحص المضيف، و`run_python` بحدود موارد | agents | httpx، subprocess | يعمل. **`run_python` عملية فرعية على الخادم نفسه بحدود rlimit فقط، ومفعّل فقط لمزوّد المنصة أو مع `ALLOW_CODE_EXEC=1`**، و`fetch_url` يثبّت العنوان ويفحص كل تحويل (#399) | المرحلة 3: تنفيذ معزول |
 | `app/store.py` | حفظ المهام وجلبها من جدول `runs` في Supabase عبر PostgREST | orchestrator، main | httpx | يعمل. **مخطط الجدول غير موجود في المستودع** | `migrations/001_baseline.sql` (#401) |
 | `app/memory.py` | ذاكرة بترتيب BM25 مع تطبيع عربي، وجدول `memories`، ومساحة عبر `X-Memory-Space` (تجزئة) | main، orchestrator | llm، httpx | يعمل. يحفظ أحيانًا معلومات تافهة | PR #398 يضيف المصدر. لاحقًا: ربطها بالمالك |
+| `app/receipts.py` | سجل الإيصالات: إيصال لكل استدعاء أداة، سلسلة تجزئة SHA-256، بلا تعديل أو حذف، يُحفظ في `runs.data.receipts` ويُستأنف | agents (عبر contextvar)، orchestrator | sensitive | المرحلة أ | — |
+| `app/gates.py` | بوابات حتمية: `pre_tool` (مسار، رابط، حجم) و`post_tool` (ملف كُتب، رمز خروج، pytest/unittest، استيراد، صفحة قُرئت) | agents | — | المرحلة أ | — |
+| `app/verification_chain.py` | المدقق الرئيسي (ادعاءات ↔ إيصالات) والمفتش العام (المبادئ، الإيقاف، حالة التشغيل) | orchestrator | — | المرحلة أ | — |
 | `app/__init__.py` | حزمة | — | — | فارغ | — |
 | `web/index.html` | الصفحة الوحيدة | المتصفح | app.js، style.css | يعمل | المرحلة 1: هيكل التطبيق وثنائية اللغة |
 | `web/app.js` | الإعدادات في localStorage، الإنشاء، SSE، العرض، الذاكرة | index.html | API | يعمل | تقسيم إلى وحدات، وتوجيه بالمسارات |
