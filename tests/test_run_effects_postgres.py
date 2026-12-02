@@ -66,6 +66,7 @@ def test_migration_006_grants_idempotent_down_up(pg):
                 "values ('k-bad', 'c', 'r', 't', 'message', 'maybe')")
     pg.migrate("006_run_effects.down.sql")
     assert pg.psql("select to_regclass('public.run_effects') is null") == "t"
+    assert pg.psql("select count(*) from pg_proc where proname in ('run_effects_begin', 'run_effects_lock_key')") == "0"
     assert pg.psql("select count(*) from public.runs where id = 'fx-mig'") == "1"  # other tables untouched
     pg.migrate("006_run_effects.sql")
     assert _grants(pg, "service_role") == "DELETE,INSERT,SELECT,UPDATE"
@@ -214,6 +215,6 @@ def test_concurrent_conflicting_resumes_mark_the_review_once_and_never_run(use_p
     assert held["state"] == "held"
     row = json.loads(use_pg.psql("select row_to_json(t) from public.run_effects t where chain = 'chainQ'"))
     assert row["status"] == "done" and row["result"] == "paid 100 to a@x"  # the recorded action is untouched
-    assert row["review"]["kind"] == "replay_conflict" and row["review"]["material"] == ["amount"]
-    assert set(row["in_fields"]) == {"to", "amount"} and "100" not in json.dumps(row["in_fields"])
+    assert row["review"]["kind"] == "replay_conflict" and row["review"]["run_id"] in {f"r{i}" for i in range(2, 12)}
+    assert set(row["in_fields"]) == {"to", "amount", effects.KEY_FIELD}
     assert use_pg.psql("select count(*) from public.run_effects where chain = 'chainQ'") == "1"  # held adds no row

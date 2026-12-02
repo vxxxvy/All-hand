@@ -11,6 +11,7 @@ tests/test_run_effects_postgres.py, a real SIGKILL in tests/test_run_effects_pro
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
 import pytest
@@ -216,8 +217,50 @@ def test_a_ledger_row_from_before_field_hashes_is_a_conflict_with_unknown_fields
 
 def test_field_hashes_hold_no_values(env):
     f = effects.fields({"to": "secret@x.example", "pay": {"amount": 12345, "iban": "SA0380000000608010167519"}})
-    assert set(f) == {"to", "pay.amount", "pay.iban"}
-    assert all(len(v) == 16 and "secret" not in v and "12345" not in v for v in f.values())
+    assert set(f) == {"to", "pay.amount", "pay.iban", effects.KEY_FIELD}
+    assert all(len(v) == 32 and "secret" not in v and "12345" not in v for k, v in f.items() if k != effects.KEY_FIELD)
+
+
+def test_field_hashes_are_keyed_so_a_guessable_value_cannot_be_recovered(env, monkeypatch):
+    """An amount or a short code has few candidates: an unkeyed hash of it is found by hashing them all. The ledger's
+    hashes are HMAC-SHA256 under a key the database does not hold."""
+    import hashlib
+    monkeypatch.setenv("AGOS_EFFECTS_PATH", str(env / "data" / "fx.sqlite3"))
+    monkeypatch.delenv("AGOS_BYOK_KEK", raising=False)
+    effects._MAC.clear()
+    h = effects.fields({"amount": 12345})["amount"]
+    plain = {hashlib.sha256(json.dumps(n).encode()).hexdigest()[:32] for n in range(100000)}
+    plain |= {hashlib.sha256(str(n).encode()).hexdigest()[:32] for n in range(100000)}
+    assert h not in plain
+    kf = env / "data" / "run_effects.hmac.key"
+    assert kf.exists() and (kf.stat().st_mode & 0o777) == 0o600 and len(kf.read_bytes()) == 32
+    effects._MAC.clear()
+    assert effects.fields({"amount": 12345})["amount"] == h  # the same key from the file across restarts
+    monkeypatch.setenv("AGOS_BYOK_KEK", "q" * 48)  # with the vault key, derived from it (no key file needed)
+    k1 = effects.fields({"amount": 12345})
+    assert k1["amount"] != h
+    monkeypatch.setenv("AGOS_BYOK_KEK", "r" * 48)
+    k2 = effects.fields({"amount": 12345})
+    assert k2["amount"] != k1["amount"] and k2[effects.KEY_FIELD] != k1[effects.KEY_FIELD]
+    assert "12345" not in json.dumps(k2) and "q" * 8 not in json.dumps(k1)
+
+
+def test_a_key_change_turns_every_resume_into_a_review_never_a_replay(env, monkeypatch):
+    """Hashes made under another key do not compare: the same input after a key change is a conflict with unknown
+    fields, referred to the owner. The safe direction: a key change cannot turn a conflict into a replay."""
+    monkeypatch.setenv("AGOS_EFFECTS_PATH", str(env / "data" / "fx.sqlite3"))
+    monkeypatch.setenv("AGOS_BYOK_KEK", "a" * 48)
+    effects._MAC.clear()
+    effects.reset()
+    w, a = World(), {"to": "u1", "text": "hi"}
+    assert launch("ck", "r1", [(MSG, a)], w)[0].endswith("ok #1")
+    monkeypatch.setenv("AGOS_BYOK_KEK", "b" * 48)
+    effects.reset()
+    out = launch("ck", "r2", [(MSG, a)], w)[0]
+    assert out.startswith(tc.ERROR_MARK) and w.done == [(MSG.name, a)]
+    assert tc.usage(limit=1)[0]["status"] == "replay_conflict"
+    assert reviews()[0]["payload"]["known"] is False
+    effects._MAC.clear()
 
 
 def test_material_classification():

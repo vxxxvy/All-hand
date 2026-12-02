@@ -288,11 +288,13 @@ def manifest_path() -> str:
 
 
 def _sha(x) -> str:
+    """The usage log's input/output fingerprint: keyed (the ledger's HMAC key, app/effects.mac), so a guessable
+    value (an amount, a short code, a phone number) cannot be recovered from the log by hashing candidates."""
+    from . import effects  # noqa: PLC0415
     try:
-        s = x if isinstance(x, str) else json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        s = str(x)
-    return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:16]
+        return effects.mac(x)[:16]
+    except OSError:  # no key could be made (read-only data dir): no fingerprint rather than a guessable one
+        return ""
 
 
 def log_usage(entry: dict) -> dict:
