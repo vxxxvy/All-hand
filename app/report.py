@@ -31,6 +31,38 @@ def urls(text: str) -> list[str]:
     return list(dict.fromkeys(u.rstrip(".,،؛:") for u in URL.findall(text or "")))
 
 
+_QUOTED = re.compile(r"«([^»]{3,200})»|\"([^\"]{3,200})\"")
+_FIGURE = re.compile(r"\d[\d,.\u066b\u066c]*\d|\d")
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+
+
+def issue_needles(issues: list[str], title: str = "") -> list[str]:
+    """What a reviewer's issues point at in a section: quoted passages and figures of two or more digits."""
+    out: list[str] = []
+    for i in issues or []:
+        i = str(i).translate(_DIGITS)
+        for a, b in _QUOTED.findall(i):
+            q = (a or b).strip()
+            if q and q != title.strip() and q not in out:
+                out.append(q)
+        for f in _FIGURE.findall(i):
+            if len(re.sub(r"\D", "", f)) >= 2 and f not in out:
+                out.append(f)
+    return out
+
+
+def mentions_any(text: str, needles: list[str]) -> bool:
+    t = (text or "").translate(_DIGITS)
+    return any(n in t for n in needles)
+
+
+def lost_sources(before: str, after: str, read: set[str] | None) -> list[str]:
+    """Sources the old text cited that the new one dropped: every one when `read` is None, else the read ones."""
+    have = {u.rstrip("/") for u in urls(after)}
+    return [u for u in urls(before) if u.rstrip("/") not in have
+            and (read is None or u in read or u.rstrip("/") in read)]
+
+
 def _issues(t: dict) -> list[str]:
     if t.get("status") != "failed":
         return []

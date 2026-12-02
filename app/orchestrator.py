@@ -16,7 +16,7 @@ from .research import evidence
 from .research import manager as research_manager
 from .research import quality_gate
 from .research import relevance as research_relevance
-from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts
+from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts, store
 from . import verification_chain as chain
 from . import report as report_mod
 from .agents import ROLES, run_agent
@@ -1021,6 +1021,10 @@ class Orchestrator:
                     return {"ok": False, "output": "رفضتَ الخطة، فلم يُنفَّذ شيء.", "rejected": True}
                 p = {**p, "tasks": kept}
             return await self._continue(goal, p)
+        if depth == 0 and r.delta and r.delta.get("change") and not r._base:
+            # a budget follow-up stopped (server restart) after its delta was saved but before its tasks were: the
+            # resume rebuilds the same delta from the base study instead of planning and researching it all again
+            r._base = await self._load_base(r.delta.get("from"))
         if depth == 0 and r.delta and r._base:
             p = await self._delta_plan()
             if p:
@@ -1163,6 +1167,10 @@ class Orchestrator:
         reused, tasks = [], []
         for old in root:
             t = {k: old.get(k) for k in ("id", "title", "role", "instructions", "acceptance", "decompose")}
+            # What the plan (or a budget follow-up) fixed about the task travels with it: a recomputed launch plan
+            # stays out of the financial model even though its follow-up note names costs (3522d31fa39e), and
+            # stays marked as budget-dependent.
+            t.update({k: old[k] for k in ("financial", "budget_dependent") if k in old})
             t["depends_on"] = [d for d in (old.get("depends_on") or []) if d in ids]
             if t["role"] not in ROLES or not t["instructions"]:
                 return None  # unknown shape: plan from scratch rather than guess
@@ -1170,9 +1178,11 @@ class Orchestrator:
             genuine = [a for a in attempts if not unreviewed(a)]
             keep = old.get("status") == "done" and bool(old.get("output"))
             # A task that used all its attempts on real rejections is settled: rerunning it would spend the same
-            # calls for the same answer. Its best attempt is kept and shown as not verified.
+            # calls for the same answer. Its best attempt is kept and shown as not verified. A task a budget
+            # follow-up kept as it was (independent of the budget) is settled too: its result does not change
+            # with the budget, so a resume must not research it again.
             settled = (not keep and old.get("status") == "failed" and bool(old.get("output")) and not old.get("decompose")
-                       and len(genuine) >= MAX_ATTEMPTS)
+                       and (len(genuine) >= MAX_ATTEMPTS or bool(old.get("settled") and old.get("reused"))))
             t.update(status="done" if keep else "failed" if settled else "pending",
                      output=old.get("output", "") if keep or settled else "",
                      attempts=attempts if keep or settled else genuine, depth=0, parent=None, reused=keep or settled)
@@ -1206,6 +1216,19 @@ class Orchestrator:
                                         "review_only": [t["id"] for t in tasks if t.get("unreviewed")],
                                         "research_reused": bool(((self.prior or {}).get("research_state") or {}).get("done"))})
         return {"tasks": tasks, "simple": simple and len(tasks) == 1}
+
+    async def _load_base(self, run_id: str | None) -> dict | None:
+        """The stored study a budget follow-up builds on; only the same owner's, never another's."""
+        if not run_id:
+            return None
+        try:
+            base = await store.load(run_id)
+        except Exception:  # unreadable store: plan normally rather than guess what the base said
+            return None
+        if not base or (self.run.owner and base.get("owner") and base.get("owner") != self.run.owner):
+            return None
+        await self.run.emit("budget_delta_base", {"from": run_id, "reloaded": True})
+        return base
 
     async def _delta_plan(self) -> dict | None:
         """Budget follow-up: the previous plan, its research and every result that does not depend on the budget are
@@ -1590,18 +1613,52 @@ class Orchestrator:
         await self._save_section(sec)
         return sec
 
-    async def fix_section(self, sec: dict, issues: list[str]) -> dict:
-        """Revise one rejected task section, not the whole report."""
-        self.step = f"finalization:{sec['id']}"
+    REVISE_CHARS = 5000  # one revision request: the part in full, with room for the reply (no clipped copies)
+
+    async def _revise_text(self, title: str, text: str, issues: list[str]) -> str:
         msgs = [{"role": "system", "content": SYNTH + FIX_RULE},
-                {"role": "user", "content": f"القسم «{sec['title']}»:\n\n{_clip(sec['text'], 9000)}\n\nملاحظات المدقق:\n" + "\n".join(issues)}]
+                {"role": "user", "content": f"القسم «{title}»:\n\n{text}\n\nملاحظات المدقق:\n" + "\n".join(issues)}]
         with llm_phase("finalization"):
-            text = await self.llm.chat(msgs, temperature=0.2, max_tokens=2500)
-        text = self.rm.link_ids(text) if self.rm is not None else text
-        new = {**sec, "text": text.strip(), "sources": report_mod.urls(text), "by": "model:revised",
-               "fp": report_mod.fp("task-revised", sec["fp"], issues), "at": time.time(), "revised_from": sec["fp"]}
+            out = await self.llm.chat(msgs, temperature=0.2, max_tokens=2500)
+        return self.rm.link_ids(out) if self.rm is not None else out
+
+    async def fix_section(self, sec: dict, issues: list[str], read: set[str] | None = None) -> dict:
+        """Revise one rejected task section, not the whole report, and never by shortening it.
+        A section longer than one request is split at paragraph boundaries and only the parts the issues are about
+        are revised; the others stay exactly as reviewed. A revision is kept only if it is not cut off and keeps
+        every read source the section cited (A3.5); otherwise the section stays as it was and the run says so."""
+        self.step = f"finalization:{sec['id']}"
+        text = sec.get("text") or ""
+        if len(text) <= self.REVISE_CHARS:
+            pieces, targets = [text], [0]
+        else:
+            pieces = final_review._split_long(text, self.REVISE_CHARS)
+            needles = report_mod.issue_needles(issues, sec.get("title") or "")
+            targets = [i for i, p in enumerate(pieces) if report_mod.mentions_any(p, needles)][:3]
+        if not targets:
+            return await self._keep_section(sec, "ملاحظات المدقق لا تشير إلى نص محدد في هذا القسم الطويل", [])
+        new_pieces = list(pieces)
+        for i in targets:
+            out = (await self._revise_text(sec["title"], pieces[i], issues)).strip()
+            if not out or looks_truncated(out):
+                return await self._keep_section(sec, "التعديل المقترح مقطوع أو فارغ", [])
+            lead = pieces[i][:len(pieces[i]) - len(pieces[i].lstrip())]
+            tail = pieces[i][len(pieces[i].rstrip()):]
+            new_pieces[i] = lead + out + tail
+        revised = "".join(new_pieces).strip()
+        lost = report_mod.lost_sources(text, revised, read)
+        if lost:
+            return await self._keep_section(sec, "التعديل المقترح حذف مصادر مقروءة يستشهد بها القسم", lost)
+        new = {**sec, "text": revised, "sources": report_mod.urls(revised), "by": "model:revised",
+               "fp": report_mod.fp("task-revised", sec["fp"], issues), "at": time.time(), "revised_from": sec["fp"],
+               "revised_parts": [i + 1 for i in targets], "parts": len(pieces)}
         await self._save_section(new)
         return new
+
+    async def _keep_section(self, sec: dict, why: str, lost: list[str]) -> dict:
+        """The reviewed section stays as it was; the rejection it got still stands and the report is not passed."""
+        await self.run.emit("section_revision_rejected", {"section": sec["id"], "reason": why, "lost_sources": lost[:10]})
+        return {**sec, "revision_rejected": why}
 
     def _delta_section(self, body: list[dict]) -> dict:
         """What changed in this version, by code: the assumption, what was recomputed, what was kept."""
@@ -1660,7 +1717,9 @@ class Orchestrator:
                     summary = await self.write_summary(goal, body, v["issues"], summary["text"])
                 else:
                     i = next(k for k, x in enumerate(body) if x["id"] == sid)
-                    body[i] = await self.fix_section(body[i], v["issues"])
+                    body[i] = await self.fix_section(body[i], v["issues"], read)
+                    if body[i].get("revision_rejected"):
+                        continue  # nothing changed: the section is not counted as revised
                 revised.append(sid)
             answer, secs = compose(summary, body)
             v = await self.final_verdict(check, answer, secs, read)

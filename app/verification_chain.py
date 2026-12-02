@@ -271,6 +271,41 @@ def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list
     return out, warnings
 
 
+# Market facts (A3.2/A3.3): a market size, a market share or a market growth rate is a published fact, not an
+# input the study may assume. Production runs b6634b2bb202 and a8a144dff191 carried such figures from search snippets
+# or from nowhere, labelled «تقدير». The line (or table row) that states one needs a link to a page (whether that
+# page was read, and whether the figure is on it, is checked by the source check above) or the calculation that
+# produces it. A labelled estimate alone is not a source; «غير متاح» without a figure is the honest answer.
+_MARKET = re.compile(r"حجم\s+(?:ال)?سوق|(?:ال)?حص(?:ة|ص|ته|تها)\s+(?:ال)?سوق(?:ية)?|حص(?:ة|ته|تها|ص|صها|صهم)\s+(?:\S+\s+){0,3}?السوقية|"
+                     r"قيمة\s+(?:ال)?سوق|مبيعات\s+(?:ال)?سوق|نمو\s+(?:ال)?سوق|معدل\s+(?:ال)?نمو\s+(?:ال)?(?:سنوي\s+)?(?:ال)?مركب|"
+                     r"\bCAGR\b|market\s+(?:size|share|value|growth)", re.I)
+_MARKET_FIG = re.compile(r"\d(?:[\d,.\u066b\u066c]*\d)?\s*(?:%|٪|مليار|مليون|ألف|الف|ريال|دولار|SAR|USD|billion|million|bn|m\b)", re.I)
+_CALC = re.compile(r"=|×|÷|محسوب\s*[:：(]|calculated as", re.I)
+
+
+def _market_claims(prose: str) -> list[dict]:
+    out, header = [], ""
+    for line in prose.translate(_AR_DIGITS).splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            header = ""
+        elif re.fullmatch(r"[\s|:\-]+", s):
+            continue
+        elif not header:
+            header = s  # first row of a table: its column names give the rows their meaning
+            if not _MARKET_FIG.search(s):
+                continue
+        if not s or s.startswith("#"):
+            continue
+        if not (_MARKET.search(s) or (s.startswith("|") and _MARKET.search(header))):
+            continue
+        if not _MARKET_FIG.search(_URL.sub("", s)) or _URL.search(s) or _CALC.search(s):
+            continue
+        out.append(_claim("market", s, False, "رقم سوقي (حجم سوق أو حصة سوقية أو نمو) بلا رابط مصدر مقروء ولا حساب يوضحه: "
+                                             f"«{s[:120]}» — اذكر المصدر المقروء أو اكتب أنه غير متاح"))
+    return out
+
+
 def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), code: bool | None = None) -> dict:
     """Chief Auditor. receipts: this task's; run_receipts: the whole run's (for links and searches made by others).
     code: the work is software (a code-capable role, or code ran): library and execution claims are audited too.
@@ -284,7 +319,7 @@ def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), c
     if code:
         claims += _lib_claims(prose, ev) + _exec_claims(prose, ev)
     urls, warnings = _url_claims(prose, ev, run_ev)
-    claims += urls
+    claims += urls + _market_claims(prose)
     bad = [c for c in claims if not c["ok"]]
     return {"level": "chief_auditor", "pass": not bad, "claims": claims, "unsupported": bad, "warnings": warnings[:10],
             "receipts_seen": len(ev.receipts)}

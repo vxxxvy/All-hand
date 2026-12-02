@@ -15,7 +15,8 @@ _SCALE = {"ألف": 1e3, "الف": 1e3, "آلاف": 1e3, "الاف": 1e3, "k": 1
 _CUR = r"(?:ريال|ر\.س|SAR|﷼|دولار|USD|\$|درهم|AED|جنيه|دينار)"
 _AMOUNT = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(ألف|الف|آلاف|الاف|مليون|ملايين|مليار|million|thousand|billion|[kKmM](?![a-zA-Z]))?\s*(" + _CUR + r")?")
 _BUDGET = re.compile(r"ميزاني|budget|رأس\s*المال|capital", re.I)
-_CHANGE = re.compile(r"غيّ?ر|عدّ?ل|حدّ?ث|اجعل|ارفع|خفّ?ض|قلّ?ل|زِد|بدلًا|بدلا|بدل |تصبح|إلى\s+\d|الى\s+\d|change|update|set .*budget|instead", re.I)
+_CHANGE = re.compile(r"غيّ?ر|عدّ?ل|حدّ?ث|اجعل|ارفع|خفّ?ض|قلّ?ل|(?<!\S)زِ?د(?!\S)|بدلًا|بدلا|بدل |بدال|عوض|تصبح|صارت|أصبحت|"
+                     r"إلى\s+\d|الى\s+\d|change|update|set .*budget|instead|increase|raise|reduce|lower|what if", re.I)
 # A task depends on the budget when its subject is money spent or earned against it.
 DEPENDS = re.compile(r"ميزاني|تمويل|تكلف|تكاليف|مال(?:ي|ية)|عائد|ربح|استرداد|تدفق|نقطة التعادل|إنفاق|انفاق|موارد|خطة (?:ال)?تنفيذ|"
                      r"خطة (?:ال)?إطلاق|توزيع|استثمار|ROI|break.?even|budget|financ|cost|capex|opex|payback|cash", re.I)
@@ -46,10 +47,10 @@ def amounts(text: str) -> list[dict]:
 def budget_change(goal: str) -> dict | None:
     """The new budget a follow-up asks for, if it asks to change it to a stated value."""
     g = (goal or "").translate(_AR)
-    if not _BUDGET.search(g) or not _CHANGE.search(g):
+    if not _BUDGET.search(g):
         return None
     found = _marked_amounts(g)
-    if not found:
+    if not found or not any(a["mark"] for a in found) and not _CHANGE.search(g):
         return None
     # "من 200 ألف إلى 300 ألف" puts the new value last, "300 ألف بدل 200 ألف" puts it first (production follow-up
     # e55990c2a898 took 200 ألف as the new budget). An amount right after a "new" marker wins; otherwise the last
@@ -61,9 +62,13 @@ def budget_change(goal: str) -> dict | None:
             "text": new["text"]}
 
 
-_NEW_MARK = re.compile(r"(?:جديد[ةه]?|الجديد[ةه]?|إلى|الى|لتصبح|تصبح|ليصبح|يصبح|\bto\b|\bnew\b|=)\s*[:：]?\s*$", re.I)
-_OLD_MARK = re.compile(r"(?:بدلًا\s+من|بدلا\s+من|بدلاً\s+من|بدل|عوضًا\s+عن|عوضا\s+عن|مكان|السابق[ةه]?|القديم[ةه]?|كانت|كان|"
+_NEW_MARK = re.compile(r"(?:جديد[ةه]?|الجديد[ةه]?|إلى|الى|لـ|لتصبح|تصبح|ليصبح|يصبح|صارت|أصبحت|لو\s+كانت|لو\s+كان|"
+                       r"\bto\b|\bnew\b|\bwere\b|=)\s*[:：]?\s*$", re.I)
+_OLD_MARK = re.compile(r"(?:بدلًا\s+من|بدلا\s+من|بدلاً\s+من|بدل|بدال|عوضًا\s+عن|عوضا\s+عن|مكان|السابق[ةه]?|القديم[ةه]?|كانت|كان|"
                        r"\bمن\b|instead\s+of|\bfrom\b|\bwas\b|previous(?:ly)?)\s*[:：]?\s*$", re.I)
+# «300 ألف بدل 200 ألف», «300k instead of 200k»: the amount right before an "instead of" is the new one, whatever the
+# words before it say («ماذا لو كانت الميزانية 300 ألف ريال بدل 200 ألف» read «كانت» as the old value).
+_BEFORE_OLD = re.compile(r"^\s*[،,]?\s*(?:بدلًا|بدلا|بدلاً|بدل|بدال|عوضًا|عوضا|مكان|instead)", re.I)
 
 
 def _marked_amounts(text: str) -> list[dict]:
@@ -77,7 +82,8 @@ def _marked_amounts(text: str) -> list[dict]:
             if v is None or v < 1000 or (not m.group(2) and not m.group(3) and v < 10000):
                 continue
             before = re.sub(r"(?:الميزاني[ةه]|ميزاني[ةه]|budget|ب)\s*$", "", line[max(0, m.start() - 30):m.start()].rstrip()).rstrip()
-            mark = "new" if _NEW_MARK.search(before) else "old" if _OLD_MARK.search(before) else ""
+            mark = ("new" if _NEW_MARK.search(before) or _BEFORE_OLD.search(line[m.end():m.end() + 20])
+                    else "old" if _OLD_MARK.search(before) else "")
             out.append({"value": v, "unit": (m.group(3) or "").strip() or None, "text": m.group(0).strip(), "mark": mark})
     return out
 
