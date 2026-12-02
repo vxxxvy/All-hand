@@ -69,13 +69,27 @@ begin
   end loop;
 end $$;
 
--- Grants, as in 003/004: PUBLIC first, then exactly what service_role needs.
+-- Grants, explicit and independent of default privileges (as 006 does): PUBLIC first, then every named role is
+-- cleared, then service_role gets EXECUTE on agos_memory_add and nothing else. A direct grant or an
+-- ALTER DEFAULT PRIVILEGES ... ON FUNCTIONS TO anon / authenticated / service_role is removed by re-running this file.
+-- agos_memory_release_key is a trigger function: firing a trigger does not check EXECUTE, so no role needs it.
+-- Each role is touched only if it exists.
 revoke all on function public.agos_memory_add(text, jsonb) from public;
 revoke all on function public.agos_memory_release_key() from public;
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'service_role') then
+    revoke all on function public.agos_memory_add(text, jsonb) from service_role;
+    revoke all on function public.agos_memory_release_key() from service_role;
     grant execute on function public.agos_memory_add(text, jsonb) to service_role;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on function public.agos_memory_add(text, jsonb) from anon;
+    revoke all on function public.agos_memory_release_key() from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on function public.agos_memory_add(text, jsonb) from authenticated;
+    revoke all on function public.agos_memory_release_key() from authenticated;
   end if;
 end
 $$;

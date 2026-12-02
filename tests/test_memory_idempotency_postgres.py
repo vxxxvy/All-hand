@@ -130,6 +130,150 @@ def test_migration_is_additive_idempotent_reversible_and_service_role_only(pg):
     _wait_rpc(pg, 200)
 
 
+# ------------------------------------------------------------------ function grants, whatever the defaults
+# EXECUTE on 005's functions must not depend on how the server is configured: Postgres grants EXECUTE on new
+# functions to PUBLIC by default, and a server may add ALTER DEFAULT PRIVILEGES ... ON FUNCTIONS for named roles or
+# carry direct grants from earlier runs. Whatever the starting point, 005 leaves: agos_memory_add executable by
+# service_role only; agos_memory_release_key (a trigger function: firing does not check EXECUTE) by no role;
+# anon, authenticated and a role with no grant at all (it only has what PUBLIC has) by neither. Checked with
+# has_function_privilege (effective: direct + PUBLIC + membership), with the ACL itself, and through PostgREST.
+FUNCS = ("public.agos_memory_add(text, jsonb)", "public.agos_memory_release_key()")
+ADD, RELEASE = FUNCS
+FN_NOBODY = "agos_idem_grants_nobody"
+FN_ROLES = ("service_role", "anon", "authenticated", FN_NOBODY)
+# (EXECUTE to PUBLIC is a global default: only the schema-less form of ALTER DEFAULT PRIVILEGES can remove it)
+FN_RESTORE = ("alter default privileges in schema public revoke all on functions "
+              "from service_role, anon, authenticated, public;"
+              "alter default privileges grant execute on functions to public;")
+FN_DEFAULTS = {
+    "builtin": FN_RESTORE,  # Postgres' own default: EXECUTE to PUBLIC
+    "wider": "alter default privileges in schema public grant execute on functions "
+             "to service_role, anon, authenticated;",
+    "wider+public": "alter default privileges in schema public grant execute on functions "
+                    "to service_role, anon, authenticated, public;",
+    "none": "alter default privileges in schema public revoke all on functions "
+            "from service_role, anon, authenticated, public;"
+            "alter default privileges revoke execute on functions from public;",
+}
+DIRECT = ("grant execute on function {f} to public, service_role, anon, authenticated;"
+          "grant execute on function {f} to " + FN_NOBODY + ";")
+
+
+def _fn_roles(pg):
+    pg.psql("do $$ begin if not exists (select 1 from pg_roles where rolname = 'authenticated') then "
+            "create role authenticated nologin; end if; "
+            f"if not exists (select 1 from pg_roles where rolname = '{FN_NOBODY}') then "
+            f"create role {FN_NOBODY} nologin; end if; end $$;")
+
+
+def _can(pg, role, fn):
+    return pg.psql(f"select has_function_privilege('{role}', '{fn}', 'execute')") == "t"
+
+
+def _fn_grantees(pg, fn):
+    """Everyone in the function's ACL except its owner; PUBLIC (grantee 0) as 'PUBLIC'."""
+    return pg.psql("select coalesce(string_agg(g, ',' order by g), '') from (select case when a.grantee = 0 "
+                   "then 'PUBLIC' else a.grantee::regrole::text end as g from pg_proc p, "
+                   "aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a "
+                   f"where p.oid = '{fn}'::regprocedure and a.grantee <> p.proowner) x")
+
+
+def _rpc_as(pg, role):
+    tok = pg_stack._jwt(pg.jwt_secret, role)
+    return httpx.post(f"{pg.url}/rest/v1/rpc/agos_memory_add", json={"p_space": "x", "p_rows": []}, timeout=5,
+                      headers={"Authorization": f"Bearer {tok}", "apikey": tok})
+
+
+def _recreate_005(pg, defaults, src=None):
+    pg.migrate("005_memory_idempotency.down.sql")
+    _wait_rpc(pg, 404)
+    pg.psql(defaults)
+    pg.psql(file=src) if src else pg.migrate("005_memory_idempotency.sql")
+    _wait_rpc(pg, 200)
+
+
+def _assert_service_role_only(pg):
+    assert _fn_grantees(pg, ADD) == "service_role"
+    assert _fn_grantees(pg, RELEASE) == ""
+    assert _can(pg, "service_role", ADD) and not _can(pg, "service_role", RELEASE)
+    for role in ("anon", "authenticated", FN_NOBODY):
+        for fn in FUNCS:
+            assert not _can(pg, role, fn), (role, fn)
+    # PostgREST agrees: anon and authenticated are refused (they do have USAGE on the schema here, as on Supabase,
+    # so the refusal comes from the function's privilege), the service key is served
+    for role in ("anon", "authenticated"):
+        r = _rpc_as(pg, role)
+        assert r.status_code in (401, 403) and r.json().get("code") == "42501", (role, r.status_code, r.text)
+    assert _rpc_as(pg, "service_role").status_code == 200
+
+
+@pytest.fixture
+def fn_grants(pg):
+    _fn_roles(pg)
+    pg.psql("grant usage on schema public to anon, authenticated")
+    yield pg
+    pg.psql(f"revoke all on function {ADD} from anon, authenticated, {FN_NOBODY};"
+            f"revoke all on function {RELEASE} from anon, authenticated, {FN_NOBODY};")
+    _recreate_005(pg, FN_RESTORE)
+    pg.psql("revoke usage on schema public from anon, authenticated")
+    assert _fn_grantees(pg, ADD) == "service_role"
+
+
+@pytest.mark.parametrize("defaults", list(FN_DEFAULTS))
+def test_005_function_execute_is_service_role_only_whatever_the_default_privileges(fn_grants, defaults):
+    pg = fn_grants
+    pg.psql(FN_DEFAULTS[defaults])
+    pg.psql("create function public.fn_grants_witness() returns int language sql as 'select 1'")
+    try:  # the defaults really are what the case says
+        w = "public.fn_grants_witness()"
+        if defaults in ("builtin", "wider+public"):
+            assert "PUBLIC" in _fn_grantees(pg, w).split(",") and _can(pg, FN_NOBODY, w)
+        if "wider" in defaults:
+            assert {"anon", "authenticated", "service_role"} <= set(_fn_grantees(pg, w).split(","))
+        if defaults == "none":
+            assert _fn_grantees(pg, w) == "" and not _can(pg, "anon", w)
+    finally:
+        pg.psql("drop function public.fn_grants_witness()")
+    _recreate_005(pg, FN_DEFAULTS[defaults])
+    _assert_service_role_only(pg)
+
+
+def test_005_rerun_removes_direct_grants_to_every_role(fn_grants):
+    """Direct grants (to PUBLIC, service_role, anon, authenticated and an unrelated role) left on the functions
+    by hand or by an earlier draft: running 005 again leaves service_role's EXECUTE on agos_memory_add only. The
+    unrelated role keeps its own direct grant -- 005 touches only the roles it names -- and that is visible."""
+    pg = fn_grants
+    for fn in FUNCS:
+        pg.psql(DIRECT.format(f=fn))
+        assert _can(pg, "anon", fn) and _can(pg, "authenticated", fn) and _can(pg, "service_role", fn)
+    pg.migrate("005_memory_idempotency.sql")
+    _wait_rpc(pg, 200)
+    assert _fn_grantees(pg, ADD) == f"{FN_NOBODY},service_role"  # the unnamed role: reported, not hidden
+    pg.psql(f"revoke all on function {ADD} from {FN_NOBODY}; revoke all on function {RELEASE} from {FN_NOBODY};")
+    _assert_service_role_only(pg)
+
+
+def test_without_the_named_role_revokes_wider_defaults_would_leak_execute_to_anon(fn_grants, tmp_path):
+    """The control experiment: 005 with its anon / authenticated revokes removed, under default privileges granting
+    EXECUTE to anon and authenticated, leaves both able to call agos_memory_add -- the PUBLIC revoke alone does not
+    prevent it. So those lines are what make the grants exact."""
+    pg = fn_grants
+    src = open(os.path.join(pg_stack.ROOT, "migrations", "005_memory_idempotency.sql")).read()
+    cut = src
+    for role in ("anon", "authenticated"):
+        block = (f"  if exists (select 1 from pg_roles where rolname = '{role}') then\n"
+                 f"    revoke all on function public.agos_memory_add(text, jsonb) from {role};\n"
+                 f"    revoke all on function public.agos_memory_release_key() from {role};\n"
+                 "  end if;\n")
+        assert cut.count(block) == 1, role
+        cut = cut.replace(block, "")
+    f = tmp_path / "005_without_named_revokes.sql"
+    f.write_text(cut)
+    _recreate_005(pg, FN_DEFAULTS["wider"], src=str(f))
+    assert _can(pg, "anon", ADD) and _can(pg, "authenticated", ADD)
+    assert _rpc_as(pg, "anon").status_code == 200
+
+
 # ------------------------------------------------------------------ retries, disconnects, concurrency
 async def test_the_same_batch_sent_again_and_again_is_stored_once(use_pg):
     pg = use_pg
