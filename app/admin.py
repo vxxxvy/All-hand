@@ -337,6 +337,8 @@ async def execute_request(req_id: str, actor: str) -> dict:
             ok, out = await tool_registry.execute_approved(r)
             if not ok:  # recorded as failed by the handler below
                 raise HTTPException(502, out.get("error") or "تعذّر التنفيذ.")
+        elif r["kind"] in approvals.REVIEW_ONLY:  # the owner reviewed it: recorded, nothing is executed
+            out = {"reviewed": True, "executed": False}
         elif r["kind"] == "whatsapp.send":
             from . import whatsapp
             try:
