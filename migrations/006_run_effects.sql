@@ -90,7 +90,8 @@ begin
   end if;
   if old.review is null then
     mark := jsonb_build_object('kind', case when old.status = 'done' then 'replay_conflict' else 'in_doubt' end,
-                               'at', t, 'run_id', p->>'run_id', 'in_sha', p->>'in_sha');
+                               'at', t, 'run_id', p->>'run_id', 'in_sha', p->>'in_sha',
+                               'in_fields', p->'in_fields');
     update public.run_effects set review = mark, updated_at = t where key = k;
     first := true;
   else

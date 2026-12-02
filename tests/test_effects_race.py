@@ -88,7 +88,7 @@ def _wait(cond, timeout=20.0):
 def _launch(chain, run_id, args, runner, task="t1"):
     async def go():
         effects.start(chain)
-        approvals.RUN_ID.set(run_id)
+        approvals.RUN_ID.set(f"{run_id}-{chain}")  # the per-run call cap is per process: unique across tests
         receipts.TASK.set(task)
         return await tc.run(PAY, args, runner)
     return asyncio.run(go())
@@ -174,14 +174,16 @@ def _check_order(rows, world, res):
     marks = [json.loads(r["review"]) if isinstance(r["review"], str) else r["review"] for r in rows if r["review"]]
     assert len(marks) == 1, marks  # slot 1, by the first conflicting call
     at = str(marks[0]["at"])
-    ran = [r for r in rows if r["key"] != _slot1(rows)["key"]]
+    ran = [r for r in rows if r["key"] != _slot1(rows)["key"]]  # slot 2 (one key, whatever the process)
     for r in ran:
         assert str(r["created_at"]) < at, (r["created_at"], at)
     acted = _world(world)
     assert len(acted) == 1 + len(ran)  # X, plus one per slot-2 action registered before the mark
     assert all(w["args"] != Y for w in acted)
     statuses = sorted(x["status"] for x in res)
-    assert statuses.count("ok") == len(ran) and set(statuses) <= {"ok", "replay_conflict", "held"}
+    # in_doubt: two live processes took the same slot-2 key at once; the second sees it "started" by another holder
+    # and refers it to the owner instead of acting (the mark is then on slot 2, and slot 1's conflict is held)
+    assert statuses.count("ok") == len(ran) and set(statuses) <= {"ok", "replay_conflict", "held", "in_doubt"}
 
 
 def _slot1(rows):

@@ -52,18 +52,32 @@ async def lifespan(_app):
     # Telegram state is durable (app/tg_state.py): deliver what an earlier process left unsent, expire old rows
     # and keep the inbox / outbox moving (re-processes unfinished updates, retries unsent messages)
     tgr = asyncio.create_task(telegram_api.recover_loop()) if telegram_api.enabled() else None
+    rev = asyncio.create_task(_effect_reviews_loop())
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
         from . import tool_contract
         tool_contract.snapshot()
     except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
         print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
     yield
-    for t in (mon, res, tgr):
+    for t in (mon, res, tgr, rev):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
     # finishes a run before it is killed, the final save overwrites this snapshot.
     await shutdown_runs()
+
+
+async def _effect_reviews_loop(every: float = 600):
+    """Slots marked for review whose owner's request was never filed (stopped, or a full queue, in between)."""
+    from . import tool_contract
+    while True:
+        try:
+            n = await tool_contract.reconcile_effect_reviews()
+            if n:
+                print(f"effects: filed {n} owner review request(s) left unfiled", flush=True)
+        except Exception as e:  # noqa: BLE001  ledger unavailable: the marks hold the slots; try again later
+            print(f"effects review sweep failed: {type(e).__name__}", flush=True)
+        await asyncio.sleep(every)
 
 
 async def shutdown_runs(wait: float = 10):

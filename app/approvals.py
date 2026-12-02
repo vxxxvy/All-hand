@@ -32,7 +32,36 @@ REVIEW_ONLY = ("effect.review",)
 MAX_TOOL_ARGS = 20_000
 MAX_PENDING, MAX_PER_RUN, KEEP = 50, 3, 500
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
-_LOCK = threading.Lock()
+_TLOCK = threading.Lock()
+
+
+class _Locked:
+    """The requests file is changed by more than one process (the app, a resumer, tests): load-change-save runs under
+    a thread lock and an flock on a sibling lock file, so two processes never both miss the other's new request."""
+    def __enter__(self):
+        _TLOCK.acquire()
+        try:
+            import fcntl  # noqa: PLC0415
+            p = path() + ".lock"
+            os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+            self.fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            self.fd = None
+            _TLOCK.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.fd is not None:
+                os.close(self.fd)  # releases the flock
+        finally:
+            _TLOCK.release()
+
+
+def _LOCKED():
+    return _Locked()
 
 
 class ApprovalError(Exception):
@@ -141,7 +170,7 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
         from . import whatsapp
         payload = whatsapp.validate_request(payload)
         title = whatsapp.request_title(payload)
-    with _LOCK:
+    with _LOCKED():
         d = _load()
         pending = [r for r in d["requests"] if r["status"] == "pending"]
         if kind == "tool.call":  # the same call asked again by the same run is the same request
@@ -150,12 +179,13 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
                          and r["payload"].get("args_sha") == payload["args_sha"]), None)
             if same:
                 return dict(same, duplicate=True)
-        if len(pending) >= MAX_PENDING:
-            raise ApprovalError("queue_full")
-        if kind == "effect.review":  # one per ledger slot, however often it is reported
-            same = next((r for r in pending if r["kind"] == kind and r["payload"].get("ledger") == payload["ledger"]), None)
+        if kind == "effect.review":  # one per ledger slot, however often it is reported, pending or decided
+            same = next((r for r in d["requests"] if r["kind"] == kind
+                         and r["payload"].get("ledger") == payload["ledger"]), None)
             if same:
                 return dict(same, duplicate=True)
+        if len(pending) >= MAX_PENDING:
+            raise ApprovalError("queue_full")
         # a review never executes anything: the per-run cap (meant for actions) does not hide it from the owner
         if kind not in REVIEW_ONLY and run_id and sum(1 for r in pending if r.get("run_id") == run_id) >= MAX_PER_RUN:
             raise ApprovalError("run_limit")
@@ -185,6 +215,10 @@ def listing(status: str = "") -> list[dict]:
     return [r for r in reversed(rs) if not status or r["status"] == status]
 
 
+def get(req_id: str) -> dict | None:
+    return next((dict(r) for r in _load()["requests"] if r["id"] == req_id), None)
+
+
 def counts() -> dict:
     out: dict[str, int] = {}
     for r in _load()["requests"]:
@@ -194,7 +228,7 @@ def counts() -> dict:
 
 def claim(req_id: str, actor: str) -> dict:
     """pending → approved, atomically; the caller then executes and calls finish(). A second claim fails."""
-    with _LOCK:
+    with _LOCKED():
         d = _load()
         r = next((x for x in d["requests"] if x["id"] == req_id), None)
         if not r:
@@ -207,7 +241,7 @@ def claim(req_id: str, actor: str) -> dict:
 
 
 def finish(req_id: str, ok: bool, result: dict) -> dict:
-    with _LOCK:
+    with _LOCKED():
         d = _load()
         r = next(x for x in d["requests"] if x["id"] == req_id)
         r.update(status="done" if ok else "failed", result=result, finished=int(time.time()))
@@ -216,7 +250,7 @@ def finish(req_id: str, ok: bool, result: dict) -> dict:
 
 
 def reject(req_id: str, actor: str, reason: str = "") -> dict:
-    with _LOCK:
+    with _LOCKED():
         d = _load()
         r = next((x for x in d["requests"] if x["id"] == req_id), None)
         if not r:

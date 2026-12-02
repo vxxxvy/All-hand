@@ -192,6 +192,17 @@ def diff(spec, old: dict | None, new: dict | None) -> dict:
     return {"changed": changed, "material": [k for k in changed if material(spec, k)], "known": True}
 
 
+async def unfiled_reviews(limit: int = 100) -> list[dict]:
+    """Slots marked for review whose owner's request is not recorded on them yet (the process stopped, or the
+    request could not be filed, between the mark and the request)."""
+    return await (await backend()).unfiled(limit)
+
+
+async def note_review(k: str, req: str) -> bool:
+    """Record on the slot's review mark which AGOS Request carries it (set once)."""
+    return await (await backend()).note_review(k, req)
+
+
 def guarded(spec) -> bool:
     return bool(CHAIN.get()) and getattr(spec, "side_effect", "") in GUARDED
 
@@ -341,7 +352,7 @@ class SqliteLedger:
             old["status"] = "unknown"
         first = not old.get("review")
         mark = old.get("review") or {"kind": "replay_conflict" if old["status"] == "done" else "in_doubt", "at": t,
-                                     "run_id": p["run_id"], "in_sha": p["in_sha"]}
+                                     "run_id": p["run_id"], "in_sha": p["in_sha"], "in_fields": p.get("in_fields")}
         if first:
             c.execute("update run_effects set review = ?, updated_at = ? where key = ?",
                       (json.dumps(mark, sort_keys=True), t, k))
@@ -351,6 +362,16 @@ class SqliteLedger:
     async def chain(self, chain: str) -> list[dict]:
         return await self._do(lambda c: [self._dec(r) for r in c.execute(
             "select * from run_effects where chain = ? order by created_at", (chain,)).fetchall()])
+
+    async def unfiled(self, limit: int = 100) -> list[dict]:
+        return await self._do(lambda c: [self._dec(r) for r in c.execute(
+            "select * from run_effects where review is not null and json_extract(review, '$.req') is null "
+            "order by created_at limit ?", (limit,)).fetchall()])
+
+    async def note_review(self, k: str, req: str) -> bool:
+        return await self._do(lambda c: c.execute(
+            "update run_effects set review = json_set(review, '$.req', ?) where key = ? and review is not null "
+            "and json_extract(review, '$.req') is null", (req, k)).rowcount == 1)
 
 
 class PostgrestLedger:
@@ -408,6 +429,17 @@ class PostgrestLedger:
 
     async def chain(self, chain: str) -> list[dict]:
         return (await self._req("GET", {"chain": f"eq.{chain}", "select": "*", "order": "created_at"})).json()
+
+    async def unfiled(self, limit: int = 100) -> list[dict]:
+        return (await self._req("GET", {"review": "not.is.null", "review->>req": "is.null", "select": "*",
+                                        "order": "created_at", "limit": str(limit)})).json()
+
+    async def note_review(self, k: str, req: str) -> bool:
+        row = await self.get(k)
+        if not row or not row.get("review") or row["review"].get("req"):
+            return False
+        return bool((await self._req("PATCH", {"key": f"eq.{k}", "review->>req": "is.null"},
+                                     {"review": {**row["review"], "req": req}})).json())
 
 
 _PG, _SQLITE = PostgrestLedger(), None
