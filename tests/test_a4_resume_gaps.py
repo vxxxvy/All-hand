@@ -75,7 +75,7 @@ def test_delta_stopped_before_its_tasks_were_saved_resumes_as_the_same_delta(mon
     # the server stopped after the run row was written with its delta but before its tasks were (interrupted)
     saved = {**stored(first), "tasks": {}, "status": "interrupted"}
     m2 = Budgeted(PLAN)
-    second = asyncio.run(_run(m2, first.goal, prior={**saved, "owner": "o1"}))
+    second = asyncio.run(_run(m2, first.goal, prior={**saved, "owner": "o1"}, owner="o1"))
     assert "plan" not in m2.kinds  # no new plan and no new research: the same delta is rebuilt from the base
     assert sorted(k for k in m2.kinds if k.startswith("agent")) == ["agent:b", "agent:c"]
     assert set(second.delta["reused"]) == {"a", "d"} and second.status == "done"
@@ -92,3 +92,41 @@ def test_delta_never_rebuilds_from_another_owners_study(monkeypatch):
     monkeypatch.setattr(store, "load", load)
     run = Run(goal="x", llm_public={}, owner="o1")
     assert asyncio.run(Orchestrator(run, Budgeted(PLAN))._load_base(prev["id"])) is None
+
+
+@pytest.mark.parametrize("run_owner,base_owner", [
+    ("o1", None),   # the stored study has no owner: nothing proves it is this owner's
+    ("o1", ""),
+    (None, "o1"),   # the follow-up run has no owner: nothing proves who is asking
+    ("", "o1"),
+    (None, None),   # neither side known
+    ("o1", "o2"),   # different owners
+])
+def test_delta_base_is_reloaded_only_when_both_owners_are_known_and_equal(monkeypatch, run_owner, base_owner):
+    from app import store
+    from app.orchestrator import Orchestrator, Run
+    prev = first_study()
+    if base_owner is None:
+        prev.pop("owner", None)
+    else:
+        prev["owner"] = base_owner
+
+    async def load(run_id):
+        return dict(prev)
+    monkeypatch.setattr(store, "load", load)
+    run = Run(goal="x", llm_public={}, owner=run_owner)
+    assert asyncio.run(Orchestrator(run, Budgeted(PLAN))._load_base(prev["id"])) is None
+    assert any(e["type"] == "budget_delta_base" and e.get("reloaded") is False for e in run.events)
+
+
+def test_delta_base_is_reloaded_for_the_same_owner(monkeypatch):
+    from app import store
+    from app.orchestrator import Orchestrator, Run
+    prev = {**first_study(), "owner": "o1"}
+
+    async def load(run_id):
+        return dict(prev)
+    monkeypatch.setattr(store, "load", load)
+    run = Run(goal="x", llm_public={}, owner="o1")
+    base = asyncio.run(Orchestrator(run, Budgeted(PLAN))._load_base(prev["id"]))
+    assert base and base["id"] == prev["id"]

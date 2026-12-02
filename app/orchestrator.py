@@ -671,6 +671,18 @@ class Orchestrator:
                 out.append(e["url"])
         return list(dict.fromkeys(out))
 
+    def _read_pages(self) -> dict[str, str]:
+        """{url: saved text} of every useful page the research manager read: market figures are checked against it."""
+        if not self.rm:
+            return {}
+        out = {}
+        for rd in self.rm.state["readings"].values():
+            if rd.get("id") and rd.get("url"):
+                t = self.rm.evidence_text(rd["id"])
+                if t:
+                    out[rd["url"]] = t
+        return out
+
     def chain_ok(self) -> bool:
         return self.ledger_broken is None and self.ledger.verify()[0]
 
@@ -678,7 +690,8 @@ class Orchestrator:
         """Levels 3 and 4 after the Supervisor (docs/architecture/VERIFICATION_CHAIN.md)."""
         task_recs = self.ledger.for_task(t["id"])
         code = bool(set(role.tools) & set(EXEC_TOOLS)) or None
-        aud = chain.audit(output, task_recs, read or [], self.ledger.all(), self._run_read(), code=code)
+        aud = chain.audit(output, task_recs, read or [], self.ledger.all(), self._run_read(), code=code,
+                          pages=self._read_pages())
         previous = [((a.get("verdict") or {}).get("chain") or {}).get("chief_auditor") for a in t["attempts"]
                     if (a.get("verdict") or {}).get("chain")]
         insp = chain.inspect(v, aud, task_recs, self.chain_ok(), previous, output)
@@ -1225,7 +1238,11 @@ class Orchestrator:
             base = await store.load(run_id)
         except Exception:  # unreadable store: plan normally rather than guess what the base said
             return None
-        if not base or (self.run.owner and base.get("owner") and base.get("owner") != self.run.owner):
+        owner, base_owner = self.run.owner, (base or {}).get("owner")
+        if not base or not owner or not base_owner or base_owner != owner:
+            # ownership is proven only when both are known and equal; a missing owner on either side is refused
+            await self.run.emit("budget_delta_base", {"from": run_id, "reloaded": False,
+                                                      "reason": "not_found" if not base else "owner_unproven"})
             return None
         await self.run.emit("budget_delta_base", {"from": run_id, "reloaded": True})
         return base
@@ -1561,7 +1578,7 @@ class Orchestrator:
         v = {**quality.apply_plausibility(v, p), "figures_checked": {"issues": p.get("issues") or [], "figures": p.get("figures") or {}}}
         everything = self.ledger.all()  # the final answer is audited against every receipt of the run
         aud = chain.audit(answer, everything, self._run_read(), everything, self._run_read(),
-                          code=any(x.get("tool") in EXEC_TOOLS for x in everything) or None)
+                          code=any(x.get("tool") in EXEC_TOOLS for x in everything) or None, pages=self._read_pages())
         insp = chain.inspect(v, aud, everything, self.chain_ok(), None, answer)
         await r.emit("chain_verdict", {"task": "final", "supervisor": bool(v.get("pass")), "chief_auditor": aud["pass"],
                                        "inspector_general": insp["pass"], "unsupported": [c["why"] for c in aud["unsupported"]][:6],

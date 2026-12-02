@@ -35,7 +35,8 @@ def test_a_market_share_table_without_sources_fails_row_by_row():
 @pytest.mark.parametrize("text", [
     f"حجم سوق القهوة الجاهزة 1.2 مليار ريال وفق [E3]({READ}).",
     "لا تتوفر بيانات منشورة مقروءة عن حجم السوق أو الحصص السوقية للمنافسين (غير متاح).",
-    "الحصة المستهدفة من السوق = 12,000 ÷ 400,000 = 3%",
+    "الحصة السوقية المستهدفة = 12,000 ÷ 400,000 = 3% (افتراض: مبيعات 12,000 علبة من طلب 400,000 علبة)",
+    "حجم السوق المستهدف = 50,000 × 24 = 1.2 مليون ريال (من المستخدم: 50,000 عميل، 24 ريالًا لكل عميل)",
     f"| المنافس | الحصة السوقية | المصدر |\n|---|---|---|\n| المراعي | غير متاح | [E3]({READ}) |",
     "السعر 12 ريالًا للعلبة، والتكلفة 6 ريالات (افتراض).",  # not a market fact: an input the model may assume
 ])
@@ -47,3 +48,58 @@ def test_sourced_computed_or_honestly_missing_market_lines_pass(text):
 def test_a_market_figure_linked_to_a_page_that_was_not_read_still_fails():
     a = _audit("حجم السوق 900 مليون ريال وفق https://unread.example.com/report")
     assert not a["pass"] and any(c["kind"] == "source" for c in a["unsupported"])
+
+
+@pytest.mark.parametrize("line", [
+    "حجم السوق = 1.2 مليار ريال",                                   # «=» alone is not a calculation
+    "حجم السوق = 1.2 مليار ريال (تقدير)",
+    "حجم السوق 1000 × 1,000 = 1.2 مليار ريال (افتراض: 1000 متجر)",  # arithmetic that does not hold
+    "حجم السوق × 1.2 مليار ريال",                                   # «×» alone
+    "الحصة السوقية ÷ 35%",                                           # «÷» alone
+    "حصة المراعي السوقية = 35%",
+    "الحصة السوقية المستهدفة = 12,000 ÷ 400,000 = 3%",               # correct, but its inputs come from nowhere
+    "حجم السوق 1.2 مليار ريال، والحصة = 12,000 ÷ 400,000 = 3% (افتراض: 12,000 من 400,000)",  # 1.2 not computed
+])
+def test_a_market_figure_behind_a_sign_or_a_wrong_or_unsourced_calculation_fails(line):
+    a = _audit(line)
+    assert not a["pass"] and any(c["kind"] == "market" for c in a["unsupported"]), a
+
+
+def test_a_market_share_table_with_only_equals_signs_fails():
+    table = "| المنافس | الحصة السوقية |\n|---|---|\n| المراعي | = 35% |\n| نادك | 20% = |"
+    a = _audit(table)
+    assert [c["kind"] for c in a["unsupported"]].count("market") == 2, a["unsupported"]
+
+
+def test_a_read_link_without_saved_page_text_does_not_vouch_for_the_figure():
+    url = "https://stats.example.sa/no-text"
+    a = chain.audit(f"حجم سوق القهوة الجاهزة 1.2 مليار ريال وفق [E4]({url}).", [], [url])
+    assert not a["pass"] and any(c["kind"] == "market" and "نص محفوظ" in c["why"] for c in a["unsupported"]), a
+
+
+def test_a_read_page_whose_text_lacks_the_figure_fails():
+    a = _audit(f"حجم سوق القهوة الجاهزة 3.4 مليار ريال وفق [E3]({READ}).")
+    assert not a["pass"] and any(c["kind"] == "market" for c in a["unsupported"]), a
+
+
+def test_saved_text_of_a_research_manager_reading_supports_the_figure():
+    url = "https://stats.example.sa/rm-page"
+    text = f"حجم سوق القهوة الجاهزة 1.2 مليار ريال وفق [E5]({url})."
+    assert [c for c in chain.audit(text, [], [url])["unsupported"] if c["kind"] == "market"]  # no text: fails
+    a = chain.audit(text, [], [url], pages={url: "سوق القهوة الجاهزة في المملكة: 1.2 مليار ريال (2025)"})
+    assert not [c for c in a["unsupported"] if c["kind"] == "market"], a["unsupported"]
+
+
+def test_calculation_inputs_found_on_the_cited_read_page_are_sourced():
+    url = "https://stats.example.sa/stores"
+    line = f"حجم السوق = 2,000 × 600,000 = 1.2 مليار ريال وفق [E6]({url})"
+    a = chain.audit(line, [], [url], pages={url: "عدد المتاجر 2,000 ومتوسط المبيعات 600,000 ريال"})
+    assert not [c for c in a["unsupported"] if c["kind"] == "market"], a["unsupported"]
+
+
+def test_calculations_parse_and_check_the_stated_result():
+    assert chain.calculations("12,000 ÷ 400,000 = 3%")
+    assert chain.calculations("50,000 × 24 = 1.2 مليون")
+    assert not chain.calculations("1000 × 1,000 = 1.2 مليار")
+    assert not chain.calculations("= 1.2 مليار")
+    assert not chain.calculations("10 ÷ 0 = 3")
