@@ -271,10 +271,128 @@ def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list
     return out, warnings
 
 
-def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), code: bool | None = None) -> dict:
+# Market facts (A3.2/A3.3): a market size, a market share or a market growth rate is a published fact, not an
+# input the study may assume. Production runs b6634b2bb202 and a8a144dff191 carried such figures from search snippets
+# or from nowhere, labelled «تقدير». A line (or table row) that states one passes only if
+#   (1) it cites a page the run read, whose saved text is available here, and every market figure on the line is in
+#       that text (a read link with no saved text proves nothing about the figure), or
+#   (2) it shows an arithmetic expression that parses and evaluates to the result it states, every market figure on
+#       the line is an input or the result of that expression, and the inputs are sourced: tagged «افتراض: …» or
+#       «من المستخدم», or found in a cited read page. An «=» or «×» sign alone is not a calculation.
+# A labelled estimate alone is not a source; «غير متاح» without a figure is the honest answer.
+_MARKET = re.compile(r"حجم\s+(?:ال)?سوق|(?:ال)?حص(?:ة|ص|ته|تها)\s+(?:ال)?سوق(?:ية)?|حص(?:ة|ته|تها|ص|صها|صهم)\s+(?:\S+\s+){0,3}?السوقية|"
+                     r"قيمة\s+(?:ال)?سوق|مبيعات\s+(?:ال)?سوق|نمو\s+(?:ال)?سوق|معدل\s+(?:ال)?نمو\s+(?:ال)?(?:سنوي\s+)?(?:ال)?مركب|"
+                     r"\bCAGR\b|market\s+(?:size|share|value|growth)", re.I)
+_MARKET_FIG = re.compile(r"(\d(?:[\d,.\u066b\u066c]*\d)?)\s*(?:%|٪|مليار|مليون|ألف|الف|ريال|دولار|SAR|USD|billion|million|bn|m\b)", re.I)
+_SCALE = {"مليار": 1e9, "billion": 1e9, "مليون": 1e6, "million": 1e6, "ألف": 1e3, "الف": 1e3}
+_NUMTOK = r"\d[\d,]*(?:\.\d+)?(?:\s*(?:مليار|مليون|ألف|الف|billion|million|%|٪))?"
+_OP = r"\s*[×x*÷/+\-]\s*"
+_EXPR = re.compile(rf"((?:{_NUMTOK})(?:{_OP}(?:{_NUMTOK}))+)\s*=\s*({_NUMTOK})", re.I)
+_INPUT_TAG = re.compile(r"افتراض\s*[:：]|من\s+المستخدم", re.I)
+
+
+def _key(u: str) -> str:
+    return u.rstrip("/.").lower()
+
+
+def _plain_num(x: str) -> str:
+    return re.sub(r"[,\u066c\s]", "", x).replace("\u066b", ".")
+
+
+def _tok_value(tok: str) -> tuple[float, str, float]:
+    """(value, plain digits, half of the last displayed unit) of one number token, scale and percent applied."""
+    m = re.match(r"(\d[\d,]*(?:\.\d+)?)\s*(\S+)?", tok.strip())
+    digits = _plain_num(m.group(1))
+    v = float(digits)
+    unit = (m.group(2) or "").lower()
+    k = 0.01 if unit in ("%", "٪") else _SCALE.get(unit, 1.0)
+    dec = len(digits.split(".")[1]) if "." in digits else 0
+    return v * k, digits, 0.5 * 10 ** (-dec) * k
+
+
+def calculations(line: str) -> list[dict]:
+    """Arithmetic expressions written as «a op b … = r» whose evaluation matches r (display rounding allowed)."""
+    out = []
+    for m in _EXPR.finditer(line):
+        lhs, rhs = m.group(1), m.group(2)
+        toks = re.findall(_NUMTOK, lhs, re.I)
+        ops = re.findall(r"[×x*÷/+\-]", re.sub(_NUMTOK, " ", lhs, flags=re.I))
+        if len(ops) != len(toks) - 1:
+            continue
+        vals = [_tok_value(t) for t in toks]
+        expr = "".join(f"({v[0]!r})" + ({"×": "*", "x": "*", "÷": "/"}.get(o, o) if i < len(ops) else "")
+                       for i, (v, o) in enumerate(zip(vals, ops + [""])))
+        try:
+            got = eval(expr, {"__builtins__": {}}, {})  # only float literals and + - * / built above
+        except (ZeroDivisionError, SyntaxError, ArithmeticError):
+            continue
+        res, rdig, half = _tok_value(rhs)
+        if abs(got - res) <= max(half, abs(res) * 1e-9) + 1e-12:
+            out.append({"inputs": [v[1] for v in vals], "result": rdig, "ok": True})
+    return out
+
+
+def _in_text(num: str, text: str) -> bool:
+    body = _plain_num((text or "").translate(_AR_DIGITS))
+    return bool(re.search(rf"(?<![\d.]){re.escape(num)}(?![\d]|\.\d)", body))
+
+
+def _market_claims(prose: str, read: set[str] | None = None, pages: dict[str, str] | None = None) -> list[dict]:
+    read, pages = read or set(), pages or {}
+    out, header = [], ""
+    for line in prose.translate(_AR_DIGITS).splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            header = ""
+        elif re.fullmatch(r"[\s|:\-]+", s):
+            continue
+        elif not header:
+            header = s  # first row of a table: its column names give the rows their meaning
+            if not _MARKET_FIG.search(s):
+                continue
+        if not s or s.startswith("#"):
+            continue
+        if not (_MARKET.search(s) or (s.startswith("|") and _MARKET.search(header))):
+            continue
+        bare = _URL.sub("", s)
+        figs = list(dict.fromkeys(_plain_num(m.group(1)) for m in _MARKET_FIG.finditer(bare)))
+        if not figs:
+            continue
+        cited = [_key(u) for u in _URL.findall(s)]
+        texts = [pages[u] for u in cited if u in read and pages.get(u)]
+        why = ""
+        calcs = calculations(bare)
+        if calcs:
+            covered = {x for c in calcs for x in c["inputs"] + [c["result"]]}
+            inputs = [x for c in calcs for x in c["inputs"]]
+            if not all(f in covered for f in figs):
+                why = "رقم سوقي على السطر ليس من الحساب المكتوب"
+            elif not (_INPUT_TAG.search(bare) or (texts and all(any(_in_text(i, t) for t in texts) for i in inputs))):
+                why = "مدخلات الحساب بلا مصدر مقروء ولا وسم «افتراض:» أو «من المستخدم»"
+            else:
+                continue
+        elif cited:
+            if not texts:
+                why = "الرابط المذكور لم يُقرأ في التشغيل أو لا يوجد نص محفوظ له يُتحقق منه الرقم"
+            else:
+                missing = [f for f in figs if not any(_in_text(f, t) for t in texts)]
+                if not missing:
+                    continue
+                why = f"الأرقام {', '.join(missing[:4])} لا ترد في نص الصفحة المقروءة المذكورة"
+        else:
+            why = ("بلا رابط مصدر مقروء ولا حساب صحيح يوضحه" if not re.search(r"[=×÷]", bare)
+                   else "علامة حساب بلا عملية صحيحة قابلة للتحقق")
+        out.append(_claim("market", s, False, f"رقم سوقي (حجم سوق أو حصة سوقية أو نمو) {why}: «{s[:120]}» — "
+                                             "اذكر المصدر المقروء أو اكتب أنه غير متاح"))
+    return out
+
+
+def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), code: bool | None = None,
+          pages: dict[str, str] | None = None) -> dict:
     """Chief Auditor. receipts: this task's; run_receipts: the whole run's (for links and searches made by others).
     code: the work is software (a code-capable role, or code ran): library and execution claims are audited too.
-    In a market study «مكتبة جرير متاحة» is a bookstore, not a Python library."""
+    In a market study «مكتبة جرير متاحة» is a bookstore, not a Python library.
+    pages: {url: saved text} of pages the research manager read, so market figures can be checked against them."""
     prose = strip_code(output)
     ev = Evidence(receipts, read_urls)
     run_ev = Evidence(run_receipts, run_read) if run_receipts is not None or run_read else None
@@ -284,7 +402,10 @@ def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), c
     if code:
         claims += _lib_claims(prose, ev) + _exec_claims(prose, ev)
     urls, warnings = _url_claims(prose, ev, run_ev)
-    claims += urls
+    known = ev.read | (run_ev.read if run_ev else set()) | {_key(u) for u, t in (pages or {}).items() if t}
+    texts = {**(run_ev.page_text if run_ev else {}), **ev.page_text,
+             **{_key(u): t for u, t in (pages or {}).items() if t}}  # saved text of what the research manager read
+    claims += urls + _market_claims(prose, known, texts)
     bad = [c for c in claims if not c["ok"]]
     return {"level": "chief_auditor", "pass": not bad, "claims": claims, "unsupported": bad, "warnings": warnings[:10],
             "receipts_seen": len(ev.receipts)}

@@ -58,8 +58,8 @@ class Budgeted(Model):
         return await super().chat(messages, temperature, max_tokens)
 
 
-async def _run(model, goal, prev=None, prior=None):
-    run = Run(goal=goal, llm_public={"provider": "fake"}, max_agents=30)
+async def _run(model, goal, prev=None, prior=None, owner=None):
+    run = Run(goal=goal, llm_public={"provider": "fake"}, max_agents=30, owner=owner)
     if prev:
         change = A.budget_change(goal)
         run.follow_up_of, run.delta, run._base = prev["id"], {"from": prev["id"], "change": change, "old": A.prior_budget(prev)}, prev
