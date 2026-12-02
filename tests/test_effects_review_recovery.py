@@ -58,7 +58,9 @@ async def go():
     for _ in range(skip):
         effects.next_slot(task, spec.name)
     out = await tc.run(spec, args, runner)
-    print(json.dumps({"out": out, "status": tc.usage(limit=1)[0]["status"]}), flush=True)
+    # the usage log is shared by all processes: this process's own row (by its run id), not just the last line
+    mine = [u for u in tc.usage(limit=200) if u.get("run_id") == "run-%d" % os.getpid()]
+    print(json.dumps({"out": out, "status": mine[0]["status"]}), flush=True)
 asyncio.run(go())
 """
 
