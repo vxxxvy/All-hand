@@ -115,13 +115,18 @@ def subkey(info: bytes) -> bytes:
 def subkeys(info: bytes) -> list[bytes]:
     """Keys to try when decrypting a store: the current one, then (external mode, migration window only) the
     legacy KEK-derived one, so data written before the migration is still readable and is rewritten under the
-    current key on the next save."""
-    out = [subkey(info)]
-    if key_authority.external():
+    current key on the next save. Never creates a key: in external mode a domain that has no key yet simply
+    contributes none (nothing was ever written under it), so a read or a dry run writes nothing."""
+    if info == b"agos-vault-v1":
+        raise VaultError("vault_not_configured")
+    if not key_authority.external():
+        return [subkey(info)]
+    try:
+        cur = key_authority.domain_key(info, create=False)
         old = key_authority.legacy_subkey(info)
-        if old is not None:
-            out.append(old)
-    return out
+    except key_authority.KeyAuthorityError as e:
+        raise VaultError(str(e)) from e
+    return [k for k in (cur, old) if k is not None]
 
 
 def _meta_body(name: str, e: dict) -> bytes:
@@ -538,6 +543,54 @@ def status() -> dict:
 
 
 # ------------------------------------------------------------------ migration and rotation (app/key_migration.py)
+def file_mark() -> tuple | None:
+    """(size, mtime_ns) of the vault file, None when absent. Metadata only (the inventory's concurrent-write check)."""
+    try:
+        st = os.stat(path())
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def inventory(now: float | None = None) -> dict:
+    """Read-only (no lock file is created, nothing is written): every entry classified. v2_ok: v2 with a seal that
+    verifies. legacy_active: v1 with a value that is not expired (BLOCKS closing the window: it is readable only
+    with the KEK). legacy_expired: v1 value past its expiry (unreadable anyway, migrated by --apply). legacy_tombstone:
+    v1 revoked/deleted without a value. legacy_undecryptable: v1 that the legacy key does not open (inside the window).
+    bad_seal: v2 whose seal does not verify (tampered)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    now = time.time() if now is None else now
+    out = {"v2_ok": 0, "legacy_active": 0, "legacy_expired": 0, "legacy_tombstone": 0,
+           "legacy_undecryptable": [], "bad_seal": []}
+    if not os.path.exists(path()):
+        out["file"] = "absent"
+        return out
+    with key_authority.read_lock(path() + ".lock"):
+        d = _load()
+    old = key_authority.legacy_subkey(b"agos-vault-v1")
+    for name, e in sorted(d["secrets"].items()):
+        if e.get("v") == 2 or e.get("mac"):
+            if e.get("mac") and _entry_ok(name, e):
+                out["v2_ok"] += 1
+            else:
+                out["bad_seal"].append(name)
+            continue
+        if not e.get("ct"):
+            out["legacy_tombstone"] += 1
+            continue
+        if old is not None:
+            try:
+                AESGCM(old).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode())
+            except Exception:  # noqa: BLE001
+                out["legacy_undecryptable"].append(name)
+                continue
+        if e.get("expires") and e["expires"] <= now:
+            out["legacy_expired"] += 1
+        else:
+            out["legacy_active"] += 1
+    return out
+
+
 def migrate_to_envelope(actor: str = "migration", *, apply: bool = False) -> dict:
     """External mode, migration window open: every v1 entry decrypted with the legacy key and rewritten as v2
     (own DEK, wrapped by the data authority, metadata signed by the integrity authority); v1 tombstones signed.
@@ -548,7 +601,7 @@ def migrate_to_envelope(actor: str = "migration", *, apply: bool = False) -> dic
     if not key_authority.external():
         raise VaultError("bad_mode")
     out = {"current": 0, "migrated": 0, "unverifiable": []}
-    with _locked():
+    with (_locked() if apply else key_authority.read_lock(path() + ".lock")):
         d = _load()
         for name, e in sorted(d["secrets"].items()):
             if e.get("v") == 2 or e.get("mac"):

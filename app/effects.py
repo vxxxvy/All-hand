@@ -545,3 +545,79 @@ async def chain_effects(chain: str) -> list[dict]:
 def health() -> dict:
     return {"backend": STATE["backend"] or "unchecked", "reason": STATE["reason"],
             **{k: STATE[k] for k in COUNTERS}}
+
+
+# ------------------------------------------------------------------ key inventory (app/key_migration.py)
+# The input-MAC key is not a ciphertext: rows are not "re-encrypted". Its id (KEY_FIELD in in_fields) tells which
+# key computed a row's hashes. After the move to the external domain key, a row hashed under the legacy KEK-derived
+# key can no longer be compared: the same input would be reported as a replay_conflict (status done) or stay
+# in_doubt (started/unknown). The direction is safe (never a false replay) but these rows need the owner's
+# decision, so they are counted here, never hidden, and they block closing the window until acknowledged/settled.
+def _key_id(k: bytes | None) -> str | None:
+    return hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12] if k else None
+
+
+def _row_key(row: dict) -> str | None:
+    f = row.get("in_fields")
+    if isinstance(f, str):
+        try:
+            f = json.loads(f)
+        except ValueError:
+            return None
+    return (f or {}).get(KEY_FIELD) if isinstance(f, dict) else None
+
+
+def classify_rows(rows: list[dict]) -> dict:
+    from . import key_authority  # noqa: PLC0415
+    cur = _key_id(key_authority.domain_key(MAC_INFO, create=False)) if key_authority.external() else None
+    old = _key_id(key_authority.legacy_subkey(MAC_INFO))
+    out = {"rows": 0, "current": 0, "legacy_failed": 0, "legacy_done_replay_conflict": [],
+           "legacy_needs_settlement": [], "other_key": 0, "no_key": 0}
+    for r in rows:
+        out["rows"] += 1
+        kid = _row_key(r)
+        if kid is None:
+            out["no_key"] += 1  # written before per-field hashes existed: never comparable, already in_doubt
+            continue
+        if cur is not None and kid == cur:
+            out["current"] += 1
+            continue
+        if old is not None and kid != old:
+            out["other_key"] += 1  # e.g. the random file key of an instance without KEK: unrelated to the KEK
+            continue
+        # legacy (or, with the window closed, not provably anything else: counted as legacy, fail closed)
+        if r.get("status") == "failed":
+            out["legacy_failed"] += 1  # re-run allowed regardless of the key: no decision needed
+        elif r.get("status") == "done" and not r.get("review"):
+            out["legacy_done_replay_conflict"].append(r["key"])
+        else:
+            out["legacy_needs_settlement"].append(r["key"])
+    return out
+
+
+async def key_inventory() -> dict:
+    """Read-only: the Postgres ledger through PostgREST (GET only) when configured, and an in-memory image of the
+    SQLite ledger file when it exists. No DDL, no file, no row is written."""
+    from . import key_authority  # noqa: PLC0415
+    rows, out = [], {}
+    if sb.enabled():
+        try:
+            rows += (await _PG._req("GET", {"select": "key,status,in_fields,review", "limit": "100000"})).json()
+            out["postgres"] = "ok"
+        except (LedgerUnavailable, httpx.HTTPError) as e:
+            out["postgres"] = "missing" if "404" in str(e) or "42P01" in str(e) or "PGRST205" in str(e) else "error"
+    c, why = key_authority.sqlite_image(sqlite_path())
+    out["sqlite"] = why
+    if c is not None:
+        try:
+            c.row_factory = sqlite3.Row
+            have = {r[1] for r in c.execute("pragma table_info(run_effects)")}
+            cols = ["key", "status"] + [x for x in ("in_fields", "review") if x in have]
+            if have:
+                rows += [dict(r) for r in c.execute(f"select {', '.join(cols)} from run_effects")]
+        except sqlite3.DatabaseError:
+            out["sqlite"] = "unreadable"
+        finally:
+            c.close()
+    out.update(classify_rows(rows))
+    return out

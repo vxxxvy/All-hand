@@ -37,20 +37,31 @@ vault write    transit/keys/agos-integrity type=hmac key_size=32
 ## 2. الهجرة من KEK إلى السلطة الخارجية
 
 1. نسخة احتياطية كاملة مُتحقَّق منها (`deploy/BACKUPS.md`، `deploy/OFFSITE.md`) وتسجيل SHA-256 للملفات:
-   `vault.json`، `accounts.bin`، `operations.sqlite3`، `browser_sessions/`.
-2. إيقاف الكتابة (نافذة صيانة)، ثم في بيئة التطبيق:
+   `vault.json`، `keyring.json`، `accounts.bin`، `operations.sqlite3`، `telegram_state.sqlite3`، `run_effects.sqlite3`،
+   `browser_sessions/`، وتصدير جدولي `telegram_state` و`run_effects` إن كان Postgres مستخدمًا.
+2. إيقاف التطبيق (نافذة صيانة؛ لا كتابة أثناء الجرد)، ثم في بيئة الأداة:
    `AGOS_KEY_AUTHORITY=vault-transit AGOS_KEY_LEGACY_READ=1` مع بقاء `AGOS_BYOK_KEK` مؤقتًا.
-3. تشغيل تجريبي: `python -m app.key_migration` — يطبع أعدادًا فقط. يجب أن تكون `unverifiable` فارغة في الخزنة؛ أي صف
-   عمليات `unverifiable` يُراجع يدويًا (عُدّل خارج السجل) ولا يُعاد توقيعه.
-4. التطبيق: `python -m app.key_migration --apply`، ثم تشغيل تجريبي ثانٍ: يجب `migrated = 0`.
-5. إغلاق النافذة: إزالة `AGOS_KEY_LEGACY_READ` و`AGOS_BYOK_KEK` من بيئة التشغيل (يُحفظ KEK offline مع النسخ القديمة
-   فقط لأنها ما زالت مشفّرة به). إعادة التشغيل، ثم: قراءة سر واحد لكل خدمة، `operations.verify` لعيّنة، و`/health`.
-6. إيصال الهجرة: مخرجات الأوامر (أعداد فقط) + SHA-256 للملفات قبل/بعد + وقت التنفيذ + من وافق.
+3. تشغيل تجريبي: `python -m app.key_migration` — لا يكتب أي ملف (ولا ينشئ مفتاح مجال أو ملف قفل)، ويطبع الجرد لكل
+   مخزن (`inventory`) وما سيتغيّر (`would`). يُسجَّل `inventory.sha256`. أي `bad_seal` في الخزنة أو
+   `needs_review.operations_tampered` يُراجع يدويًا (عُدّل خارج السجل) ولا يُعاد توقيعه.
+4. التطبيق: `python -m app.key_migration --apply`. يعيد التشفير (الخزنة، القيم المختومة في العمليات ومنها رموز OTP
+   المفتوحة، الحسابات، المتصفح، Telegram) ثم يطبع `after` (جرد جديد) ويخرج بـ 2 إن بقي مانع في `after.blocking`.
+5. effects: صفوف `legacy_needs_settlement` (started/unknown/قيد المراجعة) تُسوّى بقرار المالك عبر مسار المراجعة المعتاد
+   قبل الإغلاق. صفوف `legacy_done_replay_conflict` تُراجع: بعد الإغلاق، إعادة الاستدعاء نفسه تُعرض كتعارض للمراجعة
+   بدل إعادة النتيجة المسجّلة. القبول صريح: `--ack-effects-replay`.
+6. البوابة: `python -m app.key_migration --close-check --attest [--ack-effects-replay]` والنافذة ما زالت مفتوحة.
+   يخرج بـ 2 ولا يكتب شيئًا إن بقي مانع؛ وإلا يكتب `legacy_closure.json` موقّعًا من سلطة السلامة.
+7. إغلاق النافذة: إزالة `AGOS_KEY_LEGACY_READ` و`AGOS_BYOK_KEK` من بيئة التشغيل (يُحفظ KEK offline مع النسخ القديمة
+   فقط). إعادة التشغيل؛ بدون دليل صالح يرفض التطبيق العمل (`legacy_closure_unattested`) — هذا مقصود. ثم:
+   `python -m app.key_migration --inventory --ack-effects-replay` يجب أن يخرج بـ 0، وقراءة سر لكل خدمة، و`/health`.
+8. إيصال الهجرة: مخرجات الأوامر (أعداد ومعرّفات فقط) + `inventory.sha256` قبل/بعد + SHA-256 للملفات + الوقت + من وافق.
 
-### التراجع (قبل الخطوة 5 فقط)
+حذف KEK نهائيًا (لا مجرد إزالته من البيئة) قرار منفصل للمالك بعد انتهاء مدة الاحتفاظ بالنسخ القديمة المشفرة به.
+
+### التراجع (قبل الخطوة 7 فقط)
 
 استعادة النسخة الاحتياطية من الخطوة 1 وإرجاع `AGOS_KEY_AUTHORITY=legacy-kek`. بعد إغلاق النافذة لا يوجد تراجع آمن
-تلقائي: ما كُتب بعد الهجرة مشفّر بمفاتيح السلطة فقط. لذلك لا تُغلق النافذة قبل التحقق في الخطوة 5.
+تلقائي: ما كُتب بعد الهجرة مشفّر بمفاتيح السلطة فقط. لذلك لا تُغلق النافذة قبل نجاح البوابة في الخطوة 6.
 
 ## 3. تدوير مفتاح البيانات
 

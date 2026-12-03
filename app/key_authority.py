@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import hmac
@@ -56,6 +57,9 @@ DOMAIN_CACHE_S = 60  # an unwrapped domain key is kept in memory this long; revo
 _CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
 _KR_LOCK = threading.RLock()
+CLOSURE_SCHEMA = "agos-legacy-closure-v1"
+_MAINT: contextvars.ContextVar[bool] = contextvars.ContextVar("agos_key_maintenance", default=False)
+_CLOSURE_OK: dict = {}
 
 
 class KeyAuthorityError(Exception):
@@ -232,9 +236,33 @@ class LocalIntegrity:
         return LEGACY
 
 
+@contextlib.contextmanager
+def maintenance():
+    """app/key_migration.py only: the authorities answer even while the closure is not attested (that is how the
+    inventory that produces the attestation is computed)."""
+    tok = _MAINT.set(True)
+    try:
+        yield
+    finally:
+        _MAINT.reset(tok)
+
+
+def _gate() -> None:
+    """External mode with the migration window closed: the instance runs only if a closure attestation signed by
+    the integrity authority says that no active data still depends on the legacy KEK (app/key_migration.py
+    --close-check --attest). Without it every wrap/unwrap/sign is refused: closing the window early fails closed
+    instead of silently leaving data unreadable."""
+    if not external() or _MAINT.get() or legacy_kek() is not None:
+        return
+    ok, why = closure_status()
+    if not ok:
+        raise KeyAuthorityError(why)
+
+
 def data_authority():
     if not external():
         raise KeyAuthorityError("bad_mode")
+    _gate()
     return TransitData()
 
 
@@ -242,6 +270,7 @@ def integrity(legacy_info: bytes | None = None):
     """The signer for receipts and operation seals. Legacy mode: local HMAC from the KEK (legacy_info is its HKDF
     info). External mode: the external integrity authority; the KEK is never used to sign."""
     if external():
+        _gate()
         return TransitIntegrity()
     k = legacy_subkey(legacy_info or b"")
     if not legacy_info or k is None:
@@ -337,9 +366,11 @@ def _kr_save(d: dict) -> None:
             os.remove(tmp)
 
 
-def domain_key(info: bytes) -> bytes:
+def domain_key(info: bytes, *, create: bool = True) -> bytes | None:
     """External mode: the random 256-bit key of one encrypted store, created once and kept only wrapped. The
-    wrapped key is bound (AAD) to the domain and the environment, so it cannot be swapped with another domain's."""
+    wrapped key is bound (AAD) to the domain and the environment, so it cannot be swapped with another domain's.
+    create=False (every decryption, the dry-run inventory): only an existing key is unwrapped; None when the domain
+    has none yet. Nothing is written: no keyring entry, no lock file."""
     dom = info.decode()
     a = data_authority()
     ck = (env_name(), a.key_id(), dom, keyring_path())
@@ -348,6 +379,15 @@ def domain_key(info: bytes) -> bytes:
         if hit and hit[1] > time.monotonic():
             return hit[0]
     ad = aad("domain-key", domain=dom)
+    if not create:
+        with read_lock(keyring_path() + ".lock"):
+            e = _kr_load()["domains"].get(dom)
+        if e is None:
+            return None
+        k = a.unwrap(e["wrapped"], ad)
+        with _CACHE_LOCK:
+            _CACHE[ck] = (k, time.monotonic() + DOMAIN_CACHE_S)
+        return k
     with _kr_locked():
         d = _kr_load()
         e = d["domains"].get(dom)
@@ -380,6 +420,189 @@ def rewrap_keyring() -> int:
     return n
 
 
+@contextlib.contextmanager
+def read_lock(path: str):
+    """A shared flock on an existing lock file, for readers that must not write anything: when the lock file does
+    not exist it is NOT created (no writer has ever run, or it is a fresh volume) and no lock is taken."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def sqlite_image(path: str):
+    """A read-only, in-memory copy of a SQLite database, opened without touching any file (no -wal/-shm created,
+    no checkpoint, no temp file). Committed frames of an existing write-ahead log are applied in memory (salts and
+    the cumulative checksum verified, exactly as SQLite recovers a WAL), so the image is what a reader would see
+    even after a crash. Returns (connection | None, reason): None + "absent" when there is no database file."""
+    import sqlite3  # noqa: PLC0415
+    if not os.path.exists(path):
+        return None, "absent"
+    with open(path, "rb") as f:
+        img = bytearray(f.read())
+    try:
+        with open(path + "-wal", "rb") as f:
+            wal = f.read()
+    except FileNotFoundError:
+        wal = b""
+    if wal:
+        img = _apply_wal(img, wal)
+    if len(img) >= 20 and img[18] == 2:  # WAL mode in the header: an in-memory image must be rollback-journal
+        img[18] = img[19] = 1
+    c = sqlite3.connect(":memory:")
+    if img:
+        c.deserialize(bytes(img))
+    return c, "ok"
+
+
+def _wal_sum(data: bytes, s0: int, s1: int, big: bool) -> tuple[int, int]:
+    import struct  # noqa: PLC0415
+    xs = struct.unpack(f"{'>' if big else '<'}{len(data) // 4}I", data)
+    m = 0xFFFFFFFF
+    for i in range(0, len(xs), 2):
+        s0 = (s0 + xs[i] + s1) & m
+        s1 = (s1 + xs[i + 1] + s0) & m
+    return s0, s1
+
+
+def _apply_wal(img: bytearray, wal: bytes) -> bytearray:
+    """https://www.sqlite.org/fileformat2.html#walformat: apply every frame up to the last valid commit frame."""
+    import struct  # noqa: PLC0415
+    if len(wal) < 32:
+        return img
+    magic, _ver, psz, _ckpt, salt1, salt2, c0, c1 = struct.unpack(">8I", wal[:32])
+    if magic not in (0x377F0682, 0x377F0683):
+        return img
+    big = magic == 0x377F0683
+    s0, s1 = _wal_sum(wal[:24], 0, 0, big)
+    if (s0, s1) != (c0, c1):
+        return img
+    pages: dict[int, bytes] = {}
+    committed: dict[int, bytes] = {}
+    size = None
+    off = 32
+    while off + 24 + psz <= len(wal):
+        pno, dbsize, fs1, fs2, f0, f1 = struct.unpack(">6I", wal[off:off + 24])
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_sum(wal[off:off + 8], s0, s1, big)
+        s0, s1 = _wal_sum(wal[off + 24:off + 24 + psz], s0, s1, big)
+        if (s0, s1) != (f0, f1):
+            break
+        pages[pno] = wal[off + 24:off + 24 + psz]
+        if dbsize:
+            committed.update(pages)
+            pages = {}
+            size = dbsize
+        off += 24 + psz
+    if size is None:
+        return img
+    out = bytearray(img[:size * psz])
+    out.extend(b"\0" * (size * psz - len(out)))
+    for pno, data in committed.items():
+        if pno <= size:
+            out[(pno - 1) * psz:pno * psz] = data
+    return out
+
+
+def file_marks(paths) -> dict:
+    """(size, mtime_ns) of each path that exists: compared before/after an inventory to detect a concurrent write."""
+    out = {}
+    for p in paths:
+        with contextlib.suppress(FileNotFoundError):
+            st = os.stat(p)
+            out[p] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def classify(info: bytes, opens) -> str:
+    """Which key opens a domain-encrypted item: "current" (the domain key), "legacy" (the KEK-derived key; only
+    knowable inside the migration window), "unreadable" (neither), "unclassified" (not current, and no legacy key
+    to tell legacy from damaged: treated as blocking). `opens(key) -> bool`. Never creates a key."""
+    cur = domain_key(info, create=False) if external() else None
+    if cur is not None and _try(opens, cur):
+        return "current"
+    old = legacy_subkey(info)
+    if old is not None:
+        return "legacy" if _try(opens, old) else "unreadable"
+    return "unclassified"
+
+
+def _try(fn, k) -> bool:
+    try:
+        return bool(fn(k))
+    except Exception:  # noqa: BLE001  a wrong key is just "does not open"
+        return False
+
+
+# ------------------------------------------------------------------ closure attestation
+def closure_path() -> str:
+    from . import vault  # noqa: PLC0415
+    return os.environ.get("AGOS_KEY_CLOSURE_PATH") or os.path.join(os.path.dirname(vault.path()),
+                                                                   "legacy_closure.json")
+
+
+def _closure_body(d: dict) -> bytes:
+    return b"agos-legacy-closure|" + canon({k: v for k, v in d.items() if k != "mac"})
+
+
+def write_closure(inventory_sha: str, summary: dict) -> dict:
+    """Signed by the integrity authority. Written only by app/key_migration.py after an inventory with no blocker."""
+    with maintenance():
+        d = {"schema": CLOSURE_SCHEMA, "env": env_name(), "data_key": TransitData().key_id(),
+             "integrity_key": TransitIntegrity().key_id(), "at": int(time.time()), "safe_to_close": True,
+             "inventory_sha256": inventory_sha, "summary": summary}
+        d["mac"] = TransitIntegrity().mac(_closure_body(d))
+    p = closure_path()
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".closure.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    _CLOSURE_OK.clear()
+    return d
+
+
+def closure_status() -> tuple[bool, str]:
+    """(True, "attested") when the closure file is present, for this environment and these keys, and its signature
+    verifies at the integrity authority. Cached per file version (size, mtime)."""
+    p = closure_path()
+    try:
+        st = os.stat(p)
+    except FileNotFoundError:
+        return False, "legacy_closure_unattested"
+    ck = (p, st.st_size, st.st_mtime_ns, env_name())
+    if _CLOSURE_OK.get("k") == ck:
+        return True, "attested"
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+    except ValueError:
+        return False, "legacy_closure_invalid"
+    t = TransitIntegrity()
+    if (d.get("schema") != CLOSURE_SCHEMA or d.get("env") != env_name() or d.get("safe_to_close") is not True
+            or d.get("data_key") != TransitData().key_id() or d.get("integrity_key") != t.key_id()):
+        return False, "legacy_closure_invalid"
+    if not t.verify(_closure_body(d), str(d.get("mac") or "")):
+        return False, "legacy_closure_invalid"
+    _CLOSURE_OK["k"] = ck
+    return True, "attested"
+
+
 def wrap_version(wrapped: str) -> str:
     """"vault:v3:..." -> "v3" (the key version that wrapped it)."""
     parts = str(wrapped or "").split(":")
@@ -396,6 +619,11 @@ def status() -> dict:
     m = mode()
     out = {"mode": m, "env": env_name(), "kek_in_environment": len(os.environ.get("AGOS_BYOK_KEK", "")) >= 32,
            "legacy_read_window": external() and os.environ.get("AGOS_KEY_LEGACY_READ") == "1"}
+    if external() and legacy_kek() is None:
+        try:
+            out["closure"] = closure_status()[1]
+        except KeyAuthorityError as e:
+            out["closure"] = str(e)
     if m == TRANSIT:
         out.update(data_key=TransitData().key_id(), integrity_key=TransitIntegrity().key_id(), configured=configured())
     else:

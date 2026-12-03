@@ -22,7 +22,7 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app import accounts, key_migration, operations, receipts, vault
+from app import accounts, effects, key_migration, mail_otp, operations, receipts, store, tg_state, vault
 from app import browser_sessions as bs
 from app import key_authority as ka
 
@@ -198,9 +198,19 @@ def kms(request, tmp_path, monkeypatch):
     monkeypatch.setenv("AGOS_KEY_AUTHORITY", ka.TRANSIT)
     monkeypatch.setenv("AGOS_ENV", "test")
     monkeypatch.delenv("AGOS_KEY_LEGACY_READ", raising=False)
+    for v in ("AGOS_TG_STATE_PATH", "AGOS_EFFECTS_PATH", "AGOS_KEYRING_PATH", "AGOS_KEY_CLOSURE_PATH"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(store, "URL", "")  # tg_state/effects on their SQLite files under tmp_path, never a database
+    tg_state.reset()
+    effects.reset()
+    # a fresh external instance: the inventory is empty, so the closure can be attested (the runtime refuses to
+    # run with the window closed without it; tests that need the unattested state remove it)
+    assert key_migration.close_check(attest=True, ack_effects=False)["safe_to_close"] is True
     yield ctl
     ka.clear_cache()
     operations.reset()
+    tg_state.reset()
+    effects.reset()
 
 
 def _vault_file():
@@ -293,6 +303,9 @@ def test_ciphertext_from_another_environment_fails(kms, monkeypatch):
     vault.put("BRAVE_API_KEY", VALUE)
     monkeypatch.setenv("AGOS_ENV", "production")
     ka.clear_cache()
+    with pytest.raises(vault.VaultError, match="legacy_closure_invalid"):  # the closure is per environment too
+        vault.access("BRAVE_API_KEY", "owner", "t")
+    ka.write_closure("test", {})  # even with a closure for "production": the AAD binds the environment
     with pytest.raises(vault.VaultError, match="tampered|kms_rejected|envelope_mismatch"):
         vault.access("BRAVE_API_KEY", "owner", "t")
 
@@ -430,15 +443,17 @@ def test_migration_is_complete_idempotent_and_does_not_launder_tampering(kms, mo
     with pytest.raises(vault.VaultError, match="needs_migration"):
         vault.access("BRAVE_API_KEY", "owner", "t")
     monkeypatch.setenv("AGOS_KEY_LEGACY_READ", "1")
-    dry = key_migration.run(apply=False)
-    assert dry["vault"] == {"current": 0, "migrated": 2, "unverifiable": []}
-    assert dry["operations"]["migrated"] == 1 and dry["operations"]["unverifiable"] == [bad]
+    dry = key_migration.run(apply=False)["inventory"]
+    assert dry["vault"]["legacy_active"] == 1 and dry["vault"]["legacy_tombstone"] == 1
+    assert dry["operations"]["rows_legacy_open"] == 1 and dry["operations"]["rows_unverifiable"] == [bad]
     assert _vault_file()["secrets"]["BRAVE_API_KEY"].get("v") is None  # dry run wrote nothing
     res = key_migration.run(apply=True)
     assert res["vault"]["migrated"] == 2 and res["operations"]["migrated"] == 1
-    again = key_migration.run(apply=False)
+    again = key_migration.run(apply=True)
     assert again["vault"] == {"current": 2, "migrated": 0, "unverifiable": []}
-    assert again["operations"] == {"current": 1, "migrated": 0, "unverifiable": [bad]}
+    assert again["operations"] == {"current": 1, "migrated": 0, "reencrypted": 0, "unverifiable": [bad]}
+    assert again["after"]["needs_review"]["operations_tampered"] == [bad]  # reported, never laundered
+    assert key_migration.close_check(attest=True, ack_effects=False)["safe_to_close"] is True
     # close the window and remove the KEK: everything migrated still works, the tampered row stays refused
     monkeypatch.delenv("AGOS_KEY_LEGACY_READ")
     monkeypatch.delenv("AGOS_BYOK_KEK")
@@ -461,7 +476,8 @@ def test_maintenance_paths_return_no_values(kms, monkeypatch, tmp_path):
     _legacy_instance(monkeypatch, tmp_path)
     monkeypatch.setenv("AGOS_KEY_AUTHORITY", ka.TRANSIT)
     monkeypatch.setenv("AGOS_KEY_LEGACY_READ", "1")
-    out = json.dumps([vault.migrate_to_envelope(apply=True), vault.rewrap_all()])
+    out = json.dumps([vault.inventory(), vault.migrate_to_envelope(apply=True), vault.rewrap_all(),
+                      key_migration.inventory()])
     assert VALUE not in out and "second-test-value" not in out
     assert any(a["action"] == "migrate_envelope" for a in _vault_file()["audit"])
     root = os.path.join(os.path.dirname(__file__), "..", "app")
@@ -470,6 +486,7 @@ def test_maintenance_paths_return_no_values(kms, monkeypatch, tmp_path):
             if f.endswith(".py") and f not in ("vault.py", "key_migration.py"):
                 src = open(os.path.join(d, f), encoding="utf-8").read()
                 assert "migrate_to_envelope" not in src and "rewrap_all" not in src, f
+                assert "vault.inventory" not in src, f
 
 
 def test_migration_refuses_outside_the_window(kms):
@@ -535,3 +552,274 @@ def test_receipts_ledger_accepts_a_remote_signer():
     bad[0]["mac"] = "vault:v1:00"
     with pytest.raises(receipts.LedgerBroken):
         receipts.Ledger("r1", bad, mac_key=S())
+
+
+# ------------------------------------------------------------------ PR #504 review: dry run, inventory, closure gate
+def _tree(root) -> dict:
+    """Every file under root (lock files, -wal/-shm, temp files, metadata) with content hash, size, mode, mtime."""
+    out = {}
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(d, f)
+            st = os.stat(p)
+            with open(p, "rb") as fh:
+                out[os.path.relpath(p, root)] = (hashlib.sha256(fh.read()).hexdigest(), st.st_size, st.st_mode,
+                                                 st.st_mtime_ns)
+    return out
+
+
+def _legacy_full(monkeypatch, tmp_path) -> dict:
+    """Every store holding KEK-protected data, written by today's (legacy-kek) code path: vault, journal (one open
+    registration with a started->done step, an open OTP challenge with its sealed code, a tampered row), accounts,
+    an active browser session with a stored result, Telegram state (an update body and pending answers), and the
+    effects ledger (a done and a started row hashed under the legacy input-MAC key)."""
+    import time as _t
+    good, bad, sid = _legacy_instance(monkeypatch, tmp_path)  # leaves AGOS_KEY_AUTHORITY=legacy-kek
+    with bs._LOCK:
+        idx = bs._load()
+        idx["sessions"][sid].update(status="active", expires=_t.time() + 3600)
+        rid = "r" + secrets.token_hex(4)
+        idx["results"][rid] = {"session_id": sid, "run_id": "run1", "url": "https://x.example/", "created": _t.time()}
+        bs._save(idx)
+        bs._write(bs._result_path(rid), bs._seal({"text": "page"}, b"agos-bsr:" + rid.encode()))
+    ops_env.run(operations.step(good, "fetch", _async_value({"n": 1})))
+    otp = operations.create("otp", "otp", {"expires": int(_t.time()) + 600, "senders": ["x.example"]})
+    code = "493817"
+    operations.transition(otp["id"], "received", data={"sealed_code": operations.seal(otp["id"], code)},
+                          expect="waiting")
+    tg_state.reset()
+    ops_env.run(tg_state.receive_update("bot1", 7, "message", {"text": "hello"}))
+    ops_env.run(tg_state.set_pending(42, "owner", {"q": 1}, ttl=3600, answers={"a": "yes"}))
+    tg_state.reset()
+    old_id = effects._key_id(_legacy(effects.MAC_INFO))
+    c = sqlite3.connect(effects.sqlite_path())
+    c.execute(effects.SqliteLedger.DDL)
+    for k, st in (("e-done", "done"), ("e-started", "started")):
+        c.execute("insert into run_effects (key, chain, run_id, tool, side_effect, status, in_sha, in_fields, "
+                  "created_at, updated_at) values (?, 'c', 'r', 'send', 'external', ?, 'x', ?, 't', 't')",
+                  (k, st, json.dumps({"__key": old_id, "to": "h"})))
+    c.commit()
+    c.close()
+    operations.reset()
+    return {"good": good, "bad": bad, "sid": sid, "rid": rid, "otp": otp["id"], "code": code}
+
+
+def _async_value(v):
+    async def f():
+        return v
+    return f
+
+
+def _window(monkeypatch, open_: bool):
+    monkeypatch.setenv("AGOS_KEY_AUTHORITY", ka.TRANSIT)
+    if open_:
+        monkeypatch.setenv("AGOS_KEY_LEGACY_READ", "1")
+        monkeypatch.setenv("AGOS_BYOK_KEK", KEK)
+    else:
+        monkeypatch.delenv("AGOS_KEY_LEGACY_READ", raising=False)
+        monkeypatch.delenv("AGOS_BYOK_KEK", raising=False)
+    ka.clear_cache()
+    effects._MAC.clear()
+    operations.reset()
+    tg_state.reset()
+
+
+def test_dry_run_and_inventory_write_nothing_even_without_domain_keys(kms, monkeypatch, tmp_path):
+    """HIGH 1: a dry run against a legacy instance whose external domain keys do not exist yet must not create
+    keyring.json, a domain key, a lock file, a -wal/-shm, or change any byte or mtime of any file."""
+    _legacy_full(monkeypatch, tmp_path)
+    os.remove(ka.closure_path())  # the real situation before a migration: nothing attested
+    _window(monkeypatch, True)
+    assert not os.path.exists(ka.keyring_path())
+    for d, _, fs in os.walk(tmp_path):  # as on a volume restored from backup: no lock file exists yet either
+        for f in fs:
+            if f.endswith(".lock"):
+                os.remove(os.path.join(d, f))
+    before = _tree(tmp_path)
+    dry = key_migration.run(apply=False)
+    inv = key_migration.inventory()
+    assert key_migration.main(["--inventory"]) == 2  # blockers remain: exit code says so
+    assert _tree(tmp_path) == before
+    assert not os.path.exists(ka.keyring_path()) and not os.path.exists(ka.keyring_path() + ".lock")
+    # and it saw everything
+    assert inv["vault"]["legacy_active"] == 1 and inv["vault"]["legacy_tombstone"] == 1
+    assert inv["accounts"]["file"] == "legacy"
+    assert inv["browser_sessions"]["legacy_active"] == 2  # session blob + its result
+    o = inv["operations"]
+    assert o["rows_legacy_open"] == 2 and o["sealed_legacy_open"] == 1 and len(o["rows_unverifiable"]) == 1
+    assert inv["tg_state"]["sqlite"]["legacy_active"] == 2
+    assert inv["effects"]["legacy_done_replay_conflict"] == ["e-done"]
+    assert inv["effects"]["legacy_needs_settlement"] == ["e-started"]
+    assert inv["safe_to_close"] is False and inv["blocking"]
+    assert dry["would"]["operations_sealed"] == 1 and VALUE not in json.dumps(dry)
+
+
+def test_tree_comparison_detects_an_unintended_write(kms, monkeypatch, tmp_path):
+    """The comparator of the dry-run test is not vacuous: creating a domain key (what the dry run used to do),
+    touching a file's mtime, or creating a lock file are all detected."""
+    _legacy_full(monkeypatch, tmp_path)
+    _window(monkeypatch, True)
+    before = _tree(tmp_path)
+    ka.domain_key(b"agos-accounts-v1")  # the creating read
+    assert _tree(tmp_path) != before
+    before = _tree(tmp_path)
+    st = os.stat(vault.path())
+    os.utime(vault.path(), ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
+    assert _tree(tmp_path) != before
+    before = _tree(tmp_path)
+    with vault._locked():
+        pass
+    assert _tree(tmp_path) != before or os.path.exists(vault.path() + ".lock")
+
+
+def test_decryption_never_creates_a_domain_key(kms, monkeypatch, tmp_path):
+    _window(monkeypatch, True)
+    assert vault.subkeys(b"agos-accounts-v1") == [_legacy(b"agos-accounts-v1")]
+    # every reader of an encrypted store, on data written before the migration
+    n = os.urandom(12)
+    tok = "v1:" + base64.b64encode(n + AESGCM(_legacy(tg_state.KEY_INFO)).encrypt(n, b'{"a":1}', b"k1")).decode()
+    assert tg_state.unseal(tok, "k1") == {"a": 1}
+    blob = base64.b64encode(n + AESGCM(_legacy(operations.KEY_INFO)).encrypt(n, b"123456", b"agos-op:op1")).decode()
+    assert operations.unseal("op1", blob) == "123456"
+    assert not os.path.exists(ka.keyring_path()) and not os.path.exists(ka.keyring_path() + ".lock")
+    assert ka.domain_key(b"agos-accounts-v1", create=False) is None
+
+
+def test_migration_reencrypts_active_data_and_everything_works_after_the_window_closes(kms, monkeypatch, tmp_path):
+    """HIGH 2: after --apply and an attested close, with the KEK gone: journal restart/resume, the open OTP
+    challenge, Telegram state, vault, accounts and browser data all work; nothing still needs the legacy key."""
+    s = _legacy_full(monkeypatch, tmp_path)
+    os.remove(ka.closure_path())
+    _window(monkeypatch, True)
+    res = key_migration.run(apply=True)
+    assert res["operations"]["reencrypted"] == 1 and res["tg_state"]["resealed"] == 2
+    after = res["after"]
+    assert after["vault"]["legacy_active"] == 0 and after["accounts"]["file"] == "current"
+    assert after["operations"]["sealed_legacy_open"] == 0 and after["operations"]["rows_legacy_open"] == 0
+    assert after["tg_state"]["sqlite"]["legacy_active"] == 0 and after["tg_state"]["sqlite"]["current"] == 2
+    assert after["browser_sessions"]["legacy_active"] == 0
+    # what still blocks is shown, not hidden: the effects rows (they cannot be re-hashed)
+    assert all(b.startswith("effects:") for b in after["blocking"]) and len(after["blocking"]) == 2
+    assert key_migration.run(apply=True)["operations"]["migrated"] == 0  # idempotent
+    # settle the in-doubt effect (owner decision), acknowledge the replay conflict, attest
+    c = sqlite3.connect(effects.sqlite_path())
+    c.execute("update run_effects set status='failed' where key='e-started'")
+    c.commit()
+    c.close()
+    assert key_migration.close_check(attest=False, ack_effects=False)["safe_to_close"] is False
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert chk["safe_to_close"] is True and os.path.exists(ka.closure_path())
+    # close the window, remove the KEK, "restart"
+    _window(monkeypatch, False)
+    assert ka.legacy_subkey(operations.KEY_INFO) is None
+    assert vault.access("BRAVE_API_KEY", "server:providers", "t") == VALUE
+    assert operations.verify(s["good"]) == (True, None)
+    again = ops_env.run(operations.step(s["good"], "fetch", _async_value({"n": 2})))
+    assert again == {"replayed": True, "result": {"n": 1}}  # resumed after restart: the step is not run twice
+    assert mail_otp.consume(s["otp"], "owner") == s["code"]  # the open OTP challenge survived
+    assert ops_env.run(tg_state.get_pending(42, "owner"))["answers"] == {"a": "yes"}
+    leased = ops_env.run(tg_state.lease_update(tg_state.ukey("bot1", 7), "w1"))
+    assert leased["body"] == {"text": "hello"}
+    with accounts._LOCK:
+        assert accounts._load()["accounts"] == {"a1": {"service": "gitlab.com"}}
+    assert bs._open(bs._blob_path(s["sid"]), b"agos-bs:" + s["sid"].encode()) == {"cookies": []}
+    assert bs._open(bs._result_path(s["rid"]), b"agos-bsr:" + s["rid"].encode()) == {"text": "page"}
+    import gc
+    operations.reset()
+    gc.collect()  # the app is stopped before an inventory: no connection left to checkpoint during it
+    inv = key_migration.inventory(ack_effects=True)
+    assert inv["safe_to_close"] is True, inv["blocking"]
+
+
+def test_closing_with_active_legacy_data_fails_closed(kms, monkeypatch, tmp_path):
+    """A store the migration missed (simulated: Telegram state not migrated) keeps active legacy rows: --apply
+    exits 2, --close-check refuses to attest, and with the window closed anyway the runtime refuses to run."""
+    _legacy_full(monkeypatch, tmp_path)
+    os.remove(ka.closure_path())
+    _window(monkeypatch, True)
+
+    async def missed():
+        return {"store": "sqlite", "resealed": 0, "raced": 0}
+    monkeypatch.setattr(tg_state, "migrate_keys", missed)
+    assert key_migration.main(["--apply", "--ack-effects-replay"]) == 2
+    res = key_migration.close_check(attest=True, ack_effects=True)
+    assert res["safe_to_close"] is False and any("tg_state.sqlite" in b for b in res["blocking"])
+    assert not os.path.exists(ka.closure_path())
+    _window(monkeypatch, False)  # the owner removes the KEK regardless
+    with pytest.raises(vault.VaultError, match="legacy_closure_unattested"):
+        vault.access("BRAVE_API_KEY", "owner", "t")
+    with pytest.raises(operations.OpError, match="no_receipt_key"):
+        operations.create("registration", "x")
+    # and with the window closed the inventory cannot tell legacy from damaged: still blocking
+    inv = key_migration.inventory(ack_effects=True)
+    assert inv["safe_to_close"] is False and inv["tg_state"]["sqlite"]["unclassified"]
+
+
+def test_closure_attestation_is_verified(kms, monkeypatch, tmp_path):
+    vault.put("BRAVE_API_KEY", VALUE)
+    with open(ka.closure_path(), encoding="utf-8") as f:
+        good = json.load(f)
+    for edit in ({"safe_to_close": False}, {"env": "production"}, {"summary": {"x": 1}}, {"mac": "vault:v1:AAAA"}):
+        with open(ka.closure_path(), "w", encoding="utf-8") as f:
+            json.dump({**good, **edit}, f)
+        ka._CLOSURE_OK.clear()
+        with pytest.raises(vault.VaultError, match="legacy_closure_invalid"):
+            vault.access("BRAVE_API_KEY", "owner", "t")
+    # a closure written with the KEK-derived integrity key (the attacker's) is not accepted either
+    forged = dict(good)
+    forged["mac"] = hmac.new(_legacy(operations.RECEIPT_KEY_INFO), ka._closure_body(forged), hashlib.sha256).hexdigest()
+    with open(ka.closure_path(), "w", encoding="utf-8") as f:
+        json.dump(forged, f)
+    ka._CLOSURE_OK.clear()
+    with pytest.raises(vault.VaultError, match="legacy_closure_invalid"):
+        vault.access("BRAVE_API_KEY", "owner", "t")
+    with open(ka.closure_path(), "w", encoding="utf-8") as f:
+        json.dump(good, f)
+    ka._CLOSURE_OK.clear()
+    assert vault.access("BRAVE_API_KEY", "owner", "t") == VALUE
+    assert ka.status()["closure"] == "attested"
+
+
+def test_effects_legacy_rows_are_reported_not_hidden(kms, monkeypatch, tmp_path):
+    """The input-MAC key is not re-encrypted: a done row hashed under the legacy key becomes a replay conflict,
+    a started one stays in doubt. Both are listed; started/unknown blocks even with the acknowledgement."""
+    _legacy_full(monkeypatch, tmp_path)
+    _window(monkeypatch, True)
+    inv = key_migration.inventory(ack_effects=True)
+    eff = [b for b in inv["blocking"] if b.startswith("effects:")]
+    assert len(eff) == 1 and "started/unknown" in eff[0]
+    inv = key_migration.inventory(ack_effects=False)
+    assert len([b for b in inv["blocking"] if b.startswith("effects:")]) == 2
+
+
+def test_sqlite_image_reads_uncheckpointed_wal_without_writing(tmp_path):
+    """The inventory reads a live/crashed SQLite store (data still only in -wal) from memory: same rows as SQLite
+    itself, no file created or changed, and a torn last frame is ignored exactly like SQLite's recovery."""
+    p = str(tmp_path / "s.sqlite3")
+    c = sqlite3.connect(p, isolation_level=None)
+    c.execute("pragma journal_mode=wal")
+    c.execute("pragma wal_autocheckpoint=0")
+    c.execute("create table t (k text primary key, v text)")
+    for i in range(300):
+        c.execute("insert into t values (?, ?)", (f"k{i}", "x" * 200))
+    c.execute("delete from t where k = 'k7'")
+    assert os.path.getsize(p + "-wal") > 0
+    before = _tree(tmp_path)
+    img, why = ka.sqlite_image(p)
+    assert why == "ok" and img.execute("select count(*) from t").fetchone()[0] == 299
+    assert img.execute("select v from t where k='k7'").fetchone() is None
+    img.close()
+    assert _tree(tmp_path) == before
+    # a torn frame at the end (crash mid-write): the image stops at the last valid commit
+    c.execute("insert into t values ('late', 'y')")
+    with open(p + "-wal", "rb") as f:
+        wal = f.read()
+    torn = tmp_path / "torn"
+    torn.mkdir()
+    import shutil
+    shutil.copy(p, torn / "s.sqlite3")
+    (torn / "s.sqlite3-wal").write_bytes(wal[:-100])
+    img, _ = ka.sqlite_image(str(torn / "s.sqlite3"))
+    assert img.execute("select count(*) from t").fetchone()[0] == 299
+    img.close()
+    c.close()

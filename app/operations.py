@@ -504,24 +504,98 @@ def _verified_under(c, op: dict, signer) -> bool:
     return True
 
 
+def _terminal(op: dict) -> bool:
+    return not TRANSITIONS.get(op["kind"], {}).get(op["status"], ())
+
+
+def _sealed_fields(op: dict) -> list[str]:
+    """Keys of `data` holding a value sealed with seal() (by convention their name starts with "sealed")."""
+    return sorted(k for k, v in (op.get("data") or {}).items() if k.startswith("sealed") and isinstance(v, str) and v)
+
+
+def _opens(op_id: str, blob: str):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = base64.b64decode(blob)
+    return lambda k: AESGCM(k).decrypt(raw[:12], raw[12:], b"agos-op:" + op_id.encode()) is not None
+
+
+def _classify_rows(c, old, new) -> tuple[dict, list]:
+    out = {"rows": 0, "rows_current": 0, "rows_legacy_open": 0, "rows_legacy_terminal": 0,
+           "rows_unverifiable": [], "sealed_current": 0, "sealed_legacy_open": 0, "sealed_legacy_terminal": 0,
+           "sealed_unreadable": [], "sealed_unclassified": []}
+    plan = []
+    for r in c.execute(f"select {_COLS} from ops order by created").fetchall():
+        op = _row(r)
+        out["rows"] += 1
+        term = "terminal" if _terminal(op) else "open"
+        if _verified_under(c, op, new):
+            integ = "current"
+            out["rows_current"] += 1
+        elif old is not None and _verified_under(c, op, old):
+            integ = "legacy"
+            out[f"rows_legacy_{term}"] += 1
+        else:
+            out["rows_unverifiable"].append(op["id"])  # neither key: edited outside the journal, or no legacy key
+            continue
+        legacy_fields = []
+        for f in _sealed_fields(op):
+            cls = key_authority.classify(KEY_INFO, _opens(op["id"], op["data"][f]))
+            if cls == "current":
+                out["sealed_current"] += 1
+            elif cls == "legacy":
+                out[f"sealed_legacy_{term}"] += 1
+                legacy_fields.append(f)
+            else:
+                out[f"sealed_{cls}"].append(f"{op['id']}:{f}")
+        plan.append((op, integ, legacy_fields))
+    return out, plan
+
+
+def inventory(old, new) -> dict:
+    """Read-only key inventory of the journal: an in-memory image of the database (no -wal/-shm, no lock, nothing
+    written). Rows: current (all seals verify under `new`), legacy (verify under `old`, split open/terminal),
+    unverifiable. Sealed values in `data` (OTP codes): current / legacy (open or terminal operation) / unreadable /
+    unclassified."""
+    c, why = key_authority.sqlite_image(path())
+    if c is None:
+        return {"file": why, "rows": 0} if why == "absent" else {"file": why, "error": why}
+    try:
+        out, _ = _classify_rows(c, old, new)
+    finally:
+        c.close()
+    out["file"] = "ok"
+    return out
+
+
 def migrate_integrity(old, new, *, apply: bool = False) -> dict:
-    """Re-sign the journal from the legacy signer `old` to the external integrity authority `new`. A row is
-    re-signed only when every seal of it verifies under `old` first: a row edited outside the journal is reported
-    as unverifiable and left untouched (never laundered into a valid signature). Rows already valid under `new`
-    are skipped, so running it twice changes nothing. Dry run unless apply=True."""
-    out = {"current": 0, "migrated": 0, "unverifiable": []}
+    """Move the journal from the legacy keys to the external authorities. For each row that verifies under `new`
+    or `old` (a row edited outside the journal is reported unverifiable and never laundered into a valid
+    signature): every sealed value still under the legacy KEK-derived key is decrypted and RE-ENCRYPTED under the
+    current domain key (re-signing alone would leave it readable only with the KEK), then the row, receipts,
+    steps and claims are re-signed by `new`. Rows already current with no legacy value are skipped: idempotent.
+    Dry run (apply=False) is inventory(): read-only."""
+    if not apply:
+        inv = inventory(old, new)
+        return {"current": inv.get("rows_current", 0),
+                "migrated": inv.get("rows_legacy_open", 0) + inv.get("rows_legacy_terminal", 0),
+                "unverifiable": inv.get("rows_unverifiable", []), "inventory": inv}
+    out = {"current": 0, "migrated": 0, "reencrypted": 0, "unverifiable": []}
     with _tx() as c:
-        for r in c.execute(f"select {_COLS} from ops order by created").fetchall():
-            op = _row(r)
-            if _verified_under(c, op, new):
+        inv, plan = _classify_rows(c, old, new)
+        out["unverifiable"] = inv["rows_unverifiable"]
+        for op, integ, legacy_fields in plan:
+            if integ == "current" and not legacy_fields:
                 out["current"] += 1
                 continue
-            if old is None or not _verified_under(c, op, old):
-                out["unverifiable"].append(op["id"])
-                continue
             out["migrated"] += 1
-            if not apply:
-                continue
+            if legacy_fields:
+                oldk = key_authority.legacy_subkey(KEY_INFO)
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+                for f in legacy_fields:
+                    raw = base64.b64decode(op["data"][f])
+                    v = AESGCM(oldk).decrypt(raw[:12], raw[12:], b"agos-op:" + op["id"].encode())
+                    op["data"][f] = seal(op["id"], v.decode())
+                    out["reencrypted"] += 1
             for rec in op["receipts"]:
                 if rec.get("mac"):
                     rec["mac"] = new.mac(f"agos-receipt|{op['id']}|{rec['hash']}".encode())
@@ -532,8 +606,9 @@ def migrate_integrity(old, new, *, apply: bool = False) -> dict:
             for csha, at in c.execute("select claim, at from op_claims where op_id = ?", (op["id"],)).fetchall():
                 c.execute("update op_claims set seal = ? where claim = ?",
                           (new.mac(_part_msg(b"agos-op-claim", [csha, op["id"], at])), csha))
-            c.execute("update ops set receipts = ?, seal = ? where id = ?",
-                      (json.dumps(op["receipts"]), new.mac(_row_msg(op)), op["id"]))
+            c.execute("update ops set data = ?, receipts = ?, seal = ? where id = ?",
+                      (json.dumps(op["data"], ensure_ascii=False), json.dumps(op["receipts"]),
+                       new.mac(_row_msg(op)), op["id"]))
     return out
 
 

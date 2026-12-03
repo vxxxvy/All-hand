@@ -170,8 +170,11 @@ def unseal(token: str | None, aad: str):
     from cryptography.exceptions import InvalidTag
     from . import vault
     raw = base64.b64decode(token.split(":", 1)[1])
-    _key()  # raises Unavailable when no key is configured
-    for k in vault.subkeys(KEY_INFO):  # current key, then the legacy one inside the migration window
+    try:  # reading never creates a key (a dry run / a fresh domain writes nothing)
+        keys = vault.subkeys(KEY_INFO)
+    except vault.VaultError:
+        raise Unavailable("vault_not_configured") from None
+    for k in keys:  # current key, then the legacy one inside the migration window
         try:
             return json.loads(AESGCM(k).decrypt(raw[:12], raw[12:], aad.encode()))
         except InvalidTag:
@@ -1189,3 +1192,88 @@ if __name__ == "__main__":  # python -m app.tg_state probe
     r = asyncio.run(probe())
     print(json.dumps(r, ensure_ascii=False))
     sys.exit(0 if r["ok"] else 1)
+
+
+# ------------------------------------------------------------------ key inventory / migration (app/key_migration.py)
+def _opens(token: str, aad: str):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = base64.b64decode(token.split(":", 1)[1])
+    return lambda k: AESGCM(k).decrypt(raw[:12], raw[12:], aad.encode()) is not None
+
+
+def _classify(rows: list[dict], t: float) -> dict:
+    """Every sealed row (the AAD of a sealed value is its row key). active: no expiry or not yet expired."""
+    from . import key_authority
+    out = {"sealed": 0, "current": 0, "legacy_active": 0, "legacy_expired": 0, "unreadable": [], "unclassified": []}
+    for r in rows:
+        if not r.get("sealed"):
+            continue
+        out["sealed"] += 1
+        cls = key_authority.classify(KEY_INFO, _opens(r["sealed"], r["key"]))
+        exp = epoch(r.get("expires_at"))
+        if cls == "current":
+            out["current"] += 1
+        elif cls == "legacy":
+            out["legacy_active" if exp is None or exp > t else "legacy_expired"] += 1
+        else:
+            out[cls].append(r["key"])
+    return out
+
+
+def _image_rows() -> tuple[list[dict], str]:
+    from . import key_authority
+    c, why = key_authority.sqlite_image(sqlite_path())
+    if c is None:
+        return [], why
+    try:
+        c.row_factory = sqlite3.Row
+        return [dict(r) for r in c.execute("select key, sealed, expires_at from telegram_state "
+                                           "where sealed is not null")], "ok"
+    except sqlite3.OperationalError:
+        return [], "ok"  # the table was never created
+    except sqlite3.DatabaseError:
+        return [], "unreadable"
+    finally:
+        c.close()
+
+
+async def key_inventory() -> dict:
+    """Read-only: Postgres through PostgREST (GET only, no cutover, no probe side effect) when configured, plus an
+    in-memory image of the SQLite file when it exists (rows of an earlier fallback a cutover would move).
+    Nothing is written."""
+    from . import store
+    t, out = now(), {}
+    if store.enabled():
+        try:
+            rows = await PostgRESTBackend(store.URL, store.KEY).select({}, limit=100000)
+            out["postgres"] = _classify(rows, t)
+        except _SchemaMissing:
+            out["postgres"] = "missing"
+        except Unavailable as e:
+            out["postgres"] = {"error": str(e)}
+    rows, why = _image_rows()
+    out["sqlite"] = _classify(rows, t) if why == "ok" else why
+    return out
+
+
+async def migrate_keys() -> dict:
+    """Window open: every sealed value still under the legacy KEK-derived key (active or expired) is decrypted and
+    re-sealed under the current domain key, in the store in use. Compare-and-set on (key, rev); rev itself is kept
+    so an open pending/ask stays valid for its holder. A row changed concurrently is counted as raced and shows up
+    in the post-migration inventory. Idempotent."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from . import key_authority
+    b = await backend()
+    rows = await b.select({}, limit=100000)
+    old = key_authority.legacy_subkey(KEY_INFO)
+    out = {"store": b.name, "resealed": 0, "raced": 0}
+    for r in rows:
+        if not r.get("sealed") or old is None:
+            continue
+        if key_authority.classify(KEY_INFO, _opens(r["sealed"], r["key"])) != "legacy":
+            continue
+        raw = base64.b64decode(r["sealed"].split(":", 1)[1])
+        val = json.loads(AESGCM(old).decrypt(raw[:12], raw[12:], r["key"].encode()))
+        got = await b.update({"key": r["key"], "rev": r["rev"]}, {"sealed": seal(val, r["key"])})
+        out["resealed" if got else "raced"] += 1
+    return out
