@@ -7,13 +7,14 @@
 - Nothing returns a value through the API: listing shows the name, kind, when it was set and a short fingerprint
   (first 8 hex of SHA-256), so the owner can tell which key is stored without revealing it.
 - Every change is appended to an audit log (name, action, time, actor fingerprint), never the value.
-- get() is for server-side use only (the OAuth exchange, sending mail). Tools and agents do not get a vault tool.
+- There is no unchecked read: decryption is private (_decrypt) and only access()/read() reach it, after the policy
+  check and the audit entry. exists() answers "is it set" without decrypting. Tools and agents have no vault tool.
 
 Lifecycle and policy (operational autonomy, docs/architecture/OPERATIONAL_AUTONOMY.md):
 - Each secret may carry a `service` (google, imap, account:<id> ...), a list of `readers` (principals allowed to read
   it through access(): "server:<component>" or a role "role:<id>"), an `expires` time and a `version`.
-- access(name, principal, purpose) is the policy-checked read: refused if the principal is not a reader, the secret
-  is revoked or expired. Every access, allowed or refused, is appended to an append-only audit file
+- access(name, principal, purpose) is the policy-checked read: refused if the principal is not a reader (the stored
+  readers plus the built-in owner component of a system secret, readers_of()), the secret is revoked or expired. Every access, allowed or refused, is appended to an append-only audit file
   (vault_audit.jsonl, fsync). If that audit cannot be written, the read is refused (fail closed): there is no
   unaudited access. put/rotate/revoke/delete are audited the same way before they take effect.
 - rotate() replaces the value and bumps the version; revoke() deletes the ciphertext and keeps a tombstone, so a
@@ -51,6 +52,9 @@ _LOCK = threading.Lock()
 PRINCIPAL = re.compile(r"^(?:owner|server:[a-z_]{2,32}|role:[a-z_]{2,32})$")
 _SEEN: dict[str, str] = {}  # value -> name, for redact(); only values this process handled; never persisted
 MIN_REDACT = 6
+AUDIT_ROTATE_BYTES = 20_000_000
+AUDIT_KEEP = 10
+_AUDIT_LOCK = threading.Lock()
 
 
 class VaultError(Exception):
@@ -127,6 +131,12 @@ def _append_audit(entry: dict) -> None:
     p = audit_path()
     try:
         os.makedirs(os.path.dirname(p) or ".", mode=0o700, exist_ok=True)
+        with _AUDIT_LOCK:  # every read is audited now: keep AUDIT_KEEP files of AUDIT_ROTATE_BYTES, never truncate
+            if os.path.exists(p) and os.path.getsize(p) >= AUDIT_ROTATE_BYTES:
+                for i in range(AUDIT_KEEP - 1, 0, -1):
+                    if os.path.exists(f"{p}.{i}"):
+                        os.replace(f"{p}.{i}", f"{p}.{i + 1}")
+                os.replace(p, f"{p}.1")
         fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.write(fd, (json.dumps(entry, ensure_ascii=False) + "\n").encode())
@@ -150,6 +160,11 @@ def _remember(name: str, value: str) -> None:
         _SEEN[value] = name
         if len(_SEEN) > 2000:
             _SEEN.pop(next(iter(_SEEN)))
+
+
+def remember(name: str, value: str) -> None:
+    """Have redact() mask a value that is not stored here (an OTP code read from mail). Stores nothing."""
+    _remember(name, value)
 
 
 def redact(text):
@@ -196,17 +211,36 @@ def put(name: str, value: str, actor: str = "owner", *, service: str | None = No
     return describe(name)
 
 
-def get(name: str) -> str | None:
-    """Server-side only. Never pass the result to an agent, a log, an event or a response."""
+# Built-in readers: the server component that owns each system secret may read it without a stored policy (no
+# migration of existing vault files). Everything else is readable only by the owner or a principal the owner listed.
+SYSTEM_READERS = {
+    "google": ("server:google",), "telegram": ("server:telegram",), "whatsapp": ("server:whatsapp",),
+    "search": ("server:providers",), "models": ("server:providers",), "research": ("server:providers",),
+    "github": ("server:providers",),
+}
+NAME_READERS = {
+    "GOOGLE_ACCOUNT": ("server:google", "server:monitor"),
+    "OWNER_TELEGRAM_ID": ("server:auth",), "TELEGRAM_BOT_USERNAME": ("server:auth",),
+    "AUTH_SESSIONS": ("server:auth",), "OWNER_PROFILE": ("server:auth",),
+}
+PREFIX_READERS = (("ACCT_", ("server:accounts",)), ("MCP_", ("server:mcp",)))
+
+
+def readers_of(name: str, e: dict | None = None) -> list[str]:
+    """Who may read `name` besides the owner: the stored policy plus the built-in reader of a system secret."""
+    out = set((e or {}).get("readers") or [])
+    out.update(NAME_READERS.get(name, ()))
+    out.update(SYSTEM_READERS.get(KNOWN.get(name, ""), ()))
+    for pre, who in PREFIX_READERS:
+        if name.startswith(pre):
+            out.update(who)
+    return sorted(out)
+
+
+def _decrypt(name: str, e: dict) -> str:
+    """Private. Only access() and read() call it, after the policy check and the audit entry (a test enforces it)."""
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    if not configured():
-        return None
-    e = _load()["secrets"].get(name)
-    if not e or not e.get("ct") or e.get("status", "active") != "active":
-        return None  # missing, or revoked (a tombstone has no ciphertext)
-    if e.get("expires") and e["expires"] <= time.time():
-        return None
     try:
         v = AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode()).decode()
     except InvalidTag as ex:
@@ -215,11 +249,22 @@ def get(name: str) -> str | None:
     return v
 
 
+def exists(name: str) -> bool:
+    """Whether an active, unexpired value is stored. Metadata only: nothing is decrypted."""
+    if not configured():
+        return False
+    e = _load()["secrets"].get(name)
+    return bool(e and e.get("ct") and e.get("status", "active") == "active"
+                and not (e.get("expires") and e["expires"] <= time.time()))
+
+
 def access(name: str, principal: str, purpose: str) -> str:
-    """The policy-checked, audited read (see the module docstring). Raises VaultError: not_found, revoked, expired,
-    forbidden, audit_unavailable. The audit entry is written before the value is decrypted."""
+    """The only read: policy-checked and audited (see the module docstring). Raises VaultError: not_found, revoked,
+    expired, forbidden, audit_unavailable, vault_not_configured. The audit entry is written before decryption."""
     if not PRINCIPAL.match(principal or ""):
         raise VaultError("bad_principal")
+    if not configured():
+        raise VaultError("vault_not_configured")
     purpose = " ".join(str(purpose or "").split())[:80] or "unspecified"
     e = _load()["secrets"].get(name)
     why = None
@@ -229,16 +274,24 @@ def access(name: str, principal: str, purpose: str) -> str:
         why = "revoked"
     elif e.get("expires") and e["expires"] <= time.time():
         why = "expired"
-    elif principal != "owner" and principal not in (e.get("readers") or []):
+    elif principal != "owner" and principal not in readers_of(name, e):
         why = "forbidden"
     _append_audit({"name": name, "action": "read" if not why else "read_refused", "at": int(time.time()),
                    "actor": principal[:24], "purpose": purpose, **({"reason": why} if why else {})})
     if why:
         raise VaultError(why)
-    v = get(name)
-    if v is None:
-        raise VaultError("not_found")
-    return v
+    return _decrypt(name, e)
+
+
+def read(name: str, principal: str, purpose: str) -> str | None:
+    """access(), but None when there is simply no usable value (not set, revoked, expired, vault off). A refusal
+    (forbidden) and an unwritable audit still raise: those are never treated as "not configured"."""
+    try:
+        return access(name, principal, purpose)
+    except VaultError as e:
+        if str(e) in ("not_found", "revoked", "expired", "vault_not_configured"):
+            return None
+        raise
 
 
 def rotate(name: str, value: str, actor: str = "owner", expires: int | None = None) -> dict:
@@ -321,7 +374,8 @@ def describe(name: str) -> dict | None:
         return None
     return {"name": name, "kind": e["kind"], "fingerprint": e["fp"], "created": e["created"], "updated": e["updated"],
             "status": e.get("status", "active"), "version": int(e.get("version") or 1), "service": e.get("service", e["kind"]),
-            "readers": list(e.get("readers") or []), "expires": e.get("expires"), "revoked_at": e.get("revoked_at")}
+            "readers": list(e.get("readers") or []), "effective_readers": readers_of(name, e),
+            "expires": e.get("expires"), "revoked_at": e.get("revoked_at")}
 
 
 def listing() -> list[dict]:

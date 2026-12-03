@@ -172,10 +172,23 @@ async def delete_secret(name: str, request: Request, x_admin_code: str | None = 
 
 
 # ------------------------------------------------------------------ Google OAuth 2.0 (Authorization Code + PKCE)
-def _client() -> tuple[str, str]:
-    cid = vault.get("GOOGLE_OAUTH_CLIENT_ID") or os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
-    sec = vault.get("GOOGLE_OAUTH_CLIENT_SECRET") or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+GOOGLE = "server:google"  # the vault principal of this Google client (app/vault.py readers_of)
+
+
+def _client(purpose: str = "oauth client") -> tuple[str, str]:
+    cid = vault.read("GOOGLE_OAUTH_CLIENT_ID", GOOGLE, purpose) or os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
+    sec = vault.read("GOOGLE_OAUTH_CLIENT_SECRET", GOOGLE, purpose) or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
     return cid, sec
+
+
+def _client_configured() -> bool:
+    """Presence only: nothing decrypted."""
+    return ((vault.exists("GOOGLE_OAUTH_CLIENT_ID") or bool(os.environ.get("GOOGLE_OAUTH_CLIENT_ID")))
+            and (vault.exists("GOOGLE_OAUTH_CLIENT_SECRET") or bool(os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET"))))
+
+
+def google_account(purpose: str) -> dict:
+    return json.loads(vault.read("GOOGLE_ACCOUNT", GOOGLE, purpose) or "{}")
 
 
 def redirect_uri() -> str:
@@ -189,9 +202,8 @@ def _http(timeout: float = 20) -> httpx.AsyncClient:
 @router.get("/api/admin/google")
 async def google_status(request: Request, x_admin_code: str | None = Header(None)):
     require_admin(request, x_admin_code)
-    cid, sec = _client()
-    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
-    return {"client_configured": bool(cid and sec), "connected": bool(vault.get("GOOGLE_REFRESH_TOKEN")),
+    acct = google_account("status")
+    return {"client_configured": _client_configured(), "connected": vault.exists("GOOGLE_REFRESH_TOKEN"),
             "email": acct.get("email", ""), "scopes": acct.get("scopes", []), "connected_at": acct.get("connected_at"),
             "redirect_uri": redirect_uri(), "requested_scopes": list(SCOPES)}
 
@@ -247,10 +259,10 @@ async def access_token() -> str:
     """A fresh Google access token from the stored refresh token (cached until a minute before it expires)."""
     if _TOKEN.get("access") and time.time() < _TOKEN.get("exp", 0):
         return _TOKEN["access"]
-    refresh = vault.get("GOOGLE_REFRESH_TOKEN")
+    refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "refresh access token")
     if not refresh:
         raise HTTPException(409, "حساب Google غير مربوط.")
-    cid, sec = _client()
+    cid, sec = _client("refresh access token")
     async with _http() as c:
         r = await c.post(TOKEN_URL, data={"client_id": cid, "client_secret": sec, "refresh_token": refresh,
                                           "grant_type": "refresh_token"})
@@ -264,7 +276,7 @@ async def access_token() -> str:
 @router.post("/api/admin/google/disconnect")
 async def google_disconnect(request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
-    refresh = vault.get("GOOGLE_REFRESH_TOKEN")
+    refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "revoke at google")
     revoked = False
     if refresh:
         async with _http() as c:
@@ -307,7 +319,7 @@ async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_cod
 
 async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None) -> dict:
     """Sends one message from the connected account. Callers decide who may trigger it (owner-only routes)."""
-    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
+    acct = google_account("send mail")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
     tok = await access_token()
@@ -328,7 +340,7 @@ async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None
 async def mail_test(request: Request, x_admin_code: str | None = Header(None)):
     """Sends one message from the connected account to itself: proves sending works without mailing anyone else."""
     require_admin(request, x_admin_code)
-    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
+    acct = google_account("mail test")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
     r = await gmail_send(acct["email"], "AGOS Mail: رسالة اختبار",
@@ -373,7 +385,7 @@ async def execute_request(req_id: str, actor: str) -> dict:
     r = next((x for x in _appr(approvals.listing) if x["id"] == req_id), None)
     if not r:
         raise HTTPException(404, "الطلب غير موجود.")
-    if r["kind"] == "mail.send" and not vault.get("GOOGLE_REFRESH_TOKEN"):
+    if r["kind"] == "mail.send" and not vault.exists("GOOGLE_REFRESH_TOKEN"):
         raise HTTPException(409, "اربط حساب Google أولًا؛ الطلب باقٍ بانتظارك.")
     if r["kind"] == "tool.call":
         from . import tool_registry

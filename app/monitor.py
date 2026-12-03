@@ -121,7 +121,7 @@ async def _notify(subject: str, body: str) -> None:
     except Exception:  # noqa: BLE001
         STATE["alert_errors"] += 1
     try:
-        acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
+        acct = json.loads(vault.read("GOOGLE_ACCOUNT", "server:monitor", "alert mail") or "{}")
     except Exception:  # noqa: BLE001 - vault off or unreadable: no mail, the event stays in /health
         return
     if not acct.get("email"):

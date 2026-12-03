@@ -105,7 +105,7 @@ STATE_DOWN = "لم أستطع الوصول إلى سجل المحادثة الد
 # ------------------------------------------------------------------ config
 def _token() -> str | None:
     try:
-        return vault.get("TELEGRAM_BOT_TOKEN")
+        return vault.read("TELEGRAM_BOT_TOKEN", "server:telegram", "bot api")
     except vault.VaultError:
         return None
 
@@ -113,7 +113,7 @@ def _token() -> str | None:
 def link() -> dict | None:
     """The linked owner: {"chat_id", "user_id", "username", "owner", "memory_space", "provider", "at"}."""
     try:
-        raw = vault.get("TELEGRAM_LINK")
+        raw = vault.read("TELEGRAM_LINK", "server:telegram", "owner link")
     except vault.VaultError:
         return None
     try:
@@ -130,7 +130,10 @@ def _save_link(d: dict | None, actor: str = "telegram") -> None:
 
 
 def enabled() -> bool:
-    return bool(_token())
+    try:  # presence only: the token is decrypted (and audited) when it is used, not to answer "is it on"
+        return vault.exists("TELEGRAM_BOT_TOKEN")
+    except vault.VaultError:
+        return False
 
 
 def status() -> dict:
@@ -350,7 +353,7 @@ async def _close_all_pending() -> None:
 async def webhook(request: Request, background: BackgroundTasks,
                   x_telegram_bot_api_secret_token: str | None = Header(default=None)):
     try:
-        want = vault.get("TELEGRAM_WEBHOOK_SECRET") if enabled() else None
+        want = vault.read("TELEGRAM_WEBHOOK_SECRET", "server:telegram", "webhook check") if enabled() else None
     except vault.VaultError:
         want = None
     if not want:

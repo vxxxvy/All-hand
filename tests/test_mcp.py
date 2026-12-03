@@ -118,7 +118,7 @@ def test_http_server_tools_register_as_approval(env, http_server):
         tl = {t["name"]: t for t in c.get("/api/admin/tools", headers=H).json()["tools"]}
     # the token is in the vault, never in the config file or the API
     assert "fake-token-123" not in listed and "fake-token-123" not in open(mcp_client.servers_path()).read()
-    assert vault.get("MCP_T_H1") == "Bearer fake-token-123"
+    assert vault.read("MCP_T_H1", "owner", "test") == "Bearer fake-token-123"
     assert tl["mcp:t.add"]["tier"] == "approval" and tl["mcp:t.add"]["source"] == "mcp:t"
     assert tl["mcp:t.send_payment"]["side_effect"] == "money" and "auto" not in tl["mcp:t.send_payment"]["allowed_tiers"]
     # pending, nothing ran; approving runs it on the real server
@@ -216,7 +216,7 @@ def test_remove_server_drops_tools_secrets_and_overrides(env, http_server):
     with TestClient(app) as c:
         assert c.delete("/api/admin/mcp/servers/gone", headers=H).status_code == 200
         assert c.delete("/api/admin/mcp/servers/gone", headers=H).status_code == 404
-    assert reg.get("mcp:gone.add") is None and vault.get("MCP_GONE_H1") is None
+    assert reg.get("mcp:gone.add") is None and vault.read("MCP_GONE_H1", "owner", "test") is None
     assert "mcp:gone.add" not in reg.overrides()
     assert run(tools.call_tool("mcp:gone.add", {"a": 1, "b": 1}, {"mcp:gone.add"})).startswith("خطأ")
 

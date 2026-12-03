@@ -54,10 +54,21 @@ def is_free_model(model: str) -> bool:
 def _secret(name: str) -> str | None:
     try:
         from . import vault
-        v = vault.get(name)
-    except Exception:  # noqa: BLE001 - vault off or unreadable: that provider is simply not configured
+        v = vault.read(name, "server:providers", "model provider")
+    except Exception:  # noqa: BLE001 - vault off, refused or unreadable: that provider is simply not configured
         v = None
     return v or os.environ.get(name) or None
+
+
+def _has(name: str) -> bool:
+    """Presence only (names(), no decryption)."""
+    try:
+        from . import vault
+        if vault.exists(name):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return bool(os.environ.get(name))
 
 
 async def free_openrouter_models(limit: int = 2) -> list[str]:
@@ -107,11 +118,11 @@ class RouterConfig:
 def names() -> list[str]:
     """Which providers the router would use now (no network, no secrets)."""
     out = []
-    if _secret("OPENROUTER_API_KEY"):
+    if _has("OPENROUTER_API_KEY"):
         out.append("openrouter:free")
-    if _secret("GEMINI_API_KEY"):
+    if _has("GEMINI_API_KEY"):
         out.append("gemini:" + os.environ.get("AGOS_GEMINI_MODEL", "gemini-2.5-flash"))
-    if _secret("GROQ_API_KEY"):
+    if _has("GROQ_API_KEY"):
         out.append("groq:" + os.environ.get("AGOS_GROQ_MODEL", "llama-3.3-70b-versatile"))
     if os.environ.get("FREE_LLM_ENABLED", "1") == "1":
         out.append("pollinations:" + FREE_MODEL)

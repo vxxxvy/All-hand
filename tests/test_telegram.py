@@ -59,7 +59,7 @@ def bot(tmp_path, monkeypatch):
 def _setup(c, fb):
     r = c.put("/api/admin/telegram/token", json={"token": TOKEN}, headers=H)
     assert r.status_code == 200, r.text
-    return vault.get("TELEGRAM_WEBHOOK_SECRET")
+    return vault.read("TELEGRAM_WEBHOOK_SECRET", "owner", "test")
 
 
 def _update(c, secret, n, text, user=555, chat=555, chat_type="private"):
@@ -82,7 +82,7 @@ def test_token_is_checked_stored_encrypted_and_never_returned(bot, tmp_path):
     assert r.status_code == 200 and TOKEN not in r.text and r.json()["bot"] == "agos_owner_bot"
     assert TOKEN not in (tmp_path / "v" / "vault.json").read_text()
     wh = bot.sent("setWebhook")[0]
-    assert wh["url"] == "https://agos.example/api/telegram/webhook" and wh["secret_token"] == vault.get("TELEGRAM_WEBHOOK_SECRET")
+    assert wh["url"] == "https://agos.example/api/telegram/webhook" and wh["secret_token"] == vault.read("TELEGRAM_WEBHOOK_SECRET", "owner", "test")
     assert c.put("/api/admin/telegram/token", json={"token": "not a token at all......"}, headers=H).status_code == 400
     assert c.put("/api/admin/telegram/token", json={"token": TOKEN}).status_code == 401
     st = c.get("/api/admin/telegram", headers=H).json()
@@ -154,12 +154,12 @@ def test_secret_via_bot_is_vaulted_deleted_and_never_echoed(bot):
     _pair(c, secret)
     _update(c, secret, 20, "/secret GROQ_API_KEY")
     _update(c, secret, 21, "gsk_SUPER_SECRET_VALUE_42")
-    assert vault.get("GROQ_API_KEY") == "gsk_SUPER_SECRET_VALUE_42"
+    assert vault.read("GROQ_API_KEY", "owner", "test") == "gsk_SUPER_SECRET_VALUE_42"
     assert bot.sent("deleteMessage")[-1] == {"chat_id": 555, "message_id": 1021}
     assert "gsk_SUPER" not in json.dumps(bot.calls, ensure_ascii=False)  # never sent back to the chat
     assert vault.fingerprint("gsk_SUPER_SECRET_VALUE_42") in bot.texts()
     _update(c, secret, 22, "/secret TELEGRAM_BOT_TOKEN")  # the bot's own secrets cannot be replaced from the chat
-    assert "/secret GROQ_API_KEY" in bot.texts() and vault.get("TELEGRAM_BOT_TOKEN") == TOKEN
+    assert "/secret GROQ_API_KEY" in bot.texts() and vault.read("TELEGRAM_BOT_TOKEN", "owner", "test") == TOKEN
 
 
 def test_ask_owner_round_trip_and_timeout(bot, monkeypatch):
@@ -200,7 +200,7 @@ def test_ask_owner_round_trip_and_timeout(bot, monkeypatch):
         return await task
 
     out = asyncio.run(sensitive())
-    assert "834211" not in out and "PORTAL_OTP" in out and vault.get("PORTAL_OTP") == "834211"
+    assert "834211" not in out and "PORTAL_OTP" in out and vault.read("PORTAL_OTP", "owner", "test") == "834211"
     asyncio.run(telegram.ask("runQ", "سؤال ثالث"))  # third question allowed (after timeout)
     assert "حد الأسئلة" in asyncio.run(telegram.ask("runQ", "سؤال رابع"))
 
@@ -270,7 +270,7 @@ def test_disconnect_forgets_everything(bot):
     c = TestClient(app)
     _pair(c, _setup(c, bot))
     assert c.post("/api/admin/telegram/disconnect", headers=H).status_code == 200
-    assert vault.get("TELEGRAM_BOT_TOKEN") is None and telegram.link() is None and not telegram.enabled()
+    assert vault.read("TELEGRAM_BOT_TOKEN", "owner", "test") is None and telegram.link() is None and not telegram.enabled()
     assert bot.sent("deleteWebhook")
 
 

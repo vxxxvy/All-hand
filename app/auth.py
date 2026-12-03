@@ -55,7 +55,7 @@ _CACHE: dict = {"at": 0.0, "sessions": None}
 # ------------------------------------------------------------------ config
 def owner_id() -> str:
     try:
-        v = vault.get("OWNER_TELEGRAM_ID")
+        v = vault.read("OWNER_TELEGRAM_ID", "server:auth", "owner id")
     except vault.VaultError:
         v = None
     return (v or os.environ.get("AGOS_OWNER_TELEGRAM_ID") or "").strip()
@@ -63,7 +63,7 @@ def owner_id() -> str:
 
 def bot_username() -> str:
     try:
-        v = vault.get("TELEGRAM_BOT_USERNAME")
+        v = vault.read("TELEGRAM_BOT_USERNAME", "server:auth", "bot username")
     except vault.VaultError:
         v = None
     return (v or os.environ.get("TELEGRAM_BOT_USERNAME") or "").strip().lstrip("@")
@@ -87,7 +87,7 @@ def _sessions() -> dict:
     if _CACHE["sessions"] is not None and time.time() - _CACHE["at"] < 30:
         return _CACHE["sessions"]
     try:
-        raw = vault.get("AUTH_SESSIONS")
+        raw = vault.read("AUTH_SESSIONS", "server:auth", "sessions")
         d = json.loads(raw) if raw else {}
     except (vault.VaultError, ValueError):
         d = {}
@@ -115,7 +115,7 @@ def profile(client_key: str | None = None, memory_space: str | None = None) -> d
     """The owner's keys, shared by every signed-in device. Created on first use (adopting the browser's own keys)."""
     from . import memory
     try:
-        raw = vault.get("OWNER_PROFILE")
+        raw = vault.read("OWNER_PROFILE", "server:auth", "owner profile")
         p = json.loads(raw) if raw else None
     except (vault.VaultError, ValueError):
         p = None
@@ -136,7 +136,7 @@ def aliases(owner: str) -> list[str]:
     if not enabled():
         return []
     try:
-        raw = vault.get("OWNER_PROFILE")
+        raw = vault.read("OWNER_PROFILE", "server:auth", "owner profile")
         p = json.loads(raw) if raw else None
     except (vault.VaultError, ValueError):
         return []

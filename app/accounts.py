@@ -15,6 +15,7 @@ returned by a listing, or logged. Only reveal() returns one, to the signed-in ow
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import secrets as _secrets
 import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -312,7 +314,7 @@ def secret_value(aid: str, n: int, purpose: str, actor: str, run: str = "") -> s
             s["state"], s["reason"] = "expired", "انتهى تاريخ صلاحيته"
             _save(d)
             raise AccountError("spent")
-        v = vault.get(s["vault"])
+        v = vault.read(s["vault"], "server:accounts", purpose[:60] or "account secret")
         if v is None:
             raise AccountError("vault_missing")
         s["last_used"] = a["last_used"] = _now()
@@ -649,12 +651,16 @@ async def api_login_save(aid: str, lid: str, request: Request, x_admin_code: str
 # owns, and only after he approves that specific signup (AGOS Request "account.register"). Lifecycle in
 # app/operations.py (kind "registration"):
 #   pending --owner approves--> awaiting_owner (browser hand-off open: the owner completes the form, the terms, any
-#   CAPTCHA/OTP/MFA himself) --session captured for the service--> active | failed | revoked | in_doubt
+#   CAPTCHA/OTP/MFA himself) --he presses done, a session is captured--> owner_reported --AGOS reads the service's
+#   account page (policy verify_url) with that session and finds both the owner's verify_text and the identity,
+#   on the service's domain, not the signup/login page--> active.  Otherwise: failed | revoked | in_doubt.
+# Neither the owner's "done" nor the presence of cookies is evidence that the account exists.
 # AGOS never fills a signup form by itself, never solves a human check, never accepts terms for the owner, never uses
 # an identity or phone number the owner did not list, and never creates accounts in bulk (limits below).
 SIGNUP_MAX_PER_DAY = 3  # per service, hard cap (the policy may set fewer)
 SIGNUP_MAX_PER_DAY_ALL = 5
-OPEN_REG = ("pending", "awaiting_owner", "in_doubt")
+OPEN_REG = ("pending", "awaiting_owner", "in_doubt", "owner_reported")
+VERIFY_MAX_ATTEMPTS = 3
 ERR_AR.update({
     "signup_not_allowed": "لا يوجد في سياسة التسجيل ما يسمح بإنشاء حساب آلي في هذه الخدمة؛ أضفها المالك أولًا.",
     "terms_not_reviewed": "لم يسجّل المالك أنه راجع شروط الخدمة وأنها تسمح بالتسجيل الآلي.",
@@ -663,6 +669,8 @@ ERR_AR.update({
     "registration_open": "يوجد طلب تسجيل مفتوح لهذه الخدمة وهذا المعرّف.",
     "bad_registration": "طلب تسجيل غير صالح.", "bad_policy": "سياسة تسجيل غير صالحة.",
     "registration_not_found": "عملية التسجيل غير موجودة.",
+    "bad_verify": "حدّد صفحة حساب على نطاق الخدمة (غير صفحة التسجيل) ونصًا يظهر فيها فقط بعد الدخول، ليتحقق AGOS من وجود الحساب.",
+    "not_reported": "لم يُبلغ المالك بعد عن إكمال التسجيل.",
     "registration_in_doubt": "توقفت خطوة من التسجيل سابقًا قبل أن يُعرف أثرها؛ لم تُكرَّر. راجعها يدويًا.",
 })
 
@@ -690,12 +698,18 @@ def set_signup_policy(site: str, entry: dict | None, actor: str) -> dict:
     if entry is None:
         d["services"].pop(site, None)
     else:
+        from .research import domains  # noqa: PLC0415
         ids = [str(i).strip()[:120] for i in (entry.get("identities") or []) if str(i).strip()][:10]
         url, terms = str(entry.get("signup_url") or ""), str(entry.get("terms_url") or "")
+        vurl, vtext = str(entry.get("verify_url") or ""), " ".join(str(entry.get("verify_text") or "").split())
         if not re.match(r"^https://[^\s]{4,300}$", url) or not re.match(r"^https://[^\s]{4,300}$", terms) or not ids:
             raise AccountError("bad_policy")
+        # how AGOS proves the account exists: a page on the service only a signed-in account sees, and a text on it
+        if not (re.match(r"^https://[^\s]{4,300}$", vurl) and domains.url_allowed(vurl, [site])
+                and urlparse(vurl).path.rstrip("/") != urlparse(url).path.rstrip("/") and 3 <= len(vtext) <= 120):
+            raise AccountError("bad_verify")
         d["services"][site] = {"automation_allowed": entry.get("automation_allowed") is True, "terms_url": terms,
-                               "signup_url": url, "identities": ids,
+                               "signup_url": url, "identities": ids, "verify_url": vurl, "verify_text": vtext,
                                "max_per_day": max(1, min(SIGNUP_MAX_PER_DAY, int(entry.get("max_per_day") or 1))),
                                "terms_reviewed_by": actor[:40], "terms_reviewed_at": _now()}
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(policy_path()) or ".", prefix=".signup.")
@@ -747,6 +761,7 @@ def request_registration(site: str, identifier: str, purpose: str = "", run_id: 
     op = operations.create("registration", f"تسجيل حساب في {SITE_NAMES.get(site, site)}",
                            {"site": site, "identifier": identifier, "identifier_masked": _mask_id(identifier),
                             "signup_url": p["signup_url"], "terms_url": p["terms_url"],
+                            "verify_url": p["verify_url"], "verify_text": p["verify_text"], "verify_attempts": 0,
                             "purpose": " ".join(str(purpose).split())[:300]},
                            owner="owner", run_id=run_id, status="pending")
     try:
@@ -845,8 +860,9 @@ def _fail(op_id: str, why: str) -> dict:
 
 
 def on_handoff_end(h: dict) -> None:
-    """browser_sessions.HANDOFF_HOOKS: the owner's signup step ended. Active only with evidence: the hand-off was
-    resumed with a captured session whose allowed domains cover the service."""
+    """browser_sessions.HANDOFF_HOOKS: the owner's signup step ended. A resumed hand-off with a session for the
+    service only moves the registration to owner_reported: the account is not claimed until verify_registration()
+    finds it at the service."""
     from . import browser_sessions as bs, operations, telegram  # noqa: PLC0415
     from .research import domains  # noqa: PLC0415
     if not h or h.get("kind") != "handoff":
@@ -860,15 +876,87 @@ def on_handoff_end(h: dict) -> None:
         if not ok:
             _fail(op["id"], f"hand-off ended as {h['status']}")
             continue
-        operations.transition(op["id"], "active", reason="owner completed the signup in the session",
-                              data={"session_id": sid},
-                              evidence={"check": "owner_session_for_service", "ok": True, "session_id": sid,
-                                        "handoff": h["id"], "site": site})
-        aid = op["data"].get("account_id")
-        if aid:
-            log(aid, "registered", "أكمل المالك التسجيل في جلسة التسليم", actor="owner", run=op["run_id"])
-        telegram.notify_event(f"اكتمل تسجيل الحساب في {site} ({op['data']['identifier_masked']}) بعد إكمالك الخطوة.",
-                              idem=f"reg:{op['id']}:active")
+        operations.transition(op["id"], "owner_reported", reason="the owner reported the signup done; not verified",
+                              data={"session_id": sid}, resume_point="verify")
+        telegram.notify_event(f"سجّلتُ أنك أنهيت خطوة التسجيل في {site}. سأتحقق من وجود الحساب لدى الخدمة قبل اعتباره "
+                              "نشطًا.", idem=f"reg:{op['id']}:reported")
+
+
+def _verify_page(op: dict, res) -> tuple[bool, str, dict]:
+    """Deterministic: the page AGOS read with the captured session is the service's account page, signed in, and
+    shows the owner's verify_text and the identity. Returns (ok, why, evidence facts without page content)."""
+    from .research import domains  # noqa: PLC0415
+    d = op["data"]
+    text = (getattr(res, "text", "") or "").casefold()
+    final = getattr(res, "url", "") or ""
+    facts = {"url": d["verify_url"][:200], "final_url": final.split("?")[0][:200],
+             "read_at": getattr(res, "read_at", ""), "method": getattr(res, "method", ""),
+             "text_sha256": hashlib.sha256(text.encode()).hexdigest()[:16]}
+    if not res.ok:
+        return False, f"read_failed:{res.failure}", facts
+    if res.needs_human:
+        return False, f"needs_human:{res.needs_human}", facts
+    if not domains.url_allowed(final, [d["site"]]):
+        return False, "final_url_off_service", facts
+    if urlparse(final).path.rstrip("/") in {urlparse(d["signup_url"]).path.rstrip("/"), "/login", "/signin",
+                                            "/sign-in", "/register", "/signup"}:
+        return False, "landed_on_signup_or_login", facts
+    if d["verify_text"].casefold() not in text:
+        return False, "verify_text_missing", facts
+    if d["identifier"].casefold() not in text:
+        return False, "identity_missing", facts
+    return True, "", facts
+
+
+async def verify_registration(op_id: str, actor: str = "agos") -> dict:
+    """The only way to active: read the policy's verify_url with the registration's own captured session (one
+    audited read-only render, app/browser_sessions.use) and check it with _verify_page. A failed check leaves it
+    owner_reported (the owner may finish and retry); after VERIFY_MAX_ATTEMPTS it fails and the secret is revoked."""
+    from . import browser_sessions as bs, operations, telegram  # noqa: PLC0415
+    op = _reg(op_id)
+    if op["status"] == "active":
+        return operations.public(op)
+    if op["status"] != "owner_reported":
+        raise AccountError("not_reported")
+    d = op["data"]
+    res = await bs.use(d.get("session_id") or "", d["verify_url"], run_id=op["run_id"], actor=f"{actor[:20]}:verify")
+    ok, why, facts = _verify_page(op, res)
+    n = int(d.get("verify_attempts") or 0) + 1
+    operations.receipt(op_id, "registration.verify", ok, input={"url": d["verify_url"][:200], "attempt": n},
+                       facts={**facts, **({"reason": why} if why else {})})
+    if not ok:
+        operations.update_data(op_id, {"verify_attempts": n, "verify_last": why}, note="verification failed")
+        if n >= VERIFY_MAX_ATTEMPTS:
+            return operations.public(_fail(op_id, f"account not found at the service ({why})"))
+        telegram.notify_event(f"لم أجد الحساب في {d['site']} بعد ({why}). أكمل التسجيل ثم أعد التحقق من الإعدادات.",
+                              idem=f"reg:{op_id}:verify:{n}")
+        return operations.public(operations.get(op_id))
+    try:
+        op = operations.transition(op_id, "active", reason="account page verified at the service",
+                                   data={"verify_attempts": n, "verify_last": ""}, expect="owner_reported",
+                                   evidence={"check": "account_page_shows_identity", "ok": True,
+                                             "session_id": d["session_id"], **facts})
+    except operations.OpError:  # another verifier got there first: its receipt stands
+        return operations.public(operations.get(op_id))
+    aid = d.get("account_id")
+    if aid:
+        log(aid, "registered", "تحقق AGOS من صفحة الحساب لدى الخدمة", actor="agos", run=op["run_id"])
+    telegram.notify_event(f"اكتمل تسجيل الحساب في {d['site']} ({d['identifier_masked']}): تحققت من صفحة الحساب لدى "
+                          "الخدمة.", idem=f"reg:{op_id}:active")
+    return operations.public(op)
+
+
+async def verify_pending() -> int:
+    """sweep_all: verify every owner_reported registration once per sweep."""
+    from . import operations  # noqa: PLC0415
+    n = 0
+    for op in operations.find("registration", status="owner_reported"):
+        try:
+            await verify_registration(op["id"])
+            n += 1
+        except AccountError:
+            pass
+    return n
 
 
 async def revoke_registration(op_id: str, actor: str) -> dict:
@@ -929,6 +1017,8 @@ class PolicyIn(BaseModel):
     signup_url: str = Field(min_length=8, max_length=300)
     identities: list[str] = Field(default_factory=list, max_length=10)
     max_per_day: int = Field(1, ge=1, le=SIGNUP_MAX_PER_DAY)
+    verify_url: str = Field("", max_length=300)
+    verify_text: str = Field("", max_length=120)
 
 
 @router.get("/api/accounts-signup/policy")
@@ -965,3 +1055,12 @@ async def api_registration_revoke(op_id: str, request: Request, x_admin_code: st
     except AccountError as e:
         raise HTTPException(404, ERR_AR.get(str(e), str(e))) from e
 
+
+@router.post("/api/accounts-signup/registrations/{op_id}/verify")
+async def api_registration_verify(op_id: str, request: Request, x_admin_code: str | None = Header(None)):
+    """Re-run the verification (after the owner finished the signup). It can never mark active by itself."""
+    actor = _owner(request, x_admin_code)
+    try:
+        return {"registration": await verify_registration(op_id, actor)}
+    except AccountError as e:
+        raise HTTPException(409, ERR_AR.get(str(e), str(e))) from e

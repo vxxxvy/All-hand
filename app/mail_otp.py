@@ -155,26 +155,26 @@ async def check(challenge_id: str) -> dict:
     except OtpError as e:
         operations.receipt(op["id"], "otp.check", False, facts={"error": str(e)})
         raise
-    used = {c["data"].get("message_ref") for c in operations.find("otp") if c["id"] != op["id"]}
-    code, ref = None, None
-    for mid, c in found:
-        r = _msg_ref(d["source"], mid)
-        if r in used:
-            continue  # this mail already produced a code for another challenge
-        code, ref = c, r
-        break
     operations.update_data(op["id"], {"checks": int(d.get("checks") or 0) + 1}, note="checked")
-    if not code:
-        return operations.public(operations.get(op["id"]))
-    sealed = operations.seal(op["id"], code)
-    vault._remember(f"OTP_{op['id'][3:].upper()}", code)  # redacted wherever it might show up (>= 6 chars)
-    try:
-        op = operations.transition(op["id"], "received", reason="code found in a matching mail",
-                                   data={"sealed_code": sealed, "message_ref": ref, "received_at": int(time.time())},
-                                   expect="waiting")
-    except operations.OpError:
+    # Each mail may give its code to ONE challenge. The reservation is a primary-key insert in op_claims, made in the
+    # same SQLite transaction as waiting -> received (operations.transition(claim=...)): two challenges racing for
+    # the same mail cannot both win, and a challenge that loses moves on to the next matching mail.
+    for mid, code in found:
+        ref = _msg_ref(d["source"], mid)
+        try:
+            op = operations.transition(op["id"], "received", reason="code found in a matching mail",
+                                       data={"sealed_code": operations.seal(op["id"], code), "message_ref": ref,
+                                             "received_at": int(time.time())},
+                                       expect="waiting", claim="otp-mail:" + ref)
+        except operations.OpError as e:
+            if str(e) == "claimed":
+                continue  # this mail already produced a code for another challenge
+            op = operations.get(challenge_id)  # moved meanwhile (expired, cancelled, received by a parallel check)
+            break
+        vault.remember(f"OTP_{op['id'][3:].upper()}", code)  # redacted wherever it might show up (>= 6 chars)
+        break
+    else:
         op = operations.get(challenge_id)
-    del code
     return operations.public(op)
 
 

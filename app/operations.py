@@ -16,6 +16,13 @@ Transitions are declared per kind (TRANSITIONS); anything else is refused. A ter
 `resumed`, `consumed`, `done`) is refused without a receipt that names a deterministic evidence check (rule 1 + 3:
 no receipt, no claim; the API answering 200 is not evidence).
 
+Integrity: every receipt carries HMAC-SHA256 with a key derived from AGOS_BYOK_KEK (RECEIPT_KEY_INFO, never written
+to this database), and every row carries `seal` = HMAC over (id, kind, owner, run, status, data, resume point,
+idem, receipt count, chain head). Someone who can rewrite this file but does not hold the KEK cannot change a status,
+rebuild the receipt chain, or drop trailing receipts without verify() failing; a write to a row whose seal does not
+match is refused (`tampered`). Without the KEK nothing here is written (fail closed). What it does not cover: an
+attacker with the KEK, or one who deletes or restores a whole row/file (rollback to an older, validly sealed state).
+
 Storage: SQLite (WAL) next to the vault on the data volume (AGOS_OPERATIONS_PATH). No production migration needed.
 Values that are secret (an OTP code) are never put in `data` in clear: callers seal them (seal()/unseal()).
 """
@@ -23,6 +30,8 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -33,6 +42,7 @@ import time
 from . import receipts, vault
 
 KEY_INFO = b"agos-operations-v1"
+RECEIPT_KEY_INFO = b"agos-operations-receipts-hmac-v1"
 _LOCK = threading.Lock()
 
 # kind -> {status: allowed next statuses}
@@ -43,9 +53,12 @@ TRANSITIONS: dict[str, dict[str, tuple[str, ...]]] = {
                 "session_lost": ("closed",), "closed": ()},
     "otp": {"waiting": ("received", "expired", "cancelled"), "received": ("consumed", "expired", "cancelled"),
             "consumed": (), "expired": (), "cancelled": ()},
+    # owner_reported: the owner said the signup is done (a session was captured). That proves nothing about the
+    # account; only verify_registration() (an independent read of the service's account page) moves it to active.
     "registration": {"pending": ("awaiting_owner", "failed", "revoked"),
-                     "awaiting_owner": ("active", "failed", "revoked", "in_doubt"),
-                     "in_doubt": ("active", "failed", "revoked"),
+                     "awaiting_owner": ("owner_reported", "failed", "revoked", "in_doubt"),
+                     "in_doubt": ("owner_reported", "failed", "revoked"),
+                     "owner_reported": ("active", "failed", "revoked"),
                      "active": ("revoked",), "failed": ("pending",), "revoked": ()},
     "toolsmith": {"draft": ("tested", "rejected"), "tested": ("awaiting_approval", "draft", "rejected"),
                   "awaiting_approval": ("promoted", "rejected", "draft"),
@@ -79,12 +92,14 @@ def _db() -> sqlite3.Connection:
               id text primary key, kind text not null, owner text not null default '', run_id text not null default '',
               title text not null default '', status text not null, data text not null default '{}',
               resume_point text not null default '', idem text unique, receipts text not null default '[]',
-              created real not null, updated real not null);
+              created real not null, updated real not null, seal text not null default '');
             create index if not exists ops_kind_status on ops(kind, status);
             create index if not exists ops_run on ops(run_id);
             create table if not exists op_steps (
               op_id text not null, step text not null, status text not null, holder text not null default '',
               result text not null default '', started real not null, finished real, primary key (op_id, step));
+            create table if not exists op_claims (
+              claim text primary key, op_id text not null, at real not null);
         """)
         try:
             os.chmod(p, 0o600)
@@ -120,23 +135,69 @@ def _row(r) -> dict | None:
     if not r:
         return None
     keys = ("id", "kind", "owner", "run_id", "title", "status", "data", "resume_point", "idem", "receipts",
-            "created", "updated")
+            "created", "updated", "seal")
     d = dict(zip(keys, r))
     d["data"] = json.loads(d["data"] or "{}")
     d["receipts"] = json.loads(d["receipts"] or "[]")
     return d
 
 
-_COLS = "id, kind, owner, run_id, title, status, data, resume_point, idem, receipts, created, updated"
+_COLS = "id, kind, owner, run_id, title, status, data, resume_point, idem, receipts, created, updated, seal"
+
+
+def _rkey() -> bytes:
+    try:
+        return vault.subkey(RECEIPT_KEY_INFO)
+    except Exception as e:  # noqa: BLE001  no KEK: refuse to write unprotected receipts
+        raise OpError("no_receipt_key") from e
+
+
+def _ledger(op_id: str, stored: list | None = None) -> receipts.Ledger:
+    return receipts.Ledger(op_id, stored, mac_key=_rkey())
+
+
+def _seal_of(op: dict) -> str:
+    recs = op.get("receipts") or []
+    body = json.dumps([op["id"], op["kind"], op["owner"], op["run_id"], op["status"], op["data"], op["resume_point"],
+                       op.get("idem"), len(recs), recs[-1]["hash"] if recs else receipts.GENESIS],
+                      ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(_rkey(), b"agos-op-row|" + body.encode(), hashlib.sha256).hexdigest()
+
+
+def _sealed(op: dict) -> bool:
+    return hmac.compare_digest(str(op.get("seal") or ""), _seal_of(op))
+
+
+def _locked(c, op_id: str) -> dict:
+    """The row inside a write transaction; refused when missing or when its seal does not match (edited outside)."""
+    op = _row(c.execute(f"select {_COLS} from ops where id = ?", (op_id,)).fetchone())
+    if not op:
+        raise OpError("not_found")
+    if not _sealed(op):
+        raise OpError("tampered")
+    return op
+
+
+def _put(c, op: dict, led: receipts.Ledger) -> None:
+    op = {**op, "receipts": led.export()}
+    c.execute("update ops set status = ?, data = ?, resume_point = ?, receipts = ?, updated = ?, seal = ? where id = ?",
+              (op["status"], json.dumps(op["data"], ensure_ascii=False), op["resume_point"][:200],
+               json.dumps(op["receipts"]), time.time(), _seal_of(op), op["id"]))
 
 
 def public(op: dict) -> dict:
     """What an API, a log or a message may show: never sealed values, never the raw data of secret kinds."""
     data = {k: v for k, v in (op.get("data") or {}).items() if not k.startswith("sealed") and k not in ("token_sha",)}
-    led = receipts.Ledger(op["id"], op.get("receipts") or [])
+    try:
+        summary = _ledger(op["id"], op.get("receipts") or []).summary()
+    except (receipts.LedgerBroken, OpError) as e:
+        summary = {"count": len(op.get("receipts") or []), "chain_ok": False, "error": str(e)[:80]}
+    else:
+        if not _sealed(op):
+            summary = {**summary, "chain_ok": False, "row_sealed": False}
     return {"id": op["id"], "kind": op["kind"], "run_id": op["run_id"], "title": op["title"], "status": op["status"],
             "resume_point": op["resume_point"], "created": int(op["created"]), "updated": int(op["updated"]),
-            "data": data, "receipts": led.summary()}
+            "data": data, "receipts": summary}
 
 
 # ------------------------------------------------------------------ create / read
@@ -155,11 +216,15 @@ def create(kind: str, title: str, data: dict | None = None, *, owner: str = "", 
             got = _row(c.execute(f"select {_COLS} from ops where idem = ?", (idem,)).fetchone())
             if got:
                 return {**got, "duplicate": True}
-        led = receipts.Ledger(oid)
+        led = _ledger(oid)
         led.add("op.created", kind, True, input={"title": title, "status": status}, facts={"kind": kind})
-        c.execute(f"insert into ops ({_COLS}) values (?,?,?,?,?,?,?,?,?,?,?,?)",
+        row = {"id": oid, "kind": kind, "owner": owner[:64], "run_id": run_id[:64], "status": status,
+               "data": json.loads(json.dumps(data or {}, ensure_ascii=False)), "resume_point": "", "idem": idem,
+               "receipts": led.export()}
+        c.execute(f"insert into ops ({_COLS}) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (oid, kind, owner[:64], run_id[:64], " ".join(str(title).split())[:200], status,
-                   json.dumps(data or {}, ensure_ascii=False), "", idem, json.dumps(led.export()), now, now))
+                   json.dumps(data or {}, ensure_ascii=False), "", idem, json.dumps(led.export()), now, now,
+                   _seal_of(row)))
     return get(oid)
 
 
@@ -184,13 +249,14 @@ def find(kind: str, *, status: str | tuple | None = None, run_id: str | None = N
 
 # ------------------------------------------------------------------ change
 def transition(op_id: str, to: str, *, reason: str = "", data: dict | None = None, evidence: dict | None = None,
-               resume_point: str | None = None, expect: str | tuple | None = None) -> dict:
+               resume_point: str | None = None, expect: str | tuple | None = None, claim: str | None = None) -> dict:
     """Move an operation; append a receipt. A success status needs `evidence` = {"check": <deterministic check name>,
-    "ok": True, ...}. `expect`: the status it must be in now (compare-and-set), else OpError("conflict")."""
+    "ok": True, ...}. `expect`: the status it must be in now (compare-and-set), else OpError("conflict").
+    `claim`: a value that may belong to one operation only (e.g. the mail an OTP came from). It is inserted into
+    op_claims (primary key) in the same transaction as the move: if another operation holds it, nothing changes and
+    OpError("claimed") is raised. The reservation and the move commit together or not at all."""
     with _tx() as c:
-        op = _row(c.execute(f"select {_COLS} from ops where id = ?", (op_id,)).fetchone())
-        if not op:
-            raise OpError("not_found")
+        op = _locked(c, op_id)
         if expect is not None and op["status"] not in ((expect,) if isinstance(expect, str) else tuple(expect)):
             raise OpError("conflict")
         if op["status"] == to:
@@ -200,14 +266,20 @@ def transition(op_id: str, to: str, *, reason: str = "", data: dict | None = Non
         if to in SUCCESS.get(op["kind"], ()):
             if not (isinstance(evidence, dict) and evidence.get("ok") is True and evidence.get("check")):
                 raise OpError("no_evidence")  # no receipt, no claim
+        if claim is not None:
+            try:
+                c.execute("insert into op_claims (claim, op_id, at) values (?,?,?)",
+                          (hashlib.sha256(claim.encode()).hexdigest(), op_id, time.time()))
+            except sqlite3.IntegrityError as e:
+                raise OpError("claimed") from e
         new = {**op["data"], **(data or {})}
-        led = receipts.Ledger(op_id, op["receipts"])
+        led = _ledger(op_id, op["receipts"])
         led.add("op.transition", op["kind"], True, input={"from": op["status"], "to": to, "reason": reason[:200]},
                 output=evidence or {}, facts={"from": op["status"], "to": to,
                                               **({"evidence": evidence.get("check")} if evidence else {})})
         rp = op["resume_point"] if resume_point is None else resume_point
-        c.execute("update ops set status = ?, data = ?, resume_point = ?, receipts = ?, updated = ? where id = ?",
-                  (to, json.dumps(new, ensure_ascii=False), rp[:200], json.dumps(led.export()), time.time(), op_id))
+        _put(c, {**op, "status": to, "data": json.loads(json.dumps(new, ensure_ascii=False)), "resume_point": rp[:200]},
+             led)
     return get(op_id)
 
 
@@ -215,26 +287,21 @@ def update_data(op_id: str, data: dict, *, note: str = "", resume_point: str | N
     """Merge fields into the operation's data (a value None removes nothing: it is stored as null). The receipt
     names the fields, never their values."""
     with _tx() as c:
-        op = _row(c.execute(f"select {_COLS} from ops where id = ?", (op_id,)).fetchone())
-        if not op:
-            raise OpError("not_found")
+        op = _locked(c, op_id)
         new = {**op["data"], **data}
-        led = receipts.Ledger(op_id, op["receipts"])
+        led = _ledger(op_id, op["receipts"])
         led.add("op.data", op["kind"], True, input={"fields": sorted(data)}, facts={"note": note[:120]})
         rp = op["resume_point"] if resume_point is None else resume_point
-        c.execute("update ops set data = ?, resume_point = ?, receipts = ?, updated = ? where id = ?",
-                  (json.dumps(new, ensure_ascii=False), rp[:200], json.dumps(led.export()), time.time(), op_id))
+        _put(c, {**op, "data": json.loads(json.dumps(new, ensure_ascii=False)), "resume_point": rp[:200]}, led)
     return get(op_id)
 
 
 def receipt(op_id: str, kind: str, ok: bool, input=None, output=None, facts: dict | None = None) -> dict:
     with _tx() as c:
-        op = _row(c.execute(f"select {_COLS} from ops where id = ?", (op_id,)).fetchone())
-        if not op:
-            raise OpError("not_found")
-        led = receipts.Ledger(op_id, op["receipts"])
+        op = _locked(c, op_id)
+        led = _ledger(op_id, op["receipts"])
         rec = dict(led.add(kind, op["kind"], ok, input=input, output=output, facts=facts))
-        c.execute("update ops set receipts = ?, updated = ? where id = ?", (json.dumps(led.export()), time.time(), op_id))
+        _put(c, op, led)
     return rec
 
 
@@ -242,10 +309,15 @@ def verify(op_id: str) -> tuple[bool, int | None]:
     op = get(op_id)
     if not op:
         raise OpError("not_found")
+    """(True, None) only when every receipt's chain hash and keyed MAC match and the row seal matches.
+    (False, k): receipt k is broken; (False, 0): the receipts are intact but the row (status, data, count) is not."""
     try:
-        return receipts.Ledger(op_id, op["receipts"]).verify()
+        ok, at = _ledger(op_id, op["receipts"]).verify()
     except receipts.LedgerBroken as e:
         return False, int(str(e).rsplit(" ", 1)[-1])
+    if ok and not _sealed(op):
+        return False, 0
+    return ok, at
 
 
 # ------------------------------------------------------------------ idempotent steps
@@ -342,6 +414,11 @@ async def sweep_all(now: float | None = None) -> dict:
         out["handoffs"] = await browser_sessions.sweep_handoffs()
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"handoffs:{type(e).__name__}")
+    try:  # owner_reported signups: the independent check at the service (never active without it)
+        from . import accounts
+        out["verified"] = await accounts.verify_pending()
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"verify:{type(e).__name__}")
     try:
         from . import mail_otp
         out["otp"] = mail_otp.sweep()

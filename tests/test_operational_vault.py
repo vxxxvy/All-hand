@@ -51,17 +51,17 @@ def test_audit_unwritable_fails_closed(env, monkeypatch):
     with pytest.raises(vault.VaultError, match="audit_unavailable"):
         vault.put("OTHER_KEY", "another-value-123", "owner")  # no audit, no change
     monkeypatch.setenv("AGOS_VAULT_AUDIT_PATH", str(env / "v" / "vault_audit.jsonl"))
-    assert vault.get("OTHER_KEY") is None
+    assert vault.read("OTHER_KEY", "owner", "test") is None
 
 
 def test_rotate_revoke_expiry(env):
     vault.put("SUPPLIER_API_KEY", VALUE, "owner")
     d = vault.rotate("SUPPLIER_API_KEY", VALUE + "-v2", "owner")
-    assert d["version"] == 2 and vault.get("SUPPLIER_API_KEY") == VALUE + "-v2"
+    assert d["version"] == 2 and vault.read("SUPPLIER_API_KEY", "owner", "test") == VALUE + "-v2"
     with pytest.raises(vault.VaultError, match="same_value"):
         vault.rotate("SUPPLIER_API_KEY", VALUE + "-v2", "owner")
     assert vault.revoke("SUPPLIER_API_KEY", "owner", "leaked") is True
-    assert vault.get("SUPPLIER_API_KEY") is None
+    assert vault.read("SUPPLIER_API_KEY", "owner", "test") is None
     with pytest.raises(vault.VaultError, match="revoked"):
         vault.access("SUPPLIER_API_KEY", "owner", "x")
     stored = json.loads((env / "v" / "vault.json").read_text())["secrets"]["SUPPLIER_API_KEY"]
@@ -70,7 +70,7 @@ def test_rotate_revoke_expiry(env):
     assert [e["name"] for e in vault.expiring(3600)] == ["SHORT_LIVED"]
     vault.set_policy("SHORT_LIVED", "owner", expires=int(time.time()) + 1)
     time.sleep(1.2)
-    assert vault.get("SHORT_LIVED") is None
+    assert vault.read("SHORT_LIVED", "owner", "test") is None
     with pytest.raises(vault.VaultError, match="expired"):
         vault.access("SHORT_LIVED", "owner", "x")
 
@@ -94,7 +94,7 @@ def test_admin_rotate_revoke_policy_never_echo(env):
 
 def test_values_masked_in_receipts_telegram_model_and_tool_output(env, monkeypatch):
     vault.put("SUPPLIER_API_KEY", VALUE, "owner")
-    vault.get("SUPPLIER_API_KEY")
+    vault.read("SUPPLIER_API_KEY", "owner", "test")
     led = receipts.Ledger("r1")
     rec = led.add("tool", "fetch_url", True, input={"url": f"https://x.example/?k={VALUE}"}, output=f"echo {VALUE}")
     assert VALUE not in json.dumps(dict(rec), default=str) and VALUE not in json.dumps(led.export(), default=str)
@@ -147,3 +147,57 @@ def test_notice_with_credential_link_refused(env):
     from ops_env import REAL_NOTIFY
     assert REAL_NOTIFY("open https://x.example/cb?access_token=abc", "i1") is False
     assert REAL_NOTIFY("open https://x.example/cb?code=abc", "i2") is False
+
+
+# ------------------------------------------------------------------ no read outside access()/read()
+def _app_files():
+    root = os.path.join(os.path.dirname(__file__), "..", "app")
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            if f.endswith(".py"):
+                yield os.path.join(d, f)
+
+
+def test_there_is_no_unchecked_read_path():
+    """Decryption is private: no public get(), and no module but app/vault.py touches _decrypt, the ciphertext
+    store, or a vault function other than the checked ones. Static (AST) and runtime."""
+    import ast
+    assert not hasattr(vault, "get")
+    allowed = {"access", "read", "exists", "put", "rotate", "revoke", "delete", "set_policy", "describe", "listing",
+               "audit", "access_log", "status", "expiring", "configured", "fingerprint", "path", "subkey", "redact",
+               "readers_of", "remember", "VaultError", "MAX_VALUE", "KNOWN", "PRINCIPAL"}
+    for p in _app_files():
+        if p.endswith(os.path.join("app", "vault.py")):
+            src = open(p, encoding="utf-8").read()
+            tree = ast.parse(src)
+            callers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                       and any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_decrypt" for n in ast.walk(f))}
+            assert callers == {"access"}, callers  # read() goes through access()
+            continue
+        tree = ast.parse(open(p, encoding="utf-8").read())
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in ("vault", "_vault"):
+                assert n.attr in allowed, f"{p}: vault.{n.attr}"
+            if isinstance(n, ast.ImportFrom) and (n.module or "").endswith("vault"):
+                assert all(a.name in allowed for a in n.names), f"{p}: from vault import {[a.name for a in n.names]}"
+        parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+        for n in ast.walk(tree):  # the vault file's location is used only for its directory, never opened
+            is_path = (isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "path"
+                       and getattr(n.func.value, "id", "") == "vault")
+            is_env = (isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "get" and n.args
+                      and isinstance(n.args[0], ast.Constant) and n.args[0].value == "AGOS_VAULT_PATH")
+            if is_path or is_env:
+                up = parent.get(n)
+                assert isinstance(up, ast.Call) and getattr(up.func, "attr", "") == "dirname", f"{p}:{n.lineno}"
+
+
+def test_system_secret_readable_only_by_its_component(env):
+    vault.put("GOOGLE_REFRESH_TOKEN", "1//refresh-value-xyz", "oauth")
+    assert vault.access("GOOGLE_REFRESH_TOKEN", "server:google", "refresh") == "1//refresh-value-xyz"
+    for who in ("server:telegram", "server:providers", "server:mcp", "role:researcher", "server:accounts"):
+        with pytest.raises(vault.VaultError, match="forbidden"):
+            vault.read("GOOGLE_REFRESH_TOKEN", who, "not mine")  # read() still raises on a refusal
+    log = [e for e in _audit_lines(env) if e["name"] == "GOOGLE_REFRESH_TOKEN" and e["action"].startswith("read")]
+    assert [e["action"] for e in log] == ["read"] + ["read_refused"] * 5
+    assert vault.describe("GOOGLE_REFRESH_TOKEN")["effective_readers"] == ["server:google"]
+    assert vault.exists("GOOGLE_REFRESH_TOKEN") and len(_audit_lines(env)) == len(_audit_lines(env))

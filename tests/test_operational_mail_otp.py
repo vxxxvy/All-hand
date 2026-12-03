@@ -187,4 +187,107 @@ def test_google_disconnect_revokes_at_google_and_in_vault(env):
     r = c.post("/api/admin/google/disconnect", headers=H)
     assert r.status_code == 200, r.text
     assert g.revoked == ["1//refresh-test-token"]  # revoked at Google, not just forgotten here
-    assert vault.get("GOOGLE_REFRESH_TOKEN") is None
+    assert vault.read("GOOGLE_REFRESH_TOKEN", "owner", "test") is None
+
+
+def test_google_paths_read_through_audited_access(env, monkeypatch):
+    """The existing Google routes (status, token refresh, mail, disconnect) read only via vault.access as
+    server:google: each read is in the audit, and with the audit unwritable nothing is read or sent."""
+    tmp, g, _ = env
+    admin._TOKEN.clear()
+    c = TestClient(app)
+    seen = len(vault.access_log(100000))
+    assert c.get("/api/admin/google", headers=H).json()["connected"] is True  # presence: nothing decrypted
+    run(admin.access_token())
+    log = vault.access_log(100000)  # newest first
+    reads = [e for e in log[:len(log) - seen] if e["action"] == "read"]
+    got = {(e["name"], e["actor"], e["purpose"]) for e in reads}
+    assert ("GOOGLE_REFRESH_TOKEN", "server:google", "refresh access token") in got
+    assert ("GOOGLE_OAUTH_CLIENT_SECRET", "server:google", "refresh access token") in got
+    assert not any(e["name"] == "GOOGLE_REFRESH_TOKEN" and e["purpose"] == "status" for e in reads)
+    admin._TOKEN.clear()
+    blocked = tmp / "blocked"
+    blocked.mkdir()
+    monkeypatch.setenv("AGOS_VAULT_AUDIT_PATH", str(blocked))
+    n = len(g.queries) + len(g.revoked)
+    with pytest.raises(vault.VaultError, match="audit_unavailable"):
+        run(admin.access_token())  # fail closed: no unaudited refresh token
+    r = TestClient(app, raise_server_exceptions=False).post("/api/admin/google/disconnect", headers=H)
+    assert r.status_code >= 500 and "1//refresh-test-token" not in r.text
+    assert len(g.queries) + len(g.revoked) == n
+
+
+def test_two_challenges_racing_for_one_mail_in_threads(env, monkeypatch):
+    """Real concurrency: two threads, each with its own event loop, both fetch the same mail before either records
+    it (a barrier holds them there). Exactly one challenge may receive the code."""
+    import threading
+
+    _, g, h = env
+    h2 = run(bs.request_handoff("https://shop.example/signin", "otp", run_id="run2"))  # a second, separate request
+    a = mail_otp.create_challenge(h["op"]["id"], ["shop.example"])
+    b = mail_otp.create_challenge(h2["op"]["id"], ["shop.example"])
+    assert a["id"] != b["id"]
+    g.add("m-1", "no-reply@shop.example", f"code: {CODE6}", at=time.time() + 2)  # inside both challenges' window
+    gate = threading.Barrier(2, timeout=10)
+    real_find = mail_otp._gmail_find
+
+    async def find_then_wait(d):
+        out = await real_find(d)
+        gate.wait()  # both challenges now hold the same mail; neither has reserved it yet
+        return out
+
+    monkeypatch.setattr(mail_otp, "_gmail_find", find_then_wait)
+    results, errors = {}, []
+
+    def worker(cid):
+        try:
+            results[cid] = run(mail_otp.check(cid))["status"]
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+
+    ts = [threading.Thread(target=worker, args=(c["id"],)) for c in (a, b)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    assert not errors
+    assert g.opened.count("m-1") >= 2  # both challenges really read the same mail
+    assert sorted(results.values()) == ["received", "waiting"]
+    winners = [c for c in (a, b) if operations.get(c["id"])["status"] == "received"]
+    assert len(winners) == 1 and winners[0]["id"] in results
+    loser = (b if winners[0]["id"] == a["id"] else a)["id"]
+    assert operations.get(loser)["data"].get("sealed_code") is None  # nothing was sealed for the loser
+    assert operations.verify(a["id"])[0] and operations.verify(b["id"])[0]
+
+
+def test_claim_is_unique_across_processes(env, tmp_path):
+    """The reservation is a SQLite primary key, so it holds across processes (separate connections), not only
+    inside one Python lock. Several processes start together and race to claim the same mail for different ops."""
+    import os
+    import subprocess
+    import sys
+
+    _, g, h = env
+    ops = [operations.create("otp", f"race {k}", {"parent": h["op"]["id"]})["id"] for k in range(4)]
+    go = tmp_path / "go"
+    script = (
+        "import os, sys, time\n"
+        "from app import operations\n"
+        "while not os.path.exists(sys.argv[2]): time.sleep(0.001)\n"
+        "try:\n"
+        "    operations.transition(sys.argv[1], 'received', reason='race', data={'message_ref': 'r'},\n"
+        "                          expect='waiting', claim='otp-mail:gmail:m-1')\n"
+        "    print('won')\n"
+        "except operations.OpError as e:\n"
+        "    print(e)\n")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env_vars = {**os.environ, "PYTHONPATH": root}
+    procs = [subprocess.Popen([sys.executable, "-c", script, oid, str(go)], cwd=root, env=env_vars,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for oid in ops]
+    time.sleep(1.0)  # let every process import and wait at the start line
+    go.write_text("1")
+    outs = [p.communicate(timeout=60) for p in procs]
+    said = [o.strip() for o, _ in outs]
+    assert said.count("won") == 1 and said.count("claimed") == 3, (said, [e[-400:] for _, e in outs])
+    operations.reset()
+    assert sum(operations.get(o)["status"] == "received" for o in ops) == 1

@@ -189,7 +189,7 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     for k in ("AGOS_VAULT_PATH", "AGOS_BYOK_KEK"):
         monkeypatch.setenv(k, env[k])
     from app import vault
-    secret = vault.get("TELEGRAM_WEBHOOK_SECRET")
+    secret = vault.read("TELEGRAM_WEBHOOK_SECRET", "owner", "test")
     b = App(env, tg).start()
     assert b.update(secret, 1, "/start " + code).status_code == 200
     assert _wait(lambda: "تم الربط" in tg.texts())
@@ -202,7 +202,7 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     n_before = len(tg.calls)
     assert c.update(secret, 3, value).status_code == 200
     assert _wait(lambda: any(m == "deleteMessage" for m, _ in tg.calls[n_before:]))
-    assert _wait(lambda: vault.get("SUPPLIER_PORTAL_KEY") == value)  # stored in the vault, not started as a task
+    assert _wait(lambda: vault.read("SUPPLIER_PORTAL_KEY", "owner", "test") == value)  # stored in the vault, not started as a task
     assert "استلمتُ المهمة" not in tg.texts()
     state = b"".join(open(p, "rb").read() for p in __import__("glob").glob(str(os.path.dirname(env["AGOS_VAULT_PATH"]))
                                                                           + "/telegram_state.sqlite3*"))
@@ -238,7 +238,7 @@ def _linked_app(env, tg, monkeypatch):
     for k in ("AGOS_VAULT_PATH", "AGOS_BYOK_KEK"):
         monkeypatch.setenv(k, env[k])
     from app import vault
-    secret = vault.get("TELEGRAM_WEBHOOK_SECRET")
+    secret = vault.read("TELEGRAM_WEBHOOK_SECRET", "owner", "test")
     assert a.update(secret, 1, "/start " + code).status_code == 200
     assert _wait(lambda: "تم الربط" in tg.texts())
     a.kill9()

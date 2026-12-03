@@ -4,6 +4,13 @@ A receipt is written by the system around every tool call, never by an agent. Re
 hash = sha256(prev_hash + canonical JSON of the receipt body). There is no update or delete; editing a stored
 receipt breaks the chain, which verify() reports and the Inspector General refuses.
 
+Protection level, stated exactly: the plain chain is UNKEYED SHA-256. It detects an edit made without recomputing
+the chain (an accidental or partial change, a bad copy). It does NOT stop someone who can write the store and
+recompute every hash afterwards. A ledger created with `mac_key` (the operations journal, app/operations.py) also
+carries mac = HMAC-SHA256(mac_key, run_id | hash) on every receipt; the key is derived from AGOS_BYOK_KEK and never
+stored with the receipts, so rebuilding the chain after an edit is detected unless the attacker also has the KEK.
+Run ledgers (runs.data.receipts) are not keyed yet: changing them would change every stored run.
+
 The ledger is stored inside the run's data (runs.data.receipts), so it survives restarts and a resumed run
 continues the same chain.
 """
@@ -11,6 +18,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import hmac
 import json
 import time
 from types import MappingProxyType
@@ -61,8 +69,9 @@ class LedgerBroken(Exception):
 class Ledger:
     """Append-only. add() returns a read-only view; export() returns plain copies for storage."""
 
-    def __init__(self, run_id: str, stored: list | None = None):
+    def __init__(self, run_id: str, stored: list | None = None, *, mac_key: bytes | None = None):
         self.run_id = run_id
+        self._mac_key = mac_key
         self._items: list[dict] = []
         for rec in stored or []:
             self._items.append(dict(rec))
@@ -88,6 +97,8 @@ class Ledger:
                "input": _mask(i_text[:INPUT_EXCERPT]), "output": _mask(o_text[:limit]),
                "facts": json.loads(_canon(facts or {})), "at": round(time.time(), 3), "prev": self.head}
         rec["hash"] = digest(rec)
+        if self._mac_key:
+            rec["mac"] = self._mac(rec["hash"])
         rec["id"] = f"R{rec['seq']:04d}-{rec['hash'][:8]}"
         self._items.append(rec)
         return MappingProxyType(dict(rec))
@@ -98,8 +109,17 @@ class Ledger:
         for k, rec in enumerate(self._items, 1):
             if rec.get("seq") != k or rec.get("prev") != prev or digest(rec) != rec.get("hash"):
                 return False, k
+            if self._mac_key and not hmac.compare_digest(str(rec.get("mac") or ""), self._mac(rec["hash"])):
+                return False, k  # the chain was rebuilt (or a receipt added) without the key
             prev = rec["hash"]
         return True, None
+
+    def _mac(self, h: str) -> str:
+        return hmac.new(self._mac_key, f"agos-receipt|{self.run_id}|{h}".encode(), hashlib.sha256).hexdigest()
+
+    @property
+    def keyed(self) -> bool:
+        return bool(self._mac_key)
 
     def all(self) -> list[MappingProxyType]:
         return [MappingProxyType(dict(r)) for r in self._items]
@@ -117,6 +137,7 @@ class Ledger:
             key = r.get("tool") or r.get("kind")
             tools[key] = tools.get(key, 0) + 1
         return {"count": len(self._items), "chain_ok": ok, "broken_at": at, "head": self.head[:16],
+                "keyed": self.keyed,
                 "failed": sum(1 for r in self._items if not r.get("ok")), "by_tool": tools}
 
 
