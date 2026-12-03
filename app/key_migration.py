@@ -27,6 +27,14 @@ Closing the window is gated: --close-check runs the inventory and fails (exit 2)
 mode with the window closed, the runtime refuses every wrap/unwrap/sign until that attestation verifies
 (key_authority._gate): the KEK cannot be removed "early" by mistake without the instance failing closed.
 Nothing printed contains a value, a key or a token: only counts and the names/ids that need attention.
+
+Journal rows that verify under no key are never re-signed. Their raw content is scanned (operations.py) and each
+blocks the closure until it is settled explicitly, window open:
+    python -m app.key_migration --quarantine-op OP_ID --reason "..." [--ack-foreign]
+(a signed custody record; the row itself is not changed; legacy values in it get a recovered copy).
+
+Postgres (Telegram state, effects ledger) is read through PostgREST with a proof of completeness
+(key_authority.pgrest_scan): a read that cannot be proven complete is a blocker and a migration writes nothing.
 """
 from __future__ import annotations
 
@@ -159,13 +167,14 @@ def _blockers(inv: dict, ack_effects: bool) -> list[str]:
     for k in ("sealed_unreadable", "sealed_unclassified"):
         if o.get(k):
             b.append(f"operations: {len(o[k])} {k}")
-    if o.get("rows_unverifiable") and key_authority.legacy_kek() is None:
-        # window closed: a row that verifies under no key could be legacy. Only rows the attested close already
-        # listed as tampered (verified under neither key while the legacy key was still available) are accepted.
-        known = set(_attested().get("unverifiable_ops") or [])
-        new = [i for i in o["rows_unverifiable"] if i not in known]
-        if new:
-            b.append(f"operations: {len(new)} rows not verifiable (window closed: cannot tell legacy from tampered)")
+    for u in o.get("unverifiable") or []:
+        # An unverifiable row blocks whatever its content (window open or closed) until it is quarantined and the
+        # quarantine still matches it: its content is not trusted, so "nothing legacy in it" is not assumed.
+        if u["quarantine"] != "ok":
+            t = u["tokens"]
+            b.append(f"operations: row {u['id']} not verifiable (quarantine: {u['quarantine']}; tokens legacy="
+                     f"{t['legacy']} unclassified={t['unclassified']} foreign={t['foreign']} current={t['current']})"
+                     " - settle it with --quarantine-op")
     for where, t in (inv["tg_state"] or {}).items():
         if isinstance(t, dict) and "error" in t:
             b.append(f"tg_state.{where}: {t['error']}")
@@ -180,6 +189,8 @@ def _blockers(inv: dict, ack_effects: bool) -> list[str]:
     e = inv["effects"]
     if e.get("postgres") == "error":
         b.append("effects.postgres: unavailable")
+    if e.get("postgres") == "incomplete":
+        b.append(f"effects.postgres: {e.get('postgres_error')}")
     if e.get("sqlite") not in ("absent", "ok"):
         b.append(f"effects.sqlite: {e.get('sqlite')}")
     if e.get("legacy_needs_settlement"):
@@ -189,18 +200,6 @@ def _blockers(inv: dict, ack_effects: bool) -> list[str]:
         b.append(f"effects: {len(e['legacy_done_replay_conflict'])} done rows hashed under the legacy key: a replay "
                  "will be a replay_conflict (pass --ack-effects-replay once reviewed)")
     return b
-
-
-def _attested() -> dict:
-    """The summary of a valid closure attestation, else {}."""
-    try:
-        ok, _ = key_authority.closure_status()
-        if not ok:
-            return {}
-        with open(key_authority.closure_path(), encoding="utf-8") as f:
-            return json.load(f).get("summary") or {}
-    except (OSError, ValueError, key_authority.KeyAuthorityError):
-        return {}
 
 
 def inventory(ack_effects: bool = False) -> dict:
@@ -223,7 +222,7 @@ def inventory(ack_effects: bool = False) -> dict:
     if before != after:
         b.append("changed_during_inventory: stop the app and rerun")
     inv["blocking"] = b
-    inv["needs_review"] = {"operations_tampered": inv["operations"].get("rows_unverifiable") or [],
+    inv["needs_review"] = {"operations_unverifiable": inv["operations"].get("rows_unverifiable") or [],
                            "vault_bad_seal": inv["vault"].get("bad_seal") or []}
     inv["safe_to_close"] = not b
     inv["sha256"] = hashlib.sha256(key_authority.canon({k: v for k, v in inv.items() if k != "at"})).hexdigest()
@@ -273,6 +272,7 @@ def run(apply: bool) -> dict:
     tg_state.reset()
     gc.collect()
     out["after"] = inventory()
+    out["failed"] = [f"tg_state: {out['tg_state']['error']}"] if out["tg_state"].get("error") else []
     out["next"] = ("if after.blocking is empty except effects replay notes: review them, then close the window "
                    "(remove AGOS_KEY_LEGACY_READ and AGOS_BYOK_KEK) only after --close-check --attest succeeds")
     return out
@@ -287,7 +287,8 @@ def close_check(attest: bool, ack_effects: bool) -> dict:
         summary = {"vault_v2": inv["vault"]["v2_ok"], "operations_rows": inv["operations"].get("rows", 0),
                    "effects_legacy_done_acknowledged": len(inv["effects"]["legacy_done_replay_conflict"]),
                    "window_open_at_check": inv["legacy_window_open"],
-                   "unverifiable_ops": sorted(inv["operations"].get("rows_unverifiable") or [])}
+                   "quarantined_ops": sorted(u["id"] for u in inv["operations"].get("unverifiable") or []
+                                             if u["quarantine"] == "ok")}
         d = key_authority.write_closure(inv["sha256"], summary)
         out["attested"] = {"path": key_authority.closure_path(), "at": d["at"]}
     return out
@@ -303,7 +304,21 @@ def main(argv=None) -> int:
                     help="accept that done effects hashed under the legacy key become replay conflicts")
     ap.add_argument("--rewrap", action="store_true",
                     help="after a data-key rotation: rewrap every DEK and domain key under the newest version")
+    ap.add_argument("--quarantine-op", metavar="OP_ID",
+                    help="settle one unverifiable journal row (window open): signed custody record, row unchanged")
+    ap.add_argument("--reason", default="", help="with --quarantine-op: why (recorded)")
+    ap.add_argument("--ack-foreign", action="store_true",
+                    help="with --quarantine-op: accept tokens no journal key opens (recorded)")
     a = ap.parse_args(argv)
+    if a.quarantine_op:
+        _require(window=True)
+        try:
+            res = operations.quarantine(a.quarantine_op, a.reason, ack_foreign=a.ack_foreign)
+        except operations.OpError as e:
+            print(json.dumps({"quarantined": False, "error": str(e)}))
+            return 2
+        print(json.dumps({"quarantined": True, **res}, indent=2))
+        return 0
     if a.rewrap:
         _require(window=False)
         print(json.dumps(vault.rewrap_all(), indent=2))
@@ -321,7 +336,7 @@ def main(argv=None) -> int:
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not a.apply:
         return 0
-    return 0 if res["after"]["safe_to_close"] else 2
+    return 0 if res["after"]["safe_to_close"] and not res["failed"] else 2
 
 
 if __name__ == "__main__":

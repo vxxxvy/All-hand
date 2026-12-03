@@ -452,7 +452,10 @@ def test_migration_is_complete_idempotent_and_does_not_launder_tampering(kms, mo
     again = key_migration.run(apply=True)
     assert again["vault"] == {"current": 2, "migrated": 0, "unverifiable": []}
     assert again["operations"] == {"current": 1, "migrated": 0, "reencrypted": 0, "unverifiable": [bad]}
-    assert again["after"]["needs_review"]["operations_tampered"] == [bad]  # reported, never laundered
+    assert again["after"]["needs_review"]["operations_unverifiable"] == [bad]  # reported, never laundered
+    # an unverifiable row blocks the closure until it is settled explicitly (quarantine: row unchanged)
+    assert key_migration.close_check(attest=True, ack_effects=False)["safe_to_close"] is False
+    assert key_migration.main(["--quarantine-op", bad, "--reason", "edited outside the journal"]) == 0
     assert key_migration.close_check(attest=True, ack_effects=False)["safe_to_close"] is True
     # close the window and remove the KEK: everything migrated still works, the tampered row stays refused
     monkeypatch.delenv("AGOS_KEY_LEGACY_READ")
@@ -698,9 +701,13 @@ def test_migration_reencrypts_active_data_and_everything_works_after_the_window_
     assert after["operations"]["sealed_legacy_open"] == 0 and after["operations"]["rows_legacy_open"] == 0
     assert after["tg_state"]["sqlite"]["legacy_active"] == 0 and after["tg_state"]["sqlite"]["current"] == 2
     assert after["browser_sessions"]["legacy_active"] == 0
-    # what still blocks is shown, not hidden: the effects rows (they cannot be re-hashed)
-    assert all(b.startswith("effects:") for b in after["blocking"]) and len(after["blocking"]) == 2, after["blocking"]
+    # what still blocks is shown, not hidden: the effects rows (they cannot be re-hashed) and the unverifiable row
+    bad = after["operations"]["rows_unverifiable"]
+    assert len(bad) == 1 and len(after["blocking"]) == 3, after["blocking"]
+    assert sum(b.startswith("effects:") for b in after["blocking"]) == 2
+    assert any(b.startswith(f"operations: row {bad[0]} not verifiable") for b in after["blocking"])
     assert key_migration.run(apply=True)["operations"]["migrated"] == 0  # idempotent
+    assert key_migration.main(["--quarantine-op", bad[0], "--reason", "tampered fixture row"]) == 0
     # settle the in-doubt effect (owner decision), acknowledge the replay conflict, attest
     c = sqlite3.connect(effects.sqlite_path())
     c.execute("update run_effects set status='failed' where key='e-started'")
@@ -823,3 +830,128 @@ def test_sqlite_image_reads_uncheckpointed_wal_without_writing(tmp_path):
     assert img.execute("select count(*) from t").fetchone()[0] == 299
     img.close()
     c.close()
+
+
+# ------------------------------------------------------------------ PR #504 review round 2, HIGH 1: unverifiable rows
+def _settle_effects():
+    c = sqlite3.connect(effects.sqlite_path())
+    c.execute("update run_effects set status='failed' where key='e-started'")
+    c.commit()
+    c.close()
+
+
+def _raw_op(op_id) -> tuple:
+    c = sqlite3.connect(operations.path())
+    try:
+        return c.execute("select data, seal, owner, receipts from ops where id = ?", (op_id,)).fetchone()
+    finally:
+        c.close()
+
+
+def _tamper(op_id, **cols):
+    c = sqlite3.connect(operations.path())
+    for k, v in cols.items():
+        c.execute(f"update ops set {k} = ? where id = ?", (v, op_id))
+    c.commit()
+    c.close()
+    operations.reset()
+
+
+def _blocks_row(res, op_id) -> bool:
+    return any(b.startswith(f"operations: row {op_id} not verifiable") for b in res["blocking"])
+
+
+def test_unverifiable_row_hiding_a_legacy_sealed_code_blocks_the_closure(kms, monkeypatch, tmp_path):
+    """Round 2 HIGH 1: an OTP row whose sealed_code is still under the legacy KEK, edited so that its HMAC fails.
+    Its content is scanned (not skipped), the closure is refused with the window open and closed, the row is never
+    re-signed or re-encrypted, and only an explicit quarantine (signed custody record, recovered copy) settles it."""
+    s = _legacy_full(monkeypatch, tmp_path)
+    os.remove(ka.closure_path())
+    _tamper(s["otp"], owner="someone-else")  # the row seal (legacy HMAC) no longer verifies
+    data0, seal0, _, rec0 = _raw_op(s["otp"])
+    legacy_ct = json.loads(data0)["sealed_code"]
+    _window(monkeypatch, True)
+    inv = key_migration.inventory()
+    u = {x["id"]: x for x in inv["operations"]["unverifiable"]}
+    assert u[s["otp"]]["tokens"]["legacy"] == 1 and u[s["otp"]]["quarantine"] == "none"
+    assert s["otp"] in inv["operations"]["rows_unverifiable_unsettled"]
+    assert _blocks_row(inv, s["otp"]) and inv["safe_to_close"] is False
+    # migrate everything else; the tampered row is neither re-signed nor re-encrypted
+    res = key_migration.run(apply=True)
+    assert s["otp"] in res["operations"]["unverifiable"] and res["operations"]["reencrypted"] == 0
+    assert _raw_op(s["otp"]) == (data0, seal0, "someone-else", rec0)
+    _settle_effects()
+    key_migration.main(["--quarantine-op", s["bad"], "--reason", "other tampered row"])  # isolate the case
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert chk["safe_to_close"] is False and _blocks_row(chk, s["otp"]) and len(chk["blocking"]) == 1, chk
+    assert not os.path.exists(ka.closure_path())  # no certificate
+    assert key_migration.main(["--close-check", "--attest", "--ack-effects-replay"]) == 2
+    assert not os.path.exists(ka.closure_path())
+    # with the window closed the same row is unclassified: still refused, still no certificate
+    _window(monkeypatch, False)
+    inv = key_migration.inventory(ack_effects=True)
+    u = {x["id"]: x for x in inv["operations"]["unverifiable"]}
+    assert u[s["otp"]]["tokens"]["unclassified"] == 1 and _blocks_row(inv, s["otp"])
+    with pytest.raises(operations.OpError, match="window_closed"):
+        operations.quarantine(s["otp"], "x")
+    # settled only explicitly, window open, with a reason; the row stays exactly as found
+    _window(monkeypatch, True)
+    with pytest.raises(operations.OpError, match="reason_required"):
+        operations.quarantine(s["otp"], "")
+    with pytest.raises(operations.OpError, match="row_verifies"):
+        operations.quarantine(s["good"], "not tampered")
+    q = operations.quarantine(s["otp"], "owner edited outside the journal (ticket 1)")
+    assert q["tokens"] == {"legacy": 1} and q["recovered"] == 1 and s["code"] not in json.dumps(q)
+    assert _raw_op(s["otp"]) == (data0, seal0, "someone-else", rec0)  # not re-signed, legacy value not dropped
+    assert json.loads(_raw_op(s["otp"])[0])["sealed_code"] == legacy_ct
+    with pytest.raises(operations.OpError, match="already_quarantined"):
+        operations.quarantine(s["otp"], "again")
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert chk["safe_to_close"] is True and os.path.exists(ka.closure_path())
+    assert key_migration.inventory(ack_effects=True)["operations"]["rows_unverifiable_unsettled"] == []
+    with open(ka.closure_path(), encoding="utf-8") as f:
+        assert s["otp"] in json.load(f)["summary"]["quarantined_ops"]
+    # after the KEK is gone: the row is still refused by the journal, its value is still recoverable for review
+    _window(monkeypatch, False)
+    assert operations.verify(s["otp"])[0] is False
+    tsha = operations._tok_sha(legacy_ct)
+    assert operations.quarantine_open(s["otp"], tsha) == s["code"]
+    assert key_migration.inventory(ack_effects=True)["safe_to_close"] is True
+    # editing the quarantined row again voids its settlement
+    _tamper(s["otp"], owner="third")
+    inv = key_migration.inventory(ack_effects=True)
+    u = {x["id"]: x for x in inv["operations"]["unverifiable"]}
+    assert u[s["otp"]]["quarantine"] == "changed" and inv["safe_to_close"] is False
+
+
+def test_unverifiable_row_content_is_not_trusted_by_field_name_or_position(kms, monkeypatch, tmp_path):
+    """The "sealed*" naming is not trusted in an untrusted row: a legacy ciphertext under another key, nested, or
+    moved from another row (other AAD) is found; an opaque base64 value no key opens needs an explicit
+    acknowledgement; a forged/edited custody record does not settle anything."""
+    s = _legacy_full(monkeypatch, tmp_path)
+    os.remove(ka.closure_path())
+    legacy_ct = json.loads(_raw_op(s["otp"])[0])["sealed_code"]
+    _tamper(s["bad"], data=json.dumps({"note": {"deep": [legacy_ct]}, "blob": base64.b64encode(os.urandom(40)).decode(),
+                                       "digest": hashlib.sha256(b"x").hexdigest()}))
+    _window(monkeypatch, True)
+    key_migration.run(apply=True)
+    _settle_effects()
+    inv = key_migration.inventory(ack_effects=True)
+    u = {x["id"]: x for x in inv["operations"]["unverifiable"]}
+    assert u[s["bad"]]["tokens"] == {"current": 0, "legacy": 1, "plain": 1, "foreign": 1, "unclassified": 0}
+    assert inv["safe_to_close"] is False
+    with pytest.raises(operations.OpError, match="foreign_tokens_need_acknowledgement"):
+        operations.quarantine(s["bad"], "moved value")
+    q = operations.quarantine(s["bad"], "moved value", ack_foreign=True)
+    assert q["tokens"] == {"legacy": 1, "plain": 1, "foreign": 1} and q["recovered"] == 1
+    assert key_migration.inventory(ack_effects=True)["safe_to_close"] is True
+    # a custody record edited after the fact (e.g. a recovered copy removed) no longer verifies: blocks again
+    c = sqlite3.connect(operations.path())
+    rec = json.loads(c.execute("select record from op_quarantine where op_id = ?", (s["bad"],)).fetchone()[0])
+    rec["recovered"] = {}
+    c.execute("update op_quarantine set record = ? where op_id = ?", (json.dumps(rec), s["bad"]))
+    c.commit()
+    c.close()
+    inv = key_migration.inventory(ack_effects=True)
+    u = {x["id"]: x for x in inv["operations"]["unverifiable"]}
+    assert u[s["bad"]]["quarantine"] == "bad_record" and inv["safe_to_close"] is False

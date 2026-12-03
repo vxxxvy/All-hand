@@ -37,6 +37,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -104,6 +105,9 @@ def _db() -> sqlite3.Connection:
               primary key (op_id, step));
             create table if not exists op_claims (
               claim text primary key, op_id text not null, at real not null, seal text not null default '');
+            create table if not exists op_quarantine (
+              op_id text not null, snapshot text not null, at real not null, record text not null,
+              seal text not null, primary key (op_id, snapshot));
         """)
         try:
             os.chmod(p, 0o600)
@@ -519,24 +523,173 @@ def _opens(op_id: str, blob: str):
     return lambda k: AESGCM(k).decrypt(raw[:12], raw[12:], b"agos-op:" + op_id.encode()) is not None
 
 
+# Unverifiable rows (no key verifies their seals: edited outside the journal, or damaged). Nothing in them is trusted,
+# so the "sealed*" naming convention is not trusted either: the raw `data` column (where seal() values are stored,
+# see the module docstring) is scanned as text. Every maximal run of the base64 alphabet long enough to hold a
+# seal() value (12-byte nonce + 16-byte tag: >= 40 characters) is a token, classified by trying to open it under
+# the current domain key and the legacy KEK-derived key with the row's own AAD, then with the AAD of every other
+# journal row (a value moved between rows is still found):
+#   current      opens under the current key            (survives the closure)
+#   legacy       opens under the legacy key             (unreadable once the KEK is gone: blocks)
+#   plain        hex digest-shaped, opens under neither (a hash: not a ciphertext of this journal)
+#   foreign      base64, opens under neither, window open: provably not a journal value under any journal AAD
+#   unclassified window closed and not current: legacy cannot be told from anything else (blocks)
+# Such a row is never re-signed, never re-encrypted in place and never made valid again. It blocks the closure
+# until the owner quarantines it explicitly (quarantine(): window open only), which records, signed by the
+# integrity authority as a custody record of untrusted content, the SHA-256 of the row as found (ops + steps +
+# claims), the class of every token (by SHA-256, never the value) and, for each legacy token, a copy re-encrypted
+# under a separate quarantine domain key so the evidence stays readable after the KEK is removed. The row itself is
+# left as it is (not deleted, not moved, not rewritten). A quarantine stops blocking only while the row still has
+# that exact hash, its record verifies and every legacy token's copy opens; foreign tokens need an explicit
+# acknowledgement recorded in it.
+QUARANTINE_INFO = b"agos-operations-quarantine-v1"
+_TOKEN = re.compile(r"[A-Za-z0-9+/]{38,}={0,2}")
+_HEXRUN = re.compile(r"^[0-9a-f]+$")
+_RAW_COLS = ("id", "kind", "owner", "run_id", "title", "status", "data", "resume_point", "idem", "receipts",
+             "created", "updated", "seal")
+
+
+def _aead_try(raw: bytes, aad: bytes, k) -> bytes | None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+    if k is None or len(raw) < 28:
+        return None
+    try:
+        return AESGCM(k).decrypt(raw[:12], raw[12:], aad)
+    except Exception:  # noqa: BLE001  a wrong key / AAD is just "does not open"
+        return None
+
+
+def _keys_now() -> tuple:
+    cur = key_authority.domain_key(KEY_INFO, create=False) if key_authority.external() else None
+    return cur, key_authority.legacy_subkey(KEY_INFO)
+
+
+def _token_class(tok: str, own: str, ids: list[str], cur, old) -> tuple[str, str | None]:
+    """(class, AAD op id that opened it). See the block comment above."""
+    try:
+        raw = base64.b64decode(tok, validate=True)
+    except ValueError:
+        raw = b""
+    for oid in [own] + [i for i in ids if i != own]:
+        aad = b"agos-op:" + oid.encode()
+        if _aead_try(raw, aad, cur) is not None:
+            return "current", oid
+        if _aead_try(raw, aad, old) is not None:
+            return "legacy", oid
+    if _HEXRUN.match(tok):
+        return "plain", None
+    return ("foreign" if old is not None else "unclassified"), None
+
+
+def _tok_sha(tok: str) -> str:
+    return hashlib.sha256(b"agos-op-token|" + tok.encode()).hexdigest()
+
+
+def _scan_tokens(raw_data, own: str, ids: list[str], cur, old) -> dict[str, tuple[str, str | None, str]]:
+    """{token sha256: (class, opener op id, token)} for the raw data column of an untrusted row."""
+    out = {}
+    for m in _TOKEN.finditer(str(raw_data or "")):
+        tok = m.group(0)
+        cls, oid = _token_class(tok, own, ids, cur, old)
+        out[_tok_sha(tok)] = (cls, oid, tok)
+    return out
+
+
+def _snapshot_sha(c, raw: tuple) -> str:
+    """The row as found: every column of ops, op_steps and op_claims for its id, as stored."""
+    oid = raw[0]
+    steps = c.execute("select op_id, step, status, holder, result, started, finished, seal from op_steps "
+                      "where op_id = ? order by step", (oid,)).fetchall()
+    claims = c.execute("select claim, op_id, at, seal from op_claims where op_id = ? order by claim",
+                       (oid,)).fetchall()
+    body = json.dumps([list(raw), [list(x) for x in steps], [list(x) for x in claims]], ensure_ascii=False,
+                      separators=(",", ":"), default=repr)
+    return hashlib.sha256(b"agos-op-snapshot|" + body.encode()).hexdigest()
+
+
+def _q_msg(rec: dict) -> bytes:
+    return b"agos-op-quarantine|" + key_authority.canon(rec)
+
+
+def _q_records(c) -> dict[str, list[dict]]:
+    try:
+        rows = c.execute("select op_id, snapshot, record, seal from op_quarantine order by at").fetchall()
+    except sqlite3.OperationalError:
+        return {}  # a journal written before quarantine existed
+    out: dict[str, list[dict]] = {}
+    for oid, snap, rec, seal_ in rows:
+        try:
+            d = json.loads(rec)
+        except ValueError:
+            d = None
+        out.setdefault(oid, []).append({"snapshot": snap, "record": d, "seal": seal_})
+    return out
+
+
+def _q_state(entries: list[dict], snap: str, new) -> str:
+    """ok | none | changed | bad_record | unrecovered | foreign_unacknowledged, for the row as it is now."""
+    if not entries:
+        return "none"
+    match = [e for e in entries if e["snapshot"] == snap]
+    if not match:
+        return "changed"  # quarantined, then edited again: the record no longer describes the row
+    e = match[-1]
+    rec = e["record"]
+    try:
+        if not isinstance(rec, dict) or rec.get("snapshot_sha256") != snap or not new.verify(_q_msg(rec), e["seal"]):
+            return "bad_record"
+    except key_authority.KeyAuthorityError:
+        return "bad_record"
+    qk = key_authority.domain_key(QUARANTINE_INFO, create=False) if key_authority.external() else None
+    for tsha, t in (rec.get("tokens") or {}).items():
+        if t.get("class") in ("unclassified",):
+            return "bad_record"
+        if t.get("class") == "foreign" and not rec.get("foreign_acknowledged"):
+            return "foreign_unacknowledged"
+        if t.get("class") == "legacy":
+            ct = (rec.get("recovered") or {}).get(tsha)
+            raw = base64.b64decode(ct) if isinstance(ct, str) else b""
+            if _aead_try(raw, b"agos-opq:" + rec["op_id"].encode() + b"|" + tsha.encode(), qk) is None:
+                return "unrecovered"
+    return "ok"
+
+
 def _classify_rows(c, old, new) -> tuple[dict, list]:
     out = {"rows": 0, "rows_current": 0, "rows_legacy_open": 0, "rows_legacy_terminal": 0,
-           "rows_unverifiable": [], "sealed_current": 0, "sealed_legacy_open": 0, "sealed_legacy_terminal": 0,
+           "rows_unverifiable": [], "rows_unverifiable_unsettled": [], "unverifiable": [],
+           "sealed_current": 0, "sealed_legacy_open": 0, "sealed_legacy_terminal": 0,
            "sealed_unreadable": [], "sealed_unclassified": []}
     plan = []
-    for r in c.execute(f"select {_COLS} from ops order by created").fetchall():
-        op = _row(r)
+    raws = c.execute(f"select {_COLS} from ops order by created, id").fetchall()
+    ids = [r[0] for r in raws]
+    cur, oldk = _keys_now()
+    quarantine = _q_records(c)
+    for r in raws:
         out["rows"] += 1
-        term = "terminal" if _terminal(op) else "open"
-        if _verified_under(c, op, new):
-            integ = "current"
-            out["rows_current"] += 1
-        elif old is not None and _verified_under(c, op, old):
-            integ = "legacy"
-            out[f"rows_legacy_{term}"] += 1
-        else:
-            out["rows_unverifiable"].append(op["id"])  # neither key: edited outside the journal, or no legacy key
+        try:
+            op = _row(r)
+        except (ValueError, TypeError):
+            op = None  # unparseable: unverifiable by definition
+        integ = None
+        if op is not None:
+            term = "terminal" if _terminal(op) else "open"
+            if _verified_under(c, op, new):
+                integ = "current"
+            elif old is not None and _verified_under(c, op, old):
+                integ = "legacy"
+        if integ is None:
+            # Unverifiable: the content is scanned (not trusted, not skipped), never re-signed.
+            toks = _scan_tokens(r[_RAW_COLS.index("data")], r[0], ids, cur, oldk)
+            counts = {k: 0 for k in ("current", "legacy", "plain", "foreign", "unclassified")}
+            for cls, _, _ in toks.values():
+                counts[cls] += 1
+            q = _q_state(quarantine.get(r[0]) or [], _snapshot_sha(c, r), new)
+            out["rows_unverifiable"].append(r[0])
+            out["unverifiable"].append({"id": r[0], "tokens": counts, "quarantine": q})
+            if q != "ok":
+                out["rows_unverifiable_unsettled"].append(r[0])
             continue
+        out["rows_current" if integ == "current" else f"rows_legacy_{term}"] += 1
         legacy_fields = []
         for f in _sealed_fields(op):
             cls = key_authority.classify(KEY_INFO, _opens(op["id"], op["data"][f]))
@@ -548,14 +701,16 @@ def _classify_rows(c, old, new) -> tuple[dict, list]:
             else:
                 out[f"sealed_{cls}"].append(f"{op['id']}:{f}")
         plan.append((op, integ, legacy_fields))
+    out["quarantined"] = sorted(i for i, v in quarantine.items() if v)
     return out, plan
 
 
 def inventory(old, new) -> dict:
     """Read-only key inventory of the journal: an in-memory image of the database (no -wal/-shm, no lock, nothing
     written). Rows: current (all seals verify under `new`), legacy (verify under `old`, split open/terminal),
-    unverifiable. Sealed values in `data` (OTP codes): current / legacy (open or terminal operation) / unreadable /
-    unclassified."""
+    unverifiable (content scanned token by token, with its quarantine state; unsettled ones block the closure).
+    Sealed values in `data` of verified rows (OTP codes): current / legacy (open or terminal operation) /
+    unreadable / unclassified."""
     c, why = key_authority.sqlite_image(path())
     if c is None:
         return {"file": why, "rows": 0} if why == "absent" else {"file": why, "error": why}
@@ -565,6 +720,80 @@ def inventory(old, new) -> dict:
         c.close()
     out["file"] = "ok"
     return out
+
+
+def quarantine(op_id: str, reason: str, *, ack_foreign: bool = False) -> dict:
+    """The explicit, audited settlement of one unverifiable row (python -m app.key_migration --quarantine-op).
+    Window open only (the legacy key is needed to classify and recover its tokens). Refused for a row that
+    verifies (migrate it instead). The row is not changed. Writes one custody record (see the block comment
+    above) and returns a receipt of counts and hashes: no value, no key."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise OpError("reason_required")
+    if key_authority.legacy_kek() is None:
+        raise OpError("window_closed")  # cannot tell legacy from foreign without the legacy key
+    cur, oldk = _keys_now()
+    if oldk is None:
+        raise OpError("window_closed")
+    new = key_authority.integrity()
+    old = key_authority.legacy_integrity(RECEIPT_KEY_INFO)
+    with key_authority.maintenance(), _tx() as c:
+        c.execute("create table if not exists op_quarantine (op_id text not null, snapshot text not null, "
+                  "at real not null, record text not null, seal text not null, primary key (op_id, snapshot))")
+        r = c.execute(f"select {_COLS} from ops where id = ?", (op_id,)).fetchone()
+        if not r:
+            raise OpError("not_found")
+        try:
+            op = _row(r)
+        except (ValueError, TypeError):
+            op = None
+        if op is not None and (_verified_under(c, op, new) or (old is not None and _verified_under(c, op, old))):
+            raise OpError("row_verifies")
+        snap = _snapshot_sha(c, r)
+        if c.execute("select 1 from op_quarantine where op_id = ? and snapshot = ?", (op_id, snap)).fetchone():
+            raise OpError("already_quarantined")
+        ids = [x[0] for x in c.execute("select id from ops").fetchall()]
+        toks = _scan_tokens(r[_RAW_COLS.index("data")], op_id, ids, cur, oldk)
+        if any(cls == "foreign" for cls, _, _ in toks.values()) and not ack_foreign:
+            raise OpError("foreign_tokens_need_acknowledgement")
+        if any(cls == "unclassified" for cls, _, _ in toks.values()):
+            raise OpError("unclassified_tokens")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: PLC0415
+        qk = key_authority.domain_key(QUARANTINE_INFO)
+        tokens, recovered = {}, {}
+        for tsha, (cls, oid, tok) in sorted(toks.items()):
+            tokens[tsha] = {"class": cls, "aad_op": oid}
+            if cls == "legacy":
+                raw = base64.b64decode(tok, validate=True)
+                pt = _aead_try(raw, b"agos-op:" + oid.encode(), oldk)
+                nonce = os.urandom(12)
+                recovered[tsha] = base64.b64encode(nonce + AESGCM(qk).encrypt(
+                    nonce, pt, b"agos-opq:" + op_id.encode() + b"|" + tsha.encode())).decode()
+        rec = {"v": 1, "op_id": op_id, "at": int(time.time()), "reason": reason[:500], "trusted": False,
+               "snapshot_sha256": snap, "tokens": tokens, "recovered": recovered,
+               "foreign_acknowledged": bool(ack_foreign), "env": key_authority.env_name()}
+        c.execute("insert into op_quarantine (op_id, snapshot, at, record, seal) values (?, ?, ?, ?, ?)",
+                  (op_id, snap, time.time(), json.dumps(rec, sort_keys=True), new.mac(_q_msg(rec))))
+    counts = {}
+    for t in tokens.values():
+        counts[t["class"]] = counts.get(t["class"], 0) + 1
+    return {"op_id": op_id, "snapshot_sha256": snap, "tokens": counts, "recovered": len(recovered),
+            "row_changed": False}
+
+
+def quarantine_open(op_id: str, token_sha: str) -> str:
+    """Owner review: a legacy value recovered from a quarantined (untrusted) row. Never fed back to the journal."""
+    with _LOCK:
+        rows = _db().execute("select record from op_quarantine where op_id = ? order by at", (op_id,)).fetchall()
+    for (rec,) in reversed(rows):
+        ct = (json.loads(rec).get("recovered") or {}).get(token_sha)
+        if ct:
+            raw = base64.b64decode(ct)
+            pt = _aead_try(raw, b"agos-opq:" + op_id.encode() + b"|" + token_sha.encode(),
+                           key_authority.domain_key(QUARANTINE_INFO, create=False))
+            if pt is not None:
+                return pt.decode()
+    raise OpError("not_recovered")
 
 
 def migrate_integrity(old, new, *, apply: bool = False) -> dict:

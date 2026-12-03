@@ -42,10 +42,23 @@ vault write    transit/keys/agos-integrity type=hmac key_size=32
 2. إيقاف التطبيق (نافذة صيانة؛ لا كتابة أثناء الجرد)، ثم في بيئة الأداة:
    `AGOS_KEY_AUTHORITY=vault-transit AGOS_KEY_LEGACY_READ=1` مع بقاء `AGOS_BYOK_KEK` مؤقتًا.
 3. تشغيل تجريبي: `python -m app.key_migration` — لا يكتب أي ملف (ولا ينشئ مفتاح مجال أو ملف قفل)، ويطبع الجرد لكل
-   مخزن (`inventory`) وما سيتغيّر (`would`). يُسجَّل `inventory.sha256`. أي `bad_seal` في الخزنة أو
-   `needs_review.operations_tampered` يُراجع يدويًا (عُدّل خارج السجل) ولا يُعاد توقيعه.
+   مخزن (`inventory`) وما سيتغيّر (`would`). يُسجَّل `inventory.sha256`. أي `bad_seal` في الخزنة يُراجع يدويًا.
+   صفوف السجل التي لا يتحقق ختمها بأي مفتاح (`needs_review.operations_unverifiable`) لا يُعاد توقيعها أبدًا، ويُفحص
+   محتواها الخام رمزًا رمزًا (`operations.unverifiable[].tokens`: current/legacy/plain/foreign/unclassified) لأن اسم
+   الحقل نفسه غير موثوق. كل صف منها يمنع الإغلاق — والنافذة مفتوحة أو مغلقة — حتى يُسوّى صراحةً (الخطوة 4أ).
+   قراءة Postgres (`telegram_state`، `run_effects`) تتم عبر PostgREST بصفحات keyset على المفتاح الأساسي مع
+   `Prefer: count=exact` و`Content-Range` لكل صفحة وعدّ قبل القراءة وبعدها (`read`: rows/pages/largest_page). أي قراءة
+   لا يُثبت اكتمالها (`incomplete_read`) مانع، والهجرة لا تكتب شيئًا عندها. قيمة `db-max-rows` في PostgREST لا تؤثر على
+   الصحة (الصفحة القصيرة ليست نهاية)، لكن يجب إيقاف التطبيق: كتابة أثناء القراءة تُكتشف وتُفشل الجرد.
 4. التطبيق: `python -m app.key_migration --apply`. يعيد التشفير (الخزنة، القيم المختومة في العمليات ومنها رموز OTP
    المفتوحة، الحسابات، المتصفح، Telegram) ثم يطبع `after` (جرد جديد) ويخرج بـ 2 إن بقي مانع في `after.blocking`.
+4أ. تسوية صف غير قابل للتحقق (النافذة مفتوحة فقط، بقرار المالك بعد المراجعة):
+   `python -m app.key_migration --quarantine-op <OP_ID> --reason "..." [--ack-foreign]`.
+   لا يغيّر الصف ولا يحذفه ولا يعيد توقيعه. يكتب سجل حفظ (`op_quarantine`) موقّعًا من سلطة السلامة مع `trusted: false`:
+   SHA-256 للصف كما وُجد (ops + steps + claims)، تصنيف كل رمز (بالـ hash لا بالقيمة)، ونسخة من كل قيمة legacy معاد
+   تشفيرها بمفتاح مجال الحجر (`agos-operations-quarantine-v1`) لتبقى قابلة للمراجعة بعد إزالة KEK
+   (`operations.quarantine_open`). الرموز foreign (base64 لا يفتحها أي مفتاح للسجل) تحتاج `--ack-foreign` صريحًا.
+   التسوية تسقط تلقائيًا إن تغيّر الصف بعدها (`quarantine: changed`) أو عُدّل السجل (`bad_record`).
 5. effects: صفوف `legacy_needs_settlement` (started/unknown/قيد المراجعة) تُسوّى بقرار المالك عبر مسار المراجعة المعتاد
    قبل الإغلاق. صفوف `legacy_done_replay_conflict` تُراجع: بعد الإغلاق، إعادة الاستدعاء نفسه تُعرض كتعارض للمراجعة
    بدل إعادة النتيجة المسجّلة. القبول صريح: `--ack-effects-replay`.

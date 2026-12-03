@@ -83,6 +83,7 @@ MATERIAL = re.compile(
     r"url|uri|endpoint|host|path|file(name)?|repo|branch|bucket|table|channel|address|method|id|ids)$", re.I)
 FIELD_DEPTH = 4
 PROBE_TTL = 60.0
+SCAN_PAGE = 1000  # rows asked per page by key_inventory (PostgREST db-max-rows may return fewer)
 
 
 class LedgerUnavailable(RuntimeError):
@@ -596,14 +597,23 @@ def classify_rows(rows: list[dict]) -> dict:
 
 
 async def key_inventory() -> dict:
-    """Read-only: the Postgres ledger through PostgREST (GET only) when configured, and an in-memory image of the
-    SQLite ledger file when it exists. No DDL, no file, no row is written."""
+    """Read-only: the Postgres ledger through PostgREST (GET only) when configured, read with a proof of
+    completeness (key_authority.pgrest_scan: keyset pages, Content-Range counts; anything short of proven is
+    "incomplete", a blocker), and an in-memory image of the SQLite ledger file when it exists. No DDL, no file, no
+    row is written."""
     from . import key_authority  # noqa: PLC0415
     rows, out = [], {}
     if sb.enabled():
+        async def req(params, prefer):
+            return await _PG._req("GET", params, prefer=prefer)
         try:
-            rows += (await _PG._req("GET", {"select": "key,status,in_fields,review", "limit": "100000"})).json()
+            got, out["postgres_read"] = await key_authority.pgrest_scan(req, "key,status,in_fields,review",
+                                                                        pk="key", page=SCAN_PAGE)
+            rows += got
             out["postgres"] = "ok"
+        except key_authority.IncompleteRead as e:
+            out["postgres"] = "incomplete"  # fails closed: a blocker; the rows of a partial read are not counted
+            out["postgres_error"] = f"incomplete_read: {e}"
         except (LedgerUnavailable, httpx.HTTPError) as e:
             out["postgres"] = "missing" if "404" in str(e) or "42P01" in str(e) or "PGRST205" in str(e) else "error"
     c, why = key_authority.sqlite_image(sqlite_path())

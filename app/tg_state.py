@@ -81,6 +81,7 @@ LEASE = float(os.environ.get("AGOS_TG_LEASE") or 60)
 MAX_ATTEMPTS = 3  # an update that failed this many times is given up (owner told), never looped on
 OUT_MAX_ATTEMPTS = 8  # outbox: retries with backoff, then "dead" (kept, visible in /health)
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests only
+SCAN_PAGE = 1000  # rows asked per page by scan() (PostgREST db-max-rows may return fewer: still read to the end)
 _STATE = {"backend": None, "reason": None, "last_error": None, "checked_at": 0.0, "cutover": None}
 _SQL_LOCK = threading.Lock()
 
@@ -319,6 +320,18 @@ class SQLiteBackend:
                       f"on conflict(key) do update set {sets}", list(r.values()))
         await asyncio.to_thread(self._run, fn)
 
+    async def scan(self, select: str = "*") -> tuple[list[dict], dict]:
+        """Every row, in one transaction (the count and the rows come from the same snapshot): no limit."""
+        def fn(c):
+            n = c.execute("select count(*) from telegram_state").fetchone()[0]
+            rows = [self._out(x) for x in c.execute("select * from telegram_state order by key").fetchall()]
+            return n, rows
+        n, rows = await asyncio.to_thread(self._run, fn)
+        if len(rows) != n:
+            from .key_authority import IncompleteRead
+            raise IncompleteRead(f"sqlite: read {len(rows)} rows, {n} counted")
+        return rows, {"rows": n, "pages": 1, "complete": True}
+
     async def select(self, filters: dict, limit: int = 200, order: str = "created_at") -> list[dict]:
         w, a = _where(filters)
 
@@ -425,6 +438,14 @@ class PostgRESTBackend:
         r = await self._req("POST", json_body=row, prefer="resolution=merge-duplicates,return=minimal")
         if r.status_code >= 300:
             raise Unavailable(f"postgrest: HTTP {r.status_code}")
+
+    async def scan(self, select: str = "*") -> tuple[list[dict], dict]:
+        """Every row with a proof of completeness (key_authority.pgrest_scan), else IncompleteRead. GET only."""
+        from . import key_authority
+
+        async def req(params, prefer):
+            return await self._req("GET", params, prefer=prefer)
+        return await key_authority.pgrest_scan(req, select, pk="key", page=SCAN_PAGE)
 
     async def select(self, filters: dict, limit: int = 200, order: str = "created_at") -> list[dict]:
         r = await self._req("GET", {**self._params(filters), "select": "*", "order": f"{order}.asc", "limit": str(limit)})
@@ -1245,14 +1266,16 @@ async def key_inventory() -> dict:
     """Read-only: Postgres through PostgREST (GET only, no cutover, no probe side effect) when configured, plus an
     in-memory image of the SQLite file when it exists (rows of an earlier fallback a cutover would move).
     Nothing is written."""
-    from . import store
+    from . import key_authority, store
     t, out = now(), {}
     if store.enabled():
         try:
-            rows = await PostgRESTBackend(store.URL, store.KEY).select({}, limit=100000)
-            out["postgres"] = _classify(rows, t)
+            rows, read = await PostgRESTBackend(store.URL, store.KEY).scan("key,sealed,expires_at")
+            out["postgres"] = {**_classify(rows, t), "read": read}
         except _SchemaMissing:
             out["postgres"] = "missing"
+        except key_authority.IncompleteRead as e:
+            out["postgres"] = {"error": f"incomplete_read: {e}"}  # fails closed: a blocker, never a count
         except Unavailable as e:
             out["postgres"] = {"error": str(e)}
     rows, why = _image_rows()
@@ -1262,15 +1285,21 @@ async def key_inventory() -> dict:
 
 async def migrate_keys() -> dict:
     """Window open: every sealed value still under the legacy KEK-derived key (active or expired) is decrypted and
-    re-sealed under the current domain key, in the store in use. Compare-and-set on (key, rev); rev itself is kept
+    re-sealed under the current domain key, in the store in use. The rows come from a read proven complete
+    (scan(): every page of a PostgREST table, or one SQLite transaction); an incomplete read writes nothing and
+    returns "error". Compare-and-set on (key, rev); rev itself is kept
     so an open pending/ask stays valid for its holder. A row changed concurrently is counted as raced and shows up
     in the post-migration inventory. Idempotent."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from . import key_authority
     b = await backend()
-    rows = await b.select({}, limit=100000)
-    old = key_authority.legacy_subkey(KEY_INFO)
     out = {"store": b.name, "resealed": 0, "raced": 0}
+    try:
+        rows, out["read"] = await b.scan("*")  # the whole table, proven complete, before the first write
+    except key_authority.IncompleteRead as e:
+        out["error"] = f"incomplete_read: {e}"  # nothing written: a partial read is never a partial migration
+        return out
+    old = key_authority.legacy_subkey(KEY_INFO)
     for r in rows:
         if not r.get("sealed") or old is None:
             continue

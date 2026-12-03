@@ -44,6 +44,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -541,6 +542,89 @@ def _try(fn, k) -> bool:
         return bool(fn(k))
     except Exception:  # noqa: BLE001  a wrong key is just "does not open"
         return False
+
+
+# ------------------------------------------------------------------ complete reads through PostgREST
+class IncompleteRead(Exception):
+    """A PostgREST read whose completeness could not be proven: the inventory/migration fails closed on it."""
+
+
+_RANGE = re.compile(r"^(?:(\d+)-(\d+)|\*)/(\d+)$")
+
+
+def _content_range(r) -> tuple[int | None, int | None, int]:
+    m = _RANGE.match((r.headers.get("content-range") or "").strip())
+    if not m:
+        raise IncompleteRead(f"no exact Content-Range (got {r.headers.get('content-range')!r})")
+    lo, hi, total = m.group(1), m.group(2), int(m.group(3))
+    return (int(lo) if lo is not None else None), (int(hi) if hi is not None else None), total
+
+
+async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000) -> tuple[list[dict], dict]:
+    """Every row of a PostgREST table, with a proof of completeness, or IncompleteRead.
+
+    `req(params, prefer) -> httpx.Response` sends one GET. Keyset pagination on the primary key (order=pk.asc,
+    pk=gt.<last key of the previous page>): a fixed, total order on a unique column, so no row is skipped or
+    repeated by an offset that shifts. Each page asks for Prefer: count=exact and must carry Content-Range
+    "lo-hi/remaining" (remaining = rows still after the cursor, counted by the server). PostgREST's db-max-rows
+    may cap any page below `page`: a short page is therefore NOT the end; the end is a page holding exactly the
+    remaining count. Checked on every page: status 200/206, a JSON list, lo = 0, hi-lo+1 = rows returned, no key
+    seen twice. At the end: rows read = the total counted before the first page = a total counted again after the
+    last (a write during the read is an IncompleteRead, not a guess). HTTP 200 or an empty page proves nothing."""
+    def check(r):
+        if r.status_code not in (200, 206):
+            raise IncompleteRead(f"HTTP {r.status_code}")
+        try:
+            body = r.json()
+        except ValueError:
+            raise IncompleteRead("body is not JSON") from None
+        if not isinstance(body, list):
+            raise IncompleteRead("body is not a list")
+        return body
+
+    async def count() -> int:
+        r = await req({"select": pk, "limit": "1"}, "count=exact")
+        check(r)
+        return _content_range(r)[2]
+
+    total = await count()
+    rows, seen, last, pages, biggest = [], set(), None, 0, 0
+    while True:
+        params = {"select": select, "order": f"{pk}.asc", "limit": str(page)}
+        if last is not None:
+            params[pk] = f"gt.{last}"
+        r = await req(params, "count=exact")
+        batch = check(r)
+        lo, hi, remaining = _content_range(r)
+        pages += 1
+        if batch:
+            if lo != 0 or hi is None or hi - lo + 1 != len(batch):
+                raise IncompleteRead(f"page {pages}: Content-Range {lo}-{hi} does not match {len(batch)} rows")
+        elif lo is not None:
+            raise IncompleteRead(f"page {pages}: empty body with Content-Range {lo}-{hi}")
+        for x in batch:
+            k = x.get(pk) if isinstance(x, dict) else None
+            if not isinstance(k, str):
+                raise IncompleteRead(f"page {pages}: a row without {pk}")
+            if k in seen:
+                raise IncompleteRead(f"page {pages}: duplicate row")
+            seen.add(k)
+        rows += batch
+        biggest = max(biggest, len(batch))
+        if len(batch) == remaining:
+            break  # everything still after the cursor was in this page
+        if not batch:
+            raise IncompleteRead(f"page {pages}: empty page while {remaining} rows remain")
+        if len(rows) > total:
+            raise IncompleteRead(f"read {len(rows)} rows, more than the {total} counted")
+        last = batch[-1][pk]
+    if len(rows) != total:
+        raise IncompleteRead(f"read {len(rows)} rows, {total} counted before the read")
+    again = await count()
+    if again != total:
+        raise IncompleteRead(f"{total} rows counted before the read, {again} after (written during the read)")
+    return rows, {"rows": total, "pages": pages, "largest_page": biggest, "requested_page": page,
+                  "complete": True}
 
 
 # ------------------------------------------------------------------ closure attestation
