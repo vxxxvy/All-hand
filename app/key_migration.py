@@ -268,7 +268,10 @@ def run(apply: bool) -> dict:
                         n += 1
         out["browser_sessions"] = {"rewritten": n}
         out["tg_state"] = asyncio.run(tg_state.migrate_keys())
-    operations.reset()  # checkpoint the journal's WAL so the post-inventory reads the final state
+    import gc  # noqa: PLC0415
+    operations.reset()  # close this process's connections before the post-migration inventory
+    tg_state.reset()
+    gc.collect()
     out["after"] = inventory()
     out["next"] = ("if after.blocking is empty except effects replay notes: review them, then close the window "
                    "(remove AGOS_KEY_LEGACY_READ and AGOS_BYOK_KEK) only after --close-check --attest succeeds")

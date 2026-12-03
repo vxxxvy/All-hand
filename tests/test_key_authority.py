@@ -699,7 +699,7 @@ def test_migration_reencrypts_active_data_and_everything_works_after_the_window_
     assert after["tg_state"]["sqlite"]["legacy_active"] == 0 and after["tg_state"]["sqlite"]["current"] == 2
     assert after["browser_sessions"]["legacy_active"] == 0
     # what still blocks is shown, not hidden: the effects rows (they cannot be re-hashed)
-    assert all(b.startswith("effects:") for b in after["blocking"]) and len(after["blocking"]) == 2
+    assert all(b.startswith("effects:") for b in after["blocking"]) and len(after["blocking"]) == 2, after["blocking"]
     assert key_migration.run(apply=True)["operations"]["migrated"] == 0  # idempotent
     # settle the in-doubt effect (owner decision), acknowledge the replay conflict, attest
     c = sqlite3.connect(effects.sqlite_path())

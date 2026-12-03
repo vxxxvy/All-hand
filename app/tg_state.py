@@ -246,12 +246,16 @@ class SQLiteBackend:
         self.path = path
         d = os.path.dirname(path) or "."
         os.makedirs(d, mode=0o700, exist_ok=True)
-        with self._conn() as c:
+        c = self._conn()
+        try:  # closed explicitly: a connection left to the garbage collector checkpoints the WAL at a random time
             have = {r[1] for r in c.execute("pragma table_info(telegram_state)")}
             if have and "attempts" not in have:  # a file written by the first version of this module
                 c.execute("alter table telegram_state add column attempts integer not null default 0")
                 c.execute("alter table telegram_state add column next_at text")
             c.executescript(SQLITE_DDL)
+            c.commit()
+        finally:
+            c.close()
         try:
             os.chmod(path, 0o600)
         except OSError:
