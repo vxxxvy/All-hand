@@ -167,8 +167,16 @@ def unseal(token: str | None, aad: str):
     if not token:
         return None
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.exceptions import InvalidTag
+    from . import vault
     raw = base64.b64decode(token.split(":", 1)[1])
-    return json.loads(AESGCM(_key()).decrypt(raw[:12], raw[12:], aad.encode()))
+    _key()  # raises Unavailable when no key is configured
+    for k in vault.subkeys(KEY_INFO):  # current key, then the legacy one inside the migration window
+        try:
+            return json.loads(AESGCM(k).decrypt(raw[:12], raw[12:], aad.encode()))
+        except InvalidTag:
+            continue
+    raise InvalidTag()
 
 
 def question_hash(question: str, sensitive_name: str | None = None) -> str:

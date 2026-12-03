@@ -1,0 +1,82 @@
+# دليل تشغيل: سلطة المفاتيح الخارجية — التهيئة، الهجرة، التدوير، التعطّل
+
+مرجع التصميم: `docs/architecture/ADR-0001-EXTERNAL-KEY-AUTHORITY.md`. لا يُنفَّذ أي بند هنا على الإنتاج دون موافقة صريحة
+من المالك ونسخة احتياطية مُتحقَّق منها. هذا الدليل لا يغيّر `AGOS_BYOK_KEK` ولا يدوّره؛ إزالته من البيئة خطوة منفصلة
+في نهاية الهجرة وبموافقة المالك.
+
+## 1. التهيئة (مرة واحدة، لدى السلطة — بيد المالك/فريق الأمن)
+
+على خادم Vault/OpenBao مستقل عن مضيف AGOS (مشروع أو حساب أمني منفصل، TLS، HA، audit device إلى وجهة لا يكتبها AGOS):
+
+```hcl
+# policy: agos-data   (هوية التطبيق لتغليف DEK فقط)
+path "transit/encrypt/agos-data" { capabilities = ["update"] }
+path "transit/decrypt/agos-data" { capabilities = ["update"] }
+
+# policy: agos-integrity   (هوية التوقيع فقط — رمز مختلف)
+path "transit/hmac/agos-integrity"   { capabilities = ["update"] }
+path "transit/verify/agos-integrity" { capabilities = ["update"] }
+```
+
+```sh
+vault secrets enable transit
+vault write -f transit/keys/agos-data type=aes256-gcm96          # exportable=false, allow_plaintext_backup=false (الافتراضي)
+vault write    transit/keys/agos-integrity type=hmac key_size=32
+```
+
+- الرموز: هوية عبء عمل (AppRole/JWT/Kubernetes auth) تصدر رمزين قصيري العمر بسياستين مختلفتين، يكتبهما Vault Agent في
+  `AGOS_KMS_DATA_TOKEN_FILE` و`AGOS_KMS_INTEGRITY_TOKEN_FILE` (صلاحية 0400 لمستخدم التطبيق). لا رمز root ولا رمز طويل العمر
+  على المضيف.
+- لا يملك أي من الرمزين: قراءة المفتاح، تصديره، نسخه احتياطيًا، تدويره، تعديل إعداداته، حذفه، أو إنشاء رموز
+  (يتحقق منه `test_data_and_integrity_identities_are_separate_and_cannot_manage_keys` على خادم sandbox؛ يجب إعادة
+  التحقق منه على الخادم الإنتاجي قبل القبول).
+
+متغيرات التطبيق: `AGOS_KEY_AUTHORITY=vault-transit`، `AGOS_KMS_ADDR=https://...`، `AGOS_KMS_CACERT`، `AGOS_KMS_MOUNT`،
+`AGOS_KMS_DATA_KEY`، `AGOS_KMS_INTEGRITY_KEY`، ملفا الرمزين، `AGOS_ENV=production` (يدخل في AAD).
+
+## 2. الهجرة من KEK إلى السلطة الخارجية
+
+1. نسخة احتياطية كاملة مُتحقَّق منها (`deploy/BACKUPS.md`، `deploy/OFFSITE.md`) وتسجيل SHA-256 للملفات:
+   `vault.json`، `accounts.bin`، `operations.sqlite3`، `browser_sessions/`.
+2. إيقاف الكتابة (نافذة صيانة)، ثم في بيئة التطبيق:
+   `AGOS_KEY_AUTHORITY=vault-transit AGOS_KEY_LEGACY_READ=1` مع بقاء `AGOS_BYOK_KEK` مؤقتًا.
+3. تشغيل تجريبي: `python -m app.key_migration` — يطبع أعدادًا فقط. يجب أن تكون `unverifiable` فارغة في الخزنة؛ أي صف
+   عمليات `unverifiable` يُراجع يدويًا (عُدّل خارج السجل) ولا يُعاد توقيعه.
+4. التطبيق: `python -m app.key_migration --apply`، ثم تشغيل تجريبي ثانٍ: يجب `migrated = 0`.
+5. إغلاق النافذة: إزالة `AGOS_KEY_LEGACY_READ` و`AGOS_BYOK_KEK` من بيئة التشغيل (يُحفظ KEK offline مع النسخ القديمة
+   فقط لأنها ما زالت مشفّرة به). إعادة التشغيل، ثم: قراءة سر واحد لكل خدمة، `operations.verify` لعيّنة، و`/health`.
+6. إيصال الهجرة: مخرجات الأوامر (أعداد فقط) + SHA-256 للملفات قبل/بعد + وقت التنفيذ + من وافق.
+
+### التراجع (قبل الخطوة 5 فقط)
+
+استعادة النسخة الاحتياطية من الخطوة 1 وإرجاع `AGOS_KEY_AUTHORITY=legacy-kek`. بعد إغلاق النافذة لا يوجد تراجع آمن
+تلقائي: ما كُتب بعد الهجرة مشفّر بمفاتيح السلطة فقط. لذلك لا تُغلق النافذة قبل التحقق في الخطوة 5.
+
+## 3. تدوير مفتاح البيانات
+
+1. `vault write -f transit/keys/agos-data/rotate` (بيد المالك).
+2. `python -m app.key_migration --rewrap` — يعيد تغليف كل DEK ومفتاح مجال بالإصدار الأحدث دون إعادة تشفير أي قيمة.
+   تشغيله مرة ثانية يطبع `{"entries": 0, "domain_keys": 0}`.
+3. بعد التحقق: `vault write transit/keys/agos-data/config min_decryption_version=<latest>` — ما غُلّف بإصدار أقدم يصبح
+   غير قابل للفك (fail closed). لا تُرفع قبل الخطوة 2 (`test_rotation_without_rewrap_then_raising_min_version_fails_closed`).
+4. النسخ الاحتياطية الأقدم ما زالت تحتاج الإصدارات الأقدم: لا تُقلَّم (`trim`) الإصدارات قبل انتهاء مدة الاحتفاظ.
+
+### تدوير مفتاح السلامة
+
+`vault write -f transit/keys/agos-integrity/rotate`. الأوسمة القديمة تبقى صالحة للتحقق ما دام
+`min_decryption_version` لم يُرفع. رفعه يجعل كل إيصال وختم أقدم `tampered` — لا يُرفع إلا بعد إعادة توقيع (أداة لاحقة)
+أو بقرار موثّق بقبول ذلك.
+
+## 4. تعطّل السلطة أو اشتباه اختراق
+
+- السلطة غير متاحة: AGOS يرفض القراءة والكتابة المحمية (`kms_unavailable`، `no_receipt_key`). هذا مقصود. لا تُعِد
+  `legacy-kek` ولا تضع KEK لتجاوز التعطّل.
+- اشتباه تسريب رمز: إلغاؤه لدى السلطة (`vault token revoke` أو إلغاء الهوية). يسري فورًا على الخزنة والتوقيع، وخلال 60
+  ثانية على مفاتيح المجالات المخزّنة مؤقتًا في الذاكرة. مراجعة سجل تدقيق السلطة لكل استدعاء بالرمز.
+- اشتباه اختراق المضيف: إلغاء الرمزين، تدوير مفتاح البيانات + `--rewrap` من بيئة نظيفة، ومراجعة سجل التدقيق. أسرار
+  الخدمات نفسها (OAuth، مفاتيح API) تُدوَّر لدى مزوّديها (`docs/security/TOKEN_ROTATION.md`).
+
+## 5. ما لم يُتحقق منه
+
+لم يُنفَّذ أي بند من هذا الدليل على الإنتاج. لا توجد سلطة إنتاجية بعد (BLOCKED على المالك). التحقق الفعلي تم على
+Vault 1.21.4 في وضع dev فقط (محليًا وفي CI).

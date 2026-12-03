@@ -35,7 +35,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -43,7 +42,7 @@ import sqlite3
 import threading
 import time
 
-from . import receipts, vault
+from . import key_authority, receipts, vault
 
 KEY_INFO = b"agos-operations-v1"
 RECEIPT_KEY_INFO = b"agos-operations-receipts-hmac-v1"
@@ -150,27 +149,55 @@ def _row(r) -> dict | None:
 _COLS = "id, kind, owner, run_id, title, status, data, resume_point, idem, receipts, created, updated, seal"
 
 
-def _rkey() -> bytes:
+def _rkey():
+    """The integrity signer (app/key_authority.py): local HMAC from the KEK in legacy mode, the external integrity
+    authority otherwise. Without one, nothing is written unprotected."""
     try:
-        return vault.subkey(RECEIPT_KEY_INFO)
-    except Exception as e:  # noqa: BLE001  no KEK: refuse to write unprotected receipts
+        return _Signer(key_authority.integrity(RECEIPT_KEY_INFO))
+    except Exception as e:  # noqa: BLE001  no key / authority unreachable: refuse to write unprotected receipts
         raise OpError("no_receipt_key") from e
+
+
+class _Signer:
+    """The integrity signer, with every authority failure reported as OpError("no_receipt_key") (also from inside
+    the receipt ledger): an operation is never written or accepted without a verified signature."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._k = getattr(inner, "_k", None)  # legacy local key (tests check it never reaches the database)
+
+    def mac(self, msg: bytes) -> str:
+        return _signed(self._inner.mac, msg)
+
+    def verify(self, msg: bytes, tag: str) -> bool:
+        return _signed(self._inner.verify, msg, tag)
 
 
 def _ledger(op_id: str, stored: list | None = None) -> receipts.Ledger:
     return receipts.Ledger(op_id, stored, mac_key=_rkey())
 
 
-def _seal_of(op: dict) -> str:
+def _row_msg(op: dict) -> bytes:
     recs = op.get("receipts") or []
     body = json.dumps([op["id"], op["kind"], op["owner"], op["run_id"], op["status"], op["data"], op["resume_point"],
                        op.get("idem"), len(recs), recs[-1]["hash"] if recs else receipts.GENESIS],
                       ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    return hmac.new(_rkey(), b"agos-op-row|" + body.encode(), hashlib.sha256).hexdigest()
+    return b"agos-op-row|" + body.encode()
+
+
+def _seal_of(op: dict) -> str:
+    return _signed(_rkey().mac, _row_msg(op))
 
 
 def _sealed(op: dict) -> bool:
-    return hmac.compare_digest(str(op.get("seal") or ""), _seal_of(op))
+    return _signed(_rkey().verify, _row_msg(op), str(op.get("seal") or ""))
+
+
+def _signed(fn, *a):
+    try:
+        return fn(*a)
+    except key_authority.KeyAuthorityError as e:  # authority down or refusing: fail closed, never "unsealed"
+        raise OpError("no_receipt_key") from e
 
 
 def _locked(c, op_id: str) -> dict:
@@ -183,9 +210,17 @@ def _locked(c, op_id: str) -> dict:
     return op
 
 
-def _mac(tag: bytes, *parts) -> str:
+def _part_msg(tag: bytes, parts) -> bytes:
     body = json.dumps(list(parts), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    return hmac.new(_rkey(), tag + b"|" + body.encode(), hashlib.sha256).hexdigest()
+    return tag + b"|" + body.encode()
+
+
+def _mac(tag: bytes, *parts) -> str:
+    return _signed(_rkey().mac, _part_msg(tag, parts))
+
+
+def _mac_ok(seal_, tag: bytes, *parts) -> bool:
+    return _signed(_rkey().verify, _part_msg(tag, parts), str(seal_ or ""))
 
 
 def _reseal(c, op: dict) -> None:
@@ -304,7 +339,7 @@ def _claim(c, op_id: str, claim: str) -> str:
     row = c.execute("select op_id, at, seal from op_claims where claim = ?", (csha,)).fetchone()
     if row:
         holder, at, seal_ = row
-        if not hmac.compare_digest(str(seal_ or ""), _mac(b"agos-op-claim", csha, holder, at)):
+        if not _mac_ok(seal_, b"agos-op-claim", csha, holder, at):
             raise OpError("tampered")
         raise OpError("claimed")
     for other in c.execute(f"select {_COLS} from ops where data like ?", (f'%"{csha}"%',)).fetchall():
@@ -379,7 +414,7 @@ def _step_row(c, op: dict, name: str):
             raise OpError("tampered")  # deleted: the operation says it started
         return None
     st, res, seal_ = r
-    if (not hmac.compare_digest(str(seal_ or ""), _step_seal(op["id"], name, st, res or ""))
+    if (not _mac_ok(seal_, b"agos-op-step", op["id"], name, st, res or "")
             or mark != _step_mark(st, res or "")):
         raise OpError("tampered")
     return st, res
@@ -450,6 +485,58 @@ def steps(op_id: str) -> list[dict]:
     return [{"step": s, "status": st, "started": int(a), "finished": int(b) if b else None} for s, st, a, b in rows]
 
 
+# ------------------------------------------------------------------ integrity migration (app/key_migration.py)
+def _verified_under(c, op: dict, signer) -> bool:
+    """Row seal, receipt chain (with its MACs), step seals and claim seals all verify under `signer`."""
+    try:
+        if not signer.verify(_row_msg(op), str(op.get("seal") or "")):
+            return False
+        receipts.Ledger(op["id"], op.get("receipts") or [], mac_key=signer)
+        for name, st, res, seal_ in c.execute("select step, status, result, seal from op_steps where op_id = ?",
+                                              (op["id"],)).fetchall():
+            if not signer.verify(_part_msg(b"agos-op-step", [op["id"], name, st, res or ""]), str(seal_ or "")):
+                return False
+        for csha, at, seal_ in c.execute("select claim, at, seal from op_claims where op_id = ?", (op["id"],)):
+            if not signer.verify(_part_msg(b"agos-op-claim", [csha, op["id"], at]), str(seal_ or "")):
+                return False
+    except (receipts.LedgerBroken, key_authority.KeyAuthorityError):
+        return False
+    return True
+
+
+def migrate_integrity(old, new, *, apply: bool = False) -> dict:
+    """Re-sign the journal from the legacy signer `old` to the external integrity authority `new`. A row is
+    re-signed only when every seal of it verifies under `old` first: a row edited outside the journal is reported
+    as unverifiable and left untouched (never laundered into a valid signature). Rows already valid under `new`
+    are skipped, so running it twice changes nothing. Dry run unless apply=True."""
+    out = {"current": 0, "migrated": 0, "unverifiable": []}
+    with _tx() as c:
+        for r in c.execute(f"select {_COLS} from ops order by created").fetchall():
+            op = _row(r)
+            if _verified_under(c, op, new):
+                out["current"] += 1
+                continue
+            if old is None or not _verified_under(c, op, old):
+                out["unverifiable"].append(op["id"])
+                continue
+            out["migrated"] += 1
+            if not apply:
+                continue
+            for rec in op["receipts"]:
+                if rec.get("mac"):
+                    rec["mac"] = new.mac(f"agos-receipt|{op['id']}|{rec['hash']}".encode())
+            for name, st, res in c.execute("select step, status, result from op_steps where op_id = ?",
+                                           (op["id"],)).fetchall():
+                c.execute("update op_steps set seal = ? where op_id = ? and step = ?",
+                          (new.mac(_part_msg(b"agos-op-step", [op["id"], name, st, res or ""])), op["id"], name))
+            for csha, at in c.execute("select claim, at from op_claims where op_id = ?", (op["id"],)).fetchall():
+                c.execute("update op_claims set seal = ? where claim = ?",
+                          (new.mac(_part_msg(b"agos-op-claim", [csha, op["id"], at])), csha))
+            c.execute("update ops set receipts = ?, seal = ? where id = ?",
+                      (json.dumps(op["receipts"]), new.mac(_row_msg(op)), op["id"]))
+    return out
+
+
 # ------------------------------------------------------------------ sealing (secret values inside an operation)
 def seal(op_id: str, value: str) -> str:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -462,10 +549,12 @@ def unseal(op_id: str, blob: str) -> str:
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     raw = base64.b64decode(blob)
-    try:
-        return AESGCM(vault.subkey(KEY_INFO)).decrypt(raw[:12], raw[12:], b"agos-op:" + op_id.encode()).decode()
-    except InvalidTag as e:
-        raise OpError("seal_mismatch") from e
+    for k in vault.subkeys(KEY_INFO):  # current key, then the legacy one inside the migration window
+        try:
+            return AESGCM(k).decrypt(raw[:12], raw[12:], b"agos-op:" + op_id.encode()).decode()
+        except InvalidTag:
+            continue
+    raise OpError("seal_mismatch")
 
 
 def status() -> dict:

@@ -111,12 +111,19 @@ def mac_key_path() -> str:
 
 
 def _mac_key() -> tuple[bytes, str]:
+    from . import key_authority  # noqa: PLC0415
     kek = os.environ.get("AGOS_BYOK_KEK", "")
-    src = "kek:" + hashlib.sha256(kek.encode()).hexdigest()[:12] if len(kek) >= 32 else "file:" + mac_key_path()
+    if key_authority.external():  # the effects domain key from the keyring (data authority); the KEK is not used
+        src = "ext:" + key_authority.env_name() + ":" + key_authority.keyring_path()
+    else:
+        src = "kek:" + hashlib.sha256(kek.encode()).hexdigest()[:12] if len(kek) >= 32 else "file:" + mac_key_path()
     if _MAC.get("src") != src:
-        if src.startswith("kek:"):
+        if src.startswith(("kek:", "ext:")):
             from . import vault  # noqa: PLC0415
-            k = vault.subkey(MAC_INFO)
+            try:
+                k = vault.subkey(MAC_INFO)
+            except vault.VaultError as e:  # authority unreachable: no ledger rather than an unkeyed one
+                raise LedgerUnavailable("effects hmac key unavailable") from e
         else:
             k = _key_file(mac_key_path())
         _MAC.update(src=src, key=k, id=hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12])

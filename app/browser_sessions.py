@@ -162,10 +162,12 @@ def _open(p: str, aad: bytes):
             e = json.loads(f.read())
     except FileNotFoundError:
         return None
-    try:
-        return json.loads(AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), aad))
-    except (InvalidTag, KeyError, ValueError) as ex:
-        raise SessionError("key_mismatch") from ex
+    for k in vault.subkeys(KEY_INFO):  # current key, then the legacy one inside the migration window
+        try:
+            return json.loads(AESGCM(k).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), aad))
+        except (InvalidTag, KeyError, ValueError):
+            continue
+    raise SessionError("key_mismatch")
 
 
 def _audit(d: dict, action: str, sid: str = "", actor: str = "", **kw) -> None:

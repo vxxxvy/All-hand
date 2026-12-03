@@ -1,0 +1,403 @@
+"""AGOS key authority: who holds the keys that protect secrets at rest and the keys that sign operations/receipts.
+
+ADR: docs/architecture/ADR-0001-EXTERNAL-KEY-AUTHORITY.md. Two authorities, never one key for both:
+
+- DATA authority: wraps/unwraps data-encryption keys (DEKs). Each vault secret has its own random DEK (envelope
+  encryption, app/vault.py); other encrypted stores (accounts, browser sessions, Telegram state, sealed operation
+  values, the effects input-MAC) use one random domain key each, held wrapped in <vault dir>/keyring.json.
+- INTEGRITY authority: computes and verifies the HMAC on receipts, operation rows, steps and claims
+  (app/receipts.py, app/operations.py). It is a different key with a different access policy and a different token.
+
+Modes (AGOS_KEY_AUTHORITY):
+- "legacy-kek" (default, today's production behaviour, unchanged): every key is derived with HKDF from
+  AGOS_BYOK_KEK in the app's environment. Anyone holding the KEK can decrypt and forge. This mode does NOT close the
+  "KEK compromise" gap; it exists so nothing changes until the owner provisions an external authority.
+- "vault-transit": HashiCorp Vault Transit (or OpenBao Transit, same API). Key material never leaves the service:
+  the app sends a DEK to be wrapped/unwrapped and a message to be HMAC'd/verified. The KEK is not read at runtime;
+  it is used only to read legacy (v1) entries while AGOS_KEY_LEGACY_READ=1 (the migration window, see
+  docs/ops/KEY_ROTATION.md), and new data is never written under it.
+
+Failure is closed: if the authority is unreachable, refuses the token, or returns an unexpected answer, the
+operation raises KeyAuthorityError. There is no fallback to the local KEK and no "unsigned" receipt.
+
+Configuration (vault-transit):
+  AGOS_KMS_ADDR                https://vault.internal:8200 (http only for loopback, or AGOS_KMS_ALLOW_HTTP=1 in tests)
+  AGOS_KMS_CACERT              CA bundle for the service's TLS certificate (optional; system store otherwise)
+  AGOS_KMS_MOUNT               transit mount path (default "transit")
+  AGOS_KMS_DATA_KEY            aes256-gcm96 key name (default "agos-data")
+  AGOS_KMS_DATA_TOKEN_FILE     file holding the data identity's short-lived token (rewritten by Vault Agent)
+  AGOS_KMS_INTEGRITY_KEY       hmac key name (default "agos-integrity")
+  AGOS_KMS_INTEGRITY_TOKEN_FILE  file holding the integrity identity's token (a different identity and policy)
+  AGOS_ENV                     environment name bound into every AAD (default "dev"): a staging ciphertext
+                               cannot be opened as production
+Tokens are read from their file on every call (never cached in a variable, never logged), so the agent can renew
+or replace them; the app never sees a long-lived root or admin token.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import tempfile
+import threading
+import time
+from urllib.parse import urlparse
+
+LEGACY = "legacy-kek"
+TRANSIT = "vault-transit"
+MODES = (LEGACY, TRANSIT)
+KEYRING_SCHEMA = "agos-keyring-v1"
+DOMAIN_CACHE_S = 60  # an unwrapped domain key is kept in memory this long; revoking the token takes effect after it
+_CACHE: dict = {}
+_CACHE_LOCK = threading.Lock()
+_KR_LOCK = threading.RLock()
+
+
+class KeyAuthorityError(Exception):
+    """kms_not_configured, kms_unavailable, kms_denied, kms_rejected, kms_bad_response, legacy_read_closed,
+    keyring_corrupt, bad_mode."""
+
+
+def mode() -> str:
+    m = os.environ.get("AGOS_KEY_AUTHORITY", LEGACY).strip() or LEGACY
+    if m not in MODES:
+        raise KeyAuthorityError("bad_mode")
+    return m
+
+
+def external() -> bool:
+    return mode() != LEGACY
+
+
+def env_name() -> str:
+    return os.environ.get("AGOS_ENV", "dev").strip() or "dev"
+
+
+def legacy_kek() -> str | None:
+    """The KEK, only where it may be used: always in legacy mode; in an external mode only inside the migration
+    window (AGOS_KEY_LEGACY_READ=1), and then only to read legacy data."""
+    kek = os.environ.get("AGOS_BYOK_KEK", "")
+    if len(kek) < 32:
+        return None
+    if external() and os.environ.get("AGOS_KEY_LEGACY_READ") != "1":
+        return None
+    return kek
+
+
+def legacy_subkey(info: bytes) -> bytes | None:
+    kek = legacy_kek()
+    if kek is None:
+        return None
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=info).derive(kek.encode())
+
+
+def canon(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
+def aad(purpose: str, **fields) -> bytes:
+    """Associated data bound into every wrap and every ciphertext: schema/purpose, environment and the caller's
+    fields (owner, secret name, version...). A ciphertext moved to another name, version, purpose or environment
+    does not open."""
+    return canon({"schema": "agos-aad-v1", "purpose": purpose, "env": env_name(), **fields})
+
+
+# ------------------------------------------------------------------ Vault/OpenBao Transit
+class _Transit:
+    def __init__(self, key_env: str, key_default: str, token_env: str):
+        self.addr = (os.environ.get("AGOS_KMS_ADDR") or "").rstrip("/")
+        self.mount = (os.environ.get("AGOS_KMS_MOUNT") or "transit").strip("/")
+        self.key = os.environ.get(key_env) or key_default
+        self.token_file = os.environ.get(token_env) or ""
+        self.cacert = os.environ.get("AGOS_KMS_CACERT") or None
+        self.timeout = float(os.environ.get("AGOS_KMS_TIMEOUT_S") or 5)
+
+    def check(self) -> None:
+        if not self.addr or not self.token_file:
+            raise KeyAuthorityError("kms_not_configured")
+        u = urlparse(self.addr)
+        if u.scheme == "http":
+            loop = False
+            with contextlib.suppress(ValueError):
+                loop = ipaddress.ip_address(u.hostname or "").is_loopback
+            if not (loop or u.hostname == "localhost" or os.environ.get("AGOS_KMS_ALLOW_HTTP") == "1"):
+                raise KeyAuthorityError("kms_not_configured")  # a token is never sent in clear over a network
+        elif u.scheme != "https":
+            raise KeyAuthorityError("kms_not_configured")
+
+    def _token(self) -> str:
+        try:
+            with open(self.token_file, encoding="utf-8") as f:
+                t = f.read().strip()
+        except OSError as e:
+            raise KeyAuthorityError("kms_not_configured") from e
+        if not t:
+            raise KeyAuthorityError("kms_not_configured")
+        return t
+
+    def post(self, op: str, body: dict) -> dict:
+        import httpx
+        self.check()
+        url = f"{self.addr}/v1/{self.mount}/{op}/{self.key}"
+        try:
+            r = httpx.post(url, json=body, headers={"X-Vault-Token": self._token()}, timeout=self.timeout,
+                           verify=self.cacert or True, follow_redirects=False)
+        except httpx.HTTPError as e:
+            raise KeyAuthorityError("kms_unavailable") from e
+        if r.status_code in (401, 403):
+            raise KeyAuthorityError("kms_denied")
+        if r.status_code != 200:
+            raise KeyAuthorityError("kms_rejected")  # body not kept: it is the service's, never logged
+        try:
+            data = r.json()["data"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise KeyAuthorityError("kms_bad_response") from e
+        if not isinstance(data, dict):
+            raise KeyAuthorityError("kms_bad_response")
+        return data
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+class TransitData(_Transit):
+    name = TRANSIT
+
+    def __init__(self):
+        super().__init__("AGOS_KMS_DATA_KEY", "agos-data", "AGOS_KMS_DATA_TOKEN_FILE")
+
+    def wrap(self, dek: bytes, ad: bytes) -> str:
+        ct = self.post("encrypt", {"plaintext": _b64(dek), "associated_data": _b64(ad)}).get("ciphertext")
+        if not isinstance(ct, str) or not ct.startswith("vault:v"):
+            raise KeyAuthorityError("kms_bad_response")
+        return ct
+
+    def unwrap(self, wrapped: str, ad: bytes) -> bytes:
+        pt = self.post("decrypt", {"ciphertext": wrapped, "associated_data": _b64(ad)}).get("plaintext")
+        try:
+            dek = base64.b64decode(pt or "", validate=True)
+        except ValueError as e:
+            raise KeyAuthorityError("kms_bad_response") from e
+        if len(dek) != 32:
+            raise KeyAuthorityError("kms_bad_response")
+        return dek
+
+    def key_id(self) -> str:
+        return f"{TRANSIT}:{self.mount}/{self.key}"
+
+
+class TransitIntegrity(_Transit):
+    name = TRANSIT
+
+    def __init__(self):
+        super().__init__("AGOS_KMS_INTEGRITY_KEY", "agos-integrity", "AGOS_KMS_INTEGRITY_TOKEN_FILE")
+
+    def mac(self, msg: bytes) -> str:
+        tag = self.post("hmac", {"input": _b64(msg), "algorithm": "sha2-256"}).get("hmac")
+        if not isinstance(tag, str) or not tag.startswith("vault:v"):
+            raise KeyAuthorityError("kms_bad_response")
+        return tag
+
+    def verify(self, msg: bytes, tag: str) -> bool:
+        if not isinstance(tag, str) or not tag.startswith("vault:v"):
+            return False  # a legacy local tag is not accepted by the external authority
+        return self.post("verify", {"input": _b64(msg), "hmac": tag, "hash_algorithm": "sha2-256"}).get("valid") is True
+
+    def key_id(self) -> str:
+        return f"{TRANSIT}:{self.mount}/{self.key}"
+
+
+class LocalIntegrity:
+    """Legacy: HMAC-SHA256 under a key derived from the KEK. Same tags as before this module (hex)."""
+    name = LEGACY
+
+    def __init__(self, key: bytes):
+        self._k = key
+
+    def mac(self, msg: bytes) -> str:
+        return hmac.new(self._k, msg, hashlib.sha256).hexdigest()
+
+    def verify(self, msg: bytes, tag: str) -> bool:
+        return hmac.compare_digest(str(tag or ""), self.mac(msg))
+
+    def key_id(self) -> str:
+        return LEGACY
+
+
+def data_authority():
+    if not external():
+        raise KeyAuthorityError("bad_mode")
+    return TransitData()
+
+
+def integrity(legacy_info: bytes | None = None):
+    """The signer for receipts and operation seals. Legacy mode: local HMAC from the KEK (legacy_info is its HKDF
+    info). External mode: the external integrity authority; the KEK is never used to sign."""
+    if external():
+        return TransitIntegrity()
+    k = legacy_subkey(legacy_info or b"")
+    if not legacy_info or k is None:
+        raise KeyAuthorityError("kms_not_configured")
+    return LocalIntegrity(k)
+
+
+def legacy_integrity(legacy_info: bytes):
+    """Only for verifying legacy tags during migration (AGOS_KEY_LEGACY_READ=1). None outside the window."""
+    k = legacy_subkey(legacy_info)
+    return LocalIntegrity(k) if k is not None else None
+
+
+def configured() -> bool:
+    if not external():
+        return legacy_kek() is not None
+    try:
+        TransitData().check()
+        TransitIntegrity().check()
+    except KeyAuthorityError:
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ envelope (per-item DEK)
+def seal_envelope(plaintext: bytes, ad: bytes) -> dict:
+    """A fresh 256-bit DEK, AES-256-GCM over the plaintext with `ad`, the DEK wrapped by the data authority with
+    the same `ad`. The DEK exists only in this call's memory."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    dek = AESGCM.generate_key(bit_length=256)
+    nonce = os.urandom(12)
+    ct = AESGCM(dek).encrypt(nonce, plaintext, ad)
+    a = data_authority()
+    return {"v": 2, "kid": a.key_id(), "wdek": a.wrap(dek, ad), "nonce": _b64(nonce), "ct": _b64(ct)}
+
+
+def open_envelope(e: dict, ad: bytes) -> bytes:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    dek = data_authority().unwrap(e["wdek"], ad)
+    try:
+        return AESGCM(dek).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), ad)
+    except InvalidTag as ex:
+        raise KeyAuthorityError("envelope_mismatch") from ex
+
+
+# ------------------------------------------------------------------ domain keys (keyring)
+def keyring_path() -> str:
+    from . import vault
+    return os.environ.get("AGOS_KEYRING_PATH") or os.path.join(os.path.dirname(vault.path()), "keyring.json")
+
+
+@contextlib.contextmanager
+def _kr_locked():
+    with _KR_LOCK:
+        p = keyring_path() + ".lock"
+        os.makedirs(os.path.dirname(p) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def _kr_load() -> dict:
+    try:
+        with open(keyring_path(), encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return {"schema": KEYRING_SCHEMA, "domains": {}}
+    except ValueError as e:
+        raise KeyAuthorityError("keyring_corrupt") from e
+    if d.get("schema") != KEYRING_SCHEMA or not isinstance(d.get("domains"), dict):
+        raise KeyAuthorityError("keyring_corrupt")
+    return d
+
+
+def _kr_save(d: dict) -> None:
+    p = keyring_path()
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".keyring.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def domain_key(info: bytes) -> bytes:
+    """External mode: the random 256-bit key of one encrypted store, created once and kept only wrapped. The
+    wrapped key is bound (AAD) to the domain and the environment, so it cannot be swapped with another domain's."""
+    dom = info.decode()
+    a = data_authority()
+    ck = (env_name(), a.key_id(), dom, keyring_path())
+    with _CACHE_LOCK:
+        hit = _CACHE.get(ck)
+        if hit and hit[1] > time.monotonic():
+            return hit[0]
+    ad = aad("domain-key", domain=dom)
+    with _kr_locked():
+        d = _kr_load()
+        e = d["domains"].get(dom)
+        if e is None:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            k = AESGCM.generate_key(bit_length=256)
+            d["domains"][dom] = {"kid": a.key_id(), "wrapped": a.wrap(k, ad), "created": int(time.time())}
+            _kr_save(d)
+        else:
+            k = a.unwrap(e["wrapped"], ad)
+    with _CACHE_LOCK:
+        _CACHE[ck] = (k, time.monotonic() + DOMAIN_CACHE_S)
+    return k
+
+
+def rewrap_keyring() -> int:
+    """After the data key is rotated in the authority: rewrap every domain key under the newest key version (the
+    domain keys themselves do not change, so no store has to be re-encrypted). Returns how many were rewrapped."""
+    a = data_authority()
+    n = 0
+    with _kr_locked():
+        d = _kr_load()
+        for dom, e in d["domains"].items():
+            ad = aad("domain-key", domain=dom)
+            nw = a.wrap(a.unwrap(e["wrapped"], ad), ad)
+            if wrap_version(nw) != wrap_version(e["wrapped"]):  # same key version: keep the stored one
+                e["wrapped"], e["rewrapped"] = nw, int(time.time())
+                n += 1
+        _kr_save(d)
+    return n
+
+
+def wrap_version(wrapped: str) -> str:
+    """"vault:v3:..." -> "v3" (the key version that wrapped it)."""
+    parts = str(wrapped or "").split(":")
+    return parts[1] if len(parts) > 2 else ""
+
+
+def clear_cache() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def status() -> dict:
+    """For /health and the owner: which authority is in use, never a key or a token."""
+    m = mode()
+    out = {"mode": m, "env": env_name(), "kek_in_environment": len(os.environ.get("AGOS_BYOK_KEK", "")) >= 32,
+           "legacy_read_window": external() and os.environ.get("AGOS_KEY_LEGACY_READ") == "1"}
+    if m == TRANSIT:
+        out.update(data_key=TransitData().key_id(), integrity_key=TransitIntegrity().key_id(), configured=configured())
+    else:
+        out.update(configured=configured(), note="legacy: the KEK is the single root of trust (gap open)")
+    return out
