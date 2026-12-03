@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import functools
 import json
+import logging
 import os
 import re
 import secrets
@@ -40,6 +41,8 @@ from pydantic import BaseModel, Field
 from . import vault
 from .research import browser
 from .research import domains
+
+log = logging.getLogger("agos.browser_sessions")
 
 router = APIRouter()
 WORKER_TRANSPORT = None  # tests: an httpx transport standing in for the worker
@@ -178,7 +181,7 @@ def _safe_url(url: str) -> str:
 
 
 PUBLIC_FIELDS = ("id", "label", "allowed_domains", "start_host", "created", "expires", "last_used", "uses", "refused",
-                 "status", "policy", "cookies", "origins", "revoked_at")
+                 "status", "policy", "cookies", "origins", "revoked_at", "run_id", "handoff")
 
 
 def _public(m: dict) -> dict:
@@ -301,6 +304,8 @@ async def start_login(start_url: str, label: str, allowed_domains, ttl_days: int
 def _live(lid: str) -> dict:
     _reap_logins()
     L = LOGINS.get(lid) if ID_RE.match(lid or "") else None
+    if not L and ID_RE.match(lid or ""):
+        L = _rehydrate(lid)  # a hand-off's login survives a restart of this process (its metadata is durable)
     if not L:
         raise SessionError("login_not_found")
     return L
@@ -357,7 +362,9 @@ async def login_save(lid: str, actor: str) -> dict:
     meta = {"id": sid, "label": L["label"], "allowed_domains": L["allowed"], "start_host": L["start_host"],
             "created": now, "expires": now + L["ttl_days"] * 86_400, "last_used": None, "uses": 0, "refused": 0,
             "status": "active", "policy": "approval", "cookies": len(state["cookies"]),
-            "origins": len(state["origins"]), "revoked_at": None}
+            "origins": len(state["origins"]), "revoked_at": None,
+            # a session captured from a task's hand-off belongs to that task: revoked when the task ends
+            "run_id": L.get("run_id", ""), "handoff": L.get("handoff", "")}
     with _LOCK:
         _write(_blob_path(sid), _seal(state, b"agos-bs:" + sid.encode()))
         del state
@@ -613,3 +620,539 @@ async def api_revoke(sid: str, request: Request, x_admin_code: str | None = Head
     if not ID_RE.match(sid):
         raise SessionError("not_found")
     return await revoke(sid, actor)
+
+
+# ------------------------------------------------------------------ owner hand-off (تسليم التحكم للمالك)
+# A task's browser step that needs a human (log-in, MFA, a code, a CAPTCHA, a manual approval, a sign-up form) is
+# never solved by AGOS. It becomes a hand-off: an operation (app/operations.py, kind "handoff") that opens the page
+# in an isolated login context of the browser worker, and sends the owner a short-lived link. The owner opens it
+# (signed in as owner AND holding the link's random token), does the step himself in that same browser context,
+# and presses "done". The task then resumes in that same context: its state is captured into an authorized
+# session (encrypted, task-scoped, approval-tier reads only) and the hand-off ends; the token is erased.
+#
+# - The link: AGOS_PUBLIC_URL (https only, else no link is issued) + "/handoff#t=<token>". The token is in the
+#   fragment, which browsers never send to a server, so it is in no access log; the page sends it in a header.
+#   Only its sha256 is stored. It carries no cookie, session token or credential. It expires with the hand-off
+#   (HANDOFF_TTL_S); the owner can issue a new one (the old one stops working) from Settings.
+# - Durable: the operation keeps url (without query), reason, allowed domains, the worker's login id, the token
+#   hash, the expiry and the resume point. After a restart the login context is found again (_rehydrate); if the
+#   worker lost it, the hand-off becomes session_lost, never silently "done".
+# - Ending: when the task finishes or is cancelled (close_for_run), open hand-offs are cancelled, their worker
+#   contexts closed, and sessions captured for the task are revoked (blob deleted).
+HANDOFF_TTL_S = 900
+HANDOFF_REASONS = ("login", "mfa", "otp", "captcha", "approval", "signup", "other")
+HANDOFF_LIVE = ("waiting_owner", "owner_done")
+HANDOFF_POLL_S = 2.0
+HANDOFF_HOOKS: list = []  # callables(op) told when a hand-off ends (resumed / failed / expired / cancelled / lost)
+REASON_AR = {"login": "تسجيل دخول", "mfa": "تحقق بخطوتين", "otp": "رمز تحقق", "captcha": "اختبار CAPTCHA",
+             "approval": "موافقة يدوية", "signup": "إكمال تسجيل حساب", "other": "خطوة يدوية"}
+ERR_AR.update({
+    "no_tls": "لا يُصدر رابط تسليم إلا عبر https: اضبط AGOS_PUBLIC_URL بعنوان https.",
+    "bad_reason": "سبب التسليم غير معروف.", "handoff_not_found": "رابط التسليم غير صالح.",
+    "handoff_expired": "انتهت صلاحية رابط التسليم.", "handoff_closed": "هذه الخطوة انتهت ولم تعد مفتوحة.",
+    "handoff_in_doubt": "توقف بدء جلسة التسليم قبل أن يُعرف إن بدأت؛ لم تُكرَّر.",
+    "session_lost": "فقد عامل المتصفح جلسة التسليم (أُعيد تشغيله)؛ ابدأ الخطوة من جديد.",
+})
+
+
+def _ops():
+    from . import operations  # noqa: PLC0415
+    return operations
+
+
+def public_base() -> str:
+    base = (os.environ.get("AGOS_PUBLIC_URL") or "").rstrip("/")
+    if not base.startswith("https://"):
+        raise SessionError("no_tls")
+    return base
+
+
+def _tok_sha(token: str) -> str:
+    import hashlib  # noqa: PLC0415
+    return hashlib.sha256(("agos-handoff:" + (token or "")).encode()).hexdigest()
+
+
+def handoff_link(token: str) -> str:
+    return public_base() + "/handoff#t=" + token
+
+
+def _notify(text: str, idem: str) -> None:
+    try:
+        from . import telegram  # noqa: PLC0415
+        telegram.notify_event(text, idem)
+    except Exception:  # noqa: BLE001  a notice never blocks the flow; the owner also sees it in Settings
+        pass
+
+
+def _rehydrate(lid: str) -> dict | None:
+    """The login of a live hand-off, rebuilt from its durable operation (after this process restarted)."""
+    ops = _ops()
+    for op in ops.find("handoff", status=HANDOFF_LIVE):
+        d = op["data"]
+        if d.get("login_id") == lid:
+            L = {"label": op["title"][:80], "allowed": d["allowed"], "ttl_days": 1, "start_host": d.get("start_host"),
+                 "created": float(op["created"]), "actor": "owner", "run_id": op["run_id"], "handoff": op["id"]}
+            LOGINS[lid] = L
+            return L
+    return None
+
+
+def _issue_token(op_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    _ops().update_data(op_id, {"token_sha": _tok_sha(token)}, note="link issued")
+    return token
+
+
+async def request_handoff(url: str, reason: str, *, run_id: str = "", allowed_domains=None, label: str = "",
+                          purpose: str = "", idem: str | None = None, actor: str = "agent") -> dict:
+    """Open the page for the owner and tell him. Idempotent on (run, url, reason): asking again returns the same
+    hand-off and starts nothing new. Returns {"op": public view, "duplicate": bool, "token": <server-side only>}."""
+    import hashlib  # noqa: PLC0415
+    ops = _ops()
+    if not enabled():
+        raise SessionError("not_enabled")
+    if reason not in HANDOFF_REASONS:
+        raise SessionError("bad_reason")
+    public_base()  # no https, no link: refused before anything starts
+    await _check_public(url)
+    try:
+        allowed = domains.normalize_allowed(allowed_domains or [domains.url_domain(url) or ""])
+    except ValueError as e:
+        raise SessionError("bad_domains") from e
+    host = urlparse(url).hostname or ""
+    idem = idem or f"handoff:{run_id or 'owner'}:{hashlib.sha256(url.encode()).hexdigest()[:16]}:{reason}"
+    title = " ".join(str(label or "").split())[:80] or f"{REASON_AR[reason]}: {host}"
+    op = ops.create("handoff", title, {"url": _safe_url(url), "reason": reason, "allowed": allowed, "start_host": host,
+                                       "purpose": " ".join(str(purpose or "").split())[:200],
+                                       "expires": int(time.time()) + HANDOFF_TTL_S},
+                    owner="owner", run_id=run_id, status="waiting_owner", idem=idem)
+    if op.get("duplicate"):
+        return {"op": ops.public(op), "duplicate": True, "token": None}
+
+    async def start():
+        try:
+            lid = (await start_login(url, title, allowed, 1, actor))["login_id"]
+        except SessionError as e:
+            raise ops.OpStepFailed(str(e)) from e
+        LOGINS[lid].update(run_id=run_id, handoff=op["id"])
+        return {"login_id": lid}
+    try:
+        got = await ops.step(op["id"], "start_login", start)
+    except (ops.OpStepFailed, ops.OpError) as e:
+        why = "handoff_in_doubt" if str(e) == "in_doubt" else str(e)
+        ops.transition(op["id"], "failed", reason=why)
+        _ended(op["id"])
+        raise SessionError(why) from e
+    ops.update_data(op["id"], {"login_id": got["result"]["login_id"]}, note="browser context opened",
+                    resume_point="await_owner")
+    token = _issue_token(op["id"])
+    _notify(f"مطلوب تدخلك ({REASON_AR[reason]}) في {host}: افتح الرابط وأكمل الخطوة بنفسك ثم اضغط «تم». "
+            f"الرابط صالح {HANDOFF_TTL_S // 60} دقيقة ولا يعمل إلا بعد دخولك كمالك.\n{handoff_link(token)}",
+            idem=f"handoff:{op['id']}:ready")
+    return {"op": ops.public(ops.get(op["id"])), "duplicate": False, "token": token}
+
+
+def reissue_link(op_id: str, actor: str) -> str:
+    """A new link for a live hand-off (the owner lost the message): the previous token stops working."""
+    ops = _ops()
+    op = ops.get(op_id)
+    if not op or op["kind"] != "handoff":
+        raise SessionError("handoff_not_found")
+    if op["status"] != "waiting_owner":
+        raise SessionError("handoff_closed")
+    if op["data"].get("expires", 0) <= time.time():
+        expire_handoff(op_id)
+        raise SessionError("handoff_expired")
+    token = _issue_token(op_id)
+    ops.receipt(op_id, "handoff.link_reissued", True, facts={"by": actor[:24]})
+    return handoff_link(token)
+
+
+def by_token(token: str, statuses=HANDOFF_LIVE) -> dict:
+    """The live hand-off this token opens, or SessionError. Constant-time comparison of the hashes."""
+    import hmac  # noqa: PLC0415
+    ops = _ops()
+    if not token or len(token) > 200:
+        raise SessionError("handoff_not_found")
+    want = _tok_sha(token)
+    for op in ops.find("handoff"):
+        th = op["data"].get("token_sha") or ""
+        if th and hmac.compare_digest(th, want):
+            if op["status"] in HANDOFF_LIVE and op["data"].get("expires", 0) <= time.time():
+                expire_handoff(op["id"])
+                raise SessionError("handoff_expired")
+            if op["status"] not in statuses:
+                raise SessionError("handoff_closed")
+            return op
+    raise SessionError("handoff_not_found")
+
+
+def _ended(op_id: str) -> None:
+    from . import accounts  # noqa: PLC0415  registrations waiting on this hand-off
+    op = _ops().get(op_id)
+    for hook in [accounts.on_handoff_end, *HANDOFF_HOOKS]:
+        try:
+            hook(op)
+        except Exception as e:  # noqa: BLE001  a listener (registration) never breaks the hand-off itself
+            log.warning("handoff hook %s failed for %s: %s", getattr(hook, "__name__", hook), op_id,
+                        type(e).__name__)
+
+
+async def owner_done(token: str, actor: str) -> dict:
+    """The owner says the step is done: recorded durably first, then the task resumes in the same context."""
+    ops = _ops()
+    op = by_token(token, ("waiting_owner", "owner_done"))
+    if op["status"] == "waiting_owner":
+        ops.transition(op["id"], "owner_done", reason=f"owner {actor[:24]} confirmed", resume_point="capture",
+                       expect="waiting_owner")
+    return await resume_handoff(op["id"], actor)
+
+
+async def resume_handoff(op_id: str, actor: str = "owner") -> dict:
+    """owner_done -> resumed: the login context becomes an authorized, task-scoped session (at most once, even
+    across a restart), verified by an independent check of the stored session before it is claimed."""
+    ops = _ops()
+    op = ops.get(op_id)
+    if not op or op["kind"] != "handoff":
+        raise SessionError("handoff_not_found")
+    if op["status"] in ("resumed", "closed", "expired", "cancelled", "failed", "session_lost"):
+        return ops.public(op)  # idempotent: already resumed (or ended); nothing runs again
+    if op["status"] != "owner_done":
+        raise SessionError("handoff_closed")
+    lid = op["data"].get("login_id", "")
+
+    async def capture():
+        try:
+            s = await login_save(lid, actor)
+        except SessionError as e:
+            raise ops.OpStepFailed(str(e)) from e
+        return {"session_id": s["id"], "cookies": s["cookies"]}
+    try:
+        got = (await ops.step(op_id, "capture", capture, retry_failed=False))["result"]
+    except ops.OpStepFailed as e:
+        lost = str(e) in ("login_not_found",)
+        op = ops.transition(op_id, "session_lost" if lost else "failed", reason=str(e), data={"token_sha": None})
+        _ended(op_id)
+        return ops.public(op)
+    except ops.OpError as e:  # in_doubt (an earlier capture stopped mid-way) or failed before: not repeated
+        op = ops.transition(op_id, "failed", reason=f"capture_{e}", data={"token_sha": None})
+        _ended(op_id)
+        return ops.public(op)
+    m = describe(got["session_id"]) or {}
+    ok = (m.get("status") == "active" and int(m.get("cookies") or 0) + int(m.get("origins") or 0) > 0
+          and os.path.exists(_blob_path(got["session_id"])) and m.get("handoff") == op_id
+          and domains.url_allowed("https://" + (op["data"].get("start_host") or "") + "/", m.get("allowed_domains") or []))
+    if not ok:
+        op = ops.transition(op_id, "failed", reason="captured session failed verification", data={"token_sha": None})
+        _ended(op_id)
+        return ops.public(op)
+    op = ops.transition(op_id, "resumed", reason="owner step done; same context captured",
+                        data={"token_sha": None, "session_id": got["session_id"]}, resume_point="resumed",
+                        evidence={"check": "session_captured", "ok": True, "session_id": got["session_id"],
+                                  "cookies": int(m.get("cookies") or 0), "domains": m.get("allowed_domains")})
+    _ended(op_id)
+    return ops.public(op)
+
+
+async def cancel_handoff(op_id: str, actor: str, why: str = "cancelled") -> dict:
+    ops = _ops()
+    op = ops.get(op_id)
+    if not op or op["kind"] != "handoff":
+        raise SessionError("handoff_not_found")
+    if op["status"] in HANDOFF_LIVE:
+        op = ops.transition(op_id, "cancelled", reason=why[:120], data={"token_sha": None})
+        lid = op["data"].get("login_id")
+        if lid:
+            await login_cancel(lid, actor)
+        _ended(op_id)
+    return ops.public(op)
+
+
+def expire_handoff(op_id: str) -> dict:
+    ops = _ops()
+    try:
+        op = ops.transition(op_id, "expired", reason="link expired", data={"token_sha": None}, expect=HANDOFF_LIVE)
+    except ops.OpError:
+        return ops.public(ops.get(op_id))
+    lid = op["data"].get("login_id")
+    LOGINS.pop(lid or "", None)
+    _notify(f"انتهت مهلة خطوة التسليم «{op['title'][:80]}» دون إكمالها؛ توقفت هذه الخطوة.", idem=f"handoff:{op_id}:expired")
+    _ended(op_id)
+    return ops.public(op)
+
+
+async def sweep_handoffs() -> int:
+    """Expire hand-offs past their time (closing their worker contexts) and resume ones the owner finished just
+    before a restart. Returns how many changed."""
+    ops = _ops()
+    n = 0
+    for op in ops.find("handoff", status=HANDOFF_LIVE):
+        if op["status"] == "owner_done":
+            await resume_handoff(op["id"])
+            n += 1
+        elif op["data"].get("expires", 0) <= time.time():
+            expire_handoff(op["id"])
+            lid = op["data"].get("login_id")
+            if lid:
+                try:
+                    await _worker("/login/cancel", {"login_id": lid})
+                except SessionError:
+                    pass
+            n += 1
+    return n
+
+
+async def close_for_run(run_id: str, actor: str = "system") -> dict:
+    """The task ended (done, failed or cancelled): its open hand-offs end and its captured sessions are revoked."""
+    ops = _ops()
+    out = {"handoffs": 0, "sessions": 0}
+    if not run_id:
+        return out
+    for op in ops.find("handoff", run_id=run_id):
+        if op["status"] in HANDOFF_LIVE:
+            await cancel_handoff(op["id"], actor, "task ended")
+            out["handoffs"] += 1
+        op = ops.get(op["id"])
+        if op["status"] in ("resumed", "expired", "cancelled", "failed", "session_lost"):
+            ops.transition(op["id"], "closed", reason="task ended")
+    for m in list(_load()["sessions"].values()):
+        if m.get("run_id") == run_id and m.get("handoff") and m["status"] == "active":
+            await revoke(m["id"], actor)
+            out["sessions"] += 1
+    return out
+
+
+async def wait_handoff(op_id: str, timeout_s: float) -> dict:
+    ops = _ops()
+    end = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        op = ops.get(op_id)
+        if op["status"] == "owner_done":
+            return await resume_handoff(op_id)
+        if op["status"] != "waiting_owner":
+            return ops.public(op)
+        if op["data"].get("expires", 0) <= time.time():
+            return expire_handoff(op_id)
+        if time.monotonic() >= end:
+            return ops.public(op)
+        await __import__("asyncio").sleep(HANDOFF_POLL_S)
+
+
+def handoff_wait_s() -> float:
+    try:
+        return float(os.environ.get("AGOS_HANDOFF_WAIT_S", str(HANDOFF_TTL_S)))
+    except ValueError:
+        return float(HANDOFF_TTL_S)
+
+
+async def browser_handoff(spec) -> str:
+    """Agent tool: hand one browser step to the owner and wait for it (see above). The agent never receives the
+    link, a cookie or any value the owner typed; only what happened and the id of the captured session."""
+    from . import approvals  # noqa: PLC0415
+    try:
+        d = json.loads(spec) if isinstance(spec, str) and spec.strip().startswith("{") else (
+            dict(spec) if isinstance(spec, dict) else {"url": str(spec or "")})
+    except (ValueError, TypeError):
+        return 'خطأ: المدخل يجب أن يكون {"url": "https://...", "reason": "login"}.'
+    url, reason = str(d.get("url") or "").strip(), str(d.get("reason") or "login")
+    try:
+        r = await request_handoff(url, reason, run_id=approvals.RUN_ID.get(), purpose=str(d.get("purpose") or ""))
+        op = r["op"]
+        if op["status"] in HANDOFF_LIVE:
+            op = await wait_handoff(op["id"], handoff_wait_s())
+    except SessionError as e:
+        return f"خطأ: لم تُسلَّم الخطوة للمالك: {ERR_AR.get(str(e), str(e))} لم يُنفَّذ شيء؛ أكمل دونها واذكر ذلك."
+    st = op["status"]
+    if st in ("resumed", "closed") and op["data"].get("session_id"):
+        return (f"أكمل المالك الخطوة بنفسه (العملية {op['id']}). صار للمهمة جلسة مصرّح بها {op['data']['session_id']} "
+                f"لنطاقات {', '.join(op['data'].get('allowed') or [])}، تُلغى عند انتهاء المهمة. لقراءة صفحة بها استخدم "
+                "read_with_session (كل قراءة بموافقة المالك). لا تقل إنك سجّلت الدخول بنفسك.")
+    if st == "waiting_owner":
+        return (f"خطأ: لم يُكمل المالك الخطوة بعد (العملية {op['id']} ما زالت مفتوحة حتى تنتهي مهلتها). لم يُنفَّذ "
+                "شيء بعد. إن استُؤنفت المهمة لاحقًا فاستدعِ الأداة بالمدخل نفسه لتعرف النتيجة؛ لا تفتح طلبًا آخر.")
+    return f"خطأ: انتهت خطوة التسليم دون إكمال ({st}). لم يُنفَّذ شيء؛ أكمل دونها واذكر ذلك."
+
+
+# ------------------------------------------------------------------ hand-off API (owner signed in + link token)
+class HandoffInputIn(BaseModel):
+    events: list[dict] = Field(default_factory=list, max_length=60)
+
+
+class HandoffFillIn(BaseModel):
+    challenge_id: str = Field(min_length=6, max_length=40)
+    enter: bool = False
+
+
+def _handoff_auth(request: Request, code: str | None, token: str | None) -> tuple[str, dict]:
+    actor = _admin(request, code)  # the link alone is not enough: the owner must be signed in
+    try:
+        return actor, by_token(token or "")
+    except SessionError as e:
+        with _LOCK:
+            d = _load()
+            _audit(d, "handoff_refused", "", actor, reason=str(e))
+            _save(d)
+        raise
+
+
+@router.post("/api/handoff/open")
+@_http
+async def api_handoff_open(request: Request, x_admin_code: str | None = Header(None),
+                           x_handoff_token: str | None = Header(None)):
+    actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    _ops().receipt(op["id"], "handoff.opened", True, facts={"by": actor[:24]})
+    p = _ops().public(op)
+    return {"handoff": {k: p[k] for k in ("id", "title", "status", "created")}, "reason": op["data"]["reason"],
+            "reason_ar": REASON_AR[op["data"]["reason"]], "host": op["data"].get("start_host"),
+            "expires": op["data"].get("expires"), "login_id": op["data"].get("login_id")}
+
+
+@router.get("/api/handoff/frame")
+@_http
+async def api_handoff_frame(request: Request, x_admin_code: str | None = Header(None),
+                            x_handoff_token: str | None = Header(None)):
+    _, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    d = await login_frame(op["data"]["login_id"])
+    return Response(base64.b64decode(d["jpeg_b64"]), media_type="image/jpeg", headers={"cache-control": "no-store"})
+
+
+@router.post("/api/handoff/input")
+@_http
+async def api_handoff_input(body: HandoffInputIn, request: Request, x_admin_code: str | None = Header(None),
+                            x_handoff_token: str | None = Header(None)):
+    _, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    return await login_input(op["data"]["login_id"], body.events)
+
+
+@router.post("/api/handoff/fill-otp")
+@_http
+async def api_handoff_fill_otp(body: HandoffFillIn, request: Request, x_admin_code: str | None = Header(None),
+                               x_handoff_token: str | None = Header(None)):
+    """The owner asks AGOS to type the code of a challenge bound to this hand-off. The code goes from its sealed
+    copy to the worker only, once; it is not returned or logged."""
+    from . import mail_otp  # noqa: PLC0415
+    actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    ch = _ops().get(body.challenge_id)
+    if not ch or ch["kind"] != "otp" or ch["data"].get("parent") != op["id"]:
+        raise SessionError("handoff_not_found")
+    try:
+        code = mail_otp.consume(body.challenge_id, "server:browser_handoff")
+    except mail_otp.OtpError as e:
+        raise HTTPException(409, str(e)) from e
+    events = [{"t": "text", "text": code}] + ([{"t": "key", "key": "Enter"}] if body.enter else [])
+    try:
+        r = await login_input(op["data"]["login_id"], events)
+    finally:
+        del code, events
+    _ops().receipt(op["id"], "handoff.otp_typed", r["failed"] == 0, facts={"challenge": body.challenge_id,
+                                                                          "by": actor[:24]})
+    return {"typed": r["failed"] == 0}
+
+
+class HandoffOtpIn(BaseModel):
+    senders: list[str] = Field(min_length=1, max_length=5)
+    source: str = Field("gmail", pattern=r"^(gmail|imap)$")
+
+
+@router.post("/api/handoff/otp")
+@_http
+async def api_handoff_otp(body: HandoffOtpIn, request: Request, x_admin_code: str | None = Header(None),
+                          x_handoff_token: str | None = Header(None)):
+    """Look for a verification code for THIS hand-off only, from the sender domains the owner names, in mail that
+    arrived after he asked. Returns the challenge and its status, never the code (see /api/handoff/fill-otp)."""
+    from . import mail_otp  # noqa: PLC0415
+    actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    try:
+        ch = mail_otp.create_challenge(op["id"], body.senders, source=body.source, actor=actor)
+        got = await mail_otp.check(ch["id"])
+    except mail_otp.OtpError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"challenge_id": got["id"], "status": got["status"], "expires": got["data"].get("expires")}
+
+
+@router.post("/api/handoff/fill-password")
+@_http
+async def api_handoff_fill_password(request: Request, x_admin_code: str | None = Header(None),
+                                    x_handoff_token: str | None = Header(None)):
+    """Signup hand-offs: type the password AGOS generated for this registration (vault only) into the field the
+    owner focused. The value is never returned to the page, the agent or a log."""
+    from . import accounts  # noqa: PLC0415
+    actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    try:
+        value = accounts.registration_password(op["id"], actor)
+    except accounts.AccountError as e:
+        raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
+    events = [{"t": "text", "text": value[i:i + 500]} for i in range(0, len(value), 500)]
+    try:
+        r = await login_input(op["data"]["login_id"], events)
+    finally:
+        del value, events
+    _ops().receipt(op["id"], "handoff.password_typed", r["failed"] == 0, facts={"by": actor[:24]})
+    return {"typed": r["failed"] == 0}
+
+
+@router.post("/api/handoff/done")
+@_http
+async def api_handoff_done(request: Request, x_admin_code: str | None = Header(None),
+                           x_handoff_token: str | None = Header(None)):
+    actor = _admin(request, x_admin_code)
+    return {"handoff": await owner_done(x_handoff_token or "", actor)}
+
+
+@router.post("/api/handoff/cancel")
+@_http
+async def api_handoff_cancel(request: Request, x_admin_code: str | None = Header(None),
+                             x_handoff_token: str | None = Header(None)):
+    actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    return {"handoff": await cancel_handoff(op["id"], actor, "owner cancelled")}
+
+
+@router.get("/api/admin/handoffs")
+async def api_handoffs(request: Request, x_admin_code: str | None = Header(None)):
+    _admin(request, x_admin_code)
+    return {"handoffs": [_ops().public(o) for o in _ops().find("handoff")][:100]}
+
+
+@router.post("/api/admin/handoffs/{op_id}/link")
+@_http
+async def api_handoff_relink(op_id: str, request: Request, x_admin_code: str | None = Header(None)):
+    actor = _admin(request, x_admin_code)
+    return {"link": reissue_link(op_id, actor)}
+
+
+_HANDOFF_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>AGOS — خطوة يدوية</title>
+<body style="font-family:system-ui;margin:16px"><h3 id="h">خطوة تحتاجك</h3><p id="m">جارٍ التحقق...</p>
+<img id="f" style="max-width:100%;border:1px solid #ccc;cursor:crosshair" alt="">
+<p><input id="t" placeholder="اكتب هنا ثم أرسل" style="width:60%"> <button id="s">أرسل</button>
+<p><input id="od" placeholder="نطاق مرسل الرمز، مثل example.com" style="width:40%"> <button id="og">اجلب الرمز من البريد واكتبه</button></p>
+<button id="pw" hidden>اكتب كلمة المرور المولّدة</button> <button id="d">تم، أكملتُ الخطوة</button> <button id="c">إلغاء</button></p>
+<script>
+const tok=new URLSearchParams(location.hash.slice(1)).get('t')||'';history.replaceState(null,'',location.pathname);
+const H={'x-handoff-token':tok,'content-type':'application/json'};let W=1280,Hh=800,on=true;
+async function j(p,b){const r=await fetch(p,{method:'POST',headers:H,credentials:'same-origin',body:JSON.stringify(b||{})});
+ if(!r.ok){document.getElementById('m').textContent=(await r.json().catch(()=>({}))).detail||('خطأ '+r.status);on=false;throw 0}return r.json()}
+async function frame(){if(!on)return;const r=await fetch('/api/handoff/frame',{headers:H,credentials:'same-origin'});
+ if(r.ok){document.getElementById('f').src=URL.createObjectURL(await r.blob())}setTimeout(frame,1200)}
+j('/api/handoff/open').then(o=>{document.getElementById('h').textContent=o.reason_ar+' — '+o.host;
+ document.getElementById('m').textContent='أكمل الخطوة بنفسك في الصورة أدناه ثم اضغط «تم».';
+ if(o.reason==='signup')document.getElementById('pw').hidden=false;frame()});
+document.getElementById('pw').onclick=()=>j('/api/handoff/fill-password');
+document.getElementById('og').onclick=()=>j('/api/handoff/otp',{senders:[document.getElementById('od').value.trim()]}).then(o=>{
+ if(o.status==='received')return j('/api/handoff/fill-otp',{challenge_id:o.challenge_id}).then(()=>{document.getElementById('m').textContent='كُتب الرمز.'});
+ document.getElementById('m').textContent='لم يصل الرمز بعد؛ أعد المحاولة بعد قليل.'});
+document.getElementById('f').onclick=e=>{const b=e.target.getBoundingClientRect();
+ j('/api/handoff/input',{events:[{t:'click',x:Math.round((e.clientX-b.left)*W/b.width),y:Math.round((e.clientY-b.top)*Hh/b.height)}]})};
+document.getElementById('s').onclick=()=>{const v=document.getElementById('t');j('/api/handoff/input',{events:[{t:'text',text:v.value}]});v.value=''};
+document.getElementById('d').onclick=()=>j('/api/handoff/done').then(o=>{on=false;document.getElementById('m').textContent='الحالة: '+o.handoff.status});
+document.getElementById('c').onclick=()=>j('/api/handoff/cancel').then(()=>{on=false;document.getElementById('m').textContent='أُلغيت.'});
+</script></body></html>"""
+
+
+@router.get("/handoff")
+async def handoff_page():
+    from fastapi.responses import HTMLResponse  # noqa: PLC0415
+    return HTMLResponse(_HANDOFF_PAGE, headers={
+        "cache-control": "no-store", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
+        "content-security-policy": "default-src 'self'; img-src 'self' blob:; script-src 'unsafe-inline'; "
+                                   "style-src 'unsafe-inline'; frame-ancestors 'none'"})

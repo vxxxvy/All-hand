@@ -38,7 +38,9 @@ def _canon(x) -> str:
 
 def _mask(text: str) -> str:
     from .sensitive import mask
+    from .vault import redact
     try:
+        text = redact(text)  # exact values the vault handled, then patterns (keys, passwords, codes)
         return mask(text)
     except Exception:  # noqa: BLE001  redaction must never lose the receipt itself
         return text

@@ -8,6 +8,22 @@
   (first 8 hex of SHA-256), so the owner can tell which key is stored without revealing it.
 - Every change is appended to an audit log (name, action, time, actor fingerprint), never the value.
 - get() is for server-side use only (the OAuth exchange, sending mail). Tools and agents do not get a vault tool.
+
+Lifecycle and policy (operational autonomy, docs/architecture/OPERATIONAL_AUTONOMY.md):
+- Each secret may carry a `service` (google, imap, account:<id> ...), a list of `readers` (principals allowed to read
+  it through access(): "server:<component>" or a role "role:<id>"), an `expires` time and a `version`.
+- access(name, principal, purpose) is the policy-checked read: refused if the principal is not a reader, the secret
+  is revoked or expired. Every access, allowed or refused, is appended to an append-only audit file
+  (vault_audit.jsonl, fsync). If that audit cannot be written, the read is refused (fail closed): there is no
+  unaudited access. put/rotate/revoke/delete are audited the same way before they take effect.
+- rotate() replaces the value and bumps the version; revoke() deletes the ciphertext and keeps a tombstone, so a
+  revoked name can never be read again until the owner sets a new value.
+- redact(text) replaces every secret value this process has handled with «[vault:NAME]»: used on receipts, Telegram
+  messages, tool results given to models, and model output (app/receipts.py, app/telegram.py, app/tool_contract.py,
+  app/llm.py). Pattern-based masking (app/sensitive.py) still runs for values the vault never saw.
+- No dynamic secrets: none of the integrations AGOS uses today issues short-lived credentials through an API that a
+  secrets engine could drive (see the evaluation of HashiCorp Vault in the architecture doc). Provider-issued keys are
+  stored here, and revoked through the provider's official endpoint where one exists (Google: oauth2 revoke).
 """
 from __future__ import annotations
 
@@ -32,6 +48,9 @@ KNOWN = {
 }
 MAX_VALUE = 8192
 _LOCK = threading.Lock()
+PRINCIPAL = re.compile(r"^(?:owner|server:[a-z_]{2,32}|role:[a-z_]{2,32})$")
+_SEEN: dict[str, str] = {}  # value -> name, for redact(); only values this process handled; never persisted
+MIN_REDACT = 6
 
 
 class VaultError(Exception):
@@ -99,28 +118,81 @@ def fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:8]
 
 
-def _audit(d: dict, name: str, action: str, actor: str) -> None:
-    d["audit"].append({"name": name, "action": action, "at": int(time.time()), "actor": actor[:12]})
+def audit_path() -> str:
+    return os.environ.get("AGOS_VAULT_AUDIT_PATH") or os.path.join(os.path.dirname(path()), "vault_audit.jsonl")
+
+
+def _append_audit(entry: dict) -> None:
+    """Append-only, fsync'd. Raises VaultError("audit_unavailable") if it cannot be written: callers then refuse."""
+    p = audit_path()
+    try:
+        os.makedirs(os.path.dirname(p) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(entry, ensure_ascii=False) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise VaultError("audit_unavailable") from e
+
+
+def _audit(d: dict, name: str, action: str, actor: str, **kw) -> None:
+    e = {"name": name, "action": action, "at": int(time.time()), "actor": actor[:24]}
+    e.update({k: str(v)[:120] for k, v in kw.items() if v is not None})
+    _append_audit(e)  # first: an unaudited change does not happen
+    d["audit"].append(e)
     d["audit"] = d["audit"][-500:]
 
 
-def put(name: str, value: str, actor: str = "owner") -> dict:
+def _remember(name: str, value: str) -> None:
+    if value and len(value) >= MIN_REDACT:
+        _SEEN[value] = name
+        if len(_SEEN) > 2000:
+            _SEEN.pop(next(iter(_SEEN)))
+
+
+def redact(text):
+    """Every secret value this process has handled, replaced by its name. Non-strings are returned unchanged."""
+    if not isinstance(text, str) or not text or not _SEEN:
+        return text
+    for v in sorted(_SEEN, key=len, reverse=True):
+        if v in text:
+            text = text.replace(v, f"[vault:{_SEEN[v]}]")
+    return text
+
+
+def put(name: str, value: str, actor: str = "owner", *, service: str | None = None, readers: list | None = None,
+        expires: int | None = None, _action: str | None = None) -> dict:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     if not NAME.match(name or ""):
         raise VaultError("bad_name")
     value = (value or "").strip()
     if not value or len(value) > MAX_VALUE:
         raise VaultError("bad_value")
+    if readers is not None and (not isinstance(readers, list) or not all(PRINCIPAL.match(str(r)) for r in readers)):
+        raise VaultError("bad_readers")
+    if expires is not None and (not isinstance(expires, int) or expires <= int(time.time())):
+        raise VaultError("bad_expiry")
     nonce = os.urandom(12)
     ct = AESGCM(_key()).encrypt(nonce, value.encode(), name.encode())
     with _LOCK:
         d = _load()
         prev = d["secrets"].get(name)
-        d["secrets"][name] = {"nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode(),
-                              "kind": KNOWN.get(name, "custom"), "fp": fingerprint(value),
-                              "created": prev["created"] if prev else int(time.time()), "updated": int(time.time())}
-        _audit(d, name, "replace" if prev else "set", actor)
+        live_prev = prev if prev and prev.get("ct") else None
+        e = {"nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode(),
+             "kind": KNOWN.get(name, "custom"), "fp": fingerprint(value),
+             "created": prev["created"] if prev else int(time.time()), "updated": int(time.time()),
+             "status": "active", "version": int((prev or {}).get("version") or (1 if prev else 0)) + 1,
+             "service": (service if service is not None else (prev or {}).get("service")) or KNOWN.get(name, "custom"),
+             "readers": readers if readers is not None else (prev or {}).get("readers") or [],
+             "expires": expires if expires is not None else ((prev or {}).get("expires") if live_prev else None)}
+        if prev and prev.get("fp") and prev.get("fp") != e["fp"]:
+            e["previous_fp"] = prev["fp"]
+        _audit(d, name, _action or ("replace" if live_prev else "set"), actor, version=e["version"], fp=e["fp"])
+        d["secrets"][name] = e
         _save(d)
+    _remember(name, value)
     return describe(name)
 
 
@@ -131,12 +203,105 @@ def get(name: str) -> str | None:
     if not configured():
         return None
     e = _load()["secrets"].get(name)
-    if not e:
+    if not e or not e.get("ct") or e.get("status", "active") != "active":
+        return None  # missing, or revoked (a tombstone has no ciphertext)
+    if e.get("expires") and e["expires"] <= time.time():
         return None
     try:
-        return AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode()).decode()
+        v = AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode()).decode()
     except InvalidTag as ex:
         raise VaultError("vault_key_mismatch") from ex  # AGOS_BYOK_KEK changed, or the file was edited
+    _remember(name, v)
+    return v
+
+
+def access(name: str, principal: str, purpose: str) -> str:
+    """The policy-checked, audited read (see the module docstring). Raises VaultError: not_found, revoked, expired,
+    forbidden, audit_unavailable. The audit entry is written before the value is decrypted."""
+    if not PRINCIPAL.match(principal or ""):
+        raise VaultError("bad_principal")
+    purpose = " ".join(str(purpose or "").split())[:80] or "unspecified"
+    e = _load()["secrets"].get(name)
+    why = None
+    if not e:
+        why = "not_found"
+    elif e.get("status", "active") == "revoked" or not e.get("ct"):
+        why = "revoked"
+    elif e.get("expires") and e["expires"] <= time.time():
+        why = "expired"
+    elif principal != "owner" and principal not in (e.get("readers") or []):
+        why = "forbidden"
+    _append_audit({"name": name, "action": "read" if not why else "read_refused", "at": int(time.time()),
+                   "actor": principal[:24], "purpose": purpose, **({"reason": why} if why else {})})
+    if why:
+        raise VaultError(why)
+    v = get(name)
+    if v is None:
+        raise VaultError("not_found")
+    return v
+
+
+def rotate(name: str, value: str, actor: str = "owner", expires: int | None = None) -> dict:
+    """A new value for an existing secret: version + 1, the old fingerprint kept as previous_fp."""
+    e = _load()["secrets"].get(name)
+    if not e or not e.get("ct"):
+        raise VaultError("not_found")
+    if fingerprint((value or "").strip()) == e.get("fp"):
+        raise VaultError("same_value")
+    return put(name, value, actor, expires=expires, _action="rotate")
+
+
+def revoke(name: str, actor: str = "owner", reason: str = "") -> bool:
+    """Deletes the ciphertext, keeps a tombstone (name, fingerprint, revoked_at). Later reads are refused."""
+    with _LOCK:
+        d = _load()
+        e = d["secrets"].get(name)
+        if not e or not e.get("ct"):
+            return False
+        _audit(d, name, "revoke", actor, reason=reason[:120] or None)
+        for k in ("nonce", "ct"):
+            e.pop(k, None)
+        e.update(status="revoked", revoked_at=int(time.time()), updated=int(time.time()))
+        _save(d)
+    # values stay in _SEEN on purpose: a revoked value must still be redacted if it shows up somewhere
+    return True
+
+
+def set_policy(name: str, actor: str = "owner", *, service: str | None = None, readers: list | None = None,
+               expires: int | None = None, clear_expiry: bool = False) -> dict:
+    """Who may read a secret (principals), the service it belongs to, and when it expires. Audited."""
+    if readers is not None and (not isinstance(readers, list) or not all(PRINCIPAL.match(str(r)) for r in readers)):
+        raise VaultError("bad_readers")
+    if expires is not None and (not isinstance(expires, int) or expires <= int(time.time())):
+        raise VaultError("bad_expiry")
+    if service is not None and not re.match(r"^[a-z0-9_.:-]{1,60}$", service):
+        raise VaultError("bad_service")
+    with _LOCK:
+        d = _load()
+        e = d["secrets"].get(name)
+        if not e or not e.get("ct"):
+            raise VaultError("not_found")
+        if readers is not None:
+            e["readers"] = sorted(set(readers))
+        if service is not None:
+            e["service"] = service
+        if expires is not None or clear_expiry:
+            e["expires"] = None if clear_expiry else expires
+        _audit(d, name, "policy", actor, readers=",".join(e.get("readers") or []) or "-", service=e.get("service"),
+               expires=e.get("expires"))
+        e["updated"] = int(time.time())
+        _save(d)
+    return describe(name)
+
+
+def expiring(within_s: int = 86_400, now: float | None = None) -> list[dict]:
+    """Active secrets whose expiry is within `within_s` (or past): the notifier tells the owner once."""
+    now = now or time.time()
+    out = []
+    for n, e in _load()["secrets"].items():
+        if e.get("ct") and e.get("expires") and e["expires"] - now <= within_s:
+            out.append({**describe(n), "expired": e["expires"] <= now})
+    return out
 
 
 def delete(name: str, actor: str = "owner") -> bool:
@@ -144,8 +309,8 @@ def delete(name: str, actor: str = "owner") -> bool:
         d = _load()
         if name not in d["secrets"]:
             return False
-        del d["secrets"][name]
         _audit(d, name, "delete", actor)
+        del d["secrets"][name]
         _save(d)
     return True
 
@@ -154,7 +319,9 @@ def describe(name: str) -> dict | None:
     e = _load()["secrets"].get(name)
     if not e:
         return None
-    return {"name": name, "kind": e["kind"], "fingerprint": e["fp"], "created": e["created"], "updated": e["updated"]}
+    return {"name": name, "kind": e["kind"], "fingerprint": e["fp"], "created": e["created"], "updated": e["updated"],
+            "status": e.get("status", "active"), "version": int(e.get("version") or 1), "service": e.get("service", e["kind"]),
+            "readers": list(e.get("readers") or []), "expires": e.get("expires"), "revoked_at": e.get("revoked_at")}
 
 
 def listing() -> list[dict]:
@@ -164,6 +331,22 @@ def listing() -> list[dict]:
 
 def audit(limit: int = 50) -> list[dict]:
     return list(reversed(_load()["audit"][-limit:]))
+
+
+def access_log(limit: int = 200) -> list[dict]:
+    """The append-only audit (reads included), newest first."""
+    try:
+        with open(audit_path(), encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+    except FileNotFoundError:
+        return []
+    out = []
+    for ln in reversed(lines):
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            out.append({"action": "corrupt_line"})
+    return out
 
 
 def status() -> dict:

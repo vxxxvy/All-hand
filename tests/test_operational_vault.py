@@ -1,0 +1,149 @@
+"""Vault: per-principal read policy, audit of every access (fail-closed), rotate / revoke / expiry, and secret
+masking in receipts, Telegram, model traffic and tool results."""
+import json
+import os
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import receipts, telegram, tool_contract, vault
+from app.main import app
+from ops_env import H, setup
+
+VALUE = "sk-live-VALUE-0123456789abcdef"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    setup(tmp_path, monkeypatch)
+    return tmp_path
+
+
+def _audit_lines(env):
+    p = env / "v" / "vault_audit.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_read_policy_by_principal_and_every_access_audited(env):
+    vault.put("SUPPLIER_API_KEY", VALUE, "owner", service="supplier", readers=["server:mail_otp"])
+    assert vault.access("SUPPLIER_API_KEY", "server:mail_otp", "check") == VALUE
+    assert vault.access("SUPPLIER_API_KEY", "owner", "reveal") == VALUE
+    with pytest.raises(vault.VaultError, match="forbidden"):
+        vault.access("SUPPLIER_API_KEY", "role:researcher", "agent wants it")
+    with pytest.raises(vault.VaultError, match="bad_principal"):
+        vault.access("SUPPLIER_API_KEY", "anyone", "x")
+    log = _audit_lines(env)
+    reads = [e for e in log if e["name"] == "SUPPLIER_API_KEY" and e["action"].startswith("read")]
+    assert [(e["actor"], e["action"]) for e in reads] == [("server:mail_otp", "read"), ("owner", "read"),
+                                                          ("role:researcher", "read_refused")]
+    assert reads[-1]["reason"] == "forbidden"
+    raw = (env / "v" / "vault_audit.jsonl").read_text() + (env / "v" / "vault.json").read_text()
+    assert VALUE not in raw  # neither the audit nor the store holds the value in clear
+
+
+def test_audit_unwritable_fails_closed(env, monkeypatch):
+    vault.put("SUPPLIER_API_KEY", VALUE, "owner")
+    os.makedirs(env / "blocked", exist_ok=True)
+    monkeypatch.setenv("AGOS_VAULT_AUDIT_PATH", str(env / "blocked"))  # a directory: every append fails
+    with pytest.raises(vault.VaultError, match="audit_unavailable"):
+        vault.access("SUPPLIER_API_KEY", "owner", "reveal")  # no audit, no value
+    with pytest.raises(vault.VaultError, match="audit_unavailable"):
+        vault.put("OTHER_KEY", "another-value-123", "owner")  # no audit, no change
+    monkeypatch.setenv("AGOS_VAULT_AUDIT_PATH", str(env / "v" / "vault_audit.jsonl"))
+    assert vault.get("OTHER_KEY") is None
+
+
+def test_rotate_revoke_expiry(env):
+    vault.put("SUPPLIER_API_KEY", VALUE, "owner")
+    d = vault.rotate("SUPPLIER_API_KEY", VALUE + "-v2", "owner")
+    assert d["version"] == 2 and vault.get("SUPPLIER_API_KEY") == VALUE + "-v2"
+    with pytest.raises(vault.VaultError, match="same_value"):
+        vault.rotate("SUPPLIER_API_KEY", VALUE + "-v2", "owner")
+    assert vault.revoke("SUPPLIER_API_KEY", "owner", "leaked") is True
+    assert vault.get("SUPPLIER_API_KEY") is None
+    with pytest.raises(vault.VaultError, match="revoked"):
+        vault.access("SUPPLIER_API_KEY", "owner", "x")
+    stored = json.loads((env / "v" / "vault.json").read_text())["secrets"]["SUPPLIER_API_KEY"]
+    assert "ct" not in stored and stored["status"] == "revoked"  # tombstone: no ciphertext left
+    vault.put("SHORT_LIVED", "short-lived-value-1", "owner", expires=int(time.time()) + 60)
+    assert [e["name"] for e in vault.expiring(3600)] == ["SHORT_LIVED"]
+    vault.set_policy("SHORT_LIVED", "owner", expires=int(time.time()) + 1)
+    time.sleep(1.2)
+    assert vault.get("SHORT_LIVED") is None
+    with pytest.raises(vault.VaultError, match="expired"):
+        vault.access("SHORT_LIVED", "owner", "x")
+
+
+def test_admin_rotate_revoke_policy_never_echo(env):
+    c = TestClient(app)
+    assert c.put("/api/admin/secrets/SUPPLIER_API_KEY", json={"value": VALUE}, headers=H).status_code == 200
+    r = c.post("/api/admin/secrets/SUPPLIER_API_KEY/rotate", json={"value": VALUE + "-v2"}, headers=H)
+    assert r.status_code == 200 and VALUE not in r.text and r.json()["secret"]["version"] == 2
+    r = c.put("/api/admin/secrets/SUPPLIER_API_KEY/policy", json={"readers": ["server:mail_otp"]}, headers=H)
+    assert r.status_code == 200 and r.json()["secret"]["readers"] == ["server:mail_otp"]
+    assert c.put("/api/admin/secrets/SUPPLIER_API_KEY/policy", json={"readers": ["everyone"]},
+                 headers=H).status_code == 400
+    r = c.post("/api/admin/secrets/SUPPLIER_API_KEY/revoke", json={"reason": "test"}, headers=H)
+    assert r.status_code == 200 and r.json()["secret"]["status"] == "revoked"
+    log = c.get("/api/admin/vault/access-log", headers=H)
+    assert log.status_code == 200 and VALUE not in log.text
+    assert {"rotate", "policy", "revoke"} <= {e["action"] for e in log.json()["log"]}
+    assert c.post("/api/admin/secrets/SUPPLIER_API_KEY/rotate", json={"value": "x" * 10}).status_code == 401
+
+
+def test_values_masked_in_receipts_telegram_model_and_tool_output(env, monkeypatch):
+    vault.put("SUPPLIER_API_KEY", VALUE, "owner")
+    vault.get("SUPPLIER_API_KEY")
+    led = receipts.Ledger("r1")
+    rec = led.add("tool", "fetch_url", True, input={"url": f"https://x.example/?k={VALUE}"}, output=f"echo {VALUE}")
+    assert VALUE not in json.dumps(dict(rec), default=str) and VALUE not in json.dumps(led.export(), default=str)
+    assert VALUE not in vault.redact(f"the key is {VALUE}") and "[vault:SUPPLIER_API_KEY]" in vault.redact(VALUE)
+
+    import asyncio
+
+    import httpx
+
+    from app import tg_state
+    sent = []
+
+    async def enqueue(idem, owner, chat_id, run_id, method, payload):
+        sent.append(json.dumps(payload, ensure_ascii=False))
+
+    async def send_out(key, retry=True):
+        return {"ok": True}
+    monkeypatch.setattr(tg_state, "enqueue", enqueue)
+    monkeypatch.setattr(telegram, "_send_out", send_out)
+    asyncio.run(telegram.send(1, f"leaked? {VALUE}"))
+    assert sent and all(VALUE not in x for x in sent) and "[vault:SUPPLIER_API_KEY]" in sent[0]
+
+    from app import llm as L
+    seen = []
+
+    def handler(req):
+        seen.append(req.content.decode())
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"the key is {VALUE}"}}]})
+
+    async def go():
+        c = L.LLM(L.LLMConfig("free", "https://example.invalid", "m", None, concurrency=1))
+        c._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            return await c.chat([{"role": "user", "content": f"use {VALUE} please"}])
+        finally:
+            await c.close()
+    out = asyncio.run(go())
+    assert seen and VALUE not in seen[0] and VALUE not in out  # neither sent to the provider nor returned
+
+    from app import tool_registry
+    spec = tool_registry.get("calculate")
+
+    async def leaky(s, a):
+        return f"result {VALUE}"
+    res = asyncio.run(tool_contract.run(spec, {"program": "1+1"}, leaky))
+    assert VALUE not in res
+
+
+def test_notice_with_credential_link_refused(env):
+    from ops_env import REAL_NOTIFY
+    assert REAL_NOTIFY("open https://x.example/cb?access_token=abc", "i1") is False
+    assert REAL_NOTIFY("open https://x.example/cb?code=abc", "i2") is False

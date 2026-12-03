@@ -344,6 +344,9 @@ class LLM:
         budget = FREE_PROMPT_CHARS if self.cfg.provider == "free" else 0
         if budget:
             messages = fit_messages(messages, budget)
+        from . import vault  # noqa: PLC0415  a vault value is never sent to a model provider
+        messages = [{**m, "content": vault.redact(m["content"])} if isinstance(m.get("content"), str) else m
+                    for m in messages]
         body = {"model": self.cfg.model, "messages": messages,
                 "temperature": temperature, "max_tokens": max_tokens}
         last, attempt, limited, kind, sent = "", 0, 0, "unknown_provider_error", 0
@@ -394,7 +397,8 @@ class LLM:
                         self.usage.prompt_tokens += int(u.get("prompt_tokens") or 0)
                         self.usage.completion_tokens += int(u.get("completion_tokens") or 0)
                         if text.strip():
-                            return text
+                            from . import vault  # noqa: PLC0415  model output never carries a vault value
+                            return vault.redact(text)
                         last, kind = "empty response", "invalid_response"
                 else:
                     self.usage.count("failed")

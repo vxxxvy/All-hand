@@ -123,6 +123,25 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
                                    output={"type": "text", "verifier": "page_text"})),
+    "browser_handoff": ({"type": "object", "required": ["url"], "properties": {
+        "url": {"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https://"},
+        "reason": {"type": "string", "enum": ["login", "otp", "mfa", "captcha", "approval", "other"]},
+        "purpose": {"type": "string", "maxLength": 500}}},
+        Contract("1", timeout_s=1260, idempotent=True, limits=Limits(4_000, 4_000, 5),
+                 auth={"kind": "owner_handoff", "names": ["the owner completes the step himself"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "success only after the captured session is verified (operations evidence)"})),
+    "account_register": ({"type": "object", "required": ["service", "identifier"], "properties": {
+        "service": _s(80, 2), "identifier": _s(320, 3), "purpose": {"type": "string", "maxLength": 500}}},
+        Contract("1", timeout_s=30, idempotent=True, limits=Limits(4_000, 4_000, 3),
+                 auth={"kind": "owner_approval", "names": ["signup policy (owner-managed)"]},
+                 output={"type": "text", "verifier": "request_filed"})),
+    "toolsmith": ({"type": "object", "required": ["name", "source", "tests"], "properties": {
+        "name": {"type": "string", "pattern": r"^[a-z][a-z0-9_]{2,40}$"}, "description": {"type": "string", "maxLength": 600},
+        "source": _s(40_000), "tests": _s(40_000), "schema": {"type": "object"}}},
+        Contract("1", timeout_s=150, idempotent=True, limits=Limits(90_000, 6_000, 5), auth=_SANDBOX_AUTH,
+                 output={"type": "text", "verifier": "request_filed",
+                         "note": "tests run in isolation; promotion is the owner's decision (tool.promote)"})),
 }
 OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
 
@@ -136,9 +155,18 @@ def mcp_contract(spec) -> Contract:
                     output={"type": "text", "verifier": "text_not_error", "trust": "untrusted external text"})
 
 
+def generated_contract(spec) -> Contract:
+    """Promoted generated tools (app/toolsmith.py): isolated, never retried, hash re-checked on every run."""
+    return Contract("sha256", timeout_s=90, idempotent=False, limits=Limits(50_000, 20_000, 20), auth=_SANDBOX_AUTH,
+                    output={"type": "text", "verifier": "text_not_error",
+                            "note": "runs only in isolation, only if its sha256 equals the approved one"})
+
+
 def contract_of(spec) -> Contract:
     if spec.is_mcp:
         return mcp_contract(spec)
+    if getattr(spec, "is_generated", False):
+        return generated_contract(spec)
     c = BUILTIN.get(spec.name)
     if c is None:  # a builtin without a contract: the strictest one (and a test fails)
         return Contract("missing", timeout_s=30, idempotent=False, limits=Limits(10_000, 10_000, 5))
@@ -146,7 +174,7 @@ def contract_of(spec) -> Contract:
 
 
 def input_schema(spec) -> dict:
-    if spec.is_mcp:
+    if spec.is_mcp or getattr(spec, "is_generated", False):
         return spec.schema or {"type": "object"}
     return (BUILTIN.get(spec.name) or ({"type": "string", "maxLength": 10_000}, None))[0]
 
@@ -155,7 +183,7 @@ def input_schema(spec) -> dict:
 def canonical(spec, args):
     """The value the tool really receives, in the same way `tools.call_builtin` reads it (so validation checks what
     runs, and no previously accepted form is rejected): MCP -> the argument object; builtin -> the single value."""
-    if spec.is_mcp:
+    if spec.is_mcp or getattr(spec, "is_generated", False):
         return args if isinstance(args, dict) else ({} if args in (None, "") else args)
     name, arg = spec.name, spec.arg
     if name in OBJECT_INPUT:
@@ -386,6 +414,8 @@ async def run(spec, args, runner) -> str:
     t0 = time.monotonic()
 
     def done(status, text, **kw):
+        from . import vault  # noqa: PLC0415  what reaches the model never carries a vault value
+        text = vault.redact(text)
         entry.update(status=status, ms=int((time.monotonic() - t0) * 1000), out_sha=_sha(text), out_chars=len(text), **kw)
         log_usage(entry)
         return text

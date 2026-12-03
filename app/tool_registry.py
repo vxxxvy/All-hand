@@ -35,6 +35,11 @@ SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
 SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
+GEN_PREFIX = "gen:"
+# Risk level shown with every tool (derived, never lower than the side effect implies)
+RISK = {"read": "low", "compute": "low", "write_external": "high", "money": "critical", "message": "high"}
+RISK_OVERRIDE = {"run_shell": "medium", "run_python": "medium", "read_with_session": "high",
+                 "browser_handoff": "medium", "account_register": "high", "toolsmith": "medium"}
 _LOCK = threading.Lock()
 _AUDIT_MEM: list[dict] = []
 AUDIT_KEEP = 1000
@@ -63,6 +68,16 @@ class ToolSpec:
     def is_mcp(self) -> bool:
         return self.source.startswith(MCP_PREFIX)
 
+    @property
+    def is_generated(self) -> bool:
+        return self.source == "generated"
+
+    @property
+    def is_external(self) -> bool:
+        """Not a builtin: an MCP tool or a promoted generated tool (app/toolsmith.py). Approval unless the owner
+        explicitly sets auto; roles come from the spec, not from agents.ROLES."""
+        return self.is_mcp or self.is_generated
+
 
 # ------------------------------------------------------------------ builtins
 # (side effect, default tier) of each tool in tools.TOOLS. Keep in step with tools.TOOLS: a test checks both match.
@@ -81,9 +96,17 @@ BUILTIN_POLICY = {
     "request_email": ("message", "approval"),  # files a mail request; never sends (native approval)
     # files a browser.session_read request; reads nothing before the owner approves (native approval)
     "read_with_session": ("read", "approval"),
+    # opens an isolated browser session and asks the owner to complete a login/OTP/MFA/CAPTCHA himself; AGOS never
+    # solves any of these. Nothing is submitted on his behalf (app/browser_sessions.py, hand-off)
+    "browser_handoff": ("read", "auto"),
+    # files an account.register request; nothing is created before the owner approves (native approval)
+    "account_register": ("write_external", "approval"),
+    # drafts and tests a tool in isolation, then files a tool.promote request (native approval: promotion is the
+    # owner's decision, app/toolsmith.py)
+    "toolsmith": ("compute", "approval"),
 }
-NATIVE_APPROVAL = ("request_email", "read_with_session")
-_OBJECT_ARGS = ("write_file", "request_email", "ask_owner")
+NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith")
+_OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:
@@ -186,8 +209,8 @@ def audit_log(limit: int = 100) -> list[dict]:
 # ------------------------------------------------------------------ the registry
 def all_tools() -> dict[str, ToolSpec]:
     out = builtins()
-    from . import mcp_client
-    for spec in mcp_client.registered_tools():
+    from . import mcp_client, toolsmith
+    for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools()]:
         try:
             _check_new(out, spec)
         except ToolPolicyError:
@@ -199,6 +222,8 @@ def all_tools() -> dict[str, ToolSpec]:
 def _check_new(existing: dict, spec: ToolSpec) -> None:
     if spec.is_mcp and not spec.name.startswith(MCP_PREFIX + spec.server + "."):
         raise ToolPolicyError("mcp_name_must_be_prefixed")
+    if spec.is_generated and not spec.name.startswith(GEN_PREFIX):
+        raise ToolPolicyError("generated_name_must_be_prefixed")
     if spec.name in existing:
         raise ToolPolicyError("name_taken")
     if spec.tier not in TIERS or spec.side_effect not in SIDE_EFFECTS:
@@ -215,7 +240,7 @@ def register(registry: dict, spec: ToolSpec) -> dict:
 def get(name: str) -> ToolSpec | None:
     if not isinstance(name, str):
         return None
-    if name.startswith(MCP_PREFIX):
+    if name.startswith((MCP_PREFIX, GEN_PREFIX)):
         return all_tools().get(name)
     return builtins().get(name)
 
@@ -233,8 +258,8 @@ def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
         roles = frozenset(str(r) for r in ov["roles"])
     if tier == "auto" and side in NEVER_AUTO:
         tier = "approval"  # even if the policy file was edited by hand
-    if tier == "auto" and spec.is_mcp and not ov.get("tier"):
-        tier = "approval"  # an MCP tool is auto only by an explicit owner decision
+    if tier == "auto" and spec.is_external and not ov.get("tier"):
+        tier = "approval"  # an MCP or generated tool is auto only by an explicit owner decision
     return replace(spec, tier=tier, side_effect=side, roles=roles)
 
 
@@ -327,7 +352,26 @@ def describe(name: str, spec: ToolSpec | None = None, ovs: dict | None = None) -
             "default_tier": spec.tier, "tier": eff.tier, "side_effect": eff.side_effect,
             "default_side_effect": spec.side_effect, "roles": sorted(eff.roles), "default_roles": sorted(spec.roles),
             "override": ovs.get(spec.name), "allowed_tiers": allowed_tiers(spec), "native_approval": spec.native_approval,
-            "side_effect_locked": (not spec.is_mcp) or spec.side_floor in NEVER_AUTO}
+            "side_effect_locked": (not spec.is_mcp) or spec.side_floor in NEVER_AUTO,
+            "risk": risk_of(spec, eff), "contract": _contract_summary(spec)}
+
+
+def risk_of(spec: ToolSpec, eff: ToolSpec | None = None) -> str:
+    eff = eff or effective(spec)
+    order = ("low", "medium", "high", "critical")
+    a, b = RISK.get(eff.side_effect, "high"), RISK_OVERRIDE.get(spec.name, "low")
+    return max(a, b, key=order.index)
+
+
+def _contract_summary(spec: ToolSpec) -> dict:
+    """Timeout, retry and how the result is verified (app/tool_contract.py), so the listing is the whole manifest."""
+    try:
+        from . import tool_contract
+        c = tool_contract.contract_of(spec)
+        return {"timeout_s": c.timeout_s, "attempts": c.retry.attempts if c.idempotent else 1,
+                "verifier": c.output.get("verifier"), "idempotent": c.idempotent}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def listing() -> list[dict]:
@@ -351,7 +395,7 @@ def tools_for_role(role_id: str, base: tuple[str, ...]) -> tuple[str, ...]:
             continue
         out.append(t)
     for name, spec in reg.items():  # builtins come only from the role's own tuple (exec/sandbox rules applied)
-        if not spec.is_mcp or name in out:
+        if not spec.is_external or name in out:
             continue
         eff = effective(spec, ovs.get(name) or {})
         if role_id in eff.roles and eff.tier != "forbidden":
@@ -436,6 +480,11 @@ def file_request(spec: ToolSpec, args) -> str:
 
 async def execute(spec: ToolSpec, args) -> str:
     """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`)."""
+    if spec.is_generated:
+        from . import toolsmith
+        out = await toolsmith.execute(spec, _as_args(spec, args))
+        audit("generated_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", _as_args(spec, args))
+        return out
     if spec.is_mcp:
         from . import mcp_client
         a = _as_args(spec, args)
