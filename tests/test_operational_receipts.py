@@ -121,3 +121,87 @@ def test_run_ledger_stays_unkeyed_and_says_so(env):
         receipts.Ledger("run_1", [{**keyed.export()[0], "mac": "0" * 64}], mac_key=b"k" * 32)
     with pytest.raises(receipts.LedgerBroken):
         receipts.Ledger("run_1", keyed.export(), mac_key=b"x" * 32)
+
+
+# ------------------------------------------------------------------ steps and claims are sealed too
+def _sql(q, args=()):
+    c = sqlite3.connect(operations.path())
+    c.execute(q, args)
+    c.commit()
+    c.close()
+    operations.reset()
+
+
+def _effect_step(oid, calls):
+    async def fn():
+        calls.append(1)  # stands for an external side effect (a payment, a sent message)
+        return {"sent": True}
+    from ops_env import run
+    return run(operations.step(oid, "send", fn))
+
+
+def test_deleted_completed_step_is_not_run_again(env):
+    oid = _registration()
+    calls = []
+    assert _effect_step(oid, calls)["replayed"] is False and calls == [1]
+    assert _effect_step(oid, calls)["replayed"] is True and calls == [1]
+    _sql("delete from op_steps where op_id = ?", (oid,))  # erase the record that the effect happened
+    with pytest.raises(operations.OpError, match="tampered"):
+        _effect_step(oid, calls)
+    assert calls == [1]  # the effect did not run a second time, also after a restart:
+    operations.reset()
+    with pytest.raises(operations.OpError, match="tampered"):
+        _effect_step(oid, calls)
+    assert calls == [1]
+
+
+def test_edited_step_row_is_not_run_again(env):
+    oid = _registration()
+    calls = []
+    _effect_step(oid, calls)
+    _sql("update op_steps set status = 'failed' where op_id = ?", (oid,))  # pretend nothing happened: retry allowed
+    with pytest.raises(operations.OpError, match="tampered"):
+        _effect_step(oid, calls)
+    _sql("update op_steps set status = 'done', result = '{\"sent\": false}' where op_id = ?", (oid,))  # forge result
+    with pytest.raises(operations.OpError, match="tampered"):
+        _effect_step(oid, calls)
+    assert calls == [1]
+
+
+def test_forged_step_row_is_refused(env):
+    oid = _registration()
+    _sql("insert into op_steps (op_id, step, status, holder, result, started) values (?, 'send', 'done', 'x', "
+         "'{\"sent\": true}', 0)", (oid,))  # claim the effect already happened, without the key
+    with pytest.raises(operations.OpError, match="tampered"):
+        _effect_step(oid, [])
+
+
+def _otp(k):
+    op = operations.create("otp", f"c{k}", {"parent": "op_x"})
+    return op["id"]
+
+
+def test_deleted_claim_cannot_be_handed_out_again(env):
+    a, b = _otp(1), _otp(2)
+    operations.transition(a, "received", reason="code", expect="waiting", claim="otp-mail:gmail:m-1")
+    with pytest.raises(operations.OpError, match="claimed"):
+        operations.transition(b, "received", reason="code", expect="waiting", claim="otp-mail:gmail:m-1")
+    _sql("delete from op_claims")  # erase the reservation of the mail
+    with pytest.raises(operations.OpError, match="tampered"):
+        operations.transition(b, "received", reason="code", expect="waiting", claim="otp-mail:gmail:m-1")
+    assert operations.get(b)["status"] == "waiting" and operations.verify(a) == (True, None)
+
+
+def test_edited_claim_row_is_refused(env):
+    a, b = _otp(1), _otp(2)
+    operations.transition(a, "received", reason="code", expect="waiting", claim="otp-mail:gmail:m-1")
+    _sql("update op_claims set op_id = ?", (b,))  # move the reservation to another challenge
+    with pytest.raises(operations.OpError, match="tampered"):
+        operations.transition(b, "received", reason="code", expect="waiting", claim="otp-mail:gmail:m-1")
+    assert operations.get(b)["status"] == "waiting"
+
+
+def test_bookkeeping_is_not_public(env):
+    a = _otp(1)
+    operations.transition(a, "received", reason="code", expect="waiting", claim="otp-mail:gmail:m-1")
+    assert "_claims" in operations.get(a)["data"] and "_claims" not in operations.public(operations.get(a))["data"]

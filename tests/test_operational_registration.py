@@ -13,24 +13,32 @@ from ops_env import H, MockWorker, run, setup
 
 ID = "owner@mail.example"
 POLICY = {"automation_allowed": True, "terms_url": "https://shop.example/terms",
-          "signup_url": "https://shop.example/signup", "identities": [ID], "max_per_day": 1,
-          "verify_url": "https://shop.example/account", "verify_text": "My account"}
+          "signup_url": "https://shop.example/signup", "identities": [ID], "max_per_day": 1}
+ME = "https://shop.example/api/v1/me"  # the stand-in service's "current authenticated user" API
 
 
 class SignupWorker(MockWorker):
-    """The signed mock worker, plus a service whose /account page shows the account only once it exists."""
+    """The signed mock worker, plus a service whose identity API answers for the session's account.
+    answer: "absent" (no account: 401 JSON), "exists", "page" (an HTML page that SHOWS the text and the identity,
+    which is not proof), "other" (a different account), "blocked" (state != active)."""
 
     def __init__(self):
         super().__init__()
-        self.account_exists, self.final = False, None
+        self.answer, self.final = "absent", None
 
     def __call__(self, request):
         r = super().__call__(request)
         if request.url.path != "/render":
             return r
         d = r.json()
-        if d.get("ok") and d["url"].startswith("https://shop.example/account"):
-            d["text"] = f"My account · {ID} · Sign out" if self.account_exists else "Sign in to continue"
+        if d.get("ok") and d["url"].startswith(ME):
+            d["text"] = {
+                "absent": json.dumps({"message": "401 Unauthorized"}),
+                "exists": json.dumps({"id": 7, "email": ID, "username": "owner", "state": "active"}),
+                "page": f"My account · {ID} · Sign out",
+                "other": json.dumps({"id": 8, "email": "someone@else.example", "state": "active"}),
+                "blocked": json.dumps({"id": 7, "email": ID, "state": "blocked"}),
+            }[self.answer]
             d["url"] = self.final or d["url"]
         return httpx.Response(200, json=d)
 
@@ -40,6 +48,8 @@ def env(tmp_path, monkeypatch):
     _, notes = setup(tmp_path, monkeypatch)
     w = SignupWorker()
     monkeypatch.setattr(bs, "WORKER_TRANSPORT", httpx.MockTransport(w))
+    monkeypatch.setitem(accounts.ACCOUNT_VERIFIERS, "shop.example",
+                        accounts.AccountVerifier(ME, ("email", "username"), (("state", "active"),)))
     c = TestClient(app)
     return tmp_path, w, notes, c
 
@@ -119,20 +129,20 @@ def test_owner_approves_then_completes_signup_in_session(env):
     assert not any("اكتمل تسجيل الحساب" in n["text"] for n in notes)
     with pytest.raises(operations.OpError, match="no_evidence"):
         operations.transition(op["id"], "active")
-    # the account does not exist yet at the service: the check reads the account page and refuses
+    # the account does not exist yet at the service: its identity API says so, and the check refuses
     v = c.post(f"/api/accounts-signup/registrations/{op['id']}/verify", headers=H)
     assert v.status_code == 200 and v.json()["registration"]["status"] == "owner_reported"
-    assert operations.get(op["id"])["data"]["verify_last"] == "verify_text_missing"
-    w.account_exists = True  # now the service shows the signed-in account page with the identity
+    assert operations.get(op["id"])["data"]["verify_last"] == "no_account_id"
+    w.answer = "exists"  # now the service's API returns the signed-in account with the identity
     v = c.post(f"/api/accounts-signup/registrations/{op['id']}/verify", headers=H)
     assert v.status_code == 200 and v.json()["registration"]["status"] == "active"
     op = operations.get(op["id"])
     ev = [x for x in op["receipts"] if (x.get("facts") or {}).get("evidence")]
-    assert ev[-1]["facts"]["evidence"] == "account_page_shows_identity"
-    checks = [x for x in op["receipts"] if "text_sha256" in (x.get("facts") or {}) and "evidence" not in x["facts"]]
-    assert [x["ok"] for x in checks] == [False, True]  # both attempts receipted, page content never stored
-    assert "My account" not in json.dumps(op["receipts"])
-    assert any(r["url"] == "https://shop.example/account" for r in w.renders)  # read with the captured session
+    assert ev[-1]["facts"]["evidence"] == "service_identity_api"
+    checks = [x for x in op["receipts"] if "body_sha256" in (x.get("facts") or {}) and "evidence" not in x["facts"]]
+    assert [x["ok"] for x in checks] == [False, True]  # both attempts receipted, the API answer never stored
+    assert checks[-1]["facts"]["matched_field"] == "email" and "Unauthorized" not in json.dumps(op["receipts"])
+    assert any(r["url"] == ME for r in w.renders)  # read with the captured session
     assert operations.verify(op["id"])[0] is True
     assert any("اكتمل تسجيل الحساب" in n["text"] and pw not in n["text"] for n in notes)
     # approving the same request again does nothing (claimed once); executing again creates nothing new
@@ -200,23 +210,61 @@ def test_done_without_signing_up_never_becomes_active(env):
         run(accounts.verify_registration(op["id"]))
 
 
-def test_verification_refuses_login_page_and_runs_from_the_sweep(env):
+@pytest.mark.parametrize("answer,final,why", [
+    ("page", None, "not_json"),  # a page showing the text and the identity is not proof any more
+    ("other", None, "identity_mismatch"),
+    ("blocked", None, "field_state_mismatch"),
+    ("exists", "https://shop.example/login", "redirected_off_endpoint"),
+    ("exists", "https://shop.example/api/v1/me/../other", "redirected_off_endpoint"),
+])
+def test_only_the_services_identity_api_proves_the_account(env, answer, final, why):
     _, w, notes, c = env
     _policy(c)
     accounts.request_registration("shop.example", ID)
     op, _ = _to_owner_reported(c, notes)
-    w.account_exists, w.final = True, "https://shop.example/login"  # redirected to sign-in: not the account
+    w.answer, w.final = answer, final
     run(accounts.verify_registration(op["id"]))
-    assert operations.get(op["id"])["data"]["verify_last"] == "landed_on_signup_or_login"
-    w.final = None
+    got = operations.get(op["id"])
+    assert got["status"] == "owner_reported" and got["data"]["verify_last"] == why
+    assert not any("اكتمل تسجيل" in n["text"] for n in notes)
+
+
+def test_verification_runs_from_the_sweep(env):
+    _, w, notes, c = env
+    _policy(c)
+    accounts.request_registration("shop.example", ID)
+    op, _ = _to_owner_reported(c, notes)
+    w.answer = "exists"
     out = run(operations.sweep_all())
     assert out["errors"] == [] and out["verified"] == 1 and operations.get(op["id"])["status"] == "active"
 
 
-def test_policy_must_define_an_independent_check(env):
+def test_service_without_a_trusted_verifier_is_never_claimed(env, monkeypatch):
+    _, w, notes, c = env
+    monkeypatch.delitem(accounts.ACCOUNT_VERIFIERS, "shop.example")
+    p = _policy(c)
+    assert p["policy"]["trusted_verifier"] is False
+    accounts.request_registration("shop.example", ID)
+    op, _ = _to_owner_reported(c, notes)
+    w.answer = "exists"  # even if the service would answer: no reviewed verifier, no claim
+    for _ in range(accounts.VERIFY_MAX_ATTEMPTS + 2):
+        run(operations.sweep_all())
+        run(accounts.verify_registration(op["id"]))
+    got = operations.get(op["id"])
+    assert got["status"] == "owner_reported" and got["data"]["verify_last"] == "no_trusted_verifier"
+    assert int(got["data"].get("verify_attempts") or 0) == 0 and not any(r["url"] == ME for r in w.renders)
+    assert sum("لا توجد لهذه الخدمة واجهة تحقق موثوقة" in n["text"] for n in notes) == 1  # told once
+    assert not any("اكتمل تسجيل" in n["text"] for n in notes)
+    with pytest.raises(operations.OpError, match="no_evidence"):
+        operations.transition(op["id"], "active")
+
+
+def test_verifiers_are_code_not_policy(env):
     _, _, _, c = env
-    for bad in ({"verify_url": ""}, {"verify_url": "https://other.example/account"},
-                {"verify_url": "https://shop.example/signup"}, {"verify_text": "x"}):
-        r = c.put("/api/accounts-signup/policy/shop.example", json={**POLICY, **bad}, headers=H)
-        assert r.status_code in (400, 409, 422), bad
-    assert accounts.signup_policy()["services"] == {}
+    # the owner cannot supply a check: extra fields are ignored and nothing like verify_url/verify_text is stored
+    p = _policy(c, verify_url="https://shop.example/account", verify_text="My account")["policy"]
+    assert "verify_url" not in p and "verify_text" not in p and p["trusted_verifier"] is True
+    gl = accounts.ACCOUNT_VERIFIERS["gitlab.com"]
+    assert gl.endpoint == "https://gitlab.com/api/v4/user" and gl.docs.startswith("https://docs.gitlab.com/")
+    for v in accounts.ACCOUNT_VERIFIERS.values():
+        assert v.endpoint.startswith("https://") and v.identity_fields

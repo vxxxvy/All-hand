@@ -29,6 +29,8 @@ Lifecycle and policy (operational autonomy, docs/architecture/OPERATIONAL_AUTONO
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -48,7 +50,8 @@ KNOWN = {
     "OPENROUTER_API_KEY": "models", "GEMINI_API_KEY": "models", "GROQ_API_KEY": "models",
 }
 MAX_VALUE = 8192
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
+_HELD = {"depth": 0, "fd": None}  # guarded by _LOCK (one thread at a time holds it)
 PRINCIPAL = re.compile(r"^(?:owner|server:[a-z_]{2,32}|role:[a-z_]{2,32})$")
 _SEEN: dict[str, str] = {}  # value -> name, for redact(); only values this process handled; never persisted
 MIN_REDACT = 6
@@ -87,6 +90,36 @@ def subkey(info: bytes) -> bytes:
     if len(kek) < 32 or info == b"agos-vault-v1":
         raise VaultError("vault_not_configured")
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=info).derive(kek.encode())
+
+
+@contextlib.contextmanager
+def _locked():
+    """One lock for every read and every change of the vault: a thread lock plus an exclusive flock on
+    <vault>.lock, so it also holds between processes (several workers on one data volume). Re-entrant within a
+    thread. access() holds it from loading the entry to decrypting it, and revoke()/set_policy()/put()/delete()
+    hold it for their whole change: once revoke() has returned, no read that observed the old entry can still
+    decrypt it."""
+    with _LOCK:
+        if _HELD["depth"] == 0:
+            p = path() + ".lock"
+            os.makedirs(os.path.dirname(p) or ".", mode=0o700, exist_ok=True)
+            fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            _HELD["fd"] = fd
+        _HELD["depth"] += 1
+        try:
+            yield
+        finally:
+            _HELD["depth"] -= 1
+            if _HELD["depth"] == 0:
+                fd, _HELD["fd"] = _HELD["fd"], None
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
 
 
 def _load() -> dict:
@@ -191,7 +224,7 @@ def put(name: str, value: str, actor: str = "owner", *, service: str | None = No
         raise VaultError("bad_expiry")
     nonce = os.urandom(12)
     ct = AESGCM(_key()).encrypt(nonce, value.encode(), name.encode())
-    with _LOCK:
+    with _locked():
         d = _load()
         prev = d["secrets"].get(name)
         live_prev = prev if prev and prev.get("ct") else None
@@ -266,21 +299,22 @@ def access(name: str, principal: str, purpose: str) -> str:
     if not configured():
         raise VaultError("vault_not_configured")
     purpose = " ".join(str(purpose or "").split())[:80] or "unspecified"
-    e = _load()["secrets"].get(name)
-    why = None
-    if not e:
-        why = "not_found"
-    elif e.get("status", "active") == "revoked" or not e.get("ct"):
-        why = "revoked"
-    elif e.get("expires") and e["expires"] <= time.time():
-        why = "expired"
-    elif principal != "owner" and principal not in readers_of(name, e):
-        why = "forbidden"
-    _append_audit({"name": name, "action": "read" if not why else "read_refused", "at": int(time.time()),
-                   "actor": principal[:24], "purpose": purpose, **({"reason": why} if why else {})})
-    if why:
-        raise VaultError(why)
-    return _decrypt(name, e)
+    with _locked():  # load, check, audit and decrypt as one step against revoke/policy changes (see _locked)
+        e = _load()["secrets"].get(name)
+        why = None
+        if not e:
+            why = "not_found"
+        elif e.get("status", "active") == "revoked" or not e.get("ct"):
+            why = "revoked"
+        elif e.get("expires") and e["expires"] <= time.time():
+            why = "expired"
+        elif principal != "owner" and principal not in readers_of(name, e):
+            why = "forbidden"
+        _append_audit({"name": name, "action": "read" if not why else "read_refused", "at": int(time.time()),
+                       "actor": principal[:24], "purpose": purpose, **({"reason": why} if why else {})})
+        if why:
+            raise VaultError(why)
+        return _decrypt(name, e)
 
 
 def read(name: str, principal: str, purpose: str) -> str | None:
@@ -296,17 +330,18 @@ def read(name: str, principal: str, purpose: str) -> str | None:
 
 def rotate(name: str, value: str, actor: str = "owner", expires: int | None = None) -> dict:
     """A new value for an existing secret: version + 1, the old fingerprint kept as previous_fp."""
-    e = _load()["secrets"].get(name)
-    if not e or not e.get("ct"):
-        raise VaultError("not_found")
-    if fingerprint((value or "").strip()) == e.get("fp"):
-        raise VaultError("same_value")
-    return put(name, value, actor, expires=expires, _action="rotate")
+    with _locked():  # the check and the write see the same entry (a revoke in between cannot be overwritten)
+        e = _load()["secrets"].get(name)
+        if not e or not e.get("ct"):
+            raise VaultError("not_found")
+        if fingerprint((value or "").strip()) == e.get("fp"):
+            raise VaultError("same_value")
+        return put(name, value, actor, expires=expires, _action="rotate")
 
 
 def revoke(name: str, actor: str = "owner", reason: str = "") -> bool:
     """Deletes the ciphertext, keeps a tombstone (name, fingerprint, revoked_at). Later reads are refused."""
-    with _LOCK:
+    with _locked():
         d = _load()
         e = d["secrets"].get(name)
         if not e or not e.get("ct"):
@@ -329,7 +364,7 @@ def set_policy(name: str, actor: str = "owner", *, service: str | None = None, r
         raise VaultError("bad_expiry")
     if service is not None and not re.match(r"^[a-z0-9_.:-]{1,60}$", service):
         raise VaultError("bad_service")
-    with _LOCK:
+    with _locked():
         d = _load()
         e = d["secrets"].get(name)
         if not e or not e.get("ct"):
@@ -358,7 +393,7 @@ def expiring(within_s: int = 86_400, now: float | None = None) -> list[dict]:
 
 
 def delete(name: str, actor: str = "owner") -> bool:
-    with _LOCK:
+    with _locked():
         d = _load()
         if name not in d["secrets"]:
             return False

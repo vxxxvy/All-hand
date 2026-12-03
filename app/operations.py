@@ -20,8 +20,12 @@ Integrity: every receipt carries HMAC-SHA256 with a key derived from AGOS_BYOK_K
 to this database), and every row carries `seal` = HMAC over (id, kind, owner, run, status, data, resume point,
 idem, receipt count, chain head). Someone who can rewrite this file but does not hold the KEK cannot change a status,
 rebuild the receipt chain, or drop trailing receipts without verify() failing; a write to a row whose seal does not
-match is refused (`tampered`). Without the KEK nothing here is written (fail closed). What it does not cover: an
-attacker with the KEK, or one who deletes or restores a whole row/file (rollback to an older, validly sealed state).
+match is refused (`tampered`). Without the KEK nothing here is written (fail closed).
+Steps and claims are sealed the same way, and each is also recorded in its operation's sealed row (data._steps,
+data._claims): editing a step or claim row breaks its seal; deleting one is detected because the sealed operation
+still names it. Either way the step is not run again and the claim is not handed out again (`tampered`).
+What it does not cover: an attacker with the KEK, or one who deletes or restores the operation row together with
+its steps/claims (or the whole file): rollback to an older, validly sealed state needs an anchor outside this host.
 
 Storage: SQLite (WAL) next to the vault on the data volume (AGOS_OPERATIONS_PATH). No production migration needed.
 Values that are secret (an OTP code) are never put in `data` in clear: callers seal them (seal()/unseal()).
@@ -97,9 +101,10 @@ def _db() -> sqlite3.Connection:
             create index if not exists ops_run on ops(run_id);
             create table if not exists op_steps (
               op_id text not null, step text not null, status text not null, holder text not null default '',
-              result text not null default '', started real not null, finished real, primary key (op_id, step));
+              result text not null default '', started real not null, finished real, seal text not null default '',
+              primary key (op_id, step));
             create table if not exists op_claims (
-              claim text primary key, op_id text not null, at real not null);
+              claim text primary key, op_id text not null, at real not null, seal text not null default '');
         """)
         try:
             os.chmod(p, 0o600)
@@ -178,6 +183,17 @@ def _locked(c, op_id: str) -> dict:
     return op
 
 
+def _mac(tag: bytes, *parts) -> str:
+    body = json.dumps(list(parts), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(_rkey(), tag + b"|" + body.encode(), hashlib.sha256).hexdigest()
+
+
+def _reseal(c, op: dict) -> None:
+    """Store op["data"] (bookkeeping such as _steps) and re-seal the row; no new receipt."""
+    c.execute("update ops set data = ?, updated = ?, seal = ? where id = ?",
+              (json.dumps(op["data"], ensure_ascii=False), time.time(), _seal_of(op), op["id"]))
+
+
 def _put(c, op: dict, led: receipts.Ledger) -> None:
     op = {**op, "receipts": led.export()}
     c.execute("update ops set status = ?, data = ?, resume_point = ?, receipts = ?, updated = ?, seal = ? where id = ?",
@@ -187,7 +203,8 @@ def _put(c, op: dict, led: receipts.Ledger) -> None:
 
 def public(op: dict) -> dict:
     """What an API, a log or a message may show: never sealed values, never the raw data of secret kinds."""
-    data = {k: v for k, v in (op.get("data") or {}).items() if not k.startswith("sealed") and k not in ("token_sha",)}
+    data = {k: v for k, v in (op.get("data") or {}).items()
+            if not k.startswith(("sealed", "_")) and k not in ("token_sha",)}
     try:
         summary = _ledger(op["id"], op.get("receipts") or []).summary()
     except (receipts.LedgerBroken, OpError) as e:
@@ -266,13 +283,10 @@ def transition(op_id: str, to: str, *, reason: str = "", data: dict | None = Non
         if to in SUCCESS.get(op["kind"], ()):
             if not (isinstance(evidence, dict) and evidence.get("ok") is True and evidence.get("check")):
                 raise OpError("no_evidence")  # no receipt, no claim
-        if claim is not None:
-            try:
-                c.execute("insert into op_claims (claim, op_id, at) values (?,?,?)",
-                          (hashlib.sha256(claim.encode()).hexdigest(), op_id, time.time()))
-            except sqlite3.IntegrityError as e:
-                raise OpError("claimed") from e
         new = {**op["data"], **(data or {})}
+        if claim is not None:
+            csha = _claim(c, op_id, claim)
+            new["_claims"] = sorted(set(op["data"].get("_claims") or []) | {csha})
         led = _ledger(op_id, op["receipts"])
         led.add("op.transition", op["kind"], True, input={"from": op["status"], "to": to, "reason": reason[:200]},
                 output=evidence or {}, facts={"from": op["status"], "to": to,
@@ -281,6 +295,29 @@ def transition(op_id: str, to: str, *, reason: str = "", data: dict | None = Non
         _put(c, {**op, "status": to, "data": json.loads(json.dumps(new, ensure_ascii=False)), "resume_point": rp[:200]},
              led)
     return get(op_id)
+
+
+def _claim(c, op_id: str, claim: str) -> str:
+    """Reserve `claim` for op_id inside the caller's transaction. OpError("claimed") when a validly sealed claim
+    exists; OpError("tampered") when the claim row was edited, or deleted while a sealed operation still names it."""
+    csha = hashlib.sha256(claim.encode()).hexdigest()
+    row = c.execute("select op_id, at, seal from op_claims where claim = ?", (csha,)).fetchone()
+    if row:
+        holder, at, seal_ = row
+        if not hmac.compare_digest(str(seal_ or ""), _mac(b"agos-op-claim", csha, holder, at)):
+            raise OpError("tampered")
+        raise OpError("claimed")
+    for other in c.execute(f"select {_COLS} from ops where data like ?", (f'%"{csha}"%',)).fetchall():
+        o = _row(other)
+        if csha in (o["data"].get("_claims") or []):
+            raise OpError("tampered")  # its claim row is gone but the sealed operation still holds the claim
+    at = time.time()
+    try:
+        c.execute("insert into op_claims (claim, op_id, at, seal) values (?,?,?,?)",
+                  (csha, op_id, at, _mac(b"agos-op-claim", csha, op_id, at)))
+    except sqlite3.IntegrityError as e:
+        raise OpError("claimed") from e
+    return csha
 
 
 def update_data(op_id: str, data: dict, *, note: str = "", resume_point: str | None = None) -> dict:
@@ -324,23 +361,63 @@ def verify(op_id: str) -> tuple[bool, int | None]:
 HOLDER = f"{os.uname().nodename}:{os.getpid()}:{secrets.token_hex(4)}"
 
 
+def _step_seal(op_id: str, name: str, status: str, result: str) -> str:
+    return _mac(b"agos-op-step", op_id, name, status, result)
+
+
+def _step_mark(status: str, result: str) -> dict:
+    return {"s": status, "r": hashlib.sha256((result or "").encode()).hexdigest()[:32]}
+
+
+def _step_row(c, op: dict, name: str):
+    """(status, result) of a step, checked against its own seal and against the sealed operation's record of it.
+    None when the step never started. OpError("tampered") when the row was edited or deleted."""
+    mark = (op["data"].get("_steps") or {}).get(name)
+    r = c.execute("select status, result, seal from op_steps where op_id = ? and step = ?", (op["id"], name)).fetchone()
+    if not r:
+        if mark:
+            raise OpError("tampered")  # deleted: the operation says it started
+        return None
+    st, res, seal_ = r
+    if (not hmac.compare_digest(str(seal_ or ""), _step_seal(op["id"], name, st, res or ""))
+            or mark != _step_mark(st, res or "")):
+        raise OpError("tampered")
+    return st, res
+
+
+def _write_step(c, op: dict, name: str, status: str, result: str, *, insert: bool = False, now: float | None = None):
+    seal_ = _step_seal(op["id"], name, status, result)
+    if insert:
+        c.execute("insert into op_steps (op_id, step, status, holder, result, started, seal) values (?,?,?,?,?,?,?)",
+                  (op["id"], name, status, HOLDER, result, now or time.time(), seal_))
+    elif status == "started":
+        c.execute("update op_steps set status=?, holder=?, result=?, started=?, finished=null, seal=? "
+                  "where op_id=? and step=?", (status, HOLDER, result, now or time.time(), seal_, op["id"], name))
+    else:
+        c.execute("update op_steps set status=?, result=?, finished=?, seal=? where op_id=? and step=?",
+                  (status, result, time.time(), seal_, op["id"], name))
+    op["data"] = {**op["data"], "_steps": {**(op["data"].get("_steps") or {}), name: _step_mark(status, result)}}
+    _reseal(c, op)
+
+
 async def step(op_id: str, name: str, fn, *, retry_failed: bool = True):
-    """Run `fn()` (async, returns a JSON-able result) at most once for (op, step). See the module docstring."""
+    """Run `fn()` (async, returns a JSON-able result) at most once for (op, step). See the module docstring.
+    A step row (or its record in the sealed operation) that was edited or deleted raises OpError("tampered"): the
+    step is not run again, exactly like in_doubt."""
     now = time.time()
     with _tx() as c:
-        r = c.execute("select status, holder, result from op_steps where op_id = ? and step = ?", (op_id, name)).fetchone()
-        if r:
-            st, holder, res = r
+        op = _locked(c, op_id)
+        got = _step_row(c, op, name)
+        if got:
+            st, res = got
             if st == "done":
                 return {"replayed": True, "result": json.loads(res or "null")}
             if st == "failed" and retry_failed:
-                c.execute("update op_steps set status='started', holder=?, started=?, finished=null where op_id=? and step=?",
-                          (HOLDER, now, op_id, name))
+                _write_step(c, op, name, "started", "", now=now)
             else:  # started elsewhere / unknown: whether it happened is unknown -> never repeated
                 raise OpError("in_doubt")
         else:
-            c.execute("insert into op_steps (op_id, step, status, holder, started) values (?,?,?,?,?)",
-                      (op_id, name, "started", HOLDER, now))
+            _write_step(c, op, name, "started", "", insert=True, now=now)
     try:
         out = await fn()
     except OpStepFailed as e:  # the step says nothing happened: it may run again
@@ -359,8 +436,11 @@ class OpStepFailed(Exception):
 
 def _finish_step(op_id: str, name: str, status: str, result) -> None:
     with _tx() as c:
-        c.execute("update op_steps set status=?, result=?, finished=? where op_id=? and step=?",
-                  (status, json.dumps(result, ensure_ascii=False, default=str), time.time(), op_id, name))
+        op = _locked(c, op_id)
+        got = _step_row(c, op, name)
+        if not got or got[0] != "started":
+            raise OpError("tampered")  # only a step this process started can finish
+        _write_step(c, op, name, status, json.dumps(result, ensure_ascii=False, default=str))
 
 
 def steps(op_id: str) -> list[dict]:

@@ -97,8 +97,7 @@ def test_capture_interrupted_midway_is_not_repeated(env):
     op_id = r["op"]["id"]
     operations.transition(op_id, "owner_done", reason="x")
     with operations._tx() as c:  # a capture that started and never recorded its end (killed in the middle)
-        c.execute("insert into op_steps (op_id, step, status, holder, started) values (?, 'capture', 'started', 'p0', ?)",
-                  (op_id, time.time()))
+        operations._write_step(c, operations._locked(c, op_id), "capture", "started", "", insert=True)
     out = run(bs.resume_handoff(op_id))
     assert out["status"] == "failed" and "in_doubt" in str(operations.get(op_id)["receipts"][-1])
     assert [s for s in bs.listing() if s.get("handoff") == op_id] == []

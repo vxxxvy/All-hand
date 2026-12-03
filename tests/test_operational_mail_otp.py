@@ -291,3 +291,22 @@ def test_claim_is_unique_across_processes(env, tmp_path):
     assert said.count("won") == 1 and said.count("claimed") == 3, (said, [e[-400:] for _, e in outs])
     operations.reset()
     assert sum(operations.get(o)["status"] == "received" for o in ops) == 1
+
+
+def test_mail_whose_reservation_was_deleted_is_not_reused(env):
+    import sqlite3
+
+    _, g, h = env
+    h2 = run(bs.request_handoff("https://shop.example/signin", "otp", run_id="run2"))
+    a = mail_otp.create_challenge(h["op"]["id"], ["shop.example"])
+    b = mail_otp.create_challenge(h2["op"]["id"], ["shop.example"])
+    g.add("m-1", "no-reply@shop.example", f"code: {CODE6}", at=time.time() + 2)
+    assert run(mail_otp.check(a["id"]))["status"] == "received"
+    c = sqlite3.connect(operations.path())
+    c.execute("delete from op_claims")  # someone with access to the file erases the reservation
+    c.commit()
+    c.close()
+    operations.reset()
+    got = run(mail_otp.check(b["id"]))
+    assert got["status"] == "waiting"  # the code of m-1 is not handed to a second challenge
+    assert any((r.get("facts") or {}).get("reason") == "claim_tampered" for r in operations.get(b["id"])["receipts"])

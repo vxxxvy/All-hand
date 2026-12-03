@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import email
 import email.policy
 import hashlib
@@ -169,6 +170,11 @@ async def check(challenge_id: str) -> dict:
         except operations.OpError as e:
             if str(e) == "claimed":
                 continue  # this mail already produced a code for another challenge
+            if str(e) == "tampered" and operations.verify(op["id"])[0]:
+                # the reservation of this mail was edited or deleted outside AGOS: never hand its code out again
+                with contextlib.suppress(operations.OpError):
+                    operations.receipt(op["id"], "otp.claim_refused", False, facts={"reason": "claim_tampered"})
+                continue
             op = operations.get(challenge_id)  # moved meanwhile (expired, cancelled, received by a parallel check)
             break
         vault.remember(f"OTP_{op['id'][3:].upper()}", code)  # redacted wherever it might show up (>= 6 chars)

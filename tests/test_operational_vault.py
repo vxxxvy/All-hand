@@ -201,3 +201,72 @@ def test_system_secret_readable_only_by_its_component(env):
     assert [e["action"] for e in log] == ["read"] + ["read_refused"] * 5
     assert vault.describe("GOOGLE_REFRESH_TOKEN")["effective_readers"] == ["server:google"]
     assert vault.exists("GOOGLE_REFRESH_TOKEN") and len(_audit_lines(env)) == len(_audit_lines(env))
+
+
+def test_revoke_cannot_complete_while_a_read_is_between_check_and_decrypt(env, monkeypatch):
+    """A read that has passed the policy check and written its audit entry is paused; revoke() runs meanwhile.
+    revoke() must wait for the read to finish (the read is ordered before it), and once revoke() has returned no
+    read can decrypt. Without one lock around check + decrypt, revoke() would finish first and the paused read
+    would still decrypt the old ciphertext afterwards."""
+    import threading
+
+    vault.put("SUPPLIER_API_KEY", VALUE, "owner", readers=["role:researcher"])
+    checked, release = threading.Event(), threading.Event()
+    real_audit = vault._append_audit
+    order = []
+
+    def audit(entry):
+        real_audit(entry)
+        if entry.get("action") == "read" and entry.get("actor") == "role:researcher" and not checked.is_set():
+            checked.set()
+            release.wait(10)  # the reader holds here: policy checked, audit written, not yet decrypted
+
+    monkeypatch.setattr(vault, "_append_audit", audit)
+    got = {}
+
+    def reader():
+        got["value"] = vault.access("SUPPLIER_API_KEY", "role:researcher", "race")
+        order.append("read_done")
+
+    def revoker():
+        vault.revoke("SUPPLIER_API_KEY", "owner", "race")
+        order.append("revoke_done")
+
+    t1 = threading.Thread(target=reader)
+    t1.start()
+    assert checked.wait(10)
+    t2 = threading.Thread(target=revoker)
+    t2.start()
+    t2.join(0.5)
+    assert t2.is_alive() and order == []  # revoke() waits for the read in progress
+    release.set()
+    t1.join(10)
+    t2.join(10)
+    assert order == ["read_done", "revoke_done"] and got["value"] == VALUE
+    with pytest.raises(vault.VaultError, match="revoked"):
+        vault.access("SUPPLIER_API_KEY", "role:researcher", "after revoke")
+    assert vault.read("SUPPLIER_API_KEY", "owner", "after revoke") is None
+
+
+def test_the_vault_lock_holds_across_processes(env):
+    """The lock is also a flock on <vault>.lock: a revoke from another process waits for a read in progress here,
+    and a read here after that revoke returned is refused."""
+    import os
+    import subprocess
+    import sys
+    import time
+
+    vault.put("SUPPLIER_API_KEY", VALUE, "owner")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = ("import sys\nfrom app import vault\nprint('start', flush=True)\n"
+              "print(vault.revoke('SUPPLIER_API_KEY', 'owner', 'other process'), flush=True)\n")
+    with vault._locked():  # what access() holds from its check to its decryption
+        p = subprocess.Popen([sys.executable, "-c", script], cwd=root, env={**os.environ, "PYTHONPATH": root},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert p.stdout.readline().strip() == "start"
+        time.sleep(0.7)
+        assert p.poll() is None  # blocked on the flock
+        assert vault.access("SUPPLIER_API_KEY", "owner", "inside the lock") == VALUE
+    out, err = p.communicate(timeout=30)
+    assert out.strip() == "True", err[-400:]
+    assert vault.read("SUPPLIER_API_KEY", "owner", "after the other process revoked") is None
