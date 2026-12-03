@@ -180,7 +180,7 @@ def test_secret_pending_survives_restart_value_goes_to_vault_only(bot, monkeypat
     value = _dummy("sup", "plier-", "Zq7", "-portal-", "9931")
     c = TestClient(app)
     _update(c, secret, 21, value)
-    assert vault.get("SUPPLIER_PORTAL_KEY") == value and started == []
+    assert vault.read("SUPPLIER_PORTAL_KEY", "owner", "test") == value and started == []
     assert bot.sent("deleteMessage")[-1] == {"chat_id": 555, "message_id": 1021}
     assert value.encode() not in db_bytes()
     assert value not in caplog.text and value not in json.dumps(bot.calls, ensure_ascii=False)
@@ -203,7 +203,7 @@ def test_sensitive_agent_question_answered_after_restart_stores_only_the_name(bo
     restart()
     otp = _dummy("83", "42", "11")
     _update(TestClient(app), secret, 31, otp)
-    assert vault.get("PORTAL_OTP") == otp
+    assert vault.read("PORTAL_OTP", "owner", "test") == otp
     a = rows("ask")[0]
     assert a["status"] == "answered" and a["sealed"] is None and json.loads(a["payload"])["vault_name"] == "PORTAL_OTP"
     assert otp.encode() not in db_bytes()

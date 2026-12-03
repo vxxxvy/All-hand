@@ -105,7 +105,7 @@ STATE_DOWN = "لم أستطع الوصول إلى سجل المحادثة الد
 # ------------------------------------------------------------------ config
 def _token() -> str | None:
     try:
-        return vault.get("TELEGRAM_BOT_TOKEN")
+        return vault.read("TELEGRAM_BOT_TOKEN", "server:telegram", "bot api")
     except vault.VaultError:
         return None
 
@@ -113,7 +113,7 @@ def _token() -> str | None:
 def link() -> dict | None:
     """The linked owner: {"chat_id", "user_id", "username", "owner", "memory_space", "provider", "at"}."""
     try:
-        raw = vault.get("TELEGRAM_LINK")
+        raw = vault.read("TELEGRAM_LINK", "server:telegram", "owner link")
     except vault.VaultError:
         return None
     try:
@@ -130,7 +130,10 @@ def _save_link(d: dict | None, actor: str = "telegram") -> None:
 
 
 def enabled() -> bool:
-    return bool(_token())
+    try:  # presence only: the token is decrypted (and audited) when it is used, not to answer "is it on"
+        return vault.exists("TELEGRAM_BOT_TOKEN")
+    except vault.VaultError:
+        return False
 
 
 def status() -> dict:
@@ -171,6 +174,8 @@ async def send(chat_id: int, text: str, buttons: list | None = None, idem: str |
     otherwise. `idem`: its stable key (the same key twice = one message). `retry=False`: a message that must not
     arrive late (a login code): if Telegram refuses it now it is cancelled, not retried. Raises tg_state.Unavailable
     if it cannot be stored: then nothing is sent."""
+    from . import vault as _vault
+    text = _vault.redact(text)  # a secret value the vault handled never leaves in a message
     if not idem:
         STATS["unkeyed_messages"] += 1  # durable and retried, but not de-duplicated against a caller's retry
         idem = "x:" + secrets.token_hex(8)
@@ -191,6 +196,25 @@ async def notify_owner(text: str, buttons: list | None = None, idem: str | None 
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
         return False
+
+
+_LINK_SECRET = re.compile(r"(?i)[?&](?:token|access_token|code|session|sid|key|password)=")
+
+
+def notify_event(text: str, idem: str, buttons: list | None = None) -> bool:
+    """An operations notice to the owner (a hand-off is ready, a registration ended, a credential expires, a task
+    stopped). Durable and de-duplicated by `idem` (notify_owner -> send). Refused if the text carries a link with a
+    credential-looking query parameter; vault values are redacted by send(). Returns True if scheduled."""
+    if _LINK_SECRET.search(text or ""):
+        STATS["refused_notices"] = STATS.get("refused_notices", 0) + 1
+        return False
+    if not (enabled() and link()):
+        return False
+    try:
+        asyncio.get_running_loop().create_task(notify_owner(text, buttons, idem=idem))
+    except RuntimeError:  # no running loop (a sync caller outside the app): the owner sees it in Settings
+        return False
+    return True
 
 
 # ------------------------------------------------------------------ admin API
@@ -329,7 +353,7 @@ async def _close_all_pending() -> None:
 async def webhook(request: Request, background: BackgroundTasks,
                   x_telegram_bot_api_secret_token: str | None = Header(default=None)):
     try:
-        want = vault.get("TELEGRAM_WEBHOOK_SECRET") if enabled() else None
+        want = vault.read("TELEGRAM_WEBHOOK_SECRET", "server:telegram", "webhook check") if enabled() else None
     except vault.VaultError:
         want = None
     if not want:

@@ -15,6 +15,7 @@ returned by a listing, or logged. Only reveal() returns one, to the signed-in ow
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,8 @@ import secrets as _secrets
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -312,7 +315,7 @@ def secret_value(aid: str, n: int, purpose: str, actor: str, run: str = "") -> s
             s["state"], s["reason"] = "expired", "انتهى تاريخ صلاحيته"
             _save(d)
             raise AccountError("spent")
-        v = vault.get(s["vault"])
+        v = vault.read(s["vault"], "server:accounts", purpose[:60] or "account secret")
         if v is None:
             raise AccountError("vault_missing")
         s["last_used"] = a["last_used"] = _now()
@@ -642,3 +645,468 @@ async def api_login_save(aid: str, lid: str, request: Request, x_admin_code: str
                 x.setdefault("history", []).append({"at": _now(), "state": "verified"})
         _save(d)
     return {"session": s, "account": get(aid)}
+
+
+# ------------------------------------------------------------------ service registration (owner-assisted)
+# A new account at a service, only where the owner has recorded that the service allows it, for an identity he
+# owns, and only after he approves that specific signup (AGOS Request "account.register"). Lifecycle in
+# app/operations.py (kind "registration"):
+#   pending --owner approves--> awaiting_owner (browser hand-off open: the owner completes the form, the terms, any
+#   CAPTCHA/OTP/MFA himself) --he presses done, a session is captured--> owner_reported --a service-specific
+#   verifier in ACCOUNT_VERIFIERS (code, reviewed; never owner-supplied text) reads the service's documented
+#   "current authenticated user" API with that session and gets back the same identity--> active.
+#   Otherwise: failed | revoked | in_doubt.
+# Neither the owner's "done", nor cookies, nor a page that shows some text is evidence that the account exists. A
+# service with no verifier stays owner_reported for good: AGOS does not claim the account was created.
+# AGOS never fills a signup form by itself, never solves a human check, never accepts terms for the owner, never uses
+# an identity or phone number the owner did not list, and never creates accounts in bulk (limits below).
+SIGNUP_MAX_PER_DAY = 3  # per service, hard cap (the policy may set fewer)
+SIGNUP_MAX_PER_DAY_ALL = 5
+OPEN_REG = ("pending", "awaiting_owner", "in_doubt", "owner_reported")
+VERIFY_MAX_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class AccountVerifier:
+    """How AGOS proves an account exists at one service: the service's documented endpoint that returns the
+    authenticated user for the session (the documentation link is kept with it). The answer must be a JSON object
+    from exactly that URL (no redirect), and one of `identity_fields` must equal the identity used for the signup.
+    `require` lists further exact field values (e.g. state == "active"). Only code adds verifiers."""
+    endpoint: str
+    identity_fields: tuple[str, ...]
+    require: tuple[tuple[str, object], ...] = ()
+    id_field: str = "id"
+    docs: str = ""
+
+
+ACCOUNT_VERIFIERS: dict[str, AccountVerifier] = {
+    # https://docs.gitlab.com/api/rest/authentication/ ("Session cookie": the API uses the _gitlab_session cookie
+    # set by signing in) and https://docs.gitlab.com/api/users/ (GET /user: the current user, with username,
+    # email, state). Not exercised against gitlab.com from this repository's tests.
+    "gitlab.com": AccountVerifier("https://gitlab.com/api/v4/user", ("email", "username"), (("state", "active"),),
+                                  docs="https://docs.gitlab.com/api/users/"),
+}
+ERR_AR.update({
+    "signup_not_allowed": "لا يوجد في سياسة التسجيل ما يسمح بإنشاء حساب آلي في هذه الخدمة؛ أضفها المالك أولًا.",
+    "terms_not_reviewed": "لم يسجّل المالك أنه راجع شروط الخدمة وأنها تسمح بالتسجيل الآلي.",
+    "identity_not_allowed": "هذا البريد/المعرّف ليس من الهويات التي أذن بها المالك لهذه الخدمة.",
+    "signup_limit": "بلغ حد التسجيلات اليومي؛ لا تُنشأ حسابات بالجملة.",
+    "registration_open": "يوجد طلب تسجيل مفتوح لهذه الخدمة وهذا المعرّف.",
+    "bad_registration": "طلب تسجيل غير صالح.", "bad_policy": "سياسة تسجيل غير صالحة.",
+    "registration_not_found": "عملية التسجيل غير موجودة.",
+    "no_trusted_verifier": "لا يوجد لهذه الخدمة متحقق موثوق (واجهة رسمية تعيد هوية الحساب)؛ يبقى التسجيل «أبلغ المالك بإكماله» ولن أدّعي إنشاء الحساب.",
+    "not_reported": "لم يُبلغ المالك بعد عن إكمال التسجيل.",
+    "registration_in_doubt": "توقفت خطوة من التسجيل سابقًا قبل أن يُعرف أثرها؛ لم تُكرَّر. راجعها يدويًا.",
+})
+
+
+def policy_path() -> str:
+    return os.path.join(os.path.dirname(vault.path()), "signup_policy.json")
+
+
+def signup_policy() -> dict:
+    """{"services": {site: {"automation_allowed", "terms_url", "terms_reviewed_by", "terms_reviewed_at",
+    "signup_url", "identities": [...], "max_per_day"}}}. Missing file or entry = deny."""
+    try:
+        with open(policy_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d.get("services"), dict) else {"services": {}}
+    except (OSError, ValueError):
+        return {"services": {}}
+
+
+def set_signup_policy(site: str, entry: dict | None, actor: str) -> dict:
+    """The owner records (or removes, entry=None) what a service allows. Setting automation_allowed records that
+    he reviewed the terms himself, when and where."""
+    site = norm_site(site)
+    d = signup_policy()
+    if entry is None:
+        d["services"].pop(site, None)
+    else:
+        ids = [str(i).strip()[:120] for i in (entry.get("identities") or []) if str(i).strip()][:10]
+        url, terms = str(entry.get("signup_url") or ""), str(entry.get("terms_url") or "")
+        if not re.match(r"^https://[^\s]{4,300}$", url) or not re.match(r"^https://[^\s]{4,300}$", terms) or not ids:
+            raise AccountError("bad_policy")
+        d["services"][site] = {"automation_allowed": entry.get("automation_allowed") is True, "terms_url": terms,
+                               "signup_url": url, "identities": ids,
+                               "max_per_day": max(1, min(SIGNUP_MAX_PER_DAY, int(entry.get("max_per_day") or 1))),
+                               "terms_reviewed_by": actor[:40], "terms_reviewed_at": _now()}
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(policy_path()) or ".", prefix=".signup.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, policy_path())
+    out = d["services"].get(site)
+    return {**out, "trusted_verifier": site in ACCOUNT_VERIFIERS} if out else {}
+
+
+def signup_check(site: str, identifier: str) -> dict:
+    """The policy entry if this signup may be asked for, else AccountError(<why>). Deterministic, no model."""
+    from . import operations  # noqa: PLC0415
+    site = norm_site(site)
+    p = signup_policy()["services"].get(site)
+    if not p or not p.get("automation_allowed"):
+        raise AccountError("signup_not_allowed")
+    if not (p.get("terms_reviewed_by") and p.get("terms_url")):
+        raise AccountError("terms_not_reviewed")
+    if (identifier or "").strip().lower() not in {i.lower() for i in p.get("identities") or []}:
+        raise AccountError("identity_not_allowed")
+    day = time.time() - 86_400
+    # every signup asked for in the last 24 h counts, except ones that failed before the owner approved them
+    regs = [o for o in operations.find("registration")
+            if o["created"] >= day and (o["status"] != "failed" or o["data"].get("approved"))]
+    if sum(1 for o in regs if o["data"].get("site") == site) >= min(SIGNUP_MAX_PER_DAY, int(p.get("max_per_day") or 1)) \
+            or len(regs) >= SIGNUP_MAX_PER_DAY_ALL:
+        raise AccountError("signup_limit")
+    return p
+
+
+def _reg(op_id: str) -> dict:
+    from . import operations  # noqa: PLC0415
+    op = operations.get(op_id)
+    if not op or op["kind"] != "registration":
+        raise AccountError("registration_not_found")
+    return op
+
+
+def request_registration(site: str, identifier: str, purpose: str = "", run_id: str = "",
+                         actor: str = "agent") -> dict:
+    """File the owner's decision for one signup. Returns {"op", "request", "duplicate"}; raises AccountError."""
+    from . import approvals, operations  # noqa: PLC0415
+    site, identifier = norm_site(site), (identifier or "").strip()[:120]
+    for o in operations.find("registration", status=OPEN_REG, site=site):
+        if o["data"].get("identifier", "").lower() == identifier.lower():
+            req = approvals.get(o["data"].get("request_id") or "")
+            return {"op": operations.public(o), "request": req, "duplicate": True}
+    p = signup_check(site, identifier)
+    op = operations.create("registration", f"تسجيل حساب في {SITE_NAMES.get(site, site)}",
+                           {"site": site, "identifier": identifier, "identifier_masked": _mask_id(identifier),
+                            "signup_url": p["signup_url"], "terms_url": p["terms_url"],
+                            "verifier": site if site in ACCOUNT_VERIFIERS else "", "verify_attempts": 0,
+                            "purpose": " ".join(str(purpose).split())[:300]},
+                           owner="owner", run_id=run_id, status="pending")
+    try:
+        req = approvals.create("account.register", f"تسجيل حساب في {site} بالمعرّف {_mask_id(identifier)}",
+                               {"op_id": op["id"]}, run_id)
+    except approvals.ApprovalError:
+        operations.transition(op["id"], "failed", reason="request could not be filed")
+        raise
+    operations.update_data(op["id"], {"request_id": req["id"]}, note="owner decision filed")
+    operations.receipt(op["id"], "registration.requested", True, input={"site": site},
+                       facts={"identifier": _mask_id(identifier), "request": req["id"], "by": actor[:24]})
+    return {"op": operations.public(operations.get(op["id"])), "request": req, "duplicate": False}
+
+
+def validate_registration(payload: dict) -> dict:
+    from .approvals import ApprovalError  # noqa: PLC0415
+    try:
+        op = _reg(str(payload.get("op_id") or ""))
+    except AccountError as e:
+        raise ApprovalError("bad_registration") from e
+    d = op["data"]
+    return {"op_id": op["id"], "site": d["site"], "identifier": d["identifier_masked"], "signup_url": d["signup_url"],
+            "terms_url": d["terms_url"], "purpose": d.get("purpose", "")}
+
+
+def _gen_password() -> str:
+    return _secrets.token_urlsafe(18) + "aA7!"
+
+
+async def execute_registration(req: dict, actor: str) -> dict:
+    """The owner approved one signup (claimed once by app/admin.py). Policy re-checked; the account record and a
+    generated password (vault only) are created; the signup page opens as a hand-off for the owner. Each step is
+    at most once (operations.step), so a restart in the middle does not create a second account or link."""
+    from . import browser_sessions as bs, operations  # noqa: PLC0415
+    op = _reg((req.get("payload") or {}).get("op_id", ""))
+    if op["status"] != "pending":
+        return {"op": operations.public(op), "already": True}
+    d = op["data"]
+    p = signup_policy()["services"].get(d["site"])
+    if not p or not p.get("automation_allowed") or d["identifier"].lower() not in {
+            i.lower() for i in p.get("identities") or []}:
+        operations.transition(op["id"], "failed", reason="policy changed before approval ran")
+        raise AccountError("signup_not_allowed")
+    operations.update_data(op["id"], {"approved": True, "approved_by": actor[:40]}, note="owner approved")
+
+    async def record():
+        a = create(d["site"], d["identifier"], login_url=d["signup_url"], actor=actor)
+        s = add_secret(a["id"], "password", _gen_password(), label="signup", source="generated", actor="agos",
+                       run=op["run_id"])
+        return {"account_id": a["id"], "secret_n": s["secret"]["n"]}
+
+    async def handoff():
+        try:
+            r = await bs.request_handoff(d["signup_url"], "signup", run_id=op["run_id"], allowed_domains=[d["site"]],
+                                         label=f"إكمال التسجيل في {d['site']}", purpose="signup",
+                                         idem=f"reg:{op['id']}:handoff", actor=actor)
+        except bs.SessionError as e:
+            raise operations.OpStepFailed(str(e)) from e
+        return {"handoff_op": r["op"]["id"]}
+    try:
+        acc = (await operations.step(op["id"], "record_account", record))["result"]
+        operations.update_data(op["id"], acc, note="account record and generated password (vault)")
+        h = (await operations.step(op["id"], "open_handoff", handoff, retry_failed=False))["result"]
+    except operations.OpError as e:  # a step stopped mid-way before: not repeated, the owner decides
+        operations.transition(op["id"], "in_doubt", reason=f"step {e}", expect=("pending", "awaiting_owner"))
+        raise AccountError("registration_in_doubt") from e
+    except operations.OpStepFailed as e:
+        _fail(op["id"], f"handoff: {e}")
+        raise AccountError(str(e)) from e
+    operations.transition(op["id"], "awaiting_owner", reason="hand-off open: the owner completes the signup",
+                          data=h, resume_point="await_owner_signup", expect="pending")
+    return {"op": operations.public(operations.get(op["id"])), "handoff": h["handoff_op"]}
+
+
+def _revoke_secrets(op: dict, why: str) -> None:
+    """The generated signup password: marked revoked in the registry and its vault value deleted (tombstone)."""
+    aid = op["data"].get("account_id")
+    if not aid:
+        return
+    with _LOCK:
+        a = _load()["accounts"].get(aid)
+    for s in (a or {}).get("secrets") or []:
+        if s.get("label") == "signup" and s.get("source") == "generated":
+            if s.get("state") in LIVE:
+                set_state(aid, s["n"], "revoked", why, actor="agos")
+            vault.revoke(s["vault"], "agos", why)
+
+
+def _fail(op_id: str, why: str) -> dict:
+    from . import operations, telegram  # noqa: PLC0415
+    op = operations.transition(op_id, "failed", reason=why[:200])
+    _revoke_secrets(op, "registration failed")
+    telegram.notify_event(f"لم يكتمل تسجيل الحساب في {op['data'].get('site')} ({why[:80]}). لم يُنشأ شيء آخر.",
+                          idem=f"reg:{op_id}:failed")
+    return op
+
+
+def on_handoff_end(h: dict) -> None:
+    """browser_sessions.HANDOFF_HOOKS: the owner's signup step ended. A resumed hand-off with a session for the
+    service only moves the registration to owner_reported: the account is not claimed until verify_registration()
+    finds it at the service."""
+    from . import browser_sessions as bs, operations, telegram  # noqa: PLC0415
+    from .research import domains  # noqa: PLC0415
+    if not h or h.get("kind") != "handoff":
+        return
+    for op in operations.find("registration", status=("awaiting_owner", "in_doubt"), handoff_op=h["id"]):
+        sid = h["data"].get("session_id") or ""
+        m = bs.describe(sid) if sid else None
+        site = op["data"]["site"]
+        ok = (h["status"] == "resumed" and m is not None and m.get("status") == "active"
+              and domains.url_allowed(f"https://{site}/", m.get("allowed_domains") or []))
+        if not ok:
+            _fail(op["id"], f"hand-off ended as {h['status']}")
+            continue
+        operations.transition(op["id"], "owner_reported", reason="the owner reported the signup done; not verified",
+                              data={"session_id": sid}, resume_point="verify")
+        telegram.notify_event(f"سجّلتُ أنك أنهيت خطوة التسجيل في {site}. سأتحقق من وجود الحساب لدى الخدمة قبل اعتباره "
+                              "نشطًا.", idem=f"reg:{op['id']}:reported")
+
+
+def _same_url(a: str, b: str) -> bool:
+    x, y = urlparse(a), urlparse(b)
+    return (x.scheme, (x.hostname or "").lower(), x.port, x.path.rstrip("/")) == \
+        (y.scheme, (y.hostname or "").lower(), y.port, y.path.rstrip("/"))
+
+
+def _check_identity(op: dict, v: AccountVerifier, res) -> tuple[bool, str, dict]:
+    """Deterministic: the service's own "current user" API, read with the registration's session, answered with a
+    JSON object for this exact URL whose identity field equals the identity used for the signup. Free text on a
+    page is never enough. Returns (ok, why, evidence facts: field names and hashes, never the answer itself)."""
+    d = op["data"]
+    raw = (getattr(res, "text", "") or "").strip()
+    final = getattr(res, "url", "") or ""
+    facts = {"verifier": d.get("verifier"), "endpoint": v.endpoint, "final_url": final.split("?")[0][:200],
+             "read_at": getattr(res, "read_at", ""), "method": getattr(res, "method", ""),
+             "body_sha256": hashlib.sha256(raw.encode()).hexdigest()[:16]}
+    if not res.ok:
+        return False, f"read_failed:{res.failure}", facts
+    if res.needs_human:
+        return False, f"needs_human:{res.needs_human}", facts
+    if not _same_url(final, v.endpoint):
+        return False, "redirected_off_endpoint", facts  # e.g. to a login page: the session is not signed in
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return False, "not_json", facts
+    if not isinstance(body, dict):
+        return False, "not_an_object", facts
+    if body.get(v.id_field) in (None, "", 0, False):
+        return False, "no_account_id", facts  # e.g. {"message": "401 Unauthorized"}
+    for k, want in v.require:
+        if body.get(k) != want:
+            return False, f"field_{k}_mismatch", facts
+    ident = d["identifier"].strip().casefold()
+    hit = next((f for f in v.identity_fields if isinstance(body.get(f), str) and body[f].strip().casefold() == ident),
+               None)
+    if not hit:
+        return False, "identity_mismatch", facts
+    facts.update(matched_field=hit, account_id_sha256=hashlib.sha256(str(body[v.id_field]).encode()).hexdigest()[:16])
+    return True, "", facts
+
+
+async def verify_registration(op_id: str, actor: str = "agos") -> dict:
+    """The only way to active: the service's verifier (ACCOUNT_VERIFIERS, code only) reads its identity endpoint
+    with the registration's own captured session (one audited read-only render, app/browser_sessions.use) and
+    _check_identity must pass. No verifier for the service: it stays owner_reported (no claim), nothing is counted.
+    A failed check leaves it owner_reported; after VERIFY_MAX_ATTEMPTS it fails and the secret is revoked."""
+    from . import browser_sessions as bs, operations, telegram  # noqa: PLC0415
+    op = _reg(op_id)
+    if op["status"] == "active":
+        return operations.public(op)
+    if op["status"] != "owner_reported":
+        raise AccountError("not_reported")
+    d = op["data"]
+    v = ACCOUNT_VERIFIERS.get(d.get("verifier") or "")
+    if v is None or d.get("verifier") != d.get("site"):
+        if d.get("verify_last") != "no_trusted_verifier":
+            operations.update_data(op_id, {"verify_last": "no_trusted_verifier"}, note="no trusted verifier")
+            operations.receipt(op_id, "registration.verify", False, input={"site": d.get("site")},
+                               facts={"reason": "no_trusted_verifier"})
+            telegram.notify_event(f"أبلغتَ بإكمال التسجيل في {d['site']}، لكن لا توجد لهذه الخدمة واجهة تحقق موثوقة "
+                                  "في AGOS، فلن أعتبر الحساب منشأً.", idem=f"reg:{op_id}:no_verifier")
+        return operations.public(operations.get(op_id))
+    res = await bs.use(d.get("session_id") or "", v.endpoint, run_id=op["run_id"], actor=f"{actor[:20]}:verify")
+    ok, why, facts = _check_identity(op, v, res)
+    n = int(d.get("verify_attempts") or 0) + 1
+    operations.receipt(op_id, "registration.verify", ok, input={"endpoint": v.endpoint, "attempt": n},
+                       facts={**facts, **({"reason": why} if why else {})})
+    if not ok:
+        operations.update_data(op_id, {"verify_attempts": n, "verify_last": why}, note="verification failed")
+        if n >= VERIFY_MAX_ATTEMPTS:
+            return operations.public(_fail(op_id, f"account not confirmed by the service ({why})"))
+        telegram.notify_event(f"لم تؤكد {d['site']} وجود الحساب بعد ({why}). أكمل التسجيل ثم أعد التحقق من الإعدادات.",
+                              idem=f"reg:{op_id}:verify:{n}")
+        return operations.public(operations.get(op_id))
+    try:
+        op = operations.transition(op_id, "active", reason="the service's identity API returned this account",
+                                   data={"verify_attempts": n, "verify_last": ""}, expect="owner_reported",
+                                   evidence={"check": "service_identity_api", "ok": True,
+                                             "session_id": d["session_id"], **facts})
+    except operations.OpError:  # another verifier got there first: its receipt stands
+        return operations.public(operations.get(op_id))
+    aid = d.get("account_id")
+    if aid:
+        log(aid, "registered", "أكدت واجهة الخدمة الرسمية هوية الحساب", actor="agos", run=op["run_id"])
+    telegram.notify_event(f"اكتمل تسجيل الحساب في {d['site']} ({d['identifier_masked']}): أكدت واجهة الخدمة الرسمية "
+                          "هوية الحساب.", idem=f"reg:{op_id}:active")
+    return operations.public(op)
+
+
+async def verify_pending() -> int:
+    """sweep_all: verify every owner_reported registration once per sweep."""
+    from . import operations  # noqa: PLC0415
+    n = 0
+    for op in operations.find("registration", status="owner_reported"):
+        try:
+            await verify_registration(op["id"])
+            n += 1
+        except AccountError:
+            pass
+    return n
+
+
+async def revoke_registration(op_id: str, actor: str) -> dict:
+    """Ends what AGOS holds for this registration: its generated secret and its browser session. The account at
+    the service itself is not deleted (the owner does that there)."""
+    from . import browser_sessions as bs, operations  # noqa: PLC0415
+    op = _reg(op_id)
+    if op["status"] == "revoked":
+        return operations.public(op)
+    h = op["data"].get("handoff_op")
+    if h:
+        try:
+            await bs.cancel_handoff(h, actor, "registration revoked")
+        except bs.SessionError:
+            pass
+    sid = op["data"].get("session_id")
+    if sid and (bs.describe(sid) or {}).get("status") == "active":
+        await bs.revoke(sid, actor)
+    op = operations.get(op_id)
+    if op["status"] != "revoked":
+        op = operations.transition(op_id, "revoked", reason=f"revoked by {actor[:24]}")
+    _revoke_secrets(op, "registration revoked")
+    return operations.public(op)
+
+
+def registration_password(handoff_op_id: str, actor: str) -> str:
+    """For the hand-off page's «type the generated password» button: server-side only, audited."""
+    from . import operations  # noqa: PLC0415
+    op = next(iter(operations.find("registration", status=("awaiting_owner",), handoff_op=handoff_op_id)), None)
+    if not op or not op["data"].get("account_id"):
+        raise AccountError("registration_not_found")
+    return secret_value(op["data"]["account_id"], int(op["data"]["secret_n"]), "signup_password_typed", actor,
+                        run=op["run_id"])
+
+
+async def account_register(spec) -> str:
+    """Agent tool: ask the owner to approve one signup. Nothing is created before he approves."""
+    from . import approvals  # noqa: PLC0415
+    try:
+        d = json.loads(spec) if isinstance(spec, str) else dict(spec or {})
+    except (ValueError, TypeError):
+        return 'خطأ: المدخل يجب أن يكون {"service": "example.com", "identifier": "owner@example.com"}.'
+    try:
+        r = request_registration(str(d.get("service") or ""), str(d.get("identifier") or ""),
+                                 str(d.get("purpose") or ""), approvals.RUN_ID.get())
+    except AccountError as e:
+        return f"خطأ: رُفض طلب التسجيل: {ERR_AR.get(str(e), str(e))} لم يُنشأ شيء."
+    except approvals.ApprovalError as e:
+        return f"خطأ: {approvals.ERR_AR.get(str(e), str(e))}. لم يُنشأ شيء."
+    rid = (r.get("request") or {}).get("id", "")
+    return (f"سُجّل الطلب {rid} في «طلبات AGOS»: تسجيل حساب في {r['op']['data']['site']} يحتاج موافقة المالك، "
+            "ثم يكمل المالك نموذج التسجيل والشروط وأي تحقق بنفسه في جلسة تسليم. لم يُنشأ أي حساب بعد؛ لا تقل إنه أُنشئ."
+            + ("" if r["op"]["data"].get("verifier") else
+               " لا توجد لهذه الخدمة واجهة تحقق موثوقة: حتى بعد إكمال المالك لن يُعدّ الحساب منشأً."))
+
+
+class PolicyIn(BaseModel):
+    automation_allowed: bool = False
+    terms_url: str = Field(min_length=8, max_length=300)
+    signup_url: str = Field(min_length=8, max_length=300)
+    identities: list[str] = Field(default_factory=list, max_length=10)
+    max_per_day: int = Field(1, ge=1, le=SIGNUP_MAX_PER_DAY)
+
+
+@router.get("/api/accounts-signup/policy")
+async def api_policy(request: Request, x_admin_code: str | None = Header(None)):
+    _owner(request, x_admin_code)
+    return signup_policy()
+
+
+@router.put("/api/accounts-signup/policy/{site}")
+async def api_policy_set(site: str, body: PolicyIn, request: Request, x_admin_code: str | None = Header(None)):
+    actor = _owner(request, x_admin_code)
+    return {"site": norm_site(site), "policy": _call(set_signup_policy, site, body.model_dump(), actor)}
+
+
+@router.delete("/api/accounts-signup/policy/{site}")
+async def api_policy_del(site: str, request: Request, x_admin_code: str | None = Header(None)):
+    actor = _owner(request, x_admin_code)
+    _call(set_signup_policy, site, None, actor)
+    return {"ok": True}
+
+
+@router.get("/api/accounts-signup/registrations")
+async def api_registrations(request: Request, x_admin_code: str | None = Header(None)):
+    from . import operations  # noqa: PLC0415
+    _owner(request, x_admin_code)
+    return {"registrations": [operations.public(o) for o in operations.find("registration")]}
+
+
+@router.post("/api/accounts-signup/registrations/{op_id}/revoke")
+async def api_registration_revoke(op_id: str, request: Request, x_admin_code: str | None = Header(None)):
+    actor = _owner(request, x_admin_code)
+    try:
+        return {"registration": await revoke_registration(op_id, actor)}
+    except AccountError as e:
+        raise HTTPException(404, ERR_AR.get(str(e), str(e))) from e
+
+
+@router.post("/api/accounts-signup/registrations/{op_id}/verify")
+async def api_registration_verify(op_id: str, request: Request, x_admin_code: str | None = Header(None)):
+    """Re-run the verification (after the owner finished the signup). It can never mark active by itself."""
+    actor = _owner(request, x_admin_code)
+    try:
+        return {"registration": await verify_registration(op_id, actor)}
+    except AccountError as e:
+        raise HTTPException(409, ERR_AR.get(str(e), str(e))) from e

@@ -73,7 +73,7 @@ def test_sign_in_flow_and_shared_profile(env):
     assert c.get("/api/runs", headers={"X-Client-Key": old_key}).status_code == 200
     assert c.get("/api/admin/session").status_code == 200  # the session opens the owner console without the code
     assert telegram.link()["user_id"] == 555000111  # the bot is linked to the owner's history
-    stored = vault.get("AUTH_SESSIONS")
+    stored = vault.read("AUTH_SESSIONS", "owner", "test")
     assert c.cookies.get(auth.COOKIE) not in stored  # only the hash is kept
     # a second device gets the same keys
     c2 = TestClient(main.app, base_url="https://testserver")

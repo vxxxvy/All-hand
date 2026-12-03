@@ -42,7 +42,7 @@ def test_vault_encrypts_and_never_returns_values(env):
     lst = c.get("/api/admin/secrets", headers=H)
     assert "brv-SECRET" not in lst.text and lst.json()["secrets"][0]["fingerprint"] == vault.fingerprint("brv-SECRET-123456")
     assert lst.json()["audit"][0]["action"] == "set"
-    assert vault.get("BRAVE_API_KEY") == "brv-SECRET-123456"  # server-side only
+    assert vault.read("BRAVE_API_KEY", "owner", "test") == "brv-SECRET-123456"  # server-side only
 
 
 def test_vault_binds_name_and_detects_key_change(env, monkeypatch):
@@ -51,10 +51,10 @@ def test_vault_binds_name_and_detects_key_change(env, monkeypatch):
     d["secrets"]["BRAVE_API_KEY"] = dict(d["secrets"]["GITHUB_TOKEN"])  # ciphertext moved to another name
     (env / "v" / "vault.json").write_text(json.dumps(d))
     with pytest.raises(vault.VaultError):
-        vault.get("BRAVE_API_KEY")
+        vault.read("BRAVE_API_KEY", "owner", "test")
     monkeypatch.setenv("AGOS_BYOK_KEK", "z" * 48)
     with pytest.raises(vault.VaultError):
-        vault.get("GITHUB_TOKEN")
+        vault.read("GITHUB_TOKEN", "owner", "test")
 
 
 def test_admin_gate(env, monkeypatch):
@@ -138,7 +138,7 @@ def test_google_oauth_pkce_mail_and_disconnect(env, monkeypatch):
     assert sent["to"] == "agos.test@gmail.com" and g.sent
     assert b"To: agos.test@gmail.com" in base64.urlsafe_b64decode(g.sent[0])
     out = c.post("/api/admin/google/disconnect", headers=H).json()
-    assert out["revoked_at_google"] and g.revoked == ["rt-SECRET"] and vault.get("GOOGLE_REFRESH_TOKEN") is None
+    assert out["revoked_at_google"] and g.revoked == ["rt-SECRET"] and vault.read("GOOGLE_REFRESH_TOKEN", "owner", "test") is None
     assert c.post("/api/admin/mail/test", headers=H).status_code == 409
 
 

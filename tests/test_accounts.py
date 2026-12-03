@@ -148,7 +148,7 @@ def test_password_in_chat_goes_to_the_account_not_to_a_task(env, monkeypatch):
     [acc] = accounts.listing()
     assert acc["site"] == "google.com" and acc["identifier"] == "owner.test@gmail.com" and acc["counts"]["live"] == 1
     full = accounts.get(acc["id"])
-    assert vault.get(next(iter(accounts._load()["accounts"].values()))["secrets"][0]["vault"]) == PW
+    assert vault.read(next(iter(accounts._load()["accounts"].values()))["secrets"][0]["vault"], "owner", "test") == PW
     assert full["secrets"][0]["source"] == "telegram"
 
 

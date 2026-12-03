@@ -102,6 +102,67 @@ async def put_secret(name: str, body: SecretIn, request: Request, x_admin_code: 
     return {"secret": _vault_call(vault.put, name, body.value, actor)}  # the value is never echoed back
 
 
+class RotateIn(BaseModel):
+    value: str = Field(min_length=1, max_length=vault.MAX_VALUE)
+    expires: int | None = None
+
+
+class RevokeIn(BaseModel):
+    reason: str = Field("", max_length=120)
+
+
+class PolicyIn(BaseModel):
+    service: str | None = Field(None, max_length=60)
+    readers: list[str] | None = Field(None, max_length=20)
+    expires: int | None = None
+    clear_expiry: bool = False
+
+
+_MANAGED = ("GOOGLE_REFRESH_TOKEN", "GOOGLE_ACCOUNT", "AUTH_SESSIONS", "OWNER_PROFILE", "TELEGRAM_LINK",
+            "TELEGRAM_WEBHOOK_SECRET")
+
+
+def _vault_kw(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except vault.VaultError as e:
+        code = 404 if str(e) == "not_found" else 400 if str(e).startswith(("bad_", "same_")) else 503
+        raise HTTPException(code, str(e)) from e
+
+
+@router.post("/api/admin/secrets/{name}/rotate")
+async def rotate_secret(name: str, body: RotateIn, request: Request, x_admin_code: str | None = Header(None)):
+    """A new value (version + 1). The value is never echoed back."""
+    actor = require_admin(request, x_admin_code)
+    if name in _MANAGED:
+        raise HTTPException(400, "يديره AGOS تلقائيًا ولا يُدوَّر يدويًا.")
+    return {"secret": _vault_kw(vault.rotate, name, body.value, actor, expires=body.expires)}
+
+
+@router.post("/api/admin/secrets/{name}/revoke")
+async def revoke_secret(name: str, body: RevokeIn, request: Request, x_admin_code: str | None = Header(None)):
+    """Deletes the value, keeps a tombstone; every later read is refused and audited."""
+    actor = require_admin(request, x_admin_code)
+    if name == "GOOGLE_REFRESH_TOKEN":
+        raise HTTPException(400, "افصل حساب Google من صفحته: يُلغى الرمز لدى Google أيضًا.")
+    if not _vault_kw(vault.revoke, name, actor, body.reason):
+        raise HTTPException(404, "غير موجود أو ملغى مسبقًا")
+    return {"secret": vault.describe(name)}
+
+
+@router.put("/api/admin/secrets/{name}/policy")
+async def secret_policy(name: str, body: PolicyIn, request: Request, x_admin_code: str | None = Header(None)):
+    actor = require_admin(request, x_admin_code)
+    return {"secret": _vault_kw(vault.set_policy, name, actor, service=body.service, readers=body.readers,
+                                expires=body.expires, clear_expiry=body.clear_expiry)}
+
+
+@router.get("/api/admin/vault/access-log")
+async def vault_access_log(request: Request, x_admin_code: str | None = Header(None), limit: int = 200):
+    require_admin(request, x_admin_code)
+    return {"log": vault.access_log(max(1, min(limit, 1000))), "expiring": _vault_call(vault.expiring)}
+
+
 @router.delete("/api/admin/secrets/{name}")
 async def delete_secret(name: str, request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
@@ -111,10 +172,23 @@ async def delete_secret(name: str, request: Request, x_admin_code: str | None = 
 
 
 # ------------------------------------------------------------------ Google OAuth 2.0 (Authorization Code + PKCE)
-def _client() -> tuple[str, str]:
-    cid = vault.get("GOOGLE_OAUTH_CLIENT_ID") or os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
-    sec = vault.get("GOOGLE_OAUTH_CLIENT_SECRET") or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+GOOGLE = "server:google"  # the vault principal of this Google client (app/vault.py readers_of)
+
+
+def _client(purpose: str = "oauth client") -> tuple[str, str]:
+    cid = vault.read("GOOGLE_OAUTH_CLIENT_ID", GOOGLE, purpose) or os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
+    sec = vault.read("GOOGLE_OAUTH_CLIENT_SECRET", GOOGLE, purpose) or os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
     return cid, sec
+
+
+def _client_configured() -> bool:
+    """Presence only: nothing decrypted."""
+    return ((vault.exists("GOOGLE_OAUTH_CLIENT_ID") or bool(os.environ.get("GOOGLE_OAUTH_CLIENT_ID")))
+            and (vault.exists("GOOGLE_OAUTH_CLIENT_SECRET") or bool(os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET"))))
+
+
+def google_account(purpose: str) -> dict:
+    return json.loads(vault.read("GOOGLE_ACCOUNT", GOOGLE, purpose) or "{}")
 
 
 def redirect_uri() -> str:
@@ -128,9 +202,8 @@ def _http(timeout: float = 20) -> httpx.AsyncClient:
 @router.get("/api/admin/google")
 async def google_status(request: Request, x_admin_code: str | None = Header(None)):
     require_admin(request, x_admin_code)
-    cid, sec = _client()
-    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
-    return {"client_configured": bool(cid and sec), "connected": bool(vault.get("GOOGLE_REFRESH_TOKEN")),
+    acct = google_account("status")
+    return {"client_configured": _client_configured(), "connected": vault.exists("GOOGLE_REFRESH_TOKEN"),
             "email": acct.get("email", ""), "scopes": acct.get("scopes", []), "connected_at": acct.get("connected_at"),
             "redirect_uri": redirect_uri(), "requested_scopes": list(SCOPES)}
 
@@ -186,10 +259,10 @@ async def access_token() -> str:
     """A fresh Google access token from the stored refresh token (cached until a minute before it expires)."""
     if _TOKEN.get("access") and time.time() < _TOKEN.get("exp", 0):
         return _TOKEN["access"]
-    refresh = vault.get("GOOGLE_REFRESH_TOKEN")
+    refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "refresh access token")
     if not refresh:
         raise HTTPException(409, "حساب Google غير مربوط.")
-    cid, sec = _client()
+    cid, sec = _client("refresh access token")
     async with _http() as c:
         r = await c.post(TOKEN_URL, data={"client_id": cid, "client_secret": sec, "refresh_token": refresh,
                                           "grant_type": "refresh_token"})
@@ -203,7 +276,7 @@ async def access_token() -> str:
 @router.post("/api/admin/google/disconnect")
 async def google_disconnect(request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
-    refresh = vault.get("GOOGLE_REFRESH_TOKEN")
+    refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "revoke at google")
     revoked = False
     if refresh:
         async with _http() as c:
@@ -246,7 +319,7 @@ async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_cod
 
 async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None) -> dict:
     """Sends one message from the connected account. Callers decide who may trigger it (owner-only routes)."""
-    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
+    acct = google_account("send mail")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
     tok = await access_token()
@@ -267,7 +340,7 @@ async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None
 async def mail_test(request: Request, x_admin_code: str | None = Header(None)):
     """Sends one message from the connected account to itself: proves sending works without mailing anyone else."""
     require_admin(request, x_admin_code)
-    acct = json.loads(vault.get("GOOGLE_ACCOUNT") or "{}")
+    acct = google_account("mail test")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
     r = await gmail_send(acct["email"], "AGOS Mail: رسالة اختبار",
@@ -312,7 +385,7 @@ async def execute_request(req_id: str, actor: str) -> dict:
     r = next((x for x in _appr(approvals.listing) if x["id"] == req_id), None)
     if not r:
         raise HTTPException(404, "الطلب غير موجود.")
-    if r["kind"] == "mail.send" and not vault.get("GOOGLE_REFRESH_TOKEN"):
+    if r["kind"] == "mail.send" and not vault.exists("GOOGLE_REFRESH_TOKEN"):
         raise HTTPException(409, "اربط حساب Google أولًا؛ الطلب باقٍ بانتظارك.")
     if r["kind"] == "tool.call":
         from . import tool_registry
@@ -337,6 +410,19 @@ async def execute_request(req_id: str, actor: str) -> dict:
             ok, out = await tool_registry.execute_approved(r)
             if not ok:  # recorded as failed by the handler below
                 raise HTTPException(502, out.get("error") or "تعذّر التنفيذ.")
+        elif r["kind"] == "account.register":  # owner-assisted signup: account record + hand-off, never auto-filled
+            from . import accounts
+            try:
+                out = await accounts.execute_registration(r, actor)
+            except accounts.AccountError as e:
+                raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
+        elif r["kind"] == "tool.promote":  # sha256 re-checked; any change cancels the approval
+            from . import toolsmith
+            try:
+                out = toolsmith.promote(r, actor)
+            except toolsmith.ToolsmithError as e:
+                raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
+                                    if str(e) == "hash_mismatch" else str(e)) from e
         elif r["kind"] in approvals.REVIEW_ONLY:  # the owner reviewed it: recorded, nothing is executed
             out = {"reviewed": True, "executed": False}
         elif r["kind"] == "whatsapp.send":
@@ -359,7 +445,22 @@ async def execute_request(req_id: str, actor: str) -> dict:
 def reject_request(req_id: str, actor: str, reason: str = "") -> dict:
     if not approvals.enabled():
         raise HTTPException(503, "مركز الطلبات غير مفعّل على هذا الخادم.")
-    return _appr(approvals.reject, req_id, actor, reason)
+    out = _appr(approvals.reject, req_id, actor, reason)
+    _rejected(out, actor)
+    return out
+
+
+def _rejected(r: dict, actor: str) -> None:
+    """A refused registration ends as failed; a refused promotion as rejected (both with a receipt)."""
+    from . import operations
+    op_id = (r.get("payload") or {}).get("op_id") or ""
+    try:
+        if r.get("kind") == "account.register":
+            operations.transition(op_id, "failed", reason=f"owner {actor[:24]} refused", expect=("pending",))
+        elif r.get("kind") == "tool.promote":
+            operations.transition(op_id, "rejected", reason=f"owner {actor[:24]} refused", expect=("awaiting_approval",))
+    except operations.OpError:
+        pass
 
 
 @router.post("/api/admin/requests/{req_id}/reject")

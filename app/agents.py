@@ -21,9 +21,10 @@ class Role:
 
 ROLES: dict[str, Role] = {r.id: r for r in [
     Role("researcher", "باحث", "يجمع المعلومات من الويب ويستشهد بالروابط. لا يخترع حقائق؛ إن لم يجد يقول ذلك.",
-         ("web_search", "research_sources", "fetch_url", "world_bank", "read_with_session", "ask_owner")),
+         ("web_search", "research_sources", "fetch_url", "world_bank", "read_with_session", "browser_handoff",
+          "account_register", "ask_owner")),
     Role("analyst", "محلل بيانات", "يحلل الأرقام والبيانات ويحسب بدقة بأداة الحساب بدل الحساب الذهني.",
-         ("calculate", "run_python", "web_search", "fetch_url", "world_bank", "ask_owner")),
+         ("calculate", "run_python", "web_search", "fetch_url", "world_bank", "toolsmith", "ask_owner")),
     Role("coder", "مبرمج", "يكتب كودًا صحيحًا وكاملًا ويختبره بتشغيله فعليًا قبل التسليم.",
          ("run_python", "run_shell", "write_file", "read_file")),
     Role("writer", "كاتب", "يكتب نصوصًا واضحة ومنظمة بلغة المستخدم: مقالات، رسائل، ملخصات، تقارير وخطط. يتحقق من كل رقم يكتبه بأداة الحساب.",

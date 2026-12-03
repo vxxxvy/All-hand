@@ -492,7 +492,7 @@ class _HttpSession:
         self.url = cfg["url"]
         self.headers = {}
         for k, vn in (cfg.get("headers") or {}).items():
-            v = vault.get(vn)
+            v = vault.read(vn, "server:mcp", "mcp header")
             if v:
                 self.headers[k] = v
         self.sid, self.version, self.next_id, self.client, self.ip = None, None, 0, None, None

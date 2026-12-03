@@ -53,13 +53,14 @@ async def lifespan(_app):
     # and keep the inbox / outbox moving (re-processes unfinished updates, retries unsent messages)
     tgr = asyncio.create_task(telegram_api.recover_loop()) if telegram_api.enabled() else None
     rev = asyncio.create_task(_effect_reviews_loop())
+    ops = asyncio.create_task(_operations_loop())
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
         from . import tool_contract
         tool_contract.snapshot()
     except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
         print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
     yield
-    for t in (mon, res, tgr, rev):
+    for t in (mon, res, tgr, rev, ops):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
@@ -78,6 +79,37 @@ async def _effect_reviews_loop(every: float = 600):
         except Exception as e:  # noqa: BLE001  ledger unavailable: the marks hold the slots; try again later
             print(f"effects review sweep failed: {type(e).__name__}", flush=True)
         await asyncio.sleep(every)
+
+
+async def _operations_loop(every: float = 60):
+    """Hand-offs, OTP challenges and expiry notices (app/operations.py sweep_all)."""
+    from . import operations
+    while True:
+        await asyncio.sleep(every)
+        r = await operations.sweep_all()
+        if r["errors"]:
+            print(f"operations sweep: {r['errors']}", flush=True)
+
+
+ENDED = ("done", "partial", "failed", "cancelled", "needs_input")  # not "interrupted"/"paused_*": those resume
+STOP_NOTICE = {"failed": "توقفت المهمة بسبب خطأ", "paused_quota": "توقفت المهمة: بلغت حصة النموذج حدها",
+               "paused_provider": "توقفت المهمة: مزود النموذج غير متاح"}
+
+
+async def run_ended(run) -> dict:
+    """A run stopped. If it ended for good, its hand-offs close and its task-scoped browser sessions are revoked.
+    A stop because of an error or a limit is told to the owner (Telegram runs already hear it from the bot)."""
+    out: dict = {}
+    if run.status in ENDED:
+        try:
+            from . import browser_sessions
+            out = await browser_sessions.close_for_run(run.id)
+        except Exception as e:  # noqa: BLE001  operations store unavailable: the sweep expires them anyway
+            out = {"error": type(e).__name__}
+    if run.status in STOP_NOTICE and getattr(run, "source", "") != "telegram":
+        from . import telegram
+        telegram.notify_event(f"{STOP_NOTICE[run.status]} ({run.id[:8]}).", idem=f"run:{run.id}:{run.status}")
+    return out
 
 
 async def shutdown_runs(wait: float = 10):
@@ -464,6 +496,7 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
             beat = asyncio.create_task(heartbeat()) if store.enabled() else None
             await Orchestrator(run, llm, persist=persist if store.enabled() else None,
                                prior=prior).execute()
+            await run_ended(run)
         finally:
             if beat:
                 beat.cancel()

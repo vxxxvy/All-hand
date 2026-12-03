@@ -76,15 +76,22 @@ ERR_AR = {
 
 
 # ------------------------------------------------------------------ config (vault only; never logged)
+def _exists(name: str) -> bool:
+    try:
+        return vault.exists(name)
+    except vault.VaultError:
+        return False
+
+
 def _secret(name: str) -> str:
     try:
-        return vault.get(name) or ""
+        return vault.read(name, "server:whatsapp", "cloud api") or ""
     except vault.VaultError:
         return ""
 
 
 def missing() -> list[str]:
-    return [n for n in REQUIRED if not _secret(n)]
+    return [n for n in REQUIRED if not _exists(n)]
 
 
 def enabled() -> bool:

@@ -516,7 +516,7 @@ def test_crash_after_secret_vaulted_completes_the_answer_without_the_value_in_st
     _ask(lk["owner"], qid="qs", sensitive="SUPPLIER_PORTAL_KEY")
     value = "".join(["sup", "plier-", "Zq7", "-portal-", "4411"])  # built at run time (gitleaks reads the source)
     feed(42, value, crash="secret.after_vault")
-    assert vault.get("SUPPLIER_PORTAL_KEY") == value
+    assert vault.read("SUPPLIER_PORTAL_KEY", "owner", "test") == value
     assert asyncio.run(tg_state.get_ask("qs", lk["owner"]))["status"] == "open"  # not answered yet
     assert rows("pending")[0]["status"] == "open"  # and the pointer still open: nothing lost
     restart()

@@ -26,7 +26,8 @@ import time
 
 RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("approvals_run_id", default="")
 KINDS = {"mail.send": "إرسال بريد", "tool.call": "تشغيل أداة", "browser.session_read": "قراءة بجلسة متصفح مصرّح بها",
-         "whatsapp.send": "رسالة واتساب", "effect.review": "مراجعة إجراء خارجي لم يُكرَّر"}
+         "whatsapp.send": "رسالة واتساب", "effect.review": "مراجعة إجراء خارجي لم يُكرَّر",
+         "account.register": "تسجيل حساب خدمة", "tool.promote": "ترقية أداة مولّدة"}
 # Kinds whose approval records the owner's decision and executes nothing (app/effects.py: replay_conflict, in_doubt).
 REVIEW_ONLY = ("effect.review",)
 MAX_TOOL_ARGS = 20_000
@@ -166,6 +167,12 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
         payload = validate_tool_call(payload)
     elif kind == "effect.review":
         payload = validate_effect_review(payload)
+    elif kind == "account.register":  # policy, identity and limits re-checked (app/accounts.py, registration)
+        from . import accounts
+        payload = accounts.validate_registration(payload)
+    elif kind == "tool.promote":  # the exact sha256 the owner decides on (app/toolsmith.py)
+        from . import toolsmith
+        payload = toolsmith.validate_request(payload)
     elif kind == "whatsapp.send":  # cost guard runs before anything is queued (app/whatsapp.py)
         from . import whatsapp
         payload = whatsapp.validate_request(payload)
@@ -177,6 +184,10 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
             same = next((r for r in pending if r["kind"] == kind and r.get("run_id") == run_id[:64]
                          and r["payload"].get("tool") == payload["tool"]
                          and r["payload"].get("args_sha") == payload["args_sha"]), None)
+            if same:
+                return dict(same, duplicate=True)
+        if kind in ("account.register", "tool.promote"):  # one open decision per operation
+            same = next((r for r in pending if r["kind"] == kind and r["payload"].get("op_id") == payload["op_id"]), None)
             if same:
                 return dict(same, duplicate=True)
         if kind == "effect.review":  # one per ledger slot, however often it is reported, pending or decided

@@ -934,6 +934,17 @@ def exec_allowed(tool: str, can_exec: bool) -> bool:
     if tool == "read_with_session":  # only where the owner has an active authorized browser session
         from . import approvals, browser_sessions
         return approvals.enabled() and bool(browser_sessions.status().get("active"))
+    if tool == "browser_handoff":  # only with the browser worker and an https public address for the owner's link
+        import os as _os
+        from . import browser_sessions
+        return browser_sessions.enabled() and (_os.environ.get("AGOS_PUBLIC_URL") or "").startswith("https://")
+    if tool == "account_register":  # only where the owner recorded at least one service that allows it
+        from . import accounts, approvals
+        return approvals.enabled() and any(p.get("automation_allowed")
+                                           for p in accounts.signup_policy()["services"].values())
+    if tool == "toolsmith":  # only where an isolation exists (never on the host)
+        from . import approvals, toolsmith
+        return approvals.enabled() and bool(toolsmith.isolation())
     if tool not in EXEC_TOOLS:
         return True
     return can_exec and (tool not in SANDBOX_ONLY or sandbox_on())
@@ -1044,6 +1055,21 @@ async def ask_owner(spec) -> str:
     return await telegram.ask(approvals.RUN_ID.get(), q, name)
 
 
+async def _browser_handoff(spec) -> str:
+    from . import browser_sessions
+    return await browser_sessions.browser_handoff(spec)
+
+
+async def _account_register(spec) -> str:
+    from . import accounts
+    return await accounts.account_register(spec)
+
+
+async def _toolsmith(spec) -> str:
+    from . import toolsmith
+    return await toolsmith.toolsmith(spec)
+
+
 TOOLS = {
     "ask_owner": {"fn": ask_owner, "arg": "spec",
                   "desc": "سؤال المالك أثناء العمل عبر Telegram وانتظار رده (حتى 20 دقيقة، و3 أسئلة كحد أقصى للمهمة). استخدمه فقط لمعلومة لا تُعرف إلا منه وتغيّر النتيجة. لكلمة مرور أو رمز تحقق أضف secret_name: تُحفظ القيمة في الخزنة ولا تصلك. المدخل: {\"spec\": {\"question\": \"...\"}} أو {\"spec\": {\"question\": \"...\", \"secret_name\": \"OTP_CODE\"}}"},
@@ -1066,7 +1092,14 @@ TOOLS = {
                       "desc": "اقتراح رسالة بريد على المالك. لا تُرسل شيئًا: تُسجَّل في «طلبات AGOS» ولا تُرسل إلا بعد موافقته. استخدمها فقط إذا طلب المستخدم صراحةً إرسال بريد. المدخل: {\"spec\": {\"to\": \"name@example.com\", \"subject\": \"...\", \"body\": \"...\"}}"},
     "read_with_session": {"fn": read_with_session, "arg": "url",
                           "desc": "قراءة صفحة تحتاج تسجيل دخول، بجلسة متصفح صرّح بها المالك لهذا النطاق. قراءة فقط، وكل قراءة تحتاج موافقة المالك في «طلبات AGOS»؛ بعد موافقته استدعِها مرة أخرى بالرابط نفسه لتحصل على النص. المدخل: {\"url\": \"https://...\"}"},
+    "browser_handoff": {"fn": _browser_handoff, "arg": "spec",
+                        "desc": "حين تحتاج صفحة إلى تسجيل دخول أو رمز تحقق أو تحقق بخطوتين أو CAPTCHA أو موافقة يدوية: تفتح الصفحة في جلسة متصفح معزولة للمهمة ويُرسل للمالك رابط قصير الأجل ليكمل الخطوة بنفسه، ثم تُستأنف المهمة بالجلسة نفسها. لا تحاول حل CAPTCHA أو تخمين رمز. المدخل: {\"spec\": {\"url\": \"https://...\", \"reason\": \"login|otp|mfa|captcha|approval\", \"purpose\": \"...\"}}"},
+    "account_register": {"fn": _account_register, "arg": "spec",
+                         "desc": "طلب تسجيل حساب جديد في خدمة، فقط إن أذن المالك بها في سياسة التسجيل وبهوية سمح بها. يُسجَّل طلب في «طلبات AGOS» ولا يُنشأ شيء قبل موافقته، ثم يكمل المالك النموذج والشروط وأي تحقق بنفسه. المدخل: {\"spec\": {\"service\": \"example.com\", \"identifier\": \"owner@example.com\", \"purpose\": \"...\"}}"},
+    "toolsmith": {"fn": _toolsmith, "arg": "spec",
+                  "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
+
 
 
 async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
@@ -1088,6 +1121,8 @@ async def call_builtin(name: str, args) -> str:
         return await ask_owner(args if isinstance(args, dict) and "question" in args else (val or {}))
     if name == "request_email":
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
+    if name in ("browser_handoff", "account_register", "toolsmith"):
+        return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:
             val = args
