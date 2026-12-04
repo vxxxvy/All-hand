@@ -1,35 +1,73 @@
 # خريطة الملفات
 
-- **الحالة:** `implemented` (وصف للكود الموجود على `main` بعد #399، `e4e4a43b`).
-- **التاريخ:** 2026-11-25.
-- **الأرشيف:** الأرشيف القديم (`archive/pre-reset-2026-11-24`، 2887 ملفًا) غير مشمول هنا. يُرجع إليه كمصدر أفكار فقط، مثل ملفات `docs/sql/v2/001–007`.
+- **الحالة:** وصف للكود الموجود، مولَّد من الكود نفسه: عدد الأسطر والسطر الأول من docstring كل وحدة.
+  مرجع الجرد فرع PR-B (`feat/rollback-anchor` عند `364adf05`)، وهو يحوي `main` (`69c7a824`) ثم #504 ثم #508.
+  الملفات غير الموجودة على `main` معلَّمة.
+- **التاريخ:** 2026-12-04. يحل محل نسخة 2026-11-25 (#399) التي كانت تصف 12 وحدة فقط من 46.
+- **ما لا تقوله هذه الخريطة:** أن الوحدة مختبرة حيًا أو منشورة. مرحلة كل مكون في `docs/PROJECT_STATUS.md`.
+- **التوليد:** سكربت قصير يقرأ `ast.get_docstring` لكل ملف في `app/*.py`؛ أعد تشغيله عند كل تغيير في الوحدات.
 
-| المسار | المسؤولية | من يستدعيه | ماذا يستدعي | حالته | التغييرات المقترحة |
-|---|---|---|---|---|---|
-| `app/main.py` | تطبيق FastAPI: `/health`، `/api/roles`، `/api/runs` (إنشاء، قائمة، جلب، إلغاء، أحداث SSE)، `/api/memory`، تقديم `web/` | uvicorn (Dockerfile) | orchestrator، llm، store، memory | يعمل. الملكية عبر `X-Client-Key` منذ #399 | لاحقًا: تقسيم إلى routers |
-| `app/orchestrator.py` | `Run` (حالة وأحداث في الذاكرة). التخطيط، وتعقيم الخطة إلى DAG، وتنفيذ المهام، والمدقق حتى 3 محاولات، والتجميع، والفحص النهائي. MAX_DEPTH=2، MAX_TASKS=10 | main | agents، llm، memory، store | يعمل. الحالة تضيع عند إعادة التشغيل | المرحلة 2: حالة دائمة، وخطوات قابلة للاستئناف، ونمط map |
-| `app/agents.py` | 9 أدوار وبروتوكول JSON للأفعال (MAX_STEPS=6) | orchestrator | tools، llm | يعمل | سجل أدوات بمستوى خطورة |
-| `app/llm.py` | عميل متوافق مع OpenAI. مزوّد مجاني (Pollinations) أو BYOK أو المنصة. حساب الاستهلاك. `extract_json` | orchestrator، agents، memory | httpx | يعمل. المجاني بطيء | إعادة محاولة مع backoff، وحساب التكلفة |
-| `app/tools.py` | `web_search` (Tavily ← Brave ← DDG ← Wikipedia)، و`fetch_url` مع فحص المضيف، و`run_python` بحدود موارد | agents | httpx، subprocess | يعمل. **`run_python` عملية فرعية على الخادم نفسه بحدود rlimit فقط، ومفعّل فقط لمزوّد المنصة أو مع `ALLOW_CODE_EXEC=1`**، و`fetch_url` يثبّت العنوان ويفحص كل تحويل (#399) | المرحلة 3: تنفيذ معزول |
-| `app/store.py` | حفظ المهام وجلبها من جدول `runs` في Supabase عبر PostgREST | orchestrator، main | httpx | يعمل. **مخطط الجدول غير موجود في المستودع** | `migrations/001_baseline.sql` (#401) |
-| `app/memory.py` | ذاكرة بترتيب BM25 مع تطبيع عربي، وجدول `memories`، ومساحة عبر `X-Memory-Space` (تجزئة) | main، orchestrator | llm، httpx | يعمل. يحفظ أحيانًا معلومات تافهة | PR #398 يضيف المصدر. لاحقًا: ربطها بالمالك |
-| `app/receipts.py` | سجل الإيصالات: إيصال لكل استدعاء أداة، سلسلة تجزئة SHA-256، بلا تعديل أو حذف، يُحفظ في `runs.data.receipts` ويُستأنف | agents (عبر contextvar)، orchestrator | sensitive | المرحلة أ | — |
-| `app/gates.py` | بوابات حتمية: `pre_tool` (مسار، رابط، حجم) و`post_tool` (ملف كُتب، رمز خروج، pytest/unittest، استيراد، صفحة قُرئت) | agents | — | المرحلة أ | — |
-| `app/verification_chain.py` | المدقق الرئيسي (ادعاءات ↔ إيصالات) والمفتش العام (المبادئ، الإيقاف، حالة التشغيل) | orchestrator | — | المرحلة أ | — |
-| `app/memory_hybrid.py` | ذاكرة هجينة: تضمين (fastembed متعدد اللغات أو hash احتياطي)، رسم معرفي حتمي + اقتراحات مُتحقق منها، مخزن Postgres/pgvector أو محلي، التعارض ودورة الحياة | memory، orchestrator، main | store، fastembed | يعمل محليًا وفي CI؛ 004 غير مطبقة على الإنتاج | `docs/architecture/MEMORY_HYBRID.md` |
-| `app/__init__.py` | حزمة | — | — | فارغ | — |
-| `web/index.html` | الصفحة الوحيدة | المتصفح | app.js، style.css | يعمل | المرحلة 1: هيكل التطبيق وثنائية اللغة |
-| `web/app.js` | الإعدادات في localStorage، الإنشاء، SSE، العرض، الذاكرة | index.html | API | يعمل | تقسيم إلى وحدات، وتوجيه بالمسارات |
-| `web/style.css` | تنسيق RTL بسيط (50 سطرًا) | index.html | — | يعمل | نظام تصميم بمتغيرات CSS |
-| `tests/test_core.py` | اختبارات التخطيط والتعقيم والأدوات و`extract_json` | pytest | app.* | ناجحة | — |
-| `tests/test_memory.py` | اختبارات الترتيب والاسترجاع والتعقيم | pytest | app.memory | ناجحة | — |
-| `tests/test_ownership.py` | العزل حسب المالك، وإعادة التوجيه في `fetch_url` | pytest | app.main | موجود منذ #399 | — |
-| `docs/RESET_REPORT.md` | تقرير إعادة الضبط في 2026-11-24 | — | — | تاريخي | ملاحظة: التوجيه الجديد يسمح بمجلد docs موسّع |
-| `docs/MEMORY_DESIGN.md` | تصميم الذاكرة ومخطط `memories` | — | — | مطابق للكود | ينقل المخطط إلى migrations |
-| `docs/INTAKE_REPORT.md` وملفات `docs/product/*` و`docs/architecture/*` و`docs/roadmap/*` | وثائق المرحلة 0 | — | — | جديدة | — |
-| `Dockerfile` | صورة Python وuvicorn | Render | requirements | يعمل | — |
-| `.github/workflows/ci.yml` | pytest وبناء Docker | GitHub Actions | — | يعمل | إضافة ruff، واختبار واجهة لاحقًا |
-| `requirements.txt` / `requirements-dev.txt` | الاعتماديات | Docker، CI | — | — | — |
-| `README.md` | تعريف وتشغيل | — | — | — | قسم الوثائق |
-| غير موجود: `render.yaml` | — | — | — | إعدادات Render ليست في المستودع | توثيقها في `docs/operations/DEPLOYMENT.md` |
-| غير موجود: `migrations/` | — | — | — | غير موجود على `main`. PR #398 يضيف `002_memory_provenance.sql` | المرحلة 1 |
+## الوحدات (`app/`)
+
+| المسار | الأسطر | المسؤولية (السطر الأول من docstring، كما في الكود) |
+|---|---|---|
+| `app/__init__.py` | 1 | All-hand: an orchestrator agent that plans, runs many specialist agents and verifies their work. |
+| `app/accounts.py` | 1117 | AGOS Operations (عمليات AGOS): the registry of the sites and accounts AGOS works with for the owner. |
+| `app/admin.py` | 469 | Owner (instance admin) API: secrets vault, Google account (OAuth 2.0 + PKCE) and AGOS Mail (Gmail API). |
+| `app/agents.py` | 268 | Specialist agents. A role is data (prompt + tools); every subtask spawns a fresh agent instance. |
+| `app/anchor.py` ⟵ في الفروع المكدسة فقط (#504/#508) | 425 | AGOS rollback/replay protection: an external monotonic anchor (PR-B, docs/architecture/ADR-0002-ROLLBACK-ANCHOR.md). |
+| `app/approvals.py` | 308 | AGOS Requests (طلبات AGOS): actions with outside effects wait here for the owner's explicit approval. |
+| `app/assumptions.py` | 201 | Assumptions a study depends on (the budget first), which results depend on them, and what a change affects. |
+| `app/auth.py` | 298 | Owner sign-in: the owner's Telegram ID, then a one-time code that AGOS sends through the owner's bot. |
+| `app/browser_sessions.py` | 1160 | Authorized browser sessions (جلسات المتصفح المصرّح بها), app side. Design: docs/research/BROWSER_SESSIONS.md. |
+| `app/effects.py` | 642 | The external side-effect ledger: a run chain never does the same external action twice. |
+| `app/exec_guard.py` | 590 | Exec guard: who may run code in the sandbox, how much, and when the host is too busy for more. |
+| `app/export.py` | 138 | Turn a run into a standalone report file the user can keep (Markdown), built only from what the |
+| `app/final_review.py` | 209 | Final review of a report longer than one reviewer request can hold. |
+| `app/finmodel.py` | 374 | Deterministic financial model: agents state assumptions, the code does the arithmetic. |
+| `app/formats.py` | 406 | The run's report as a real office file: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF or CSV. |
+| `app/gates.py` | 186 | Deterministic gates around every tool call (docs/architecture/VERIFICATION_CHAIN.md, section 2). |
+| `app/intake.py` | 119 | Intake brief: what the request says, what it leaves out, and whether the team can start without guessing. |
+| `app/key_authority.py` ⟵ في الفروع المكدسة فقط (#504/#508) | 800 | AGOS key authority: who holds the keys that protect secrets at rest and the keys that sign operations/receipts. |
+| `app/key_migration.py` ⟵ في الفروع المكدسة فقط (#504/#508) | 357 | Move an instance from the legacy KEK root (AGOS_BYOK_KEK) to the external key authority (app/key_authority.py). |
+| `app/llm.py` | 557 | Model access: any OpenAI-compatible chat endpoint. |
+| `app/mail_otp.py` | 336 | Verification codes from mail (رموز التحقق من البريد), bound to one active verification request. |
+| `app/main.py` | 798 | HTTP API + static UI. |
+| `app/mcp_client.py` | 660 | MCP (Model Context Protocol) client: owner-configured MCP servers whose tools join the AGOS tool registry. |
+| `app/memory.py` | 738 | Long-term memory for the orchestrator. |
+| `app/memory_hybrid.py` | 749 | Hybrid memory: a vector index and a knowledge graph over the orchestrator's memory items (public.memories). |
+| `app/monitor.py` | 177 | Production monitor (P6): checks each component every MONITOR_INTERVAL_S and alerts the owner on changes. |
+| `app/operations.py` | 917 | Durable operations journal (سجل العمليات الدائم): the one store for owner-facing operations that are not a run's |
+| `app/orchestrator.py` | 1812 | The orchestrator: plan -> dispatch specialist agents in parallel -> verify -> retry -> synthesize. |
+| `app/providers.py` | 242 | Free-first model router: every free provider the owner configured, tried in order, with failover. |
+| `app/quality.py` | 358 | Checks a result's figures against the world they describe, and classifies what a previous result may pass on. |
+| `app/receipts.py` | 158 | Receipt Ledger: tamper-evident proof of what really happened in a run (docs/architecture/VERIFICATION_CHAIN.md). |
+| `app/report.py` | 194 | Final Report Builder: the final report is assembled from saved, already-reviewed results, section by section. |
+| `app/resumer.py` | 173 | Auto-resume: a run paused because its model quota ran out continues by itself when the quota comes back. |
+| `app/sandbox.py` | 113 | Client of the AGOS execution sandbox (sandbox_worker/): a separate container with no network and no secrets. |
+| `app/sensitive.py` | 150 | Sensitive-content detector (كاشف المعلومات الحساسة). Pure code, no model call: a message that carries a password, |
+| `app/store.py` | 165 | Run persistence: in-memory for live runs, Supabase (PostgREST) for history when configured. |
+| `app/telegram.py` | 1783 | Telegram: the owner's two-way channel to AGOS (a bot the owner creates with BotFather and owns). |
+| `app/tg_state.py` | 1324 | Persistent Telegram state: what the owner's chat is waiting for, outside the life of any process or agent. |
+| `app/tool_admin.py` | 141 | Owner API for the tool registry and MCP servers (Settings → حساب AGOS → الأدوات والصلاحيات). |
+| `app/tool_contract.py` | 616 | The contract of every tool (rule 5: a permanent tool registry), enforced on every call by `tool_registry.call`. |
+| `app/tool_registry.py` | 528 | AGOS tool registry: every tool an agent can call, its permission tier, and the one gate all calls go through. |
+| `app/tools.py` | 1130 | Real tools the agents can call. Each returns plain text (truncated) and never raises. |
+| `app/toolsmith.py` | 414 | Generated tools (الأدوات المولّدة): an agent writes a small Python tool, AGOS tests it in isolation, the owner |
+| `app/vault.py` | 748 | AGOS secrets vault: write-only secrets for the instance's integrations (Google OAuth, WhatsApp Cloud API, search keys). |
+| `app/verification_chain.py` | 494 | Hierarchical verification: Worker -> Supervisor -> Chief Auditor -> Inspector General. |
+| `app/whatsapp.py` | 568 | AGOS WhatsApp: the official WhatsApp Cloud API (Meta Graph API) for the owner's own business number. |
+
+## خارج `app/`
+
+| المسار | المسؤولية |
+|---|---|
+| `migrations/001–007` (+ `.down.sql`) | مخطط Postgres: runs والذاكرة، Telegram، الذاكرة الهجينة (pgvector)، سجل الآثار `run_effects` (006)، بصمة جرد المفاتيح (007، في #504) |
+| `web/` (`index.html`، `app.js`، `shell.js`) | الواجهة الكلاسيكية (`/classic`) |
+| `ui/` ← `web/v4/` | الواجهة v4 (React + Vite)؛ `npm run build` يكتب الحزمة في `web/v4` |
+| `browser_worker/` | عامل المتصفح المعزول (جلسات المالك، التسليم اليدوي لتسجيل الدخول) |
+| `sandbox_worker/` | عامل التنفيذ المعزول (run_python/run_shell، الأدوات المولدة) |
+| `deploy/` | ملفات النشر وفحوص الإنتاج (`p1_1_verify.sh`، `OFFSITE.md`) |
+| `tests/` | 87 ملف اختبار (1009 دالة اختبار على فرع PR-B)، منها تكامل حقيقي مع Postgres وPostgREST وVault |
+| `docs/architecture/` | المعمارية وقرارات ADR-0001 (سلطة المفاتيح) وADR-0002 (مرساة الرجوع) |
+| `docs/ops/` | تشغيل: تدوير المفاتيح، مرساة الرجوع، الوصول للخادم، سجل النشر |
