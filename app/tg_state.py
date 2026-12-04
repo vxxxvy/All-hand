@@ -81,6 +81,7 @@ LEASE = float(os.environ.get("AGOS_TG_LEASE") or 60)
 MAX_ATTEMPTS = 3  # an update that failed this many times is given up (owner told), never looped on
 OUT_MAX_ATTEMPTS = 8  # outbox: retries with backoff, then "dead" (kept, visible in /health)
 TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests only
+SCAN_PAGE = 1000  # rows asked per page by scan() (PostgREST db-max-rows may return fewer: still read to the end)
 _STATE = {"backend": None, "reason": None, "last_error": None, "checked_at": 0.0, "cutover": None}
 _SQL_LOCK = threading.Lock()
 
@@ -167,8 +168,19 @@ def unseal(token: str | None, aad: str):
     if not token:
         return None
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.exceptions import InvalidTag
+    from . import vault
     raw = base64.b64decode(token.split(":", 1)[1])
-    return json.loads(AESGCM(_key()).decrypt(raw[:12], raw[12:], aad.encode()))
+    try:  # reading never creates a key (a dry run / a fresh domain writes nothing)
+        keys = vault.subkeys(KEY_INFO)
+    except vault.VaultError:
+        raise Unavailable("vault_not_configured") from None
+    for k in keys:  # current key, then the legacy one inside the migration window
+        try:
+            return json.loads(AESGCM(k).decrypt(raw[:12], raw[12:], aad.encode()))
+        except InvalidTag:
+            continue
+    raise InvalidTag()
 
 
 def question_hash(question: str, sensitive_name: str | None = None) -> str:
@@ -235,12 +247,16 @@ class SQLiteBackend:
         self.path = path
         d = os.path.dirname(path) or "."
         os.makedirs(d, mode=0o700, exist_ok=True)
-        with self._conn() as c:
+        c = self._conn()
+        try:  # closed explicitly: a connection left to the garbage collector checkpoints the WAL at a random time
             have = {r[1] for r in c.execute("pragma table_info(telegram_state)")}
             if have and "attempts" not in have:  # a file written by the first version of this module
                 c.execute("alter table telegram_state add column attempts integer not null default 0")
                 c.execute("alter table telegram_state add column next_at text")
             c.executescript(SQLITE_DDL)
+            c.commit()
+        finally:
+            c.close()
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -303,6 +319,18 @@ class SQLiteBackend:
             c.execute(f"insert into telegram_state ({cols}) values ({','.join('?' * len(r))}) "
                       f"on conflict(key) do update set {sets}", list(r.values()))
         await asyncio.to_thread(self._run, fn)
+
+    async def scan(self, select: str = "*") -> tuple[list[dict], dict]:
+        """Every row, in one transaction (the count and the rows come from the same snapshot): no limit."""
+        def fn(c):
+            n = c.execute("select count(*) from telegram_state").fetchone()[0]
+            rows = [self._out(x) for x in c.execute("select * from telegram_state order by key").fetchall()]
+            return n, rows
+        n, rows = await asyncio.to_thread(self._run, fn)
+        if len(rows) != n:
+            from .key_authority import IncompleteRead
+            raise IncompleteRead(f"sqlite: read {len(rows)} rows, {n} counted")
+        return rows, {"rows": n, "pages": 1, "complete": True}
 
     async def select(self, filters: dict, limit: int = 200, order: str = "created_at") -> list[dict]:
         w, a = _where(filters)
@@ -410,6 +438,24 @@ class PostgRESTBackend:
         r = await self._req("POST", json_body=row, prefer="resolution=merge-duplicates,return=minimal")
         if r.status_code >= 300:
             raise Unavailable(f"postgrest: HTTP {r.status_code}")
+
+    async def scan(self, select: str = "*") -> tuple[list[dict], dict]:
+        """Every row with a proof of completeness (key_authority.pgrest_scan), else IncompleteRead. GET only."""
+        from . import key_authority
+
+        async def req(params, prefer):
+            return await self._req("GET", params, prefer=prefer)
+
+        async def fingerprint():
+            kw = {"transport": TRANSPORT} if TRANSPORT else {}
+            try:
+                async with httpx.AsyncClient(timeout=key_authority.fp_timeout(), **kw) as c:
+                    return await c.get(f"{self.url}/rest/v1/rpc/agos_scan_fingerprint", headers=self._h(),
+                                       params={"p_table": TABLE})
+            except httpx.HTTPError as e:
+                raise Unavailable(f"postgrest: {type(e).__name__}") from None
+        return await key_authority.pgrest_scan(req, select, pk="key", page=SCAN_PAGE, fingerprint=fingerprint,
+                                               table=TABLE)
 
     async def select(self, filters: dict, limit: int = 200, order: str = "created_at") -> list[dict]:
         r = await self._req("GET", {**self._params(filters), "select": "*", "order": f"{order}.asc", "limit": str(limit)})
@@ -1181,3 +1227,98 @@ if __name__ == "__main__":  # python -m app.tg_state probe
     r = asyncio.run(probe())
     print(json.dumps(r, ensure_ascii=False))
     sys.exit(0 if r["ok"] else 1)
+
+
+# ------------------------------------------------------------------ key inventory / migration (app/key_migration.py)
+def _opens(token: str, aad: str):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = base64.b64decode(token.split(":", 1)[1])
+    return lambda k: AESGCM(k).decrypt(raw[:12], raw[12:], aad.encode()) is not None
+
+
+def _classify(rows: list[dict], t: float) -> dict:
+    """Every sealed row (the AAD of a sealed value is its row key). active: no expiry or not yet expired."""
+    from . import key_authority
+    out = {"sealed": 0, "current": 0, "legacy_active": 0, "legacy_expired": 0, "unreadable": [], "unclassified": []}
+    for r in rows:
+        if not r.get("sealed"):
+            continue
+        out["sealed"] += 1
+        cls = key_authority.classify(KEY_INFO, _opens(r["sealed"], r["key"]))
+        exp = epoch(r.get("expires_at"))
+        if cls == "current":
+            out["current"] += 1
+        elif cls == "legacy":
+            out["legacy_active" if exp is None or exp > t else "legacy_expired"] += 1
+        else:
+            out[cls].append(r["key"])
+    return out
+
+
+def _image_rows() -> tuple[list[dict], str]:
+    from . import key_authority
+    c, why = key_authority.sqlite_image(sqlite_path())
+    if c is None:
+        return [], why
+    try:
+        c.row_factory = sqlite3.Row
+        return [dict(r) for r in c.execute("select key, sealed, expires_at from telegram_state "
+                                           "where sealed is not null")], "ok"
+    except sqlite3.OperationalError:
+        return [], "ok"  # the table was never created
+    except sqlite3.DatabaseError:
+        return [], "unreadable"
+    finally:
+        c.close()
+
+
+async def key_inventory() -> dict:
+    """Read-only: Postgres through PostgREST (GET only, no cutover, no probe side effect) when configured, plus an
+    in-memory image of the SQLite file when it exists (rows of an earlier fallback a cutover would move).
+    Nothing is written."""
+    from . import key_authority, store
+    t, out = now(), {}
+    if store.enabled():
+        try:
+            rows, read = await PostgRESTBackend(store.URL, store.KEY).scan("key,sealed,expires_at")
+            out["postgres"] = {**_classify(rows, t), "read": read}
+        except _SchemaMissing:
+            # store enabled but the table answers "not found": never "nothing to inventory" (review F1); with
+            # migration 007 a proven read needs the table, so this is an incomplete read, a blocker
+            out["postgres"] = {"error": "incomplete_read: telegram_state not found (schema missing or a 404)"}
+        except key_authority.IncompleteRead as e:
+            out["postgres"] = {"error": f"incomplete_read: {e}"}  # fails closed: a blocker, never a count
+        except Unavailable as e:
+            out["postgres"] = {"error": str(e)}
+    rows, why = _image_rows()
+    out["sqlite"] = _classify(rows, t) if why == "ok" else why
+    return out
+
+
+async def migrate_keys() -> dict:
+    """Window open: every sealed value still under the legacy KEK-derived key (active or expired) is decrypted and
+    re-sealed under the current domain key, in the store in use. The rows come from a read proven complete
+    (scan(): every page of a PostgREST table, or one SQLite transaction); an incomplete read writes nothing and
+    returns "error". Compare-and-set on (key, rev); rev itself is kept
+    so an open pending/ask stays valid for its holder. A row changed concurrently is counted as raced and shows up
+    in the post-migration inventory. Idempotent."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from . import key_authority
+    b = await backend()
+    out = {"store": b.name, "resealed": 0, "raced": 0}
+    try:
+        rows, out["read"] = await b.scan("*")  # the whole table, proven complete, before the first write
+    except key_authority.IncompleteRead as e:
+        out["error"] = f"incomplete_read: {e}"  # nothing written: a partial read is never a partial migration
+        return out
+    old = key_authority.legacy_subkey(KEY_INFO)
+    for r in rows:
+        if not r.get("sealed") or old is None:
+            continue
+        if key_authority.classify(KEY_INFO, _opens(r["sealed"], r["key"])) != "legacy":
+            continue
+        raw = base64.b64decode(r["sealed"].split(":", 1)[1])
+        val = json.loads(AESGCM(old).decrypt(raw[:12], raw[12:], r["key"].encode()))
+        got = await b.update({"key": r["key"], "rev": r["rev"]}, {"sealed": seal(val, r["key"])})
+        out["resealed" if got else "raced"] += 1
+    return out

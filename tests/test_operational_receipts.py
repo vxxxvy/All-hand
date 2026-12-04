@@ -57,7 +57,7 @@ def test_every_operation_receipt_is_keyed(env):
     assert operations.verify(oid) == (True, None)
     assert operations.public(operations.get(oid))["receipts"]["keyed"] is True
     # the key is not in the database file
-    key = operations._rkey()
+    key = operations._rkey()._k  # legacy mode: the local signer holds the KEK-derived key
     with open(operations.path(), "rb") as f:
         assert key not in f.read() and key.hex().encode() not in open(operations.path(), "rb").read()
 

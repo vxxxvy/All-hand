@@ -34,9 +34,14 @@ class FakeTelegram:
     LIVE: list = []  # every started fake; tests/conftest.py closes them after each test (no server outlives its test)
 
     def __init__(self, slow: str | None = None, delay: float = 0.0):
-        """`slow`: a sendMessage whose text contains it is answered only after `delay` seconds (a slow Telegram)."""
+        """`slow`: a sendMessage whose text contains it is answered only after `delay` seconds (a slow Telegram).
+        `hold`: a threading.Event. If set before the stall, the stall lasts until the test sets the event, capped at
+        `delay` seconds. `hold_expired` records whether the cap ran out first, so the stall's length does not depend on
+        how fast the machine is."""
         self.calls: list = []
         self.slow, self.delay = slow, delay  # may be set after the start
+        self.hold: threading.Event | None = None
+        self.hold_expired = False
         calls, fake = self.calls, self
         ids = iter(range(100, 10 ** 6))
 
@@ -51,7 +56,11 @@ class FakeTelegram:
                     body = {}
                 calls.append((method, body))
                 if fake.slow and method == "sendMessage" and fake.slow in (body.get("text") or ""):
-                    time.sleep(fake.delay)
+                    if fake.hold is not None:
+                        if not fake.hold.wait(fake.delay):
+                            fake.hold_expired = True
+                    else:
+                        time.sleep(fake.delay)
                 if method == "getMe":
                     res = {"id": 1, "username": "agos_owner_bot"}
                 elif method == "getWebhookInfo":
@@ -75,6 +84,8 @@ class FakeTelegram:
         FakeTelegram.LIVE.append(self)
 
     def close(self) -> None:
+        if self.hold is not None:
+            self.hold.set()  # a failed test must not leave a request stalled
         if self in FakeTelegram.LIVE:
             FakeTelegram.LIVE.remove(self)
             self.srv.shutdown()
@@ -242,8 +253,27 @@ def _linked_app(env, tg, monkeypatch):
     secret = vault.read("TELEGRAM_WEBHOOK_SECRET", "owner", "test")
     assert a.update(secret, 1, "/start " + code).status_code == 200
     assert _wait(lambda: "تم الربط" in tg.texts())
+    # Telegram has the reply, but the process may not have written `sent`/`done` yet. Killed before that, the next
+    # process would recover update 1 and send the pairing reply again (at-least-once by design, app/tg_state.py),
+    # which the tests below would count as their own. Under load this happened: wait until the store is settled.
+    assert _wait(lambda: _settled(env), 20), "the linking process did not settle its inbox and outbox"
     a.kill9()
     return secret
+
+
+def _settled(env) -> bool:
+    """Every update done and every outbox message sent, on the store the app uses (SQLite here, Postgres in
+    tests/test_tg_state_postgres.py)."""
+    if env.get("SUPABASE_URL"):
+        k = env["SUPABASE_SERVICE_KEY"]
+        r = httpx.get(env["SUPABASE_URL"].rstrip("/") + "/rest/v1/telegram_state",
+                      params={"select": "kind,status", "kind": "in.(update,outbox)"},
+                      headers={"apikey": k, "Authorization": f"Bearer {k}"}, timeout=5)
+        r.raise_for_status()
+        rows = r.json()
+    else:
+        rows = [{"kind": kd, "status": x["status"]} for kd in ("update", "outbox") for x in _state(env, kd)]
+    return all(x["status"] == ("done" if x["kind"] == "update" else "sent") for x in rows)
 
 
 def _state(env, kind):
@@ -384,14 +414,21 @@ def test_kill9_after_executing_began_is_not_run_twice_and_the_notice_does_not_cl
 # ------------------------------------------------------------------ two live processes: no lease is taken from a live one
 def test_a_second_live_process_recovering_does_not_take_inbox_or_outbox_leases_of_the_first(env, monkeypatch):
     """Process A holds the inbox lease (processing /help) and the outbox lease (sending its reply, which a slow
-    Telegram answers only after 9 s, i.e. 4.5 lease lengths). Process B starts on the same store and runs its
-    startup recovery and its state loop meanwhile. B must take neither lease: the reply is sent once, by A."""
+    Telegram does not answer until the test releases it). Process B starts on the same store and runs its startup
+    recovery, then its state loop for 5 s (2.5 lease lengths), while A is still stalled. B must take neither lease:
+    the reply is sent once, by A.
+
+    The stall used to be a fixed 9 s. Under load (CI, two suites at once), starting B took 4-7.5 s, so the check
+    fell after the stall ended. A had then finished legitimately ('done'), and the test failed although nothing was
+    wrong. The stall now ends only when the test releases it (capped at 25 s, below the client's 30 s timeout), and
+    the test asserts that the stall was still in effect at the check."""
     from app.telegram import HELP
     marker = HELP.splitlines()[0][:30]
     tg = FakeTelegram()
     secret = _linked_app(env, tg, monkeypatch)
     n0 = tg.texts().count(marker)  # the pairing reply holds the same help text
-    tg.slow, tg.delay = "/help — ", 9.0
+    tg.hold = threading.Event()
+    tg.slow, tg.delay = "/help — ", 25.0
     a = App(env, tg).start()
     assert a.update(secret, 2, "/help").status_code == 200
     assert _wait(lambda: tg.texts().count(marker) == n0 + 1, 10)  # A is inside the send (Telegram stalls)
@@ -406,6 +443,8 @@ def test_a_second_live_process_recovering_does_not_take_inbox_or_outbox_leases_o
     [o2] = [r for r in _state(env, "outbox") if r["key"] == o["key"]]
     assert u2["status"] == "processing" and json.loads(u2["payload"])["holder"] == holder_a and u2["attempts"] == 1
     assert o2["status"] == "sending" and json.loads(o2["payload"])["holder"] == holder_a and o2["attempts"] == 1
+    assert not tg.hold_expired, "the stall ended before the check: the check proves nothing"
+    tg.hold.set()  # Telegram answers A now
     assert _wait(lambda: [r["status"] for r in _state(env, "outbox") if r["key"] == o["key"]] == ["sent"], 15)
     assert _wait(lambda: [r["status"] for r in _state(env, "update") if r["key"] == u["key"]] == ["done"], 10)
     _wait(lambda: False, 2 * float(LEASE) + 1)  # well past a lease length: still nothing more

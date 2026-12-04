@@ -63,8 +63,25 @@ jobs:
         with:
           path: ${{ runner.temp }}/models
           key: fastembed-paraphrase-multilingual-MiniLM-L12-v2-0.9.1
+      # Sandbox key authority for tests/test_key_authority.py: a throwaway HashiCorp Vault dev server (official image,
+      # pinned by digest), random root token made here and masked, loopback only. No repository secret is used, so
+      # this is safe on pull requests from forks. It proves the Transit integration and the token policies; it is
+      # NOT the production authority (docs/architecture/ADR-0001-EXTERNAL-KEY-AUTHORITY.md).
+      - name: start the sandbox key authority (Vault Transit, dev mode, pinned digest)
+        run: |
+          set -euo pipefail
+          tok="sbx-$(openssl rand -hex 16)"
+          echo "::add-mask::${tok}"
+          echo "AGOS_TEST_VAULT_ROOT_TOKEN=${tok}" >> "$GITHUB_ENV"
+          docker run -d --name agos-kms-sbx --network host --cap-add=IPC_LOCK \
+            -e VAULT_DEV_ROOT_TOKEN_ID="${tok}" -e VAULT_DEV_LISTEN_ADDRESS=127.0.0.1:8200 \
+            hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569 server -dev
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health >/dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"1.21.4"'
       - run: pytest -q
         env:
+          AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200
+          AGOS_REQUIRE_KMS_IT: "1"     # tests/test_key_authority.py must run against the sandbox Vault here
           AGOS_REQUIRE_GITLEAKS: "1"   # tests/test_secret_scan.py must run here, never skip
           AGOS_REQUIRE_PG_IT: "1"      # tests/test_tg_state_postgres.py must run here (real Postgres + PostgREST)
           AGOS_IT_POSTGREST_BIN: ${{ runner.temp }}/postgrest/postgrest
