@@ -285,10 +285,30 @@ tool contract and the effects ledger. There is no other path to Gmail.
   the send / after Gmail accepted / before the ledger result → restart → never resent). Mutation: 9/9 killed.
 
 Not covered yet:
-- Recovery after a crash covers only `mail.send` (`approvals.RECOVER_KINDS`). Other approval kinds (for example
-  `tool.call`) can stay `approved` after a crash. They are not resent either (claim accepts only pending).
+- Recovery covers every request kind (`approvals.RECOVER_KINDS = KINDS`, see "Crash recovery for every request
+  kind" below). Not proven against live services: WhatsApp (Meta Graph) and MCP tools are tested with mocks only.
 - Reconciliation relies on Gmail keeping the supplied `Message-ID`. If it does not, the request stays `in_doubt`
   and the owner decides.
+
+## Crash recovery for every request kind
+
+Every kind that executes records `executing` durably (`approvals.start(req_id, lease_s)`) before it acts
+(`admin._execute_other_request`). The lease is the execution budget (`admin.exec_budget`: the contract's full run for
+`tool.call`, else 240 s) plus 60 s, so a live execution is never recovered under it. If the store is not durable,
+nothing executes. `recover_stale()` (startup + every minute) closes a stale request per kind and never executes it again:
+
+| left as | kind | recovered as |
+|---|---|---|
+| approved (claim_v 3) | any | failed, `executed: false` (execution starts only after `executing`) |
+| approved / executing | `effect.review` | done (`reviewed`, `executed: false`) |
+| executing (or approved by older code) | `browser.session_read`; `tool.call` read/compute in the request **and** the registry | failed, `external_effect: false` |
+| executing (or approved by older code) | `mail.send`, `whatsapp.send`, `account.register`, `tool.promote`, any other `tool.call` | in_doubt (owner decides) |
+
+Live outcomes: an approved `tool.call` runs in the effects ledger under the request's slot (`approved_call_chain`):
+guarded tools are replayed, never repeated, and an unknown outcome is in_doubt. `whatsapp.send`: ConnectError /
+ConnectTimeout / 4xx → failed (`sent: false`); a dropped answer after connecting, 5xx, 408 → in_doubt
+(`sent: "unknown"`); a 200 is a send. Unexpected errors or timeouts after `start`: in_doubt if an external effect is
+possible, else failed. Tests: `tests/test_approvals_recovery_all_kinds.py` (incl. SIGKILL).
 
 ## Tests
 
