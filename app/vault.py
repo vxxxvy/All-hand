@@ -1,5 +1,9 @@
 """AGOS secrets vault: write-only secrets for the instance's integrations (Google OAuth, WhatsApp Cloud API, search keys).
 
+- External key authority (AGOS_KEY_AUTHORITY=vault-transit, app/key_authority.py, ADR-0001): entries are v2
+  envelopes: a random DEK per secret and version, wrapped by the data authority with AAD binding env/name/version/
+  purpose, and metadata signed by the separate integrity authority (`mac`). The KEK is not used. The rest of this
+  paragraph describes the default legacy mode (v1).
 - Stored in one file (AGOS_VAULT_PATH, default /data/vault/vault.json) on a volume only the app mounts. Each value is
   encrypted with AES-256-GCM under a key derived from AGOS_BYOK_KEK (HKDF-SHA256, info "agos-vault-v1"). The key never
   touches the disk or the database; the secret name is bound as associated data, so a ciphertext cannot be moved to
@@ -39,6 +43,8 @@ import tempfile
 import threading
 import time
 
+from . import key_authority
+
 NAME = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 # Known integrations: a name outside this list is allowed (custom) but marked as such.
 KNOWN = {
@@ -69,27 +75,96 @@ def path() -> str:
 
 
 def configured() -> bool:
-    return len(os.environ.get("AGOS_BYOK_KEK", "")) >= 32
+    """Legacy mode: AGOS_BYOK_KEK is set. External mode (app/key_authority.py): the data and integrity authorities
+    are configured; the KEK is then not needed (and not used to write anything)."""
+    try:
+        return key_authority.configured()
+    except key_authority.KeyAuthorityError:
+        return False
 
 
 def _key() -> bytes:
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    kek = os.environ.get("AGOS_BYOK_KEK", "")
-    if len(kek) < 32:
-        raise VaultError("vault_not_configured")
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=b"agos-vault-v1").derive(kek.encode())
+    """The v1 (legacy) vault key, derived from AGOS_BYOK_KEK. In an external mode it exists only inside the
+    migration window (AGOS_KEY_LEGACY_READ=1) and is only used to read v1 entries."""
+    try:
+        k = key_authority.legacy_subkey(b"agos-vault-v1")
+    except key_authority.KeyAuthorityError as e:
+        raise VaultError(str(e)) from e
+    if k is None:
+        raise VaultError("legacy_read_closed" if key_authority.external() else "vault_not_configured")
+    return k
 
 
 def subkey(info: bytes) -> bytes:
-    """A separate AES-256 key for another encrypted store (e.g. browser sessions), derived from the same KEK with
-    its own HKDF info, so a ciphertext from one store can never be decrypted as the other."""
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    kek = os.environ.get("AGOS_BYOK_KEK", "")
-    if len(kek) < 32 or info == b"agos-vault-v1":
+    """The AES-256 key of another encrypted store (browser sessions, accounts, ...), separate from every other
+    store's. Legacy mode: HKDF from the KEK with its own info. External mode: a random domain key kept wrapped by
+    the data authority (key_authority.domain_key). Encrypt with this; decrypt with subkeys()."""
+    if info == b"agos-vault-v1":
         raise VaultError("vault_not_configured")
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=info).derive(kek.encode())
+    try:
+        if key_authority.external():
+            return key_authority.domain_key(info)
+        k = key_authority.legacy_subkey(info)
+    except key_authority.KeyAuthorityError as e:
+        raise VaultError(str(e)) from e
+    if k is None:
+        raise VaultError("vault_not_configured")
+    return k
+
+
+def subkeys(info: bytes) -> list[bytes]:
+    """Keys to try when decrypting a store: the current one, then (external mode, migration window only) the
+    legacy KEK-derived one, so data written before the migration is still readable and is rewritten under the
+    current key on the next save. Never creates a key: in external mode a domain that has no key yet simply
+    contributes none (nothing was ever written under it), so a read or a dry run writes nothing."""
+    if info == b"agos-vault-v1":
+        raise VaultError("vault_not_configured")
+    if not key_authority.external():
+        return [subkey(info)]
+    try:
+        cur = key_authority.domain_key(info, create=False)
+        old = key_authority.legacy_subkey(info)
+    except key_authority.KeyAuthorityError as e:
+        raise VaultError(str(e)) from e
+    return [k for k in (cur, old) if k is not None]
+
+
+def _meta_body(name: str, e: dict) -> bytes:
+    """What the integrity authority signs for a v2 entry: everything access() relies on (who may read it, whether
+    it is revoked or expired, which version) and a hash of the ciphertext and wrapped DEK."""
+    keep = ("v", "kid", "kind", "fp", "created", "updated", "status", "version", "service", "readers", "expires",
+            "revoked_at", "nonce")
+    m = {k: e.get(k) for k in keep}
+    m["name"] = name
+    m["ct_sha"] = hashlib.sha256(str(e.get("ct") or "").encode()).hexdigest()
+    m["wdek_sha"] = hashlib.sha256(str(e.get("wdek") or "").encode()).hexdigest()
+    return b"agos-vault-meta|" + key_authority.aad("vault-meta", owner="instance", name=name) + b"|" + \
+        key_authority.canon(m)
+
+
+def _sign_entry(name: str, e: dict) -> None:
+    if key_authority.external():
+        try:
+            e["mac"] = key_authority.integrity().mac(_meta_body(name, e))
+        except key_authority.KeyAuthorityError as ex:
+            raise VaultError(str(ex)) from ex
+
+
+def _entry_ok(name: str, e: dict) -> bool:
+    """External mode: the entry's metadata seal verifies (an edited reader list, status, expiry or a swapped
+    ciphertext fails). A v1 entry without a seal passes only inside the migration window."""
+    if not key_authority.external():
+        return True
+    if not e.get("mac"):
+        return e.get("v", 1) == 1 and key_authority.legacy_kek() is not None
+    try:
+        return key_authority.integrity().verify(_meta_body(name, e), e["mac"])
+    except key_authority.KeyAuthorityError as ex:
+        raise VaultError(str(ex)) from ex
+
+
+def _secret_aad(name: str, version: int) -> bytes:
+    return key_authority.aad("vault-secret", owner="instance", name=name, version=int(version))
 
 
 @contextlib.contextmanager
@@ -222,21 +297,30 @@ def put(name: str, value: str, actor: str = "owner", *, service: str | None = No
         raise VaultError("bad_readers")
     if expires is not None and (not isinstance(expires, int) or expires <= int(time.time())):
         raise VaultError("bad_expiry")
-    nonce = os.urandom(12)
-    ct = AESGCM(_key()).encrypt(nonce, value.encode(), name.encode())
     with _locked():
         d = _load()
         prev = d["secrets"].get(name)
         live_prev = prev if prev and prev.get("ct") else None
-        e = {"nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode(),
+        version = int((prev or {}).get("version") or (1 if prev else 0)) + 1
+        if key_authority.external():  # v2: a fresh DEK for this secret and version, wrapped by the data authority
+            try:
+                env = key_authority.seal_envelope(value.encode(), _secret_aad(name, version))
+            except key_authority.KeyAuthorityError as ex:
+                raise VaultError(str(ex)) from ex
+        else:  # v1 (legacy): AES-256-GCM under the KEK-derived vault key, the name as associated data
+            nonce = os.urandom(12)
+            env = {"nonce": base64.b64encode(nonce).decode(),
+                   "ct": base64.b64encode(AESGCM(_key()).encrypt(nonce, value.encode(), name.encode())).decode()}
+        e = {**env,
              "kind": KNOWN.get(name, "custom"), "fp": fingerprint(value),
              "created": prev["created"] if prev else int(time.time()), "updated": int(time.time()),
-             "status": "active", "version": int((prev or {}).get("version") or (1 if prev else 0)) + 1,
+             "status": "active", "version": version,
              "service": (service if service is not None else (prev or {}).get("service")) or KNOWN.get(name, "custom"),
              "readers": readers if readers is not None else (prev or {}).get("readers") or [],
              "expires": expires if expires is not None else ((prev or {}).get("expires") if live_prev else None)}
         if prev and prev.get("fp") and prev.get("fp") != e["fp"]:
             e["previous_fp"] = prev["fp"]
+        _sign_entry(name, e)
         _audit(d, name, _action or ("replace" if live_prev else "set"), actor, version=e["version"], fp=e["fp"])
         d["secrets"][name] = e
         _save(d)
@@ -275,9 +359,14 @@ def _decrypt(name: str, e: dict) -> str:
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     try:
-        v = AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode()).decode()
+        if e.get("v") == 2:
+            v = key_authority.open_envelope(e, _secret_aad(name, int(e.get("version") or 1))).decode()
+        else:
+            v = AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode()).decode()
     except InvalidTag as ex:
         raise VaultError("vault_key_mismatch") from ex  # AGOS_BYOK_KEK changed, or the file was edited
+    except key_authority.KeyAuthorityError as ex:
+        raise VaultError(str(ex)) from ex  # the authority refused or is unreachable: no fallback
     _remember(name, v)
     return v
 
@@ -308,6 +397,10 @@ def access(name: str, principal: str, purpose: str) -> str:
             why = "revoked"
         elif e.get("expires") and e["expires"] <= time.time():
             why = "expired"
+        elif key_authority.external() and e.get("v", 1) != 2 and key_authority.legacy_kek() is None:
+            why = "needs_migration"  # a v1 entry and the migration window is closed: the KEK is not used
+        elif not _entry_ok(name, e):
+            why = "tampered"  # external mode: metadata or ciphertext changed outside the vault
         elif principal != "owner" and principal not in readers_of(name, e):
             why = "forbidden"
         _append_audit({"name": name, "action": "read" if not why else "read_refused", "at": int(time.time()),
@@ -347,9 +440,10 @@ def revoke(name: str, actor: str = "owner", reason: str = "") -> bool:
         if not e or not e.get("ct"):
             return False
         _audit(d, name, "revoke", actor, reason=reason[:120] or None)
-        for k in ("nonce", "ct"):
+        for k in ("nonce", "ct", "wdek"):
             e.pop(k, None)
         e.update(status="revoked", revoked_at=int(time.time()), updated=int(time.time()))
+        _sign_entry(name, e)
         _save(d)
     # values stay in _SEEN on purpose: a revoked value must still be redacted if it shows up somewhere
     return True
@@ -378,6 +472,7 @@ def set_policy(name: str, actor: str = "owner", *, service: str | None = None, r
         _audit(d, name, "policy", actor, readers=",".join(e.get("readers") or []) or "-", service=e.get("service"),
                expires=e.get("expires"))
         e["updated"] = int(time.time())
+        _sign_entry(name, e)
         _save(d)
     return describe(name)
 
@@ -445,3 +540,133 @@ def status() -> dict:
         return {"enabled": True, "count": len(_load()["secrets"])}
     except VaultError as e:
         return {"enabled": True, "error": str(e)}
+
+
+# ------------------------------------------------------------------ migration and rotation (app/key_migration.py)
+def file_mark() -> tuple | None:
+    """(size, mtime_ns) of the vault file, None when absent. Metadata only (the inventory's concurrent-write check)."""
+    try:
+        st = os.stat(path())
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def inventory(now: float | None = None) -> dict:
+    """Read-only (no lock file is created, nothing is written): every entry classified. v2_ok: v2 with a seal that
+    verifies. legacy_active: v1 with a value that is not expired (BLOCKS closing the window: it is readable only
+    with the KEK). legacy_expired: v1 value past its expiry (unreadable anyway, migrated by --apply). legacy_tombstone:
+    v1 revoked/deleted without a value. legacy_undecryptable: v1 that the legacy key does not open (inside the window).
+    bad_seal: v2 whose seal does not verify (tampered)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    now = time.time() if now is None else now
+    out = {"v2_ok": 0, "legacy_active": 0, "legacy_expired": 0, "legacy_tombstone": 0,
+           "legacy_undecryptable": [], "bad_seal": []}
+    if not os.path.exists(path()):
+        out["file"] = "absent"
+        return out
+    with key_authority.read_lock(path() + ".lock"):
+        d = _load()
+    old = key_authority.legacy_subkey(b"agos-vault-v1")
+    for name, e in sorted(d["secrets"].items()):
+        if e.get("v") == 2 or e.get("mac"):
+            if e.get("mac") and _entry_ok(name, e):
+                out["v2_ok"] += 1
+            else:
+                out["bad_seal"].append(name)
+            continue
+        if not e.get("ct"):
+            out["legacy_tombstone"] += 1
+            continue
+        if old is not None:
+            try:
+                AESGCM(old).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]), name.encode())
+            except Exception:  # noqa: BLE001
+                out["legacy_undecryptable"].append(name)
+                continue
+        if e.get("expires") and e["expires"] <= now:
+            out["legacy_expired"] += 1
+        else:
+            out["legacy_active"] += 1
+    return out
+
+
+def migrate_to_envelope(actor: str = "migration", *, apply: bool = False) -> dict:
+    """External mode, migration window open: every v1 entry decrypted with the legacy key and rewritten as v2
+    (own DEK, wrapped by the data authority, metadata signed by the integrity authority); v1 tombstones signed.
+    v2 entries whose seal verifies are skipped: a second run changes nothing. An entry that is neither (v2 with a
+    bad seal, v1 that does not decrypt) is reported and left as is. Dry run unless apply=True."""
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if not key_authority.external():
+        raise VaultError("bad_mode")
+    out = {"current": 0, "migrated": 0, "unverifiable": []}
+    with (_locked() if apply else key_authority.read_lock(path() + ".lock")):
+        d = _load()
+        for name, e in sorted(d["secrets"].items()):
+            if e.get("v") == 2 or e.get("mac"):
+                if e.get("mac") and _entry_ok(name, e):
+                    out["current"] += 1
+                else:
+                    out["unverifiable"].append(name)
+                continue
+            if e.get("ct"):
+                try:
+                    v = AESGCM(_key()).decrypt(base64.b64decode(e["nonce"]), base64.b64decode(e["ct"]),
+                                               name.encode())
+                except (InvalidTag, KeyError, ValueError):
+                    out["unverifiable"].append(name)
+                    continue
+                out["migrated"] += 1
+                if apply:
+                    try:
+                        env = key_authority.seal_envelope(v, _secret_aad(name, int(e.get("version") or 1)))
+                    except key_authority.KeyAuthorityError as ex:
+                        raise VaultError(str(ex)) from ex
+                    e.pop("nonce", None)
+                    e.update(env)
+                    _remember(name, v.decode())
+            else:
+                out["migrated"] += 1  # tombstone: only gets a seal
+                if apply:
+                    e["v"] = 2
+            if apply:
+                _sign_entry(name, e)
+        if apply and out["migrated"]:
+            _audit(d, "*", "migrate_envelope", actor, migrated=out["migrated"])
+            _save(d)
+    return out
+
+
+def rewrap_all(actor: str = "rotation") -> dict:
+    """After the data key was rotated in the authority: every v2 entry's DEK and every domain key rewrapped under
+    the newest key version (no secret value and no store is re-encrypted). Afterwards the owner may raise the
+    key's min_decryption_version, which makes ciphertexts wrapped by older versions unreadable."""
+    if not key_authority.external():
+        raise VaultError("bad_mode")
+    n = 0
+    a = key_authority.data_authority()
+    with _locked():
+        d = _load()
+        for name, e in d["secrets"].items():
+            if e.get("v") != 2 or not e.get("wdek"):
+                continue
+            if not _entry_ok(name, e):
+                raise VaultError("tampered")
+            ad = _secret_aad(name, int(e.get("version") or 1))
+            try:
+                nw = a.wrap(a.unwrap(e["wdek"], ad), ad)
+            except key_authority.KeyAuthorityError as ex:
+                raise VaultError(str(ex)) from ex
+            if key_authority.wrap_version(nw) != key_authority.wrap_version(e["wdek"]):
+                e["wdek"], e["kid"] = nw, a.key_id()
+                _sign_entry(name, e)
+                n += 1
+        if n:
+            _audit(d, "*", "rewrap", actor, count=n)
+            _save(d)
+    try:
+        k = key_authority.rewrap_keyring()
+    except key_authority.KeyAuthorityError as ex:
+        raise VaultError(str(ex)) from ex
+    return {"entries": n, "domain_keys": k}
