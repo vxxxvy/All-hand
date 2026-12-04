@@ -12,15 +12,17 @@ AGOS Requests (owner approval) — see docs/HANDOVER_2026-11-30.md.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets as pysecrets
 import time
 from email.message import EmailMessage
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -317,12 +319,33 @@ async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_cod
     return {"messages": out}
 
 
-async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None) -> dict:
-    """Sends one message from the connected account. Callers decide who may trigger it (owner-only routes)."""
+class GmailSendError(HTTPException):
+    """Gmail answered messages.send with a non-200 status (`status`). Still an HTTPException(502) for the callers that
+    only report it."""
+
+    def __init__(self, status: int):
+        super().__init__(502, f"Gmail: {status}")
+        self.status = status
+
+
+class GmailUnclearReply(Exception):
+    """Gmail answered messages.send with 200 but without a message id (or a body that is not JSON): no receipt, so no
+    claim of success. Not an HTTPException: callers must not report it as a refusal either."""
+
+
+# Statuses after which Gmail has, by the API's contract, rejected the request without sending: malformed (400),
+# unauthenticated (401), forbidden/quota (403), not found (404), too large (413), rate-limited (429). Anything else
+# (5xx, 408, 409, an unexpected 2xx/3xx) leaves the outcome unknown: the message may have been accepted.
+GMAIL_DEFINITE_REFUSAL = frozenset({400, 401, 403, 404, 413, 429})
+
+
+async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None, *, token: str | None = None) -> dict:
+    """Sends one message from the connected account. Callers decide who may trigger it (owner-only routes).
+    `token`: an access token the caller already obtained, so that a token failure is known to precede the send."""
     acct = google_account("send mail")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
-    tok = await access_token()
+    tok = token or await access_token()
     m = EmailMessage()
     m["To"], m["From"], m["Subject"] = to, acct["email"], subject
     for k, v in (extra or {}).items():
@@ -332,21 +355,188 @@ async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None
     async with _http() as c:
         r = await c.post(f"{GMAIL}/messages/send", json={"raw": raw}, headers={"authorization": f"Bearer {tok}"})
     if r.status_code != 200:
+        raise GmailSendError(r.status_code)
+    try:
+        j = r.json()
+    except ValueError:
+        j = {}
+    if not isinstance(j, dict) or not j.get("id"):
+        raise GmailUnclearReply("200 without a message id")
+    return {"id": j.get("id"), "thread_id": j.get("threadId"), "to": to, "from": acct["email"]}
+
+
+async def gmail_labels(msg_id: str) -> list[str]:
+    """The labels Gmail shows for a message of the connected account (format=minimal: no content is read)."""
+    tok = await access_token()
+    async with _http() as c:
+        r = await c.get(f"{GMAIL}/messages/{quote(msg_id, safe='')}", params={"format": "minimal"},
+                        headers={"authorization": f"Bearer {tok}"})
+    if r.status_code != 200:
         raise HTTPException(502, f"Gmail: {r.status_code}")
-    return {"id": r.json().get("id"), "to": to, "from": acct["email"]}
+    return [str(x) for x in (r.json().get("labelIds") or [])]
+
+
+async def gmail_find_sent(message_id_header: str) -> list[str]:
+    """Gmail ids of the account's messages whose RFC 822 Message-ID is `message_id_header` (no content is read)."""
+    tok = await access_token()
+    async with _http() as c:
+        r = await c.get(f"{GMAIL}/messages", params={"q": f"rfc822msgid:{message_id_header}", "maxResults": 5},
+                        headers={"authorization": f"Bearer {tok}"})
+    if r.status_code != 200:
+        raise HTTPException(502, f"Gmail: {r.status_code}")
+    return [str(m.get("id")) for m in (r.json().get("messages") or []) if m.get("id")]
+
+
+class MailOutcomeUnknown(Exception):
+    """The send request may have reached Gmail and nothing proves either way: raised so that the tool contract records
+    the effect as unknown (in_doubt). The ledger then never sends again under this key; the owner decides."""
+
+
+MAIL_TEST_SUBJECT = "AGOS Mail: رسالة اختبار"
+# Waits (seconds) before each Message-ID lookup after an unclear answer: Gmail's search index may lag a just-accepted
+# message. The total stays far below the tool contract's 40 s timeout.
+MAIL_LOOKUP_DELAYS = (0.0, 2.0, 5.0)
+
+
+def mail_test_message_id(key: str) -> str:
+    """The Message-ID of the test message for this idempotency key: deterministic, so an unknown outcome can be
+    resolved by looking the message up in the account (never by sending again)."""
+    return f"<agos-mt-{hashlib.sha256(b'agos-mail-test-v1|' + key.encode()).hexdigest()[:32]}@agos.invalid>"  # one line
+
+
+async def mail_self_test(spec: dict) -> str:
+    """The owner_mail_self_test builtin (reached only through tool_registry/tool_contract with the effects ledger, from
+    mail_test below). Sends one message from the connected account to itself and returns a receipt (JSON text):
+    - "accepted": Gmail returned a message id (or the message was found by its Message-ID after an unclear answer).
+    - "confirmed": the message was read back by id and carries the SENT label.
+    How each send outcome is classified (owner review of PR #506):
+    - nothing left AGOS (no account, no token, connection refused before the request was sent), or Gmail answered
+      with a status in GMAIL_DEFINITE_REFUSAL: an error text, the ledger marks it failed, and the same key may try
+      again;
+    - anything else (5xx, a lost answer, a 200 without an id): the message may have been accepted. It is looked up by
+      its deterministic Message-ID: found means accepted (no second send); not found or the lookup failing raises
+      MailOutcomeUnknown, so the ledger records "unknown" and never sends again under this key. Not finding it is
+      not proof that it was not accepted."""
+    from . import effects
+    acct = google_account("mail test")
+    to, key = str(spec.get("to") or ""), str(spec.get("idempotency_key") or "")
+    if not acct.get("email") or to != acct["email"]:
+        return "خطأ: حساب Google المربوط تغيّر منذ الطلب؛ لم يُرسل شيء."
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    mid = mail_test_message_id(key)
+    try:
+        tok = await access_token()  # a token failure happens before anything is sent: a definite failure
+    except HTTPException as e:
+        return f"خطأ: تعذّر الحصول على إذن Google ({e.detail}). لم يُرسل شيء."
+    except httpx.HTTPError as e:
+        return f"خطأ: تعذّر الحصول على إذن Google ({type(e).__name__}). لم يُرسل شيء."
+    unclear = ""
+    try:
+        sent = await gmail_send(to, MAIL_TEST_SUBJECT,
+                                f"رسالة اختبار من AGOS في {now}.\nمفتاح الطلب: {key[:8]}…\nلا حاجة للرد.",
+                                {"Message-ID": mid, "X-AGOS-Idempotency-Key": hashlib.sha256(key.encode()).hexdigest()[:32]},
+                                token=tok)
+    except GmailUnclearReply as e:
+        unclear, sent = str(e), None
+    except GmailSendError as e:
+        if e.status in GMAIL_DEFINITE_REFUSAL:
+            return f"خطأ: رفض Gmail الإرسال (HTTP {e.status}). لم يُقبل شيء."
+        unclear, sent = f"HTTP {e.status}", None
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:  # the connection was never made: nothing was sent
+        return f"خطأ: تعذّر الاتصال بـ Gmail ({type(e).__name__}). لم يُرسل شيء."
+    except httpx.HTTPError as e:  # the request may have left (write, read, protocol): unknown
+        unclear, sent = type(e).__name__, None
+    rec = {"schema": "agos-mail-test-v1", "state": "accepted", "to": to, "message_id_header": mid,
+           "idempotency_key_sha": hashlib.sha256(key.encode()).hexdigest()[:32], "accepted_at": now}
+    if unclear:
+        found, err = [], None
+        for wait in MAIL_LOOKUP_DELAYS:
+            if wait:
+                await asyncio.sleep(wait)
+            try:
+                found = await gmail_find_sent(mid)
+            except (HTTPException, httpx.HTTPError) as e:
+                err = e
+                continue
+            if found:
+                break
+        if not found:
+            why = f"lookup failed ({type(err).__name__})" if err is not None else "not found by Message-ID"
+            raise MailOutcomeUnknown(f"{unclear}; {why} after {len(MAIL_LOOKUP_DELAYS)} lookups")
+        rec.update(message_id=found[0], thread_id=None, resolved_by="rfc822msgid", unclear_answer=unclear,
+                   matches=len(found))
+    else:
+        rec.update(message_id=sent["id"], thread_id=sent["thread_id"])
+    try:
+        labels = await gmail_labels(rec["message_id"])
+        rec["labels"] = [x for x in labels if x in ("SENT", "INBOX", "UNREAD")]
+        if "SENT" in labels:
+            rec["state"], rec["confirmed_at"] = "confirmed", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        else:
+            rec["confirm_note"] = "no SENT label yet"
+    except (HTTPException, httpx.HTTPError) as e:  # accepted stays accepted: never upgraded without the read-back
+        rec["confirm_error"] = type(e).__name__
+    rec["mac"] = effects.mac({k: v for k, v in rec.items() if k != "mac"})
+    return json.dumps(rec, ensure_ascii=False, sort_keys=True)
+
+
+_IDEM = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 
 
 @router.post("/api/admin/mail/test")
-async def mail_test(request: Request, x_admin_code: str | None = Header(None)):
-    """Sends one message from the connected account to itself: proves sending works without mailing anyone else."""
-    require_admin(request, x_admin_code)
+async def mail_test(request: Request, x_admin_code: str | None = Header(None),
+                    idempotency_key: str | None = Header(None)):
+    """Sends one message from the connected account to itself (no one else is mailed), as an owner-authorized
+    external action: through the tool registry (owner_mail_self_test, its tier and contract) and the effects ledger,
+    under the owner's Idempotency-Key. The same key again never sends twice: a finished send is replayed with its
+    receipt; an unknown outcome (crash/timeout mid-send) is held for the owner, not retried. Without a key the server
+    issues one (returned) so that a retry can reuse it. The answer says "accepted" (Gmail took it) or "confirmed"
+    (read back with the SENT label)."""
+    actor = require_admin(request, x_admin_code)
     acct = google_account("mail test")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
-    r = await gmail_send(acct["email"], "AGOS Mail: رسالة اختبار",
-                         f"رسالة اختبار من AGOS في {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC.\n"
-                         "لا حاجة للرد.")
-    return {"ok": True, "id": r["id"], "to": r["to"]}
+    key = idempotency_key or pysecrets.token_urlsafe(24)
+    if not _IDEM.match(key):
+        raise HTTPException(400, "Idempotency-Key: من 16 إلى 128 حرفًا (A-Z a-z 0-9 _ -).")
+    from . import approvals, effects, receipts, tool_contract, tool_registry
+    spec = tool_registry.get("owner_mail_self_test")
+    eff = tool_registry.effective(spec) if spec else None
+    if eff is None or eff.tier == "forbidden":
+        raise HTTPException(409, "أداة اختبار البريد محظورة بقرار المالك.")
+    chain = "owner-mail-test:" + hashlib.sha256(key.encode()).hexdigest()[:40]
+    toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set("mail_test"),
+            # a run id per request: the contract's per-run call limit counts this request, not every retry of the
+            # key (a retry beyond it would be refused instead of replayed); the ledger slot is keyed by the chain
+            approvals.RUN_ID.set("owner-mail-test:" + pysecrets.token_hex(8)), tool_contract.LAST_STATUS.set(""))
+    try:
+        out = await tool_contract.run(eff, {"to": acct["email"], "idempotency_key": key}, tool_registry.execute)
+        status = tool_contract.LAST_STATUS.get()
+    finally:
+        for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS),
+                          toks):
+            var.reset(t)
+    tool_registry.audit("owner_mail_test", "owner_mail_self_test", actor, status or "error", run_id=chain)
+    if status in ("ok", "replayed"):
+        rec = json.loads(out)
+        return {"ok": True, "state": rec["state"], "replayed": status == "replayed", "id": rec["message_id"],
+                "to": rec["to"], "idempotency_key": key, "receipt": rec}
+    if status in ("in_doubt", "held", "replay_conflict"):
+        raise HTTPException(409, {"code": status, "idempotency_key": key, "message":
+                                  "إرسال سابق بهذا المفتاح نتيجته غير معروفة أو تختلف مدخلاته؛ لم يُرسل شيء جديد. "
+                                  "تحقق من «المرسل» في Gmail، والقرار في «طلبات AGOS»."})
+    if status == "error":  # the ledger knows whether this error was a definite failure or an unknown outcome
+        try:
+            rows = [r for r in await effects.chain_effects(chain) if r.get("tool") == "owner_mail_self_test"]
+        except Exception:  # noqa: BLE001 - unreadable now: report the error below; the ledger still holds the key
+            rows = []
+        if rows and rows[-1].get("status") == "unknown":
+            raise HTTPException(409, {"code": "in_doubt", "idempotency_key": key, "message":
+                                      "قد يكون Gmail قبل الرسالة ولا دليل على ذلك أو على عكسه؛ لن تُرسل مرة أخرى بهذا "
+                                      "المفتاح. تحقق من «المرسل» في Gmail، والقرار في «طلبات AGOS»."})
+    if status == "refused":
+        raise HTTPException(503, {"code": "ledger_unavailable", "message": "تعذّر تسجيل الإجراء قبل تنفيذه؛ لم يُرسل شيء."})
+    raise HTTPException(502, {"code": status or "error", "idempotency_key": key, "message": out[:300]})
 
 
 # ------------------------------------------------------------------ AGOS Requests (owner approvals)
