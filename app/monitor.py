@@ -4,12 +4,19 @@ Checks: history database, browser worker, execution sandbox, vault, the code-exe
 backup (BACKUP_STATUS_PATH, written by deploy/db-backup.sh; it fails if the last backup failed or is older than 30 hours),
 and the off-server copy (OFFSITE_STATUS_PATH, written by deploy/offsite-backup.sh; same rules, "disabled" while not configured).
 A component counts as failing after 2 consecutive bad checks, so one slow answer does not page anyone. Each change
-(failing / recovered) is kept in a short in-memory log shown in /health. If the owner's Google account is connected,
-an email goes from that account to itself; nobody else is ever mailed, so it needs no approval.
+(failing / recovered) is kept in a short in-memory log shown in /health.
+
+Alerts (roadmap 1.7): each batch of changes has one alert id (alert_id(): the check time and the exact changes). The
+Telegram notice is queued in the durable Telegram outbox under `monitor:<alert id>` (de-duplicated there), and the
+mail, if the owner's Google account is connected, goes from that account to itself only through the tool registry,
+the tool contract and the effects ledger (admin.send_monitor_alert, builtin monitor_alert_mail, key derived from the
+alert id). So no alert mail leaves outside the ledger, a retried alert is never sent twice, and an unknown outcome is
+never re-sent. The last outcome of each channel is shown in /health (`last_alert`).
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -18,7 +25,8 @@ import httpx
 
 INTERVAL = int(os.environ.get("MONITOR_INTERVAL_S", "300"))
 BACKUP_MAX_AGE_H = 30
-STATE: dict = {"last_check": None, "components": {}, "events": [], "alerts_sent": 0, "alert_errors": 0}
+STATE: dict = {"last_check": None, "components": {}, "events": [], "alerts_sent": 0, "alert_errors": 0,
+               "last_alert": None}
 _BAD: dict[str, int] = {}
 _FAILING: set[str] = set()
 
@@ -113,25 +121,39 @@ CHECKS = {"database": _db, "browser": _browser, "sandbox": _sandbox, "vault": _v
           "exec_guard": _exec_guard, "offsite": _offsite}
 
 
-async def _notify(subject: str, body: str) -> None:
-    from . import admin, telegram, vault
-    try:  # Telegram first: it is the owner's main channel
-        if await telegram.notify_owner(f"تنبيه AGOS: {subject}\n{body[:1500]}"):
+def alert_id(at: int, changes: list) -> str:
+    """One id per batch of changes: the check time and the exact (component, change, detail) triples."""
+    raw = json.dumps([int(at), sorted([list(map(str, c)) for c in changes])], ensure_ascii=False)
+    return hashlib.sha256(b"agos-monitor-alert-v1|" + raw.encode()).hexdigest()
+
+
+async def _notify(subject: str, body: str, aid: str | None = None) -> dict:
+    """Both channels for one alert; never raises. Returns the outcome per channel (also kept in STATE)."""
+    from . import admin, telegram
+    # without an id (direct callers): a one-off id, so two separate incidents with the same text are never merged
+    aid = aid or hashlib.sha256(f"agos-monitor-alert-v1|{time.time_ns()}|{subject}\n{body}".encode()).hexdigest()
+    out = {"alert_id": aid, "at": int(time.time()), "telegram": "skipped", "mail": "skipped", "effect_key": ""}
+    try:  # Telegram first: it is the owner's main channel (durable outbox, de-duplicated by idem)
+        ok = await telegram.notify_owner(f"تنبيه AGOS: {subject}\n{body[:1500]}", idem=f"monitor:{aid}")
+        out["telegram"] = "sent" if ok else "not_sent"
+        if ok:
             STATE["alerts_sent"] += 1
     except Exception:  # noqa: BLE001
+        out["telegram"] = "error"
         STATE["alert_errors"] += 1
     try:
-        acct = json.loads(vault.read("GOOGLE_ACCOUNT", "server:monitor", "alert mail") or "{}")
-    except Exception:  # noqa: BLE001 - vault off or unreadable: no mail, the event stays in /health
-        return
-    if not acct.get("email"):
-        return
-    try:
-        with admin.unledgered_mail("monitor_alert_mail"):  # declared and audited; behind the ledger in phase 1.7
-            await admin.gmail_send(acct["email"], subject, body)
-        STATE["alerts_sent"] += 1
-    except Exception:  # noqa: BLE001
+        res = await admin.send_monitor_alert(aid, subject, body)
+    except Exception as e:  # noqa: BLE001 - send_monitor_alert never raises; belt and braces: nothing proven sent
+        res = {"status": "in_doubt", "effect_key": "", "error": type(e).__name__}
+    out["mail"], out["effect_key"] = res["status"], res.get("effect_key", "")
+    if res["status"] in ("sent", "replayed"):
+        STATE["alerts_sent"] += res["status"] == "sent"
+        out["message_id"] = (res.get("receipt") or {}).get("message_id")
+    elif res["status"] != "skipped":
         STATE["alert_errors"] += 1
+        out["error"] = str(res.get("error") or "")[:200]
+    STATE["last_alert"] = out
+    return out
 
 
 async def check_once() -> dict:
@@ -158,14 +180,16 @@ async def check_once() -> dict:
         bad = sorted(_FAILING)
         await _notify("AGOS تنبيه: " + ("، ".join(bad) + " متعطل" if bad else "عادت كل المكونات للعمل"),
                       "تغيرت حالة مكونات AGOS:\n" + "\n".join(lines) +
-                      f"\n\nالمتعطل الآن: {', '.join(bad) or 'لا شيء'}\nالتفاصيل للمالك في لوحة المالك (/api/admin/health)")
+                      f"\n\nالمتعطل الآن: {', '.join(bad) or 'لا شيء'}\nالتفاصيل للمالك في لوحة المالك (/api/admin/health)",
+                      alert_id(STATE["last_check"], changes))
     return status()
 
 
 def status() -> dict:
     return {"interval_s": INTERVAL, "last_check": STATE["last_check"], "failing": sorted(_FAILING),
             "components": STATE["components"], "events": STATE["events"][-10:],
-            "alerts_sent": STATE["alerts_sent"], "alert_errors": STATE["alert_errors"]}
+            "alerts_sent": STATE["alerts_sent"], "alert_errors": STATE["alert_errors"],
+            "last_alert": STATE["last_alert"]}
 
 
 async def loop() -> None:

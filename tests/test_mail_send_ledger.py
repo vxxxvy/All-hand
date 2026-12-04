@@ -119,20 +119,20 @@ def test_calling_the_builtin_directly_cannot_send(gm):
     assert out.startswith("خطأ") and not g.sent
 
 
-def test_the_declared_monitor_path_is_listed_and_audited(gm):
+def test_no_out_of_ledger_mail_path_is_declared_any_more(gm):
+    """Roadmap 1.7: the monitor's alert mail moved behind the ledger, so the out-of-ledger register is empty and the
+    old declared name is refused like any other (tests/test_monitor_alert_ledger.py covers the new path)."""
     c, g = gm
-    assert "monitor_alert_mail" in tool_registry.UNLEDGERED_EFFECTS
-    lst = c.get("/api/admin/tools", headers=H).json()
-    assert "monitor_alert_mail" in lst["unledgered_effects"]
-    from app import monitor, vault
-    vault.put("GOOGLE_ACCOUNT", json.dumps({"email": ACCOUNT}), "oauth")
-    asyncio.run(monitor._notify("s", "b"))
-    assert len(g.sent) == 1
-    assert any(e["event"] == "unledgered_send" and e["tool"] == "monitor_alert_mail" for e in tool_registry.audit_log())
+    assert tool_registry.UNLEDGERED_EFFECTS == {}
+    assert c.get("/api/admin/tools", headers=H).json()["unledgered_effects"] == {}
+    with pytest.raises(admin.MailOutsideLedger):
+        with admin.unledgered_mail("monitor_alert_mail"):
+            pass
+    assert not g.sent
 
 
 def test_every_gmail_send_call_site_is_known():
-    """Static check: the only callers of gmail_send are the two ledgered builtins and the declared monitor path, and
+    """Static check: the only callers of gmail_send are the three ledgered builtins (LEDGER_MAIL_TOOLS), and
     only gmail_send talks to Gmail's send endpoint."""
     sites = []
     for dirpath, _, files in os.walk(os.path.join(ROOT, "app")):
@@ -152,9 +152,9 @@ def test_every_gmail_send_call_site_is_known():
             if "/messages/send" in src:
                 assert os.path.relpath(path, ROOT) == os.path.join("app", "admin.py")
     assert sorted(set(sites)) == sorted({("app/admin.py", "approved_mail_send"), ("app/admin.py", "mail_self_test"),
-                                         ("app/monitor.py", "_notify")}), sites
+                                         ("app/admin.py", "monitor_alert_mail")}), sites
     src = open(os.path.join(ROOT, "app", "monitor.py"), encoding="utf-8").read()
-    assert 'with admin.unledgered_mail("monitor_alert_mail"):' in src
+    assert "gmail_send" not in src and "unledgered_mail" not in src
 
 
 # ------------------------------------------------------------------ idempotency and concurrency

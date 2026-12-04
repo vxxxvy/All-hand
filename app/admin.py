@@ -346,7 +346,7 @@ GMAIL_DEFINITE_REFUSAL = frozenset({400, 401, 403, 404, 413, 429})
 # of one of LEDGER_MAIL_TOOLS (tool_contract.run sets effects.ACTIVE after the ledger recorded the intent), or (b)
 # under one of the declared, registered out-of-ledger paths in tool_registry.UNLEDGERED_EFFECTS, each send audited.
 # Anything else is refused before a message is even built (MailOutsideLedger): there is no silent side path.
-LEDGER_MAIL_TOOLS = ("owner_mail_self_test", "approved_mail_send")
+LEDGER_MAIL_TOOLS = ("owner_mail_self_test", "approved_mail_send", "monitor_alert_mail")
 _UNLEDGERED: contextvars.ContextVar[str] = contextvars.ContextVar("agos_unledgered_mail", default="")
 
 
@@ -356,8 +356,9 @@ class MailOutsideLedger(RuntimeError):
 
 @contextlib.contextmanager
 def unledgered_mail(path: str):
-    """A declared out-of-ledger mail path (tool_registry.UNLEDGERED_EFFECTS), e.g. the monitor's alert mail until it
-    moves behind the ledger (roadmap 1.7). Unknown names are refused."""
+    """A declared out-of-ledger mail path (tool_registry.UNLEDGERED_EFFECTS). The register is empty since roadmap 1.7
+    (the monitor's alert mail runs through the ledger, monitor_alert_mail): every name is refused today. Kept so that a
+    future exception has to be declared, listed and audited, never silent."""
     from . import tool_registry
     if path not in tool_registry.UNLEDGERED_EFFECTS:
         raise MailOutsideLedger(f"undeclared mail path {path!r}")
@@ -719,6 +720,138 @@ async def mail_test(request: Request, x_admin_code: str | None = Header(None),
     if status == "refused":
         raise HTTPException(503, {"code": "ledger_unavailable", "message": "تعذّر تسجيل الإجراء قبل تنفيذه؛ لم يُرسل شيء."})
     raise HTTPException(502, {"code": status or "error", "idempotency_key": key, "message": out[:300]})
+
+
+# ------------------------------------------------------------------ monitor alert mail (roadmap 1.7)
+MONITOR_ALERT_TOOL = "monitor_alert_mail"
+MONITOR_ALERT_TASK = "monitor_alert"
+_ALERT_ID = re.compile(r"^[0-9a-f]{32,64}$")
+
+
+def monitor_alert_chain(alert_id: str) -> str:
+    """The effects-ledger chain of one monitor alert: derived from the alert id only (app/monitor.py alert_id(): the
+    check time and the exact changes), so a retry, a second notifier or a re-entry of the same alert is one slot."""
+    return "monitor-alert:" + hashlib.sha256(b"agos-monitor-alert-v1|" + alert_id.encode()).hexdigest()[:40]
+
+
+def monitor_alert_effect_key(alert_id: str) -> str:
+    from . import effects
+    return effects.key(monitor_alert_chain(alert_id), MONITOR_ALERT_TASK, MONITOR_ALERT_TOOL, 1)
+
+
+def monitor_alert_message_id(alert_id: str) -> str:
+    """Deterministic per alert: an unclear answer is resolved by a verified lookup, never by sending again."""
+    return f"<agos-ma-{hashlib.sha256(b'agos-monitor-alert-v1|' + alert_id.encode()).hexdigest()[:32]}@agos.invalid>"
+
+
+async def monitor_alert_mail(spec: dict) -> str:
+    """The monitor_alert_mail builtin: reached only from send_monitor_alert below, through tool_registry and
+    tool_contract.run, i.e. after the effects ledger recorded the intent under monitor_alert_effect_key(alert id).
+    The recipient is never an input: it is always the connected account itself (self-addressed, nobody else is ever
+    mailed). Outcomes as mail_self_test: an error text = evidence that nothing was sent (failed); a receipt (JSON) =
+    Gmail returned an id or one verified sent message was found; MailOutcomeUnknown = unknown (never re-sent)."""
+    from . import effects
+    alert_id = str(spec.get("alert_id") or "")
+    subject, body = str(spec.get("subject") or ""), str(spec.get("body") or "")
+    if not _ALERT_ID.match(alert_id) or effects.CHAIN.get() != monitor_alert_chain(alert_id):
+        return "خطأ: تنبيه المراقبة يُرسل فقط من مساره في سجل الآثار. لم يُرسل شيء."
+    acct = google_account("monitor alert")
+    to = acct.get("email") or ""
+    if not to:
+        return "خطأ: حساب Google غير مربوط. لم يُرسل شيء."
+    mid, now = monitor_alert_message_id(alert_id), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    act = effects.ACTIVE.get() or ("", "")
+    try:
+        tok = await access_token()
+    except HTTPException as e:
+        return f"خطأ: تعذّر الحصول على إذن Google ({e.detail}). لم يُرسل شيء."
+    except httpx.HTTPError as e:
+        return f"خطأ: تعذّر الحصول على إذن Google ({type(e).__name__}). لم يُرسل شيء."
+    unclear, sent = "", None
+    try:
+        sent = await gmail_send(to, subject, body, {"Message-ID": mid, "X-AGOS-Alert": alert_id[:32]}, token=tok)
+    except MailOutsideLedger as e:  # raised before anything is built or sent
+        return f"خطأ: {e} لم يُرسل شيء."
+    except GmailUnclearReply as e:
+        unclear = str(e)
+    except GmailSendError as e:
+        if e.status in GMAIL_DEFINITE_REFUSAL:
+            return f"خطأ: رفض Gmail الإرسال (HTTP {e.status}). لم يُقبل شيء."
+        unclear = f"HTTP {e.status}"
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        return f"خطأ: تعذّر الاتصال بـ Gmail ({type(e).__name__}). لم يُرسل شيء."
+    except httpx.HTTPError as e:  # the request may have left: unknown
+        unclear = type(e).__name__
+    except Exception as e:  # noqa: BLE001 - anything unexpected after the request may have left: unknown, not failed
+        unclear = f"unexpected {type(e).__name__}"
+    rec = {"schema": "agos-monitor-alert-v1", "state": "accepted", "alert_id": alert_id, "effect_key": act[0],
+           "to": to, "message_id_header": mid, "accepted_at": now}
+    if unclear:  # only a verified sent message resolves it; otherwise MailOutcomeUnknown (the ledger holds the key)
+        rec.update(await resolve_unclear_send(mid, sender=to, to=to, token=tok, unclear=unclear))
+        rec.update(state="confirmed", confirmed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    else:
+        rec.update(message_id=sent["id"], thread_id=sent["thread_id"])
+        rec.update(await confirm_sent(sent["id"], mid, sender=to, to=to, token=tok))
+    rec["verification"] = rec.get("state")
+    rec["mac"] = effects.mac({k: v for k, v in rec.items() if k != "mac"})
+    return json.dumps(rec, ensure_ascii=False, sort_keys=True)
+
+
+async def send_monitor_alert(alert_id: str, subject: str, body: str) -> dict:
+    """One monitor alert mail through the tool registry, the tool contract and the effects ledger. Never raises.
+    Returns {"status": sent|replayed|failed|in_doubt|refused|skipped, "effect_key", "receipt"|"error"}:
+    - sent / replayed: a receipt exists (Gmail id or a verified sent message); replayed = this alert was already sent;
+    - failed: evidence that nothing was sent (the same alert may be tried again under the same key);
+    - in_doubt: the outcome is unknown; never sent again under this key (the ledger holds it);
+    - refused: the ledger could not record the intent, or the tool is forbidden: nothing was sent;
+    - skipped: no Google account connected: nothing to send."""
+    from . import approvals, effects, receipts, tool_contract, tool_registry
+    k = monitor_alert_effect_key(alert_id) if _ALERT_ID.match(alert_id or "") else ""
+    if not k:
+        return {"status": "refused", "effect_key": "", "error": "bad alert id"}
+    try:
+        if not google_account("monitor alert").get("email"):
+            return {"status": "skipped", "effect_key": k}
+    except Exception:  # noqa: BLE001 - vault off or unreadable: nothing to send, the event stays in /health
+        return {"status": "skipped", "effect_key": k}
+    spec = tool_registry.get(MONITOR_ALERT_TOOL)
+    eff = tool_registry.effective(spec) if spec else None
+    if eff is None or eff.tier == "forbidden":
+        tool_registry.audit("monitor_alert", MONITOR_ALERT_TOOL, "server", "forbidden")
+        return {"status": "refused", "effect_key": k, "error": "forbidden by the owner"}
+    chain = monitor_alert_chain(alert_id)
+    # a run id per attempt (the contract's per-run call limit counts this attempt); the ledger slot is keyed by chain
+    toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(MONITOR_ALERT_TASK),
+            approvals.RUN_ID.set(chain + ":" + pysecrets.token_hex(8)), tool_contract.LAST_STATUS.set(""))
+    try:
+        text = await tool_contract.run(eff, {"alert_id": alert_id, "subject": subject[:300], "body": body[:4000]},
+                                       tool_registry.execute)
+        status = tool_contract.LAST_STATUS.get()
+    except Exception as e:  # noqa: BLE001 - anything unrecorded after the slot opened: the send may have happened
+        text, status = type(e).__name__, "exception"
+    finally:
+        for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS),
+                          toks):
+            var.reset(t)
+    tool_registry.audit("monitor_alert", MONITOR_ALERT_TOOL, "server", status or "error", run_id=chain)
+    if status in ("ok", "replayed"):
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if isinstance(rec, dict) and rec.get("alert_id") == alert_id:
+            return {"status": "sent" if status == "ok" else "replayed", "effect_key": k, "receipt": rec}
+        return {"status": "in_doubt", "effect_key": k, "error": "the recorded receipt is not this alert's"}
+    if status in ("refused", "invalid_input", "limit"):  # the contract never ran the tool: nothing was sent
+        return {"status": "refused", "effect_key": k, "error": text[:300]}
+    if status == "error":
+        try:
+            row = await effects.row(k)
+        except Exception:  # noqa: BLE001
+            row = None
+        if row and row.get("status") == "failed":
+            return {"status": "failed", "effect_key": k, "error": text[:300]}
+    return {"status": "in_doubt", "effect_key": k, "error": (text or status or "?")[:300]}
 
 
 # ------------------------------------------------------------------ AGOS Requests (owner approvals)

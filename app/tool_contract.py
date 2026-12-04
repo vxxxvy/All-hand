@@ -140,6 +140,14 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  auth={"kind": "owner_approval", "names": ["owner approval (AGOS Requests) + Google account in the vault"]},
                  output={"type": "text", "verifier": "text_not_error",
                          "note": "receipt: request_id, effect_key, Message-ID, accepted or confirmed"})),
+    # the monitor's alert mail (app/admin.py send_monitor_alert): self-addressed, through the effects ledger under a
+    # key derived from the alert id; the recipient is not an input; never offered to an agent
+    "monitor_alert_mail": ({"type": "object", "required": ["alert_id", "subject", "body"], "properties": {
+        "alert_id": {"type": "string", "pattern": r"^[0-9a-f]{32,64}$"}, "subject": _s(300), "body": _s(4000)}},
+        Contract("1", timeout_s=40, idempotent=False, limits=Limits(6_000, 4_000, 3),
+                 auth={"kind": "owner_standing", "names": ["Google account in the vault (self-addressed only)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: alert_id, effect_key, Message-ID, accepted or confirmed"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
