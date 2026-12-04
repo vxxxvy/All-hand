@@ -165,7 +165,23 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
     `in_doubt`, plus a review in AGOS Requests). It is never resent.
   - The same key with another recipient (the account changed) is a **conflict** (409). Nothing is sent.
   - If the ledger cannot record the intent, nothing is sent (503).
-  - A Gmail refusal (non-200) is recorded as failed, so the same key may try again.
+  - **Which Gmail answers allow a retry.** Only answers that prove nothing was accepted:
+    - the access token could not be obtained (no request was sent);
+    - the connection was never made (`ConnectError`, `ConnectTimeout`);
+    - a definite refusal: HTTP 400, 401, 403, 404, 413 or 429 (`admin.GMAIL_DEFINITE_REFUSAL`).
+    These are recorded as failed, so the same key may try again.
+  - **Every other answer is unclear.** This covers 5xx, 408, 409 and other statuses, a timeout or a broken
+    connection after the request left, and a 200 without an id. Gmail may have kept the message, so AGOS looks it
+    up by its own `Message-ID`. Each key has one fixed id, `<agos-mt-…@agos.invalid>`, sent as a header. The lookup
+    is `messages?q=rfc822msgid:`:
+    - If the message is found, the receipt comes from the lookup (`resolved_by="rfc822msgid"`, `unclear_answer`).
+      Then the `SENT` label is checked.
+    - If it is not found, or the lookup fails, the outcome is **unknown** (409 `in_doubt`). The same key is never
+      resent, even after a restart.
+    - Limit: if Gmail does not keep the supplied `Message-ID`, an accepted message cannot be found, and the outcome
+      stays in doubt. That is the safe direction: no duplicate, and the owner reviews it.
+    - This rule comes from the owner's review of PR #506. Before it, any non-200 counted as a refusal, so a 500
+      after acceptance allowed a second send.
 - **Run id:** each request has its own run id, so the per-run call limit counts that request, not every retry of
   the key. Without this, the fourth retry would have been refused instead of replayed. A regression test covers it.
 - **Receipt** (JSON, keyed `mac` = `effects.mac`; it stores a hash of the key, never the key itself):
@@ -177,7 +193,8 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
 - **Clients:** the web UI and the v4 UI keep one `Idempotency-Key` per intended test until a receipt arrives. If
   no key is sent, the server issues one and returns it.
 - **Tests:** `tests/test_mail_test_ledger.py` uses a mock Gmail transport, so it sends no real message. It covers
-  replay, restart, unknown outcome, refusal, concurrency on the same key, account change, ledger down, forbidden
+  replay, restart, unknown outcome, definite refusals (4xx) versus unclear answers (5xx after
+  acceptance, found or not found by Message-ID, lookup failure), refusal, concurrency on the same key, account change, ledger down, forbidden
   tier, key validation, authentication, and that no agent can reach the tool.
 
 Not covered yet:

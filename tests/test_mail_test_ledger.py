@@ -4,6 +4,7 @@ key (replay, unknown outcome held, restart, concurrency), and the answer tells "
 "confirmed" (read back with the SENT label). Gmail is a mock transport: no real message is sent by these tests."""
 import asyncio
 import base64
+import email
 import hashlib
 import json
 from urllib.parse import parse_qs, urlparse
@@ -21,32 +22,58 @@ K2 = "owner-test-key-0000000002"
 
 
 class Gmail(FakeGoogle):
-    """FakeGoogle plus control over the send and the read-back."""
+    """FakeGoogle plus control over the send, the lookup by Message-ID and the read-back.
+    send_mode: ok | refuse:<status> (rejected, nothing kept) | accept:<status> (kept, then answers <status>) |
+               noid (kept, 200 without an id) | drop (kept, the answer is lost) | connect (never reaches Gmail)."""
 
     def __init__(self):
         super().__init__()
         self.labels = ["SENT"]
-        self.send_mode = "ok"  # ok | refuse | drop (transport error after the request left)
+        self.send_mode = "ok"
         self.read_mode = "ok"  # ok | fail
-        self.gate = None  # an asyncio-free threading.Event the send waits on (concurrency)
-        self.n = 0
+        self.search_mode = "ok"  # ok | hide (Gmail rewrote the Message-ID) | fail
+        self.gate = None  # a threading.Event the send waits on (concurrency)
+        self.store = {}  # Gmail id -> raw, every message Gmail kept
+        self.searches = 0
+
+    def _keep(self, raw):
+        self.sent.append(raw)
+        gid = f"gm-{len(self.store) + 1}"
+        self.store[gid] = raw
+        return gid
 
     def handler(self, req):
         u = str(req.url)
         if u.startswith(admin.GMAIL + "/messages/send"):
-            if self.send_mode == "refuse":
-                return httpx.Response(500, json={"error": "backendError"})
-            self.sent.append(json.loads(req.content)["raw"])
+            mode = self.send_mode
+            if mode == "connect":
+                raise httpx.ConnectError("refused", request=req)
+            if mode.startswith("refuse:"):
+                return httpx.Response(int(mode.split(":")[1]), json={"error": "x"})
+            gid = self._keep(json.loads(req.content)["raw"])
             if self.gate is not None:
                 self.gate.wait(5)
-            if self.send_mode == "drop":
+            if mode == "drop":
                 raise httpx.ReadTimeout("response lost", request=req)
-            self.n += 1
-            return httpx.Response(200, json={"id": f"gm-{self.n}", "threadId": f"th-{self.n}"})
+            if mode.startswith("accept:"):
+                return httpx.Response(int(mode.split(":")[1]), json={"error": "backendError"})
+            if mode == "noid":
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={"id": gid, "threadId": "th-" + gid})
+        q = parse_qs(urlparse(u).query)
+        if u.startswith(admin.GMAIL + "/messages?") and "q" in q:
+            self.searches += 1
+            if self.search_mode == "fail":
+                return httpx.Response(503)
+            want = q["q"][0].removeprefix("rfc822msgid:")
+            hits = [] if self.search_mode == "hide" else [
+                {"id": gid} for gid, raw in self.store.items()
+                if (email.message_from_bytes(base64.urlsafe_b64decode(raw))["Message-ID"] or "").strip() == want]
+            return httpx.Response(200, json={"messages": hits} if hits else {})
         if u.startswith(admin.GMAIL + "/messages/gm-"):
             if self.read_mode == "fail":
                 return httpx.Response(503)
-            assert parse_qs(urlparse(u).query)["format"] == ["minimal"]
+            assert q["format"] == ["minimal"]
             return httpx.Response(200, json={"id": u.rsplit("/", 1)[1].split("?")[0], "labelIds": self.labels})
         return super().handler(req)
 
@@ -124,21 +151,93 @@ def test_accepted_is_not_reported_as_confirmed(mail):
     assert j["state"] == "accepted" and j["receipt"]["confirm_error"] == "HTTPException" and "confirmed_at" not in j["receipt"]
 
 
-def test_gmail_refusal_is_failed_and_a_retry_may_send(mail):
+@pytest.mark.parametrize("status", sorted(admin.GMAIL_DEFINITE_REFUSAL))
+def test_definite_refusal_is_failed_and_a_retry_may_send(mail, status):
     c, g = mail
-    g.send_mode = "refuse"
+    g.send_mode = f"refuse:{status}"
     r = post(c, K1)
     assert r.status_code == 502 and not g.sent
     g.send_mode = "ok"
-    r = post(c, K1)  # nothing was accepted the first time: the ledger lets the same key try again
+    r = post(c, K1)  # Gmail rejected the request: the ledger lets the same key try again
     assert r.status_code == 200 and r.json()["state"] == "confirmed" and len(g.sent) == 1
+
+
+def test_connection_never_made_is_failed_and_a_retry_may_send(mail):
+    c, g = mail
+    g.send_mode = "connect"
+    assert post(c, K1).status_code == 502 and not g.sent
+    g.send_mode = "ok"
+    assert post(c, K1).json()["state"] == "confirmed" and len(g.sent) == 1
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 408, 409])
+def test_accepted_then_error_is_found_by_message_id_never_resent(mail, status):
+    """Owner review of PR #506: Gmail keeps the message, then answers an error. The receipt comes from the lookup."""
+    c, g = mail
+    g.send_mode = f"accept:{status}"
+    r = post(c, K1)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["receipt"]["resolved_by"] == "rfc822msgid" and j["receipt"]["unclear_answer"] == f"HTTP {status}"
+    assert j["state"] == "confirmed" and j["id"] == "gm-1" and len(g.sent) == 1
+    g.send_mode = "ok"
+    again = post(c, K1).json()
+    assert again["replayed"] and again["id"] == "gm-1" and len(g.sent) == 1
+
+
+@pytest.mark.parametrize("mode", ["accept:500", "accept:503", "noid", "drop"])
+@pytest.mark.parametrize("search", ["hide", "fail"])
+def test_unclear_answer_not_resolved_is_held_never_resent(mail, mode, search):
+    """Accepted by Gmail, but not findable (Message-ID rewritten) or the lookup fails: unknown, never a second send."""
+    c, g = mail
+    g.send_mode, g.search_mode = mode, search
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert len(g.sent) == 1 and g.searches == 1
+    g.send_mode, g.search_mode = "ok", "ok"
+    for _ in range(2):
+        r = post(c, K1)
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt"
+    assert len(g.sent) == 1
+    effects.reset()
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1  # still held after a restart
+
+
+def test_5xx_without_acceptance_is_still_never_resent(mail):
+    """A 500 where Gmail really kept nothing: indistinguishable from the case above, so it is held too (no evidence
+    that nothing was accepted is a reason to retry)."""
+    c, g = mail
+    g.send_mode = "refuse:500"  # rejected without keeping, but 500 is not a definite refusal
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and not g.sent
+    g.send_mode = "ok"
+    assert post(c, K1).status_code == 409 and not g.sent
+
+
+def test_the_message_id_is_deterministic_per_key(mail):
+    c, g = mail
+    post(c, K1)
+    raw = base64.urlsafe_b64decode(g.sent[0])
+    assert f"Message-ID: {admin.mail_test_message_id(K1)}".encode() in raw
+    assert admin.mail_test_message_id(K1) != admin.mail_test_message_id(K2) and K1.encode() not in raw
+
+
+def test_token_failure_sends_nothing_and_may_retry(mail, monkeypatch):
+    c, g = mail
+
+    async def no_token():
+        raise admin.HTTPException(502, "token refresh failed")
+    monkeypatch.setattr(admin, "access_token", no_token)
+    assert post(c, K1).status_code == 502 and not g.sent
+    monkeypatch.undo()
 
 
 def test_unknown_outcome_is_held_never_resent(mail):
     c, g = mail
     g.send_mode = "drop"  # the request reached Gmail, the answer was lost
+    g.search_mode = "hide"
     r = post(c, K1)
-    assert r.status_code == 502 and len(g.sent) == 1
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and len(g.sent) == 1
     g.send_mode = "ok"
     r = post(c, K1)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt"
