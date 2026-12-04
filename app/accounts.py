@@ -702,6 +702,7 @@ ERR_AR.update({
     "no_trusted_verifier": "لا يوجد لهذه الخدمة متحقق موثوق (واجهة رسمية تعيد هوية الحساب)؛ يبقى التسجيل «أبلغ المالك بإكماله» ولن أدّعي إنشاء الحساب.",
     "not_reported": "لم يُبلغ المالك بعد عن إكمال التسجيل.",
     "registration_in_doubt": "توقفت خطوة من التسجيل سابقًا قبل أن يُعرف أثرها؛ لم تُكرَّر. راجعها يدويًا.",
+    "registration_closed": "عملية التسجيل هذه فاشلة أو ملغاة؛ لم يُنفَّذ شيء.",
 })
 
 
@@ -816,14 +817,74 @@ def _gen_password() -> str:
     return _secrets.token_urlsafe(18) + "aA7!"
 
 
+class RegistrationInDoubt(AccountError):
+    """A step of the approved signup may have taken effect and nothing proves the outcome: the registration
+    operation is in_doubt and so is the approval request (app/admin.py). Never repeated; the owner decides."""
+
+
+# registration statuses -> the outcome of the approval request that executes it
+_REG_DONE = ("awaiting_owner", "owner_reported", "active")  # the hand-off was opened: the request's work is done
+_REG_FAILED = ("failed", "revoked")
+
+
+def registration_outcome(op_id: str) -> tuple[str, dict]:
+    """What an approved account.register request did, from the registration operation (sealed, app/operations.py)
+    and its steps: ("done" | "failed" | "in_doubt" | "not_started", evidence). Read-only.
+    - done: the hand-off is open (awaiting_owner or later); failed: the operation failed or was revoked;
+    - in_doubt: the operation is in_doubt, or still pending with a step started/unknown (a stopped process);
+    - not_started: still pending and no step was ever started: nothing was created."""
+    from . import operations  # noqa: PLC0415
+    try:
+        op = operations.get(op_id)
+        steps = operations.steps(op_id) if op else []
+    except Exception as e:  # noqa: BLE001 - unreadable or tampered: whether it acted is not known
+        return "in_doubt", {"why": f"registration unreadable: {type(e).__name__}"}
+    if not op or op.get("kind") != "registration":
+        return "in_doubt", {"why": "registration operation missing"}
+    ev = {"op_id": op_id, "op_status": op["status"], "steps": {x["step"]: x["status"] for x in steps}}
+    if op["status"] in _REG_DONE:
+        return "done", ev
+    if op["status"] in _REG_FAILED:
+        return "failed", ev
+    if op["status"] == "pending":
+        open_steps = [x for x in steps if x["status"] in ("started", "unknown")]
+        if open_steps:
+            return "in_doubt", ev
+        if any(x["status"] == "done" for x in steps):  # a step acted, the rest never ran: not provably nothing
+            return "in_doubt", ev
+        return "not_started", ev
+    return "in_doubt", ev
+
+
+def mark_registration_in_doubt(op_id: str, why: str) -> dict | None:
+    """pending/awaiting_owner -> in_doubt (best effort, never raises): the operation tells the same story as the
+    approval request. Returns the operation, or None if it could not be moved."""
+    from . import operations  # noqa: PLC0415
+    try:
+        return operations.transition(op_id, "in_doubt", reason=why[:200], expect=("pending", "awaiting_owner", "in_doubt"))
+    except Exception:  # noqa: BLE001 - another outcome was recorded meanwhile, or the store is unavailable
+        return None
+
+
 async def execute_registration(req: dict, actor: str) -> dict:
     """The owner approved one signup (claimed once by app/admin.py). Policy re-checked; the account record and a
     generated password (vault only) are created; the signup page opens as a hand-off for the owner. Each step is
-    at most once (operations.step), so a restart in the middle does not create a second account or link."""
+    at most once (operations.step), so a restart in the middle does not create a second account or link.
+    Outcomes (the approval request and the operation always agree):
+    - returns: the hand-off is open (done);
+    - AccountError: evidence that nothing (more) was done: the policy changed, the operation is failed/revoked, the
+      hand-off was refused (its account record and password are revoked) → the request is failed;
+    - RegistrationInDoubt: a step started before and its effect is unknown, or a step stopped with an unexpected
+      error → the operation and the request are in_doubt, nothing is repeated."""
     from . import browser_sessions as bs, operations  # noqa: PLC0415
     op = _reg((req.get("payload") or {}).get("op_id", ""))
-    if op["status"] != "pending":
-        return {"op": operations.public(op), "already": True}
+    if op["status"] != "pending":  # executed before (a restored requests file, a second request): report its state
+        outcome, ev = registration_outcome(op["id"])
+        if outcome == "done":
+            return {"op": operations.public(op), "already": True}
+        if outcome == "failed":
+            raise AccountError("registration_closed")
+        raise RegistrationInDoubt("registration_in_doubt")
     d = op["data"]
     p = signup_policy()["services"].get(d["site"])
     if not p or not p.get("automation_allowed") or d["identifier"].lower() not in {
@@ -850,14 +911,19 @@ async def execute_registration(req: dict, actor: str) -> dict:
         acc = (await operations.step(op["id"], "record_account", record))["result"]
         operations.update_data(op["id"], acc, note="account record and generated password (vault)")
         h = (await operations.step(op["id"], "open_handoff", handoff, retry_failed=False))["result"]
-    except operations.OpError as e:  # a step stopped mid-way before: not repeated, the owner decides
-        operations.transition(op["id"], "in_doubt", reason=f"step {e}", expect=("pending", "awaiting_owner"))
-        raise AccountError("registration_in_doubt") from e
-    except operations.OpStepFailed as e:
+        operations.transition(op["id"], "awaiting_owner", reason="hand-off open: the owner completes the signup",
+                              data=h, resume_point="await_owner_signup", expect="pending")
+    except operations.OpStepFailed as e:  # the hand-off said nothing was opened
         _fail(op["id"], f"handoff: {e}")
         raise AccountError(str(e)) from e
-    operations.transition(op["id"], "awaiting_owner", reason="hand-off open: the owner completes the signup",
-                          data=h, resume_point="await_owner_signup", expect="pending")
+    except operations.OpError as e:  # a step stopped mid-way before (or was tampered with): not repeated
+        mark_registration_in_doubt(op["id"], f"step {e}")
+        raise RegistrationInDoubt("registration_in_doubt") from e
+    except BaseException as e:  # an unexpected error or a cancellation (timeout) inside a step: effect unknown
+        mark_registration_in_doubt(op["id"], f"step stopped: {type(e).__name__}")
+        if isinstance(e, Exception):
+            raise RegistrationInDoubt("registration_in_doubt") from e
+        raise
     return {"op": operations.public(operations.get(op["id"])), "handoff": h["handoff_op"]}
 
 

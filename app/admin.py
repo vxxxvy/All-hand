@@ -1000,6 +1000,9 @@ async def _run_kind(r: dict, actor: str) -> dict:
         from . import accounts
         try:
             return await accounts.execute_registration(r, actor)
+        except accounts.RegistrationInDoubt as e:  # the operation is in_doubt too: the same story in both records
+            raise _Outcome(accounts.ERR_AR.get(str(e), str(e)), True, unclear_answer=str(e),
+                           op_id=(r.get("payload") or {}).get("op_id", "")) from None
         except accounts.AccountError as e:
             raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
     if kind == "tool.promote":  # sha256 re-checked; any change cancels the approval

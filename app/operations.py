@@ -59,7 +59,8 @@ TRANSITIONS: dict[str, dict[str, tuple[str, ...]]] = {
             "consumed": (), "expired": (), "cancelled": ()},
     # owner_reported: the owner said the signup is done (a session was captured). That proves nothing about the
     # account; only verify_registration() (an independent read of the service's account page) moves it to active.
-    "registration": {"pending": ("awaiting_owner", "failed", "revoked"),
+    # pending -> in_doubt: a step of the approved signup started and its effect is unknown (never repeated)
+    "registration": {"pending": ("awaiting_owner", "failed", "revoked", "in_doubt"),
                      "awaiting_owner": ("owner_reported", "failed", "revoked", "in_doubt"),
                      "in_doubt": ("owner_reported", "failed", "revoked"),
                      "owner_reported": ("active", "failed", "revoked"),

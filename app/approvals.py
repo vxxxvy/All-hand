@@ -362,6 +362,18 @@ def crash_effect(r: dict) -> str:
     return "possible"
 
 
+def _resolve(r: dict) -> tuple[str, dict] | None:
+    """Kinds whose own durable record says what a stopped execution did (read-only): account.register reads its
+    registration operation (app/accounts.py registration_outcome). None: decide by crash_effect()."""
+    if r.get("kind") != "account.register":
+        return None
+    from . import accounts  # noqa: PLC0415
+    try:
+        return accounts.registration_outcome(str((r.get("payload") or {}).get("op_id") or ""))
+    except Exception as e:  # noqa: BLE001
+        return "in_doubt", {"why": f"registration unreadable: {type(e).__name__}"}
+
+
 def _never_started(r: dict) -> bool:
     """approved (not executing) by code that always records `executing` before acting: nothing was executed."""
     v = r.get("claim_v") or 0
@@ -376,7 +388,7 @@ def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> lis
     - executing (or approved by older code without an executing step for this kind): crash_effect() 'none' →
       failed (interrupted; no external effect by class); 'possible' → in_doubt."""
     now = time.time() if now is None else now
-    changed = []
+    changed, after = [], []
     with _LOCKED():
         d = _load()
         for r in d["requests"]:
@@ -399,6 +411,21 @@ def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> lis
                     res.update(error="interrupted after approval, before the send was attempted", sent=False,
                                evidence="no executing record: the send is attempted only after it")
                 r.update(status="failed", finished=int(now), result=res)
+            elif (res := _resolve(r)) is not None:
+                outcome, ev = res
+                if outcome == "done":
+                    r.update(status="done", finished=int(now), result={
+                        "recovered": True, "executed": True, "evidence": ev,
+                        "why": "the registration operation records the completed step (hand-off open)"})
+                elif outcome in ("failed", "not_started"):
+                    r.update(status="failed", finished=int(now), result={
+                        "error": f"process stopped while {r['status']}", "recovered": True,
+                        "executed": False if outcome == "not_started" else "failed", "evidence": ev})
+                else:
+                    r.update(status="in_doubt", finished=int(now), result={
+                        "why": f"process stopped while {r['status']}: a registration step may have taken effect",
+                        "recovered": True, "unclear_answer": "process stopped", "evidence": ev})
+                    after.append(ev.get("op_id") or (r.get("payload") or {}).get("op_id", ""))
             elif crash_effect(r) == "none":
                 r.update(status="failed", finished=int(now), result={
                     "error": f"process stopped while {r['status']}", "executed": "interrupted", "recovered": True,
@@ -411,6 +438,10 @@ def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> lis
             changed.append(dict(r))
         if changed:
             _save(d)
+    for op_id in after:  # outside the requests lock: the operation is marked in_doubt too (best effort)
+        if op_id:
+            from . import accounts  # noqa: PLC0415
+            accounts.mark_registration_in_doubt(op_id, "approval request recovered as in_doubt")
     return changed
 
 
