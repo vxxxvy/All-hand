@@ -170,6 +170,58 @@ def _refused(code):
     assert str(ei.value) == code, str(ei.value)
 
 
+# ------------------------------------------------------------------ no restart between the advance and the restore
+def _put_back(src):
+    """A restore while the process keeps running (no restart, nothing cleared)."""
+    shutil.copy2(src, _vp())
+
+
+def test_restore_right_after_an_advance_is_refused_in_the_same_process(env, tmp_path):
+    """Owner review of PR #508: a fresh result cached for the old head must not outlive the anchor's advance."""
+    vault.put("API_TOKEN", VALUE)
+    assert vault.exists("API_TOKEN")  # the old head was checked (and, before the fix, cached as fresh)
+    old = _backup(tmp_path, "old.json")
+    vault.put("API_TOKEN", VALUE + "-rotated")  # the anchor advances
+    _put_back(old)  # immediately, inside what used to be the cache window
+    _refused("vault_rollback")
+
+
+def test_restore_after_a_check_and_a_delete_is_refused(env, tmp_path):
+    vault.put("API_TOKEN", VALUE)
+    old = _backup(tmp_path, "old.json")
+    for _ in range(3):
+        assert vault.exists("API_TOKEN")
+    vault.delete("API_TOKEN")
+    _put_back(old)
+    _refused("vault_rollback")
+
+
+def test_another_process_advancing_is_seen_at_once(env, tmp_path):
+    """Two independent processes on one real anchor: B advances, the old file is put back, A must refuse at once."""
+    if env.kind != "vault":
+        pytest.skip("needs a shared external anchor (real Vault KV)")
+    import subprocess
+    import sys
+    vault.put("API_TOKEN", VALUE)
+    assert vault.exists("API_TOKEN")  # A has checked the current head
+    old = _backup(tmp_path, "old.json")
+    code = ("from app import vault; vault.put('API_TOKEN', %r)" % (VALUE + "-from-b"))
+    r = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.dirname(__file__)),
+                       env=dict(os.environ), capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-800:]
+    _put_back(old)
+    _refused("vault_rollback")
+
+
+def test_every_check_reads_the_anchor(env):
+    """No freshness result is reused: each load costs one anchor read (the price of the guarantee)."""
+    vault.put("API_TOKEN", VALUE)
+    n = anchor.STATS["checks"]
+    for _ in range(4):
+        assert vault.exists("API_TOKEN")
+    assert anchor.STATS["checks"] - n >= 4
+
+
 # ------------------------------------------------------------------ the core rollback scenarios
 def test_restored_vault_with_revoked_secret_is_refused(env, tmp_path):
     vault.put("API_TOKEN", VALUE)

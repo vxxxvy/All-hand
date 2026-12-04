@@ -45,8 +45,8 @@ a seal or an anchor record.
 
 Declared limits: an attacker holding BOTH live identities (anchor token and integrity token) can do whatever the
 app can, including writing a new anchor record; that is not a rollback, it is a compromise of the running app (its
-traces are in the authority's audit device). Freshness is as of the last check: a check costs one anchor read, so
-callers cache a "fresh" result for at most CHECK_CACHE_S per (stream, seal head).
+traces are in the authority's audit device). Freshness is never cached: every check is one anchor read. What a
+check proves is the state at that read; a caller acts on the bytes it checked, not on a later re-read.
 """
 from __future__ import annotations
 
@@ -55,7 +55,6 @@ import hashlib
 import ipaddress
 import os
 import re
-import threading
 import time
 from urllib.parse import quote, urlparse
 
@@ -65,11 +64,8 @@ SCHEMA = "agos-anchor-v1"
 SEAL_SCHEMA = "agos-seal-v1"
 MAC_INFO = b"agos-anchor-v1"  # legacy mode only: HKDF info of the local integrity key
 OFF, VAULT_KV = "off", "vault-kv"
-CHECK_CACHE_S = 5.0
 STREAM = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_CACHE: dict = {}
-_CACHE_LOCK = threading.Lock()
 STATS = {"checks": 0, "fresh": 0, "advanced": 0, "repaired": 0, "refused": 0, "restores_accepted": 0,
          "last_refusal": ""}
 
@@ -267,14 +263,7 @@ def _record_ok(stream: str, version: int, r: dict) -> bool:
 def _refuse(stream: str, status: str):
     STATS["refused"] += 1
     STATS["last_refusal"] = f"{stream}:{status}"
-    _forget(stream)
     raise AnchorError(status)
-
-
-def _forget(stream: str) -> None:
-    with _CACHE_LOCK:
-        for k in [k for k in _CACHE if k[0] == stream]:
-            _CACHE.pop(k, None)
 
 
 def _read(stream: str) -> tuple[int, dict | None]:
@@ -294,11 +283,9 @@ def check(stream: str, seal, digest: str) -> str:
         raise ValueError("bad stream name")
     if seal is not None and not seal_ok(stream, seal, digest):
         _refuse(stream, "tampered")
-    ck = (stream, seal["head"] if seal else "")
-    with _CACHE_LOCK:
-        hit = _CACHE.get(ck)
-    if hit and hit > time.monotonic():
-        return "fresh"
+    # No cached result, ever: a "fresh" verdict for a head is only true until the anchor moves, and another process
+    # can move it at any time. Every check reads the anchor (owner review of PR #508: a 5 s cache accepted an old
+    # copy put back right after an advance, in the same process and across processes).
     STATS["checks"] += 1
     ver, rec = _read(stream)
     if rec is None:
@@ -319,8 +306,6 @@ def check(stream: str, seal, digest: str) -> str:
     else:
         _refuse(stream, "fork")
     STATS["fresh"] += 1
-    with _CACHE_LOCK:
-        _CACHE[ck] = time.monotonic() + CHECK_CACHE_S
     return status
 
 
@@ -340,8 +325,6 @@ def advance(stream: str, seal: dict) -> str:
     if not store().cas(stream, ver, _record(stream, seal, ver)):
         _refuse(stream, "conflict")
     STATS["advanced"] += 1
-    with _CACHE_LOCK:
-        _CACHE[(stream, seal["head"])] = time.monotonic() + CHECK_CACHE_S
     return "advanced"
 
 
@@ -359,7 +342,6 @@ def accept_restore(stream: str, digest: str, actor: str, reason: str) -> tuple[d
     if not store().cas(stream, ver, _record(stream, s, ver, "restore_accepted")):
         _refuse(stream, "conflict")
     STATS["restores_accepted"] += 1
-    _forget(stream)
     receipt = {"schema": "agos-anchor-restore-v1", "stream": stream, "env": key_authority.env_name(),
                "actor": actor, "reason": reason[:500], "at": int(time.time()), "superseded_seq": prev["seq"] if prev
                else 0, "superseded_head": prev["head"] if prev else "", "seq": s["seq"], "head": s["head"],
@@ -369,8 +351,7 @@ def accept_restore(stream: str, digest: str, actor: str, reason: str) -> tuple[d
 
 
 def clear_cache() -> None:
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    """Nothing to clear: freshness is never cached (kept for callers and tests that simulate a restart)."""
 
 
 def status() -> dict:

@@ -67,7 +67,12 @@ the same transaction.
 ## Declared limits
 - An attacker holding both live identities (anchor token and integrity token) can write a valid new anchor record.
   That is a compromise of the running app, not a rollback; its traces are in the authority's audit device.
-- Freshness is as of the last check. A `fresh` result is cached for `CHECK_CACHE_S = 5 s` per (stream, head).
+- Freshness is never cached: every check is one anchor read. The first version cached `fresh` for 5 s per
+  (stream, head). The owner's review showed that an old copy put back right after an advance was accepted inside
+  that window, in the same process and across processes (`test_restore_right_after_an_advance_is_refused_in_the_same_process`,
+  `test_another_process_advancing_is_seen_at_once`, both failing on `364adf05`). Cost: one KV read per vault load,
+  measured locally against Vault dev: 6.9 ms per load (the double: 0.11 ms). A remote anchor adds its network
+  round trip to every vault load; this is the price of a guarantee that holds across processes.
 - With the anchor on, the vault depends on the anchor's availability (fail closed), the same as with the external
   key authority.
 - Turning the anchor off and on again after changes makes the store `tampered`/`unsealed`. Changes made while it

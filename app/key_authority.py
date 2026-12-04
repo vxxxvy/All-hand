@@ -785,7 +785,7 @@ def closure_status() -> tuple[bool, str]:
     from . import anchor  # noqa: PLC0415
     if anchor.enforced():
         # freshness is checked even when the signature check is cached: another attestation elsewhere (same env)
-        # moves the anchor without touching this file. anchor.check reads the anchor every time.
+        # moves the anchor without touching this file. anchor.check reads the anchor every time (never cached).
         body = {k: v for k, v in d.items() if k not in ("mac", "anchor")}
         try:
             anchor.check(CLOSURE_STREAM, d.get("anchor"), anchor.content_digest(body))
