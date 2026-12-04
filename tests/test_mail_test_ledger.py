@@ -46,6 +46,7 @@ class Gmail(FakeGoogle):
         self.lag = 0  # the first `lag` lookups find nothing (Gmail's search index lags a just-accepted message)
         self.queries = []  # every search query Gmail received
         self.incoming = {}  # Gmail id -> (raw, labels): messages that arrived in the mailbox (not sent by AGOS)
+        self.on_search = None  # called as on_search(self, n) before the n-th search is answered (index changes)
         self.mailbox = "agos.test@gmail.com"  # the address users/me/profile answers (the token's real mailbox)
         self.profile_mode = "ok"  # ok | fail
 
@@ -78,6 +79,8 @@ class Gmail(FakeGoogle):
         q = parse_qs(urlparse(u).query)
         if u.startswith(admin.GMAIL + "/messages?") and "q" in q:
             self.searches += 1
+            if self.on_search:
+                self.on_search(self, self.searches)
             if self.search_mode == "fail":
                 return httpx.Response(503)
             if self.search_mode in BAD:
@@ -246,7 +249,8 @@ def test_unclear_answer_not_resolved_is_held_never_resent(mail, mode, search):
     g.send_mode, g.search_mode = mode, search
     r = post(c, K1)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
-    assert len(g.sent) == 1 and g.searches == len(admin.MAIL_LOOKUP_DELAYS)
+    # not found: the whole window is searched; a failed lookup ends it at once (a gap is never a verdict)
+    assert len(g.sent) == 1 and g.searches == (len(admin.MAIL_LOOKUP_DELAYS) if search == "hide" else 1)
     g.send_mode, g.search_mode = "ok", "ok"
     for _ in range(2):
         r = post(c, K1)
@@ -387,7 +391,7 @@ def test_found_on_a_later_lookup_when_the_index_lags(mail):
     g.send_mode, g.lag = "accept:503", 1
     r = post(c, K1)
     assert r.status_code == 200 and r.json()["receipt"]["resolved_by"] == "in:sent rfc822msgid", r.text
-    assert g.searches == 2 and len(g.sent) == 1
+    assert g.searches == len(admin.MAIL_LOOKUP_DELAYS) and len(g.sent) == 1  # the whole window, never the first hit
 
 
 def test_the_lookup_waits_between_attempts(mail, monkeypatch):
@@ -574,3 +578,43 @@ def test_malformed_read_back_after_an_id_is_only_accepted(mail, where, bad):
     setattr(g, "profile_mode" if where == "profile" else "read_mode", bad)
     j = post(c, K1).json()
     assert j["state"] == "accepted" and j["receipt"]["confirm_error"] and "confirmed_at" not in j["receipt"]
+
+
+# ------------------------------------------------------------------ owner re-review of 6dd8b143 (index lag)
+def _dup_on(n):
+    """From the n-th search on, a second SENT message with the same Message-ID becomes visible (lagging index)."""
+    def hook(g, k):
+        if k >= n and g.store:
+            g.incoming["gm-dup"] = (next(iter(g.store.values())), ["SENT"])
+    return hook
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_a_second_message_appearing_in_a_later_lookup_is_in_doubt(mail, n):
+    """The first lookup sees exactly one valid sent message; a later lookup also sees a second one with the same
+    Message-ID. Stopping at the first hit would have confirmed it: it must be in_doubt, never confirmed, never resent."""
+    c, g = mail
+    g.send_mode, g.on_search = "accept:503", _dup_on(n)
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert g.searches == n and len(g.sent) == 1
+    g.send_mode, g.on_search = "ok", None
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1
+
+
+def test_a_lookup_failing_after_a_hit_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode = "accept:503"
+    g.on_search = lambda g, k: setattr(g, "search_mode", "fail" if k == 2 else "ok")
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert len(g.sent) == 1
+
+
+def test_a_candidate_gone_in_the_last_lookup_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode = "accept:503"
+    g.on_search = lambda g, k: setattr(g, "search_mode", "hide" if k == len(admin.MAIL_LOOKUP_DELAYS) else "ok")
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert len(g.sent) == 1

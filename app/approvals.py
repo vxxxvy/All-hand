@@ -101,8 +101,15 @@ def _load() -> dict:
 
 
 def _save(d: dict) -> None:
+    """Atomic and durable: write a temp file, fsync it, rename it over the store, fsync the directory. Any failure of
+    these steps (including the directory fsync) raises ApprovalError("store_not_durable"): the caller must treat the
+    transition as not durable and start no external effect on it (fail closed, review of #511)."""
     p = path()
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".req-")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".req-")
+    except OSError as e:
+        raise ApprovalError("store_not_durable") from e
+    replaced = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False)
@@ -110,19 +117,25 @@ def _save(d: dict) -> None:
             os.fsync(f.fileno())  # on disk before any external effect that relies on this record
         os.chmod(tmp, 0o600)
         os.replace(tmp, p)
-        try:  # the rename itself is durable too
-            dfd = os.open(os.path.dirname(p) or ".", os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
-    except BaseException:
+        replaced = True
+        dfd = os.open(os.path.dirname(p) or ".", os.O_RDONLY)  # the rename itself must be durable too
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as e:
+        if not replaced:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise ApprovalError("store_not_durable") from e
+    except BaseException:
+        if not replaced:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
 
 
@@ -376,7 +389,8 @@ ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing
           "domain_mismatch": "الرابط خارج نطاقات الجلسة المصرّح بها",
           "bad_tool": "اسم الأداة غير صالح", "bad_args": "مدخلات الأداة يجب أن تكون كائن JSON",
           "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف", "bad_review": "طلب مراجعة غير صالح",
-          "not_approved": "تغيّرت حالة الطلب قبل التنفيذ؛ لم يُرسل شيء"}
+          "not_approved": "تغيّرت حالة الطلب قبل التنفيذ؛ لم يُرسل شيء",
+          "store_not_durable": "تعذّر حفظ سجل الطلبات على القرص بشكل دائم؛ لم يُنفَّذ شيء"}
 
 
 async def request_email(spec) -> str:

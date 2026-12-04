@@ -192,10 +192,14 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
     - Malformed 200 answers (invalid JSON, not an object, or missing/mistyped fields) from the profile, the search or
       the metadata read-back, and a read-back of another message id, raise `GmailBadResponse`. They are
       inconclusive: never `failed`, never a resend. Any other error while reconciling is inconclusive too.
-    - The lookup is tried up to three times, waiting 0, 2 and 5 s (`MAIL_LOOKUP_DELAYS`), because Gmail's search
-      index can lag a message it has just accepted. The total stays far below the contract's 40 s timeout.
-    - If it is still not found, or every lookup fails, the outcome is **unknown** (409 `in_doubt`). The same key is
-      never resent, even after a restart.
+    - The lookup always runs **all** three times, waiting 0, 2 and 5 s (`MAIL_LOOKUP_DELAYS`), because Gmail's
+      search index can lag: a second message with the same Message-ID may appear only in a later lookup. It never
+      stops at the first hit (owner re-review of `6dd8b143`). The total stays far below the contract's 40 s timeout.
+    - It resolves only if every lookup completed, no lookup saw more than one candidate, all lookups together saw
+      exactly **one** message id, the last lookup still sees it, and it passed every check in every lookup.
+    - Otherwise the outcome is **unknown** (409 `in_doubt`): not found, a failed or malformed lookup (it ends the
+      window at once: a gap is never a verdict), two candidates in one lookup or across lookups, a candidate gone
+      in the last lookup, or a check failed in any lookup. The same key is never resent, even after a restart.
     - Limit: if Gmail does not keep the supplied `Message-ID`, an accepted message cannot be found, and the outcome
       stays in doubt. That is the safe direction: no duplicate, and the owner reviews it.
     - This rule comes from the owner's review of PR #506. Before it, any non-200 counted as a refusal, so a 500
@@ -234,8 +238,11 @@ Not covered yet:
     150 s, `asyncio.wait_for`) after the send may have started records **`in_doubt`**, never `failed`.
   - **Crash safety** (review of #511, `app/approvals.py`): `claim()` (pending → approved) records `claim_v=2` and a
     lease (`lease_until`, `AGOS_REQUEST_LEASE_S`, default 300 s). Before calling Gmail, `_execute_mail_request`
-    calls `approvals.start()` (approved → **`executing`**). Every write is fsynced (file and directory) before the
-    external effect. `approvals.recover_stale()` runs at startup and every 60 s (`app/main.py`) and when the
+    calls `approvals.start()` (approved → **`executing`**). Every write is fsynced (the temp file, then the directory
+    after the rename) before the external effect. If any of these steps fails, including the directory fsync,
+    `_save()` raises `ApprovalError("store_not_durable")` (fail closed): the transition does not count, Gmail is never
+    called, and the executor tries to record `failed` with `sent: false`. If that write fails too, the request stays
+    `approved`/`executing` and `recover_stale()` closes it later as `failed`/`in_doubt`, never with a send. `approvals.recover_stale()` runs at startup and every 60 s (`app/main.py`) and when the
     requests are listed; once the lease has passed it closes stale requests without ever sending again:
     - `approved` with `claim_v=2`, never `executing`: nothing was sent (the send only starts after the executing
       record is on disk) → `failed` with `sent: false` and `recovered`;

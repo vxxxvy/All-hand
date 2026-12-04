@@ -492,30 +492,41 @@ async def sent_candidates(message_id_header: str, *, sender: str, to: str, token
 
 
 async def resolve_unclear_send(message_id_header: str, *, sender: str, to: str, token: str, unclear: str) -> dict:
-    """After an answer that leaves the send open: look the message up (with waits for Gmail's index). It is resolved
-    only if the complete lookup has exactly ONE candidate in total and that candidate passes every check. Anything
-    else raises MailOutcomeUnknown (never a resend): no candidate, several (even if only one passes), a candidate
-    that fails a check, or a lookup that failed in any way (HTTP, transport, malformed or incomplete answer)."""
-    cands, mailbox, err = [], "", None
-    for wait in MAIL_LOOKUP_DELAYS:
+    """After an answer that leaves the send open: look the message up in EVERY lookup of MAIL_LOOKUP_DELAYS (never
+    stopping at the first hit, since Gmail's index can lag). It is resolved only if every lookup completed, all of
+    them together saw exactly ONE candidate, the last lookup still sees it, and it passed every check each time.
+    Anything else raises MailOutcomeUnknown (never a resend): no candidate, several in one lookup or across lookups
+    (even if only one passes), a candidate that fails a check, or any lookup that failed in any way (HTTP,
+    transport, malformed or incomplete answer)."""
+    # The whole window is always used (review of #511): Gmail's index can lag, so a second message with the same
+    # Message-ID may appear only in a later lookup. Every lookup must complete, and the union of the candidates seen
+    # across all of them must be exactly one message, seen in the last lookup, passing every check each time.
+    seen: dict[str, list[dict]] = {}
+    mailbox, n, cands = "", len(MAIL_LOOKUP_DELAYS), []
+    for i, wait in enumerate(MAIL_LOOKUP_DELAYS):
         if wait:
             await asyncio.sleep(wait)
         try:
             mailbox, cands = await sent_candidates(message_id_header, sender=sender, to=to, token=token)
         except Exception as e:  # noqa: BLE001 - any failure of the lookup is inconclusive, never a verdict
-            err, cands = e, []
-            continue
-        if cands:
-            break
+            raise MailOutcomeUnknown(f"{unclear}; lookup {i + 1}/{n} failed ({type(e).__name__})") from e
+        if len(cands) > 1:
+            ok = sum(1 for m in cands if not m["problems"])
+            raise MailOutcomeUnknown(f"{unclear}; {len(cands)} sent messages carry the Message-ID ({ok} pass the "
+                                     f"checks, lookup {i + 1}/{n})")
+        for m in cands:
+            seen.setdefault(m["id"], []).append(m)
+        if len(seen) > 1:
+            raise MailOutcomeUnknown(f"{unclear}; {len(seen)} different sent messages carry the Message-ID across "
+                                     f"lookups (up to {i + 1}/{n})")
+    if not seen:
+        raise MailOutcomeUnknown(f"{unclear}; not found by Message-ID after {n} lookups")
     if not cands:
-        why = f"lookup failed ({type(err).__name__})" if err is not None else "not found by Message-ID"
-        raise MailOutcomeUnknown(f"{unclear}; {why} after {len(MAIL_LOOKUP_DELAYS)} lookups")
-    if len(cands) > 1:
-        ok = sum(1 for m in cands if not m["problems"])
-        raise MailOutcomeUnknown(f"{unclear}; {len(cands)} sent messages carry the Message-ID ({ok} pass the checks)")
+        raise MailOutcomeUnknown(f"{unclear}; the candidate is no longer found in lookup {n}/{n}")
+    bad = sorted({p for m in next(iter(seen.values())) for p in m["problems"]})
+    if bad:
+        raise MailOutcomeUnknown(f"{unclear}; the only candidate fails: {','.join(bad)}")
     m = cands[0]
-    if m["problems"]:
-        raise MailOutcomeUnknown(f"{unclear}; the only candidate fails: {','.join(m['problems'])}")
     return {"message_id": m["id"], "thread_id": None, "resolved_by": "in:sent rfc822msgid", "unclear_answer": unclear,
             "proof": sent_proof(m, mailbox)}
 
@@ -798,7 +809,15 @@ async def _execute_mail_request(r: dict) -> dict:
         raise failed("حساب Google غير مربوط.")
     try:
         approvals.start(req_id)  # durable before anything can leave: a crash after it is recovered as in_doubt
-    except approvals.ApprovalError as e:  # recovered or changed meanwhile: nothing is sent
+    except approvals.ApprovalError as e:  # recovered, changed meanwhile, or not durable: nothing is sent
+        if str(e) == "store_not_durable":
+            # The executing record may be visible but is not proven durable, so Gmail is never called. Best effort:
+            # record that nothing was sent. If that write fails too, the request stays approved/executing and
+            # recover_stale() closes it later (failed or in_doubt): never a send either way.
+            try:
+                approvals.finish(req_id, False, {**base, "error": "requests store not durable", "sent": False})
+            except Exception:  # noqa: BLE001
+                pass
         raise HTTPException(409, approvals.ERR_AR.get(str(e), str(e))) from e
     try:
         return await asyncio.wait_for(_send_mail_request(r, acct, mid, base, failed), MAIL_EXEC_TIMEOUT)

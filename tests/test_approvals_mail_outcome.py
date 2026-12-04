@@ -6,6 +6,7 @@ import base64
 import email
 import email.policy
 import json
+import time
 
 import httpx
 import pytest
@@ -28,6 +29,7 @@ class Gmail:
         self.sent, self.store, self.incoming, self.queries = [], {}, {}, []
         self.labels, self.mailbox, self.token_ok = ["SENT"], ACCOUNT, True
         self.profile_mode = "ok"
+        self.on_search = None  # on_search(self, n) before the n-th search is answered (Gmail's index changes)
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         path, q = req.url.path, dict(req.url.params.multi_items())
@@ -58,6 +60,8 @@ class Gmail:
             return httpx.Response(200, json={"emailAddress": self.mailbox})
         if path.endswith("/messages") and "q" in q:
             self.queries.append(q["q"])
+            if self.on_search:
+                self.on_search(self, len(self.queries))
             if self.search_mode == "fail":
                 return httpx.Response(503)
             if self.search_mode in BAD:
@@ -67,6 +71,8 @@ class Gmail:
             pool = [(g, r, self.labels) for g, r in self.store.items()] + [(g, r, l) for g, (r, l) in self.incoming.items()]
             hits = [{"id": g} for g, r, l in pool if ("in:sent" not in terms or "SENT" in l)
                     and (_msg(r)["Message-ID"] or "").strip() == want]
+            if self.search_mode == "hide":
+                hits = []
             if self.search_mode == "paged":
                 return httpx.Response(200, json={"messages": hits, "nextPageToken": "p2"})
             return httpx.Response(200, json={"messages": hits} if hits else {})
@@ -396,3 +402,136 @@ def test_save_fsyncs_the_record_before_it_replaces_the_file(env, monkeypatch):  
     monkeypatch.setattr(approvals.os, "replace", lambda a, b: (order.append("replace"), real_replace(a, b))[1])
     approvals.create("mail.send", "t", {"to": TO, "subject": "s", "body": "b"})
     assert order[:2] == ["fsync", "replace"], order
+
+
+# ------------------------------------------------------------------ owner re-review of 6dd8b143
+@pytest.mark.parametrize("n", [2, 3])
+def test_a_second_message_appearing_in_a_later_lookup_is_in_doubt(gm, n):
+    """One valid sent message in the first lookup, a second with the same Message-ID only in a later one (index
+    lag): in_doubt, never done/confirmed, nothing resent."""
+    c, g = gm
+    g.send_mode = "accept:500"
+
+    def hook(g, k):
+        if k >= n and g.store:
+            g.incoming["gm-dup"] = (next(iter(g.store.values())), ["SENT"])
+    g.on_search = hook
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1 and len(g.queries) == n
+    assert f"lookup {n}/3" in approvals.get(r["id"])["result"]["why"]
+
+
+def test_two_different_candidates_in_different_lookups_are_in_doubt(gm):
+    """Each lookup alone shows exactly one valid message, but not the same one: the union is two, in_doubt."""
+    c, g = gm
+    g.send_mode = "accept:500"
+
+    def hook(g, k):
+        if k == 2 and g.store:
+            gid, raw = next(iter(g.store.items()))
+            g.hidden = g.store.pop(gid)
+            g.incoming["gm-dup"] = (raw, ["SENT"])
+    g.on_search = hook
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+    assert "across lookups" in approvals.get(r["id"])["result"]["why"]
+
+
+def test_every_lookup_of_the_window_runs_before_a_verdict(gm):
+    c, g = gm
+    g.send_mode = "accept:500"
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 200
+    assert _status(r["id"]) == "done" and len(g.queries) == len(admin.MAIL_LOOKUP_DELAYS)
+
+
+def _fail_dir_fsync(monkeypatch, when):
+    """os.fsync on a directory fd raises once `when()` is true; file fsyncs keep working."""
+    import os
+    import stat
+    real = os.fsync
+
+    def fsync(fd):
+        if when() and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(5, "EIO on directory fsync")
+        return real(fd)
+    monkeypatch.setattr(approvals.os, "fsync", fsync)
+
+
+def test_directory_fsync_failure_on_start_never_calls_gmail(gm, monkeypatch):
+    """The executing record cannot be proven durable (directory fsync fails): Gmail is never called, and the
+    request is left in a safe, recoverable state (never resent: failed with sent=false, or later in_doubt)."""
+    c, g = gm
+    r = _req()
+    calls = []
+    real_start = approvals.start
+
+    def start(rid):
+        calls.append(rid)
+        return real_start(rid)
+    monkeypatch.setattr(approvals, "start", start)
+    broken = [True]
+    _fail_dir_fsync(monkeypatch, lambda: bool(calls) and broken[0])
+    sends = []
+
+    async def no_send(*a, **k):
+        sends.append(1)
+        raise AssertionError("Gmail must not be called")
+    monkeypatch.setattr(admin, "gmail_send", no_send)
+    resp = c.post(f"/api/admin/requests/{r['id']}/approve", headers=H)
+    assert resp.status_code == 409 and "لم يُنفَّذ شيء" in resp.json()["detail"], resp.text
+    assert not sends and not g.sent
+    st = approvals.get(r["id"])
+    assert st["status"] in ("executing", "failed"), st
+    broken[0] = False  # the disk is healthy again; a second approve never sends
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409 and not g.sent
+    approvals.recover_stale(now=time.time() + approvals.lease_seconds() + 1)
+    assert approvals.get(r["id"])["status"] in ("failed", "in_doubt") and not g.sent
+
+
+def test_directory_fsync_failure_on_claim_never_calls_gmail(gm, monkeypatch):
+    c, g = gm
+    r = _req()
+    _fail_dir_fsync(monkeypatch, lambda: True)
+    resp = c.post(f"/api/admin/requests/{r['id']}/approve", headers=H)
+    assert resp.status_code >= 400 and "لم يُنفَّذ شيء" in resp.text, resp.text
+    assert not g.sent
+
+
+def test_save_raises_when_the_directory_fsync_fails(env, monkeypatch):  # noqa: F811
+    _fail_dir_fsync(monkeypatch, lambda: True)
+    with pytest.raises(approvals.ApprovalError, match="store_not_durable"):
+        approvals.create("mail.send", "t", {"to": TO, "subject": "s", "body": "b"})
+
+
+def test_a_candidate_gone_in_the_last_lookup_is_in_doubt_with_its_reason(gm):
+    c, g = gm
+    g.send_mode = "accept:500"
+    g.on_search = lambda g, k: setattr(g, "search_mode", "hide" if k == len(admin.MAIL_LOOKUP_DELAYS) else "ok")
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+    assert "no longer found" in approvals.get(r["id"])["result"]["why"]
+
+
+def test_a_candidate_failing_a_check_in_an_earlier_lookup_is_in_doubt(gm):
+    """Same message in every lookup, but the first read-back shows another recipient: a check failed once, so it
+    never becomes proof even if later read-backs pass."""
+    c, g = gm
+    g.send_mode = "accept:500"
+    good = {}
+
+    def hook(g, k):
+        gid, raw = next(iter(g.store.items()))
+        if k == 1:
+            good[gid] = raw
+            g.store[gid] = _raw(_msg(raw)["Message-ID"], ACCOUNT, "someone.else@example.org")
+        elif good:
+            g.store[gid] = good[gid]
+    g.on_search = hook
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+    assert "recipient_mismatch" in approvals.get(r["id"])["result"]["why"]
