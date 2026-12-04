@@ -271,6 +271,8 @@ function Secrets() {
 }
 
 function Google() {
+  // one Idempotency-Key per intended test, kept until a receipt arrives: a retry is replayed, never a second message
+  const mailKey = React.useRef<string | null>(null);
   const { d, err, load } = useLoad<any>("/api/admin/google");
   const { busy, run } = useAct(load);
   const ask = useAsk();
@@ -292,7 +294,7 @@ function Google() {
       ) : (
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" disabled={!!busy} onClick={async () => { const r = await run("inbox", () => api("/api/admin/mail/inbox?limit=10"), "جُلب البريد"); if (r) setInbox(r.messages); }} data-testid="g-inbox"><Inbox /> آخر الرسائل</Button>
-          <Button variant="outline" disabled={!!busy} onClick={() => run("test", () => api("/api/admin/mail/test", { method: "POST" }), (r) => `أُرسلت رسالة اختبار إلى ${r.to}`)} data-testid="g-test"><Send /> رسالة اختبار لنفسك</Button>
+          <Button variant="outline" disabled={!!busy} onClick={() => { mailKey.current = mailKey.current || "mt-" + crypto.randomUUID().replace(/-/g, ""); run("test", () => api("/api/admin/mail/test", { method: "POST", headers: { "Idempotency-Key": mailKey.current! } }), (r) => { mailKey.current = null; return `رسالة اختبار إلى ${r.to}: ${r.state === "confirmed" ? "أُكّد وصولها إلى «المرسل»" : "قبلها Gmail (لم يُؤكَّد بعد)"}${r.replayed ? " — نتيجة مسجلة سابقًا، لم تُرسل مرة ثانية" : ""}`; }); }} data-testid="g-test"><Send /> رسالة اختبار لنفسك</Button>
           <Button variant="ghost" className="text-destructive" disabled={!!busy} onClick={async () => { if (await ask({ title: "فصل حساب Google؟", ok: "افصل", danger: true })) run("disc", () => api("/api/admin/google/disconnect", { method: "POST" }), "فُصل الحساب"); }}><Trash2 /> افصل</Button>
         </div>
       )}

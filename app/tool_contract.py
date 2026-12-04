@@ -24,6 +24,7 @@ The manifest (`manifest()`) is the complete, current list of tools with their co
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import os
@@ -34,6 +35,9 @@ from dataclasses import asdict, dataclass, field
 
 # ------------------------------------------------------------------ the contract
 ERROR_MARK = "خطأ"
+# The outcome of the last run() in this context (task-local: contextvars): "ok", "replayed", "in_doubt", ... For
+# owner-initiated callers that must tell a fresh action from a replayed one (app/admin.py mail_test).
+LAST_STATUS: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_last_status", default="")
 PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
@@ -119,6 +123,14 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
         Contract("1", timeout_s=30, idempotent=False, limits=Limits(60_000, 4_000, 5),
                  auth={"kind": "owner_approval", "names": ["SMTP (configured by the owner)"]},
                  output={"type": "text", "verifier": "request_filed"})),
+    # the owner's mail self-test (app/admin.py mail_test): one message from the connected account to itself, run
+    # through the registry and the effects ledger under the owner's idempotency key; never offered to an agent
+    "owner_mail_self_test": ({"type": "object", "required": ["to", "idempotency_key"], "properties": {
+        "to": _s(320, 3), "idempotency_key": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{16,128}$"}}},
+        Contract("1", timeout_s=40, idempotent=False, limits=Limits(1_000, 4_000, 3),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + Google account in the vault"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: accepted (Gmail id) or confirmed (the message is in SENT)"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
@@ -418,6 +430,7 @@ async def run(spec, args, runner) -> str:
         text = vault.redact(text)
         entry.update(status=status, ms=int((time.monotonic() - t0) * 1000), out_sha=_sha(text), out_chars=len(text), **kw)
         log_usage(entry)
+        LAST_STATUS.set(status)
         return text
 
     if entry["in_bytes"] > c.limits.max_input_bytes:

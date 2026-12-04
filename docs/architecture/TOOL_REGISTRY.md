@@ -148,6 +148,44 @@ UI: Settings → حساب AGOS → «الأدوات والصلاحيات»: tool
 refresh/remove, add-server form, and the audit list. `tool.call` requests show tool, side effect and exact arguments in
 طلبات AGOS with «موافقة وتشغيل» / «رفض».
 
+## Owner-initiated external actions: the mail self-test
+
+`POST /api/admin/mail/test` (owner only) used to call Gmail directly: no registry, no ledger, no receipt, and a
+retry after a lost answer sent a second message. It now runs as an owner-authorized external action:
+
+- **Registry:** the builtin `owner_mail_self_test` (`side_effect=message`, tier `approval`, native approval: the
+  owner's authenticated click is the approval). No agent role has it, so `tool_registry.call` refuses it for every
+  agent. If the owner sets the tier to `forbidden`, the endpoint refuses (409) and sends nothing.
+- **Contract:** `tool_contract.BUILTIN["owner_mail_self_test"]`: the input schema (`to`, `idempotency_key`), never
+  retried (`idempotent=False`), a timeout of 40 s, and the usage log.
+- **Effects ledger:** the call runs under `effects.CHAIN = "owner-mail-test:" + sha256(Idempotency-Key)[:40]`:
+  - A finished send under the same key is **replayed** with its stored receipt, so no second message goes out. This
+    holds across a restart.
+  - An **unknown outcome** (a transport error after the request left, or a crash mid-send) is **held** (409
+    `in_doubt`, plus a review in AGOS Requests). It is never resent.
+  - The same key with another recipient (the account changed) is a **conflict** (409). Nothing is sent.
+  - If the ledger cannot record the intent, nothing is sent (503).
+  - A Gmail refusal (non-200) is recorded as failed, so the same key may try again.
+- **Run id:** each request has its own run id, so the per-run call limit counts that request, not every retry of
+  the key. Without this, the fourth retry would have been refused instead of replayed. A regression test covers it.
+- **Receipt** (JSON, keyed `mac` = `effects.mac`; it stores a hash of the key, never the key itself):
+  - `state="accepted"`: Gmail returned a message id.
+  - `state="confirmed"`: the message was read back by id (`format=minimal`, so no content is read) and carries the
+    `SENT` label.
+  - If the read-back fails or shows no `SENT` label, the state stays `accepted`, with `confirm_error` or
+    `confirm_note` saying why. It is never upgraded without proof.
+- **Clients:** the web UI and the v4 UI keep one `Idempotency-Key` per intended test until a receipt arrives. If
+  no key is sent, the server issues one and returns it.
+- **Tests:** `tests/test_mail_test_ledger.py` uses a mock Gmail transport, so it sends no real message. It covers
+  replay, restart, unknown outcome, refusal, concurrency on the same key, account change, ledger down, forbidden
+  tier, key validation, authentication, and that no agent can reach the tool.
+
+Not covered yet:
+- Approved `mail.send` requests (`approvals` → `gmail_send`) are protected by the approval claim, which allows one
+  execution. They are not in the effects ledger.
+- Monitor alert mails (`monitor.py`) call `gmail_send` directly.
+- Both are follow-ups. The mail test was the owner-facing path with no protection at all.
+
 ## Tests
 
 - `tests/test_tool_registry.py`: tier enforcement, forbidden refusal + audit, overrides (tighten, blocked loosening for

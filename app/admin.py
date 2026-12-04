@@ -17,10 +17,11 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets as pysecrets
 import time
 from email.message import EmailMessage
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -333,20 +334,108 @@ async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None
         r = await c.post(f"{GMAIL}/messages/send", json={"raw": raw}, headers={"authorization": f"Bearer {tok}"})
     if r.status_code != 200:
         raise HTTPException(502, f"Gmail: {r.status_code}")
-    return {"id": r.json().get("id"), "to": to, "from": acct["email"]}
+    j = r.json()
+    return {"id": j.get("id"), "thread_id": j.get("threadId"), "to": to, "from": acct["email"]}
+
+
+async def gmail_labels(msg_id: str) -> list[str]:
+    """The labels Gmail shows for a message of the connected account (format=minimal: no content is read)."""
+    tok = await access_token()
+    async with _http() as c:
+        r = await c.get(f"{GMAIL}/messages/{quote(msg_id, safe='')}", params={"format": "minimal"},
+                        headers={"authorization": f"Bearer {tok}"})
+    if r.status_code != 200:
+        raise HTTPException(502, f"Gmail: {r.status_code}")
+    return [str(x) for x in (r.json().get("labelIds") or [])]
+
+
+MAIL_TEST_SUBJECT = "AGOS Mail: رسالة اختبار"
+
+
+async def mail_self_test(spec: dict) -> str:
+    """The owner_mail_self_test builtin (reached only through tool_registry/tool_contract with the effects ledger, from
+    mail_test below). Sends one message from the connected account to itself and returns a receipt (JSON text):
+    - "accepted": Gmail's API accepted it (200 with a message id). It is not yet proof it left the mailbox.
+    - "confirmed": the message was read back by id and carries the SENT label.
+    A refusal by Gmail (non-200) returns an error text: nothing was accepted (the ledger marks it failed, a retry
+    may send). A transport error during the send propagates: the outcome is unknown and the ledger never resends."""
+    from . import effects
+    acct = google_account("mail test")
+    to, key = str(spec.get("to") or ""), str(spec.get("idempotency_key") or "")
+    if not acct.get("email") or to != acct["email"]:
+        return "خطأ: حساب Google المربوط تغيّر منذ الطلب؛ لم يُرسل شيء."
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        sent = await gmail_send(to, MAIL_TEST_SUBJECT,
+                                f"رسالة اختبار من AGOS في {now}.\nمفتاح الطلب: {key[:8]}…\nلا حاجة للرد.",
+                                {"X-AGOS-Idempotency-Key": hashlib.sha256(key.encode()).hexdigest()[:32]})
+    except HTTPException as e:  # Gmail answered with a refusal: nothing was accepted
+        return f"خطأ: رفض Gmail الإرسال ({e.detail}). لم يُقبل شيء."
+    rec = {"schema": "agos-mail-test-v1", "state": "accepted", "message_id": sent["id"], "thread_id": sent["thread_id"],
+           "to": to, "idempotency_key_sha": hashlib.sha256(key.encode()).hexdigest()[:32], "accepted_at": now}
+    if not sent["id"]:
+        return "خطأ: أجاب Gmail بلا معرّف رسالة؛ لا يوجد دليل على القبول."
+    try:
+        labels = await gmail_labels(sent["id"])
+        rec["labels"] = [x for x in labels if x in ("SENT", "INBOX", "UNREAD")]
+        if "SENT" in labels:
+            rec["state"], rec["confirmed_at"] = "confirmed", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        else:
+            rec["confirm_note"] = "no SENT label yet"
+    except (HTTPException, httpx.HTTPError) as e:  # accepted stays accepted: never upgraded without the read-back
+        rec["confirm_error"] = type(e).__name__
+    rec["mac"] = effects.mac({k: v for k, v in rec.items() if k != "mac"})
+    return json.dumps(rec, ensure_ascii=False, sort_keys=True)
+
+
+_IDEM = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 
 
 @router.post("/api/admin/mail/test")
-async def mail_test(request: Request, x_admin_code: str | None = Header(None)):
-    """Sends one message from the connected account to itself: proves sending works without mailing anyone else."""
-    require_admin(request, x_admin_code)
+async def mail_test(request: Request, x_admin_code: str | None = Header(None),
+                    idempotency_key: str | None = Header(None)):
+    """Sends one message from the connected account to itself (no one else is mailed), as an owner-authorized
+    external action: through the tool registry (owner_mail_self_test, its tier and contract) and the effects ledger,
+    under the owner's Idempotency-Key. The same key again never sends twice: a finished send is replayed with its
+    receipt; an unknown outcome (crash/timeout mid-send) is held for the owner, not retried. Without a key the server
+    issues one (returned) so that a retry can reuse it. The answer says "accepted" (Gmail took it) or "confirmed"
+    (read back with the SENT label)."""
+    actor = require_admin(request, x_admin_code)
     acct = google_account("mail test")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
-    r = await gmail_send(acct["email"], "AGOS Mail: رسالة اختبار",
-                         f"رسالة اختبار من AGOS في {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC.\n"
-                         "لا حاجة للرد.")
-    return {"ok": True, "id": r["id"], "to": r["to"]}
+    key = idempotency_key or pysecrets.token_urlsafe(24)
+    if not _IDEM.match(key):
+        raise HTTPException(400, "Idempotency-Key: من 16 إلى 128 حرفًا (A-Z a-z 0-9 _ -).")
+    from . import approvals, effects, receipts, tool_contract, tool_registry
+    spec = tool_registry.get("owner_mail_self_test")
+    eff = tool_registry.effective(spec) if spec else None
+    if eff is None or eff.tier == "forbidden":
+        raise HTTPException(409, "أداة اختبار البريد محظورة بقرار المالك.")
+    chain = "owner-mail-test:" + hashlib.sha256(key.encode()).hexdigest()[:40]
+    toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set("mail_test"),
+            # a run id per request: the contract's per-run call limit counts this request, not every retry of the
+            # key (a retry beyond it would be refused instead of replayed); the ledger slot is keyed by the chain
+            approvals.RUN_ID.set("owner-mail-test:" + pysecrets.token_hex(8)), tool_contract.LAST_STATUS.set(""))
+    try:
+        out = await tool_contract.run(eff, {"to": acct["email"], "idempotency_key": key}, tool_registry.execute)
+        status = tool_contract.LAST_STATUS.get()
+    finally:
+        for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS),
+                          toks):
+            var.reset(t)
+    tool_registry.audit("owner_mail_test", "owner_mail_self_test", actor, status or "error", run_id=chain)
+    if status in ("ok", "replayed"):
+        rec = json.loads(out)
+        return {"ok": True, "state": rec["state"], "replayed": status == "replayed", "id": rec["message_id"],
+                "to": rec["to"], "idempotency_key": key, "receipt": rec}
+    if status in ("in_doubt", "held", "replay_conflict"):
+        raise HTTPException(409, {"code": status, "idempotency_key": key, "message":
+                                  "إرسال سابق بهذا المفتاح نتيجته غير معروفة أو تختلف مدخلاته؛ لم يُرسل شيء جديد. "
+                                  "تحقق من «المرسل» في Gmail، والقرار في «طلبات AGOS»."})
+    if status == "refused":
+        raise HTTPException(503, {"code": "ledger_unavailable", "message": "تعذّر تسجيل الإجراء قبل تنفيذه؛ لم يُرسل شيء."})
+    raise HTTPException(502, {"code": status or "error", "idempotency_key": key, "message": out[:300]})
 
 
 # ------------------------------------------------------------------ AGOS Requests (owner approvals)

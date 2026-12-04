@@ -1,0 +1,229 @@
+"""The owner's mail test as an owner-authorized external action (phase E): it runs through the tool registry
+(owner_mail_self_test: tier, contract) and the effects ledger under the owner's Idempotency-Key, never twice for one
+key (replay, unknown outcome held, restart, concurrency), and the answer tells "accepted" (Gmail returned an id) from
+"confirmed" (read back with the SENT label). Gmail is a mock transport: no real message is sent by these tests."""
+import asyncio
+import base64
+import hashlib
+import json
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import admin, effects, tool_contract, tool_registry
+from app.main import app
+from tests.test_admin_vault import CODE, FakeGoogle, H, env  # noqa: F401  (env is the shared fixture)
+
+K1 = "owner-test-key-0000000001"
+K2 = "owner-test-key-0000000002"
+
+
+class Gmail(FakeGoogle):
+    """FakeGoogle plus control over the send and the read-back."""
+
+    def __init__(self):
+        super().__init__()
+        self.labels = ["SENT"]
+        self.send_mode = "ok"  # ok | refuse | drop (transport error after the request left)
+        self.read_mode = "ok"  # ok | fail
+        self.gate = None  # an asyncio-free threading.Event the send waits on (concurrency)
+        self.n = 0
+
+    def handler(self, req):
+        u = str(req.url)
+        if u.startswith(admin.GMAIL + "/messages/send"):
+            if self.send_mode == "refuse":
+                return httpx.Response(500, json={"error": "backendError"})
+            self.sent.append(json.loads(req.content)["raw"])
+            if self.gate is not None:
+                self.gate.wait(5)
+            if self.send_mode == "drop":
+                raise httpx.ReadTimeout("response lost", request=req)
+            self.n += 1
+            return httpx.Response(200, json={"id": f"gm-{self.n}", "threadId": f"th-{self.n}"})
+        if u.startswith(admin.GMAIL + "/messages/gm-"):
+            if self.read_mode == "fail":
+                return httpx.Response(503)
+            assert parse_qs(urlparse(u).query)["format"] == ["minimal"]
+            return httpx.Response(200, json={"id": u.rsplit("/", 1)[1].split("?")[0], "labelIds": self.labels})
+        return super().handler(req)
+
+
+def connect(c, g):
+    c.put("/api/admin/secrets/GOOGLE_OAUTH_CLIENT_ID", json={"value": "cid.apps.googleusercontent.com"}, headers=H)
+    c.put("/api/admin/secrets/GOOGLE_OAUTH_CLIENT_SECRET", json={"value": "cs-test"}, headers=H)
+    url = c.post("/api/admin/google/start", headers=H).json()["auth_url"]
+    q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+    g.challenge = q["code_challenge"]
+    ok = c.get("/api/oauth/google/callback", params={"state": q["state"], "code": "auth-code"}, follow_redirects=False)
+    assert "google=connected" in ok.headers["location"]
+
+
+@pytest.fixture
+def mail(env, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("AGOS_TOOL_BACKOFF_SCALE", "0")
+    effects.reset()
+    tool_contract.reset_counts()
+    g = Gmail()
+    monkeypatch.setattr(admin, "GOOGLE_TRANSPORT", httpx.MockTransport(g.handler))
+    c = TestClient(app)
+    connect(c, g)
+    yield c, g
+    effects.reset()
+
+
+def post(c, key=None, headers=H):
+    return c.post("/api/admin/mail/test", headers={**headers, **({"idempotency-key": key} if key else {})})
+
+
+def test_confirmed_receipt_is_signed_and_goes_through_the_ledger(mail):
+    c, g = mail
+    r = post(c, K1)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["state"] == "confirmed" and not j["replayed"] and j["to"] == "agos.test@gmail.com" and j["id"] == "gm-1"
+    rec = j["receipt"]
+    assert rec["state"] == "confirmed" and rec["labels"] == ["SENT"] and rec["confirmed_at"]
+    assert rec["mac"] == effects.mac({k: v for k, v in rec.items() if k != "mac"})  # keyed: not forgeable without KEK
+    assert K1 not in json.dumps(rec)  # the key itself is not stored in the receipt, only its hash
+    assert len(g.sent) == 1 and b"To: agos.test@gmail.com" in base64.urlsafe_b64decode(g.sent[0])
+    chain = "owner-mail-test:" + hashlib.sha256(K1.encode()).hexdigest()[:40]
+    rows = asyncio.run(effects.chain_effects(chain))
+    assert [(x["tool"], x["status"]) for x in rows] == [("owner_mail_self_test", "done")]
+    ev = [e for e in tool_registry.audit_log(20) if e["event"] == "owner_mail_test"]
+    assert ev and ev[-1]["detail"] == "ok" and ev[-1]["actor"]
+
+
+def test_same_key_replays_and_never_sends_twice(mail):
+    c, g = mail
+    a = post(c, K1).json()
+    b = post(c, K1).json()
+    assert b["replayed"] and b["id"] == a["id"] and b["receipt"] == a["receipt"]
+    assert len(g.sent) == 1
+    d = post(c, K2).json()  # another key: another (owner-authorized) message
+    assert not d["replayed"] and d["id"] != a["id"] and len(g.sent) == 2
+
+
+def test_replay_survives_a_restart(mail):
+    c, g = mail
+    a = post(c, K1).json()
+    effects.reset()  # a new process: the ledger file is the only memory
+    b = post(c, K1).json()
+    assert b["replayed"] and b["id"] == a["id"] and len(g.sent) == 1
+
+
+def test_accepted_is_not_reported_as_confirmed(mail):
+    c, g = mail
+    g.labels = ["DRAFT"]  # Gmail took it but the read-back shows no SENT label
+    j = post(c, K1).json()
+    assert j["state"] == "accepted" and j["receipt"]["confirm_note"] == "no SENT label yet"
+    g.read_mode = "fail"
+    j = post(c, K2).json()
+    assert j["state"] == "accepted" and j["receipt"]["confirm_error"] == "HTTPException" and "confirmed_at" not in j["receipt"]
+
+
+def test_gmail_refusal_is_failed_and_a_retry_may_send(mail):
+    c, g = mail
+    g.send_mode = "refuse"
+    r = post(c, K1)
+    assert r.status_code == 502 and not g.sent
+    g.send_mode = "ok"
+    r = post(c, K1)  # nothing was accepted the first time: the ledger lets the same key try again
+    assert r.status_code == 200 and r.json()["state"] == "confirmed" and len(g.sent) == 1
+
+
+def test_unknown_outcome_is_held_never_resent(mail):
+    c, g = mail
+    g.send_mode = "drop"  # the request reached Gmail, the answer was lost
+    r = post(c, K1)
+    assert r.status_code == 502 and len(g.sent) == 1
+    g.send_mode = "ok"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt"
+    assert len(g.sent) == 1  # never a second message for the same key
+    effects.reset()
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1  # still held after a restart
+
+
+def test_concurrent_same_key_sends_once(mail):
+    import threading
+    c, g = mail
+    g.gate = threading.Event()
+
+    async def both():
+        tr = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=tr, base_url="http://t") as ac:
+            hd = {**H, "idempotency-key": K1}
+            t1 = asyncio.create_task(ac.post("/api/admin/mail/test", headers=hd))
+            await asyncio.sleep(0.3)
+            t2 = asyncio.create_task(ac.post("/api/admin/mail/test", headers=hd))
+            await asyncio.sleep(0.3)
+            g.gate.set()
+            return await asyncio.gather(t1, t2)
+
+    r1, r2 = asyncio.run(both())
+    assert len(g.sent) == 1
+    codes = sorted([r1.status_code, r2.status_code])
+    assert codes[0] == 200 and codes[1] in (200, 409)
+    if codes[1] == 200:
+        assert r1.json()["id"] == r2.json()["id"]
+
+
+def test_many_retries_of_one_key_keep_replaying(mail):
+    c, g = mail
+    first = post(c, K1).json()
+    for _ in range(8):  # beyond the contract's per-run limit (3): each request is its own run, the slot is the key's
+        assert post(c, K1).json()["id"] == first["id"]
+    assert len(g.sent) == 1
+
+
+def test_account_changed_under_the_same_key_is_not_sent(mail, monkeypatch):
+    c, g = mail
+    post(c, K1)
+    real = admin.google_account
+    monkeypatch.setattr(admin, "google_account", lambda p: {**real(p), "email": "other@gmail.com"})
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "replay_conflict" and len(g.sent) == 1
+
+
+def test_ledger_unavailable_sends_nothing(mail, monkeypatch):
+    c, g = mail
+
+    async def down(*a, **k):
+        raise effects.LedgerUnavailable("down")
+    monkeypatch.setattr(effects, "begin", down)
+    r = post(c, K1)
+    assert r.status_code == 503 and not g.sent
+
+
+def test_forbidden_by_the_owner_sends_nothing(mail):
+    c, g = mail
+    tool_registry.set_override("owner_mail_self_test", "owner", tier="forbidden")
+    try:
+        assert post(c, K1).status_code == 409 and not g.sent
+    finally:
+        tool_registry.set_override("owner_mail_self_test", "owner", tier="approval")
+
+
+def test_key_validation_auth_and_generated_key(mail):
+    c, g = mail
+    assert post(c, "short").status_code == 400
+    assert post(c, "bad key with spaces!!!!").status_code == 400
+    assert post(c, K1, headers={}).status_code == 401
+    assert not g.sent
+    j = post(c).json()  # no key: one is issued so a retry can reuse it
+    assert len(j["idempotency_key"]) >= 16 and len(g.sent) == 1
+    assert post(c, j["idempotency_key"]).json()["replayed"] and len(g.sent) == 1
+
+
+def test_no_agent_can_reach_the_self_test():
+    from app.agents import ROLES
+    assert not any("owner_mail_self_test" in r.tools for r in ROLES.values())
+    spec = tool_registry.get("owner_mail_self_test")
+    assert spec and spec.native_approval and spec.side_effect == "message" and spec.tier == "approval"
+    every = {t for r in ROLES.values() for t in r.tools}
+    out = asyncio.run(tool_registry.call("owner_mail_self_test", {"spec": {"to": "x@y.z", "idempotency_key": K1}},
+                                         every))
+    assert out.startswith(tool_contract.ERROR_MARK)
