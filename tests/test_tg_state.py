@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app import main, store, telegram, tg_state, vault
 from app.main import app
-from tests.test_telegram import H, OWNER_KEY, _pair, _setup, _update, bot  # noqa: F401 (bot is a fixture)
+from tests.test_telegram import H, OWNER_KEY, _asked, _pair, _setup, _update, bot  # noqa: F401 (bot is a fixture)
 
 
 @pytest.fixture(autouse=True)
@@ -63,6 +63,7 @@ def rows(kind=None):
         c.row_factory = sqlite3.Row
         q = "select * from telegram_state" + (" where kind = ?" if kind else "")
         return [dict(r) for r in c.execute(q, (kind,) if kind else ())]
+
 
 
 def db_bytes() -> bytes:
@@ -136,7 +137,7 @@ def test_agent_question_survives_restart_answer_is_saved_not_a_new_task_and_reus
 
     async def asked_then_killed():
         t = asyncio.create_task(telegram.ask("runQ", q))
-        await asyncio.sleep(0.05)
+        await _asked("runQ")
         t.cancel()  # the process dies while the agent waits
         with pytest.raises(asyncio.CancelledError):
             await t
@@ -164,7 +165,7 @@ def test_agent_question_survives_restart_answer_is_saved_not_a_new_task_and_reus
 
     async def other_asks():
         t = asyncio.create_task(telegram.ask("runZ", q))
-        await asyncio.sleep(0.05)
+        await _asked("runZ")
         t.cancel()
     asyncio.run(other_asks())
     assert [e["type"] for e in other.events] == ["owner_question"]
@@ -197,7 +198,7 @@ def test_sensitive_agent_question_answered_after_restart_stores_only_the_name(bo
 
     async def asked_then_killed():
         t = asyncio.create_task(telegram.ask("runS", "أرسل رمز التحقق من البوابة", "PORTAL_OTP"))
-        await asyncio.sleep(0.05)
+        await _asked("runS")
         t.cancel()
     asyncio.run(asked_then_killed())
     restart()
@@ -424,7 +425,7 @@ def test_web_answer_needs_the_runs_owner_and_unlink_closes_pending(bot):
 
     async def flow():
         t = asyncio.create_task(telegram.ask("runW", "ما لون الشعار المطلوب؟"))
-        await asyncio.sleep(0.05)
+        await _asked("runW")
         qid = run.events[0]["qid"]
         other = TestClient(app).post("/api/runs/runW/answer", json={"qid": qid, "text": "أحمر"},
                                      headers={"X-Client-Key": "cli_" + "z" * 32})
@@ -466,7 +467,7 @@ def test_two_answers_in_parallel_through_telegram_wake_the_agent_once(bot):
 
     async def flow():
         t = asyncio.create_task(telegram.ask("runR", "كم عدد الفروع؟"))
-        await asyncio.sleep(0.05)
+        await _asked("runR")
         lk = telegram.link()
         p = await tg_state.get_pending(555, owner)
         await asyncio.gather(telegram._record_answer(555, lk, p["qid"], "ثلاثة"),
