@@ -3,7 +3,9 @@
 An agent never sends mail itself. The `request_email` tool only files a request: recipient, subject and body exactly as
 they will be sent. The owner sees it in Settings → AGOS Requests and approves or rejects it; only approval executes it,
 and it executes the stored payload, not anything recomputed later. Each request moves one way through
-pending → approved → done | failed, or pending → rejected, under a lock, so one approval sends at most one message.
+pending → approved → done | failed | in_doubt, or pending → rejected, under a lock, so one approval sends at most one
+message. in_doubt: the external action may have happened and nothing proves either way (app/admin.py,
+_execute_mail_request); it is final here and never retried automatically.
 
 Storage: one JSON file next to the vault (`AGOS_REQUESTS_PATH`, default /data/vault/requests.json, mode 600). It is a
 file, not a DB table, so it needs no production migration. Limits: 50 pending requests overall and 3 per run, so a
@@ -251,11 +253,13 @@ def claim(req_id: str, actor: str) -> dict:
         return dict(r)
 
 
-def finish(req_id: str, ok: bool, result: dict) -> dict:
+def finish(req_id: str, ok: bool, result: dict, *, in_doubt: bool = False) -> dict:
+    """approved → done | failed | in_doubt. `in_doubt` (with ok=False): the outcome is unknown, not a failure."""
     with _LOCKED():
         d = _load()
         r = next(x for x in d["requests"] if x["id"] == req_id)
-        r.update(status="done" if ok else "failed", result=result, finished=int(time.time()))
+        r.update(status="done" if ok else ("in_doubt" if in_doubt else "failed"), result=result,
+                 finished=int(time.time()))
         _save(d)
         return dict(r)
 
