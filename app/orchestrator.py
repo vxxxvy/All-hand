@@ -1083,7 +1083,8 @@ class Orchestrator:
         if not research_manager.ENABLED or self.rm is not None:
             return
         pending = [t for t in tasks if t["status"] == "pending"]
-        researchish = any(ROLES[t["role"]].tools and set(ROLES[t["role"]].tools) & {"web_search", "fetch_url", "research_sources"}
+        researchish = any(ROLES[t["role"]].research_first
+                          and set(ROLES[t["role"]].tools) & {"web_search", "fetch_url", "research_sources"}
                           for t in pending)
         if not researchish and not r.research_reuse and not self.research_prior:
             return

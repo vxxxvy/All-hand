@@ -17,6 +17,9 @@ class Role:
     name: str
     mission: str
     tools: tuple[str, ...] = ()
+    # the run's research manager reads sources for the goal before this role runs (app/orchestrator.py research);
+    # False: the role reads only what its own task points to (a translation does not start a market study)
+    research_first: bool = True
 
 
 ROLES: dict[str, Role] = {r.id: r for r in [
@@ -32,8 +35,14 @@ ROLES: dict[str, Role] = {r.id: r for r in [
     Role("strategist", "مستشار أعمال", "يحلل الأسواق والمنافسين ونماذج العمل ويقدم توصيات عملية قابلة للتنفيذ.",
          ("web_search", "fetch_url", "world_bank", "calculate", "run_python", "ask_owner")),
     Role("teacher", "معلّم", "يشرح المفاهيم خطوة بخطوة بأمثلة، ويتحقق من صحة ما يشرحه.", ("run_python",)),
-    Role("designer", "مصمم منتجات", "يصمم تجربة المستخدم وهياكل الصفحات والمواصفات والمتطلبات.", ()),
-    Role("translator", "مترجم", "يترجم بدقة مع الحفاظ على المعنى والمصطلحات.", ()),
+    # designer: reads reference products and patterns before specifying (web_search, fetch_url); asks the owner when
+    # a requirement is missing instead of inventing it (ask_owner). Its deliverable is the spec text in the run.
+    Role("designer", "مصمم منتجات", "يصمم تجربة المستخدم وهياكل الصفحات والمواصفات والمتطلبات. يقرأ أمثلة مرجعية فعلية قبل أن يستشهد بها، ويسأل المالك عن المتطلب الناقص بدل افتراضه.",
+         ("web_search", "fetch_url", "ask_owner"), research_first=False),
+    # translator: reads the source text the task points to (fetch_url), checks an established term in use
+    # (web_search), and asks the owner when a term is ambiguous (ask_owner).
+    Role("translator", "مترجم", "يترجم بدقة مع الحفاظ على المعنى والمصطلحات. إن أُعطي رابطًا يقرأ نصه الفعلي قبل ترجمته، ويتحقق من المصطلح المعتمد عند الشك.",
+         ("fetch_url", "web_search", "ask_owner"), research_first=False),
     Role("assistant", "مساعد عام", "يجيب مباشرة وبإيجاز على الأسئلة والمحادثات البسيطة.", ("web_search",)),
 ]}
 
