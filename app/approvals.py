@@ -7,6 +7,14 @@ pending → approved → done | failed | in_doubt, or pending → rejected, unde
 message. in_doubt: the external action may have happened and nothing proves either way (app/admin.py,
 _execute_mail_request); it is final here and never retried automatically.
 
+mail.send adds a durable step before the external effect: approved → executing (start(), fsynced) → done | failed |
+in_doubt. A process killed in between leaves the request approved or executing; recover_stale() (at startup and every
+minute, app/main.py) closes it once its lease has passed, never by sending again:
+- approved by this code (claim_v=2) but never executing: nothing was sent (the send is attempted only after the
+  executing record is on disk) → failed, with the reason;
+- executing (or approved by older code, which had no executing step): the send may have happened → in_doubt.
+A late finish() after recovery keeps the recovered status and only records the late result (owner decides).
+
 Storage: one JSON file next to the vault (`AGOS_REQUESTS_PATH`, default /data/vault/requests.json, mode 600). It is a
 file, not a DB table, so it needs no production migration. Limits: 50 pending requests overall and 3 per run, so a
 public visitor's tasks cannot flood the owner's queue.
@@ -98,8 +106,18 @@ def _save(d: dict) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())  # on disk before any external effect that relies on this record
         os.chmod(tmp, 0o600)
         os.replace(tmp, p)
+        try:  # the rename itself is durable too
+            dfd = os.open(os.path.dirname(p) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
     except BaseException:
         try:
             os.unlink(tmp)
@@ -248,20 +266,84 @@ def claim(req_id: str, actor: str) -> dict:
             raise ApprovalError("not_found")
         if r["status"] != "pending":
             raise ApprovalError("not_pending")
-        r.update(status="approved", decided=int(time.time()), decided_by=actor[:20])
+        now = time.time()
+        r.update(status="approved", decided=int(now), decided_by=actor[:20], claim_v=2,
+                 lease_until=round(now + lease_seconds(), 3))
+        _save(d)
+        return dict(r)
+
+
+def lease_seconds() -> float:
+    """How long an approved/executing request may stay open before recover_stale() closes it. The executor's own
+    timeout (admin.MAIL_EXEC_TIMEOUT) is well below it, so a live execution is never recovered under it."""
+    try:
+        return max(1.0, float(os.environ.get("AGOS_REQUEST_LEASE_S", "300")))
+    except ValueError:
+        return 300.0
+
+
+def start(req_id: str) -> dict:
+    """approved → executing, durably, right before the external effect. Raises ApprovalError("not_approved") if the
+    request is not (any more) approved: then nothing may be sent."""
+    with _LOCKED():
+        d = _load()
+        r = next((x for x in d["requests"] if x["id"] == req_id), None)
+        if not r:
+            raise ApprovalError("not_found")
+        if r["status"] != "approved":
+            raise ApprovalError("not_approved")
+        now = time.time()
+        r.update(status="executing", started=round(now, 3), lease_until=round(now + lease_seconds(), 3))
         _save(d)
         return dict(r)
 
 
 def finish(req_id: str, ok: bool, result: dict, *, in_doubt: bool = False) -> dict:
-    """approved → done | failed | in_doubt. `in_doubt` (with ok=False): the outcome is unknown, not a failure."""
+    """approved | executing → done | failed | in_doubt. `in_doubt` (with ok=False): the outcome is unknown, not a
+    failure. If recover_stale() already closed the request, its status stays and the result is kept as late_result."""
     with _LOCKED():
         d = _load()
         r = next(x for x in d["requests"] if x["id"] == req_id)
+        if r["status"] not in ("approved", "executing"):
+            r["late_result"] = {"ok": ok, "in_doubt": in_doubt, "result": result, "at": int(time.time())}
+            _save(d)
+            return dict(r)
         r.update(status="done" if ok else ("in_doubt" if in_doubt else "failed"), result=result,
                  finished=int(time.time()))
         _save(d)
         return dict(r)
+
+
+RECOVER_KINDS = ("mail.send",)
+
+
+def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> list[dict]:
+    """Close the requests a stopped process left open (see the module doc). Never executes or resends anything.
+    Returns the requests it changed."""
+    now = time.time() if now is None else now
+    changed = []
+    with _LOCKED():
+        d = _load()
+        for r in d["requests"]:
+            if r.get("kind") not in kinds or r["status"] not in ("approved", "executing"):
+                continue
+            lease = r.get("lease_until")
+            if lease is None:  # approved by older code: no lease, measured from the decision
+                lease = (r.get("decided") or 0) + lease_seconds()
+            if lease > now:
+                continue
+            if r["status"] == "approved" and r.get("claim_v") == 2:
+                r.update(status="failed", finished=int(now), result={
+                    "error": "interrupted after approval, before the send was attempted", "sent": False,
+                    "recovered": True, "evidence": "no executing record: the send is attempted only after it"})
+            else:
+                r.update(status="in_doubt", finished=int(now), result={
+                    "why": f"process stopped while {r['status']}: the message may have been sent",
+                    "recovered": True, "unclear_answer": "process stopped"})
+            changed.append(dict(r))
+        if changed:
+            _save(d)
+    return changed
 
 
 def reject(req_id: str, actor: str, reason: str = "") -> dict:
@@ -293,7 +375,8 @@ ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing
           "no_session": "لا توجد جلسة متصفح مصرّح بها وسارية لهذا النطاق",
           "domain_mismatch": "الرابط خارج نطاقات الجلسة المصرّح بها",
           "bad_tool": "اسم الأداة غير صالح", "bad_args": "مدخلات الأداة يجب أن تكون كائن JSON",
-          "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف", "bad_review": "طلب مراجعة غير صالح"}
+          "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف", "bad_review": "طلب مراجعة غير صالح",
+          "not_approved": "تغيّرت حالة الطلب قبل التنفيذ؛ لم يُرسل شيء"}
 
 
 async def request_email(spec) -> str:

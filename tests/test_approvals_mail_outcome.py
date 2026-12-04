@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from app import admin, approvals
 from app.main import app
 from tests.test_approvals import H, _connect, env  # noqa: F401  (env is the shared fixture)
+from tests.test_mail_test_ledger import BAD
 
 ACCOUNT, TO = "agos@example.com", "client@example.org"
 
@@ -26,6 +27,7 @@ class Gmail:
         self.send_mode, self.search_mode, self.read_mode = "ok", "ok", "ok"
         self.sent, self.store, self.incoming, self.queries = [], {}, {}, []
         self.labels, self.mailbox, self.token_ok = ["SENT"], ACCOUNT, True
+        self.profile_mode = "ok"
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         path, q = req.url.path, dict(req.url.params.multi_items())
@@ -51,20 +53,28 @@ class Gmail:
                 return httpx.Response(200, json={})
             return httpx.Response(200, json={"id": gid})
         if path.endswith("/profile"):
+            if self.profile_mode in BAD:
+                return BAD[self.profile_mode]()
             return httpx.Response(200, json={"emailAddress": self.mailbox})
         if path.endswith("/messages") and "q" in q:
             self.queries.append(q["q"])
             if self.search_mode == "fail":
                 return httpx.Response(503)
+            if self.search_mode in BAD:
+                return BAD[self.search_mode]()
             terms = q["q"].split()
             want = next(t for t in terms if t.startswith("rfc822msgid:")).removeprefix("rfc822msgid:")
             pool = [(g, r, self.labels) for g, r in self.store.items()] + [(g, r, l) for g, (r, l) in self.incoming.items()]
             hits = [{"id": g} for g, r, l in pool if ("in:sent" not in terms or "SENT" in l)
                     and (_msg(r)["Message-ID"] or "").strip() == want]
+            if self.search_mode == "paged":
+                return httpx.Response(200, json={"messages": hits, "nextPageToken": "p2"})
             return httpx.Response(200, json={"messages": hits} if hits else {})
         if "/messages/gm-" in path:
             if self.read_mode == "fail":
                 return httpx.Response(503)
+            if self.read_mode in BAD:
+                return BAD[self.read_mode]()
             gid = path.rsplit("/", 1)[1]
             raw, labels = self.incoming.get(gid) or (self.store.get(gid), self.labels)
             if raw is None:
@@ -200,3 +210,189 @@ def test_in_doubt_survives_a_restart_and_is_counted(gm):
     assert approvals.counts().get("in_doubt") == 1  # read from the file: what a restarted process sees
     lst = c.get("/api/admin/requests", headers=H, params={"status": "in_doubt"}).json()["requests"]
     assert [x["id"] for x in lst] == [r["id"]] and lst[0]["result"]["unclear_answer"] == "ReadTimeout"
+
+
+# ------------------------------------------------------------------ owner review of #511 (2a69e124)
+def test_one_valid_and_one_invalid_candidate_is_in_doubt(gm):
+    c, g = gm
+    r = _req()
+    mid = admin.request_message_id(r["id"])
+    g.store["gm-ok"] = _raw(mid, ACCOUNT, TO)
+    g.store["gm-bad"] = _raw(mid, ACCOUNT, "someone-else@example.org")
+    g.send_mode = "refuse:500"
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and "2 sent messages" in approvals.get(r["id"])["result"]["why"]
+
+
+def test_a_further_result_page_is_in_doubt(gm):
+    c, g = gm
+    g.send_mode, g.search_mode = "accept:500", "paged"
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+
+
+@pytest.mark.parametrize("where", ["profile", "search", "read"])
+@pytest.mark.parametrize("bad", sorted(BAD))
+def test_malformed_lookup_answers_are_in_doubt(gm, where, bad):
+    c, g = gm
+    g.send_mode = "accept:500"
+    setattr(g, {"profile": "profile_mode", "search": "search_mode", "read": "read_mode"}[where], bad)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+
+
+def test_unexpected_reconciliation_error_is_in_doubt(gm, monkeypatch):
+    """Any error while reconciling after the send (here: a bug-like KeyError) is in_doubt, never failed."""
+    c, g = gm
+    g.send_mode = "accept:500"
+
+    async def boom(*a, **k):
+        raise KeyError("x")
+    monkeypatch.setattr(admin, "sent_candidates", boom)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+
+
+def test_unexpected_error_in_the_executor_is_in_doubt(gm, monkeypatch):
+    c, g = gm
+
+    async def boom(*a, **k):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(admin, "_send_mail_request", boom)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt"
+
+
+def test_execution_timeout_is_in_doubt(gm, monkeypatch):
+    import asyncio
+    c, g = gm
+
+    async def slow(*a, **k):
+        await asyncio.sleep(5)
+    monkeypatch.setattr(admin, "gmail_send", slow)
+    monkeypatch.setattr(admin, "MAIL_EXEC_TIMEOUT", 0.2)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and approvals.get(r["id"])["result"]["why"] == "execution timed out"
+
+
+def test_executing_is_on_disk_before_the_send(gm, monkeypatch):
+    c, g = gm
+    seen = []
+    real = admin.gmail_send
+
+    async def spy(*a, **k):
+        seen.append(approvals.get(r["id"])["status"])  # read from the file, as another process would
+        return await real(*a, **k)
+    monkeypatch.setattr(admin, "gmail_send", spy)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 200
+    assert seen == ["executing"]
+
+
+def test_the_executor_sends_nothing_if_the_request_was_recovered_first(gm, monkeypatch):
+    c, g = gm
+    real = approvals.claim
+
+    def claim_then_recover(req_id, actor):
+        out = real(req_id, actor)
+        approvals.recover_stale(now=10 ** 12)  # another process closed it meanwhile
+        return out
+    monkeypatch.setattr(approvals, "claim", claim_then_recover)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert not g.sent and _status(r["id"]) == "failed"
+
+
+def test_recover_stale_rules(env):  # noqa: F811
+    a, b, legacy, fresh = (_req() for _ in range(4))
+    approvals.claim(a["id"], "o")                       # approved (claim_v=2), never executing
+    approvals.claim(b["id"], "o")
+    approvals.start(b["id"])                            # executing
+    approvals.claim(fresh["id"], "o")
+    approvals.start(fresh["id"])
+    with approvals._LOCKED():                           # approved by older code: no claim_v, no lease
+        d = approvals._load()
+        x = next(x for x in d["requests"] if x["id"] == legacy["id"])
+        x.update(status="approved", decided=1)
+        approvals._save(d)
+    import time
+    out = approvals.recover_stale(now=time.time() + approvals.lease_seconds() / 2)
+    assert [x["id"] for x in out] == [legacy["id"]] and _status(legacy["id"]) == "in_doubt"
+    assert _status(a["id"]) == "approved" and _status(b["id"]) == "executing"  # leases not passed: untouched
+    approvals.recover_stale(now=time.time() + approvals.lease_seconds() + 1)
+    assert _status(a["id"]) == "failed" and approvals.get(a["id"])["result"]["sent"] is False
+    assert _status(b["id"]) == "in_doubt" and _status(fresh["id"]) == "in_doubt"
+    late = approvals.finish(b["id"], True, {"id": "gm-late"})  # a late answer never overrides the recovery
+    assert late["status"] == "in_doubt" and late["late_result"]["result"] == {"id": "gm-late"}
+    for rid in (a["id"], b["id"], legacy["id"]):
+        with pytest.raises(approvals.ApprovalError):
+            approvals.claim(rid, "o")                   # never executed again
+
+
+@pytest.mark.parametrize("labels", [{"SENT": True}, "SENT", None])
+def test_read_back_with_labels_that_are_not_a_list_is_in_doubt(gm, monkeypatch, labels):
+    """A read-back whose labelIds is not a list of strings proves nothing, even when it 'contains' SENT
+    (list({"SENT": True}) == ["SENT"]): the request stays in_doubt, never done."""
+    c, g = gm
+    g.send_mode = "accept:500"
+    real = g.handler
+
+    def handler(req):
+        resp = real(req)
+        if "/messages/gm-" in req.url.path and resp.status_code == 200:
+            j = resp.json()
+            j["labelIds"] = labels
+            return httpx.Response(200, json=j)
+        return resp
+    monkeypatch.setattr(admin, "GOOGLE_TRANSPORT", httpx.MockTransport(handler))
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+
+
+def test_read_back_of_another_message_id_is_in_doubt(gm, monkeypatch):
+    c, g = gm
+    g.send_mode = "accept:500"
+    real = g.handler
+
+    def handler(req):
+        resp = real(req)
+        if "/messages/gm-" in req.url.path and resp.status_code == 200:
+            return httpx.Response(200, json={**resp.json(), "id": "gm-other"})
+        return resp
+    monkeypatch.setattr(admin, "GOOGLE_TRANSPORT", httpx.MockTransport(handler))
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    assert _status(r["id"]) == "in_doubt" and len(g.sent) == 1
+
+
+def test_reconciliation_error_is_recorded_by_the_reconciliation_step(gm, monkeypatch):
+    """The reconciliation step itself turns any error into in_doubt and keeps what Gmail answered; it does not
+    rely on the outer executor guard (which would lose the reason and the unclear answer)."""
+    c, g = gm
+    g.send_mode = "accept:500"
+
+    async def boom(*a, **k):
+        raise KeyError("x")
+    monkeypatch.setattr(admin, "resolve_unclear_send", boom)
+    r = _req()
+    assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
+    res = approvals.get(r["id"])["result"]
+    assert _status(r["id"]) == "in_doubt"
+    assert res["why"] == "reconciliation error: KeyError" and res["unclear_answer"] == "HTTP 500", res
+
+
+def test_save_fsyncs_the_record_before_it_replaces_the_file(env, monkeypatch):  # noqa: F811
+    """start() must be durable before the send: the temp file is fsynced before os.replace publishes it."""
+    import os
+    order = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(approvals.os, "fsync", lambda fd: (order.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(approvals.os, "replace", lambda a, b: (order.append("replace"), real_replace(a, b))[1])
+    approvals.create("mail.send", "t", {"to": TO, "subject": "s", "body": "b"})
+    assert order[:2] == ["fsync", "replace"], order

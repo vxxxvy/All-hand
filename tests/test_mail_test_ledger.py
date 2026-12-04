@@ -22,6 +22,13 @@ K1 = "owner-test-key-0000000001"
 K2 = "owner-test-key-0000000002"
 
 
+# Malformed 200 answers (roadmap P0 review of #511): each must be inconclusive, never a verdict.
+BAD = {"badjson": lambda: httpx.Response(200, text="{not json"),
+       "notobj": lambda: httpx.Response(200, json=["x"]),
+       "badshape": lambda: httpx.Response(200, json={"messages": "x", "emailAddress": 7, "labelIds": "SENT",
+                                                     "payload": []})}
+
+
 class Gmail(FakeGoogle):
     """FakeGoogle plus control over the send, the lookup by Message-ID and the read-back.
     send_mode: ok | refuse:<status> (rejected, nothing kept) | accept:<status> (kept, then answers <status>) |
@@ -73,6 +80,8 @@ class Gmail(FakeGoogle):
             self.searches += 1
             if self.search_mode == "fail":
                 return httpx.Response(503)
+            if self.search_mode in BAD:
+                return BAD[self.search_mode]()
             query = q["q"][0]
             self.queries.append(query)
             terms = query.split()
@@ -84,14 +93,20 @@ class Gmail(FakeGoogle):
                 {"id": gid} for gid, raw, labels in pool
                 if (not sent_only or "SENT" in labels)
                 and (email.message_from_bytes(base64.urlsafe_b64decode(raw))["Message-ID"] or "").strip() == want]
+            if self.search_mode == "paged":
+                return httpx.Response(200, json={"messages": hits, "nextPageToken": "p2"})
             return httpx.Response(200, json={"messages": hits} if hits else {})
         if u.startswith(admin.GMAIL + "/profile"):
             if self.profile_mode == "fail":
                 return httpx.Response(503)
+            if self.profile_mode in BAD:
+                return BAD[self.profile_mode]()
             return httpx.Response(200, json={"emailAddress": self.mailbox})
         if u.startswith(admin.GMAIL + "/messages/gm-"):
             if self.read_mode == "fail":
                 return httpx.Response(503)
+            if self.read_mode in BAD:
+                return BAD[self.read_mode]()
             gid = u.rsplit("/", 1)[1].split("?")[0]
             raw, labels = self.incoming.get(gid) or (self.store.get(gid), self.labels)
             if raw is None:
@@ -516,3 +531,46 @@ def test_verified_lookup_receipt_carries_the_proof(mail):
     assert j["state"] == "confirmed" and rec["resolved_by"] == "in:sent rfc822msgid"
     assert rec["proof"] == {"message_id": admin.mail_test_message_id(K1), "from": "agos.test@gmail.com",
                             "to": ["agos.test@gmail.com"], "mailbox": "agos.test@gmail.com", "sent_label": True}
+
+
+# ------------------------------------------------------------------ owner review of #511 (2a69e124)
+def test_one_valid_and_one_invalid_candidate_is_in_doubt(mail):
+    """A sent message that passes every check and another sent message with the same Message-ID that fails one:
+    uniqueness is decided on ALL candidates, so this is in_doubt, not a receipt."""
+    c, g = mail
+    mid = admin.mail_test_message_id(K1)
+    g.store["gm-ok"] = _raw(mid, "agos.test@gmail.com", "agos.test@gmail.com")
+    g.store["gm-bad"] = _raw(mid, "stranger@example.org", "agos.test@gmail.com")
+    g.send_mode = "refuse:500"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+
+
+def test_a_further_result_page_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode, g.search_mode = "accept:500", "paged"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and len(g.sent) == 1
+
+
+@pytest.mark.parametrize("where", ["profile", "search", "read"])
+@pytest.mark.parametrize("bad", sorted(BAD))
+def test_malformed_lookup_answers_are_in_doubt(mail, where, bad):
+    c, g = mail
+    g.send_mode = "accept:500"
+    setattr(g, {"profile": "profile_mode", "search": "search_mode", "read": "read_mode"}[where], bad)
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert len(g.sent) == 1
+    g.send_mode, g.profile_mode, g.search_mode, g.read_mode = "ok", "ok", "ok", "ok"
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1  # held, never resent
+
+
+@pytest.mark.parametrize("where", ["profile", "read"])
+@pytest.mark.parametrize("bad", sorted(BAD))
+def test_malformed_read_back_after_an_id_is_only_accepted(mail, where, bad):
+    """Gmail returned an id; a malformed read-back proves nothing more: accepted, never confirmed."""
+    c, g = mail
+    setattr(g, "profile_mode" if where == "profile" else "read_mode", bad)
+    j = post(c, K1).json()
+    assert j["state"] == "accepted" and j["receipt"]["confirm_error"] and "confirmed_at" not in j["receipt"]

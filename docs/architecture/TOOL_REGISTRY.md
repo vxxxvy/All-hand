@@ -184,6 +184,14 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
       `unclear_answer`, and a `proof` object with the checked fields.
     - Candidates that fail a check are never a receipt (roadmap P0: incoming Message-ID collision, wrong sender,
       recipient or mailbox). More than one verified match is also **unknown**: it means a duplicate.
+    - Uniqueness is decided on **all** search results, not on the ones that pass (review of #511): every hit is
+      read back (`admin.sent_candidates`), and the lookup resolves only if there is exactly one candidate in total
+      and it passes every check. One valid plus one invalid candidate with the same Message-ID is **unknown**.
+    - The search asks for `maxResults=MAIL_LOOKUP_MAX` (10). An answer with a `nextPageToken`, or a full page, means
+      the results may be incomplete: inconclusive (`GmailBadResponse`), never a verdict.
+    - Malformed 200 answers (invalid JSON, not an object, or missing/mistyped fields) from the profile, the search or
+      the metadata read-back, and a read-back of another message id, raise `GmailBadResponse`. They are
+      inconclusive: never `failed`, never a resend. Any other error while reconciling is inconclusive too.
     - The lookup is tried up to three times, waiting 0, 2 and 5 s (`MAIL_LOOKUP_DELAYS`), because Gmail's search
       index can lag a message it has just accepted. The total stays far below the contract's 40 s timeout.
     - If it is still not found, or every lookup fails, the outcome is **unknown** (409 `in_doubt`). The same key is
@@ -222,6 +230,22 @@ Not covered yet:
     retried (claim accepts only pending). Each request carries a deterministic `Message-ID`
     (`admin.request_message_id`, `<agos-rq-…@agos.invalid>`) so the verified lookup can find it.
     Tests: `tests/test_approvals_mail_outcome.py` (mock transport).
+  - Any reconciliation error, an unexpected executor error, or the execution timeout (`admin.MAIL_EXEC_TIMEOUT`,
+    150 s, `asyncio.wait_for`) after the send may have started records **`in_doubt`**, never `failed`.
+  - **Crash safety** (review of #511, `app/approvals.py`): `claim()` (pending → approved) records `claim_v=2` and a
+    lease (`lease_until`, `AGOS_REQUEST_LEASE_S`, default 300 s). Before calling Gmail, `_execute_mail_request`
+    calls `approvals.start()` (approved → **`executing`**). Every write is fsynced (file and directory) before the
+    external effect. `approvals.recover_stale()` runs at startup and every 60 s (`app/main.py`) and when the
+    requests are listed; once the lease has passed it closes stale requests without ever sending again:
+    - `approved` with `claim_v=2`, never `executing`: nothing was sent (the send only starts after the executing
+      record is on disk) → `failed` with `sent: false` and `recovered`;
+    - `executing`, or `approved` by older code (no `claim_v`, no executing step) → `in_doubt`.
+    - A late `finish()` after recovery keeps the recovered status and only stores `late_result` for the owner.
+    - Tests: `tests/test_approvals_mail_crash.py` kills a separate process (SIGKILL) after the claim, before the
+      send, after Gmail accepted and before `finish()`, restarts the app and checks that nothing is resent and a
+      second approve is refused (409).
+    - Limit: recovery covers only `mail.send` (`approvals.RECOVER_KINDS`). Other approval kinds (for example
+      `tool.call`) can still stay `approved` after a crash; they are not resent either (claim accepts only pending).
   - Remaining: these requests are still outside the effects ledger (roadmap phase 1.5, next PR).
 - Monitor alert mails (`monitor.py`) call `gmail_send` directly (self-addressed alerts, counted as sent or error;
   an unclear answer is counted as an error). Follow-up: move them behind the registry/ledger (roadmap phase 1.7).
