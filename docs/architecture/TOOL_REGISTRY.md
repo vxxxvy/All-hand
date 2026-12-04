@@ -166,7 +166,9 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
   - The same key with another recipient (the account changed) is a **conflict** (409). Nothing is sent.
   - If the ledger cannot record the intent, nothing is sent (503).
   - **Which Gmail answers allow a retry.** Only answers that prove nothing was accepted:
-    - the access token could not be obtained (no request was sent);
+    - the access token could not be obtained, whether as a refusal or a network error (no request was sent). The
+      token is taken once, before the send, and passed to `gmail_send`, so a token failure can never happen after
+      the request might have left;
     - the connection was never made (`ConnectError`, `ConnectTimeout`);
     - a definite refusal: HTTP 400, 401, 403, 404, 413 or 429 (`admin.GMAIL_DEFINITE_REFUSAL`).
     These are recorded as failed, so the same key may try again.
@@ -176,8 +178,10 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
     is `messages?q=rfc822msgid:`:
     - If the message is found, the receipt comes from the lookup (`resolved_by="rfc822msgid"`, `unclear_answer`).
       Then the `SENT` label is checked.
-    - If it is not found, or the lookup fails, the outcome is **unknown** (409 `in_doubt`). The same key is never
-      resent, even after a restart.
+    - The lookup is tried up to three times, waiting 0, 2 and 5 s (`MAIL_LOOKUP_DELAYS`), because Gmail's search
+      index can lag a message it has just accepted. The total stays far below the contract's 40 s timeout.
+    - If it is still not found, or every lookup fails, the outcome is **unknown** (409 `in_doubt`). The same key is
+      never resent, even after a restart.
     - Limit: if Gmail does not keep the supplied `Message-ID`, an accepted message cannot be found, and the outcome
       stays in doubt. That is the safe direction: no duplicate, and the owner reviews it.
     - This rule comes from the owner's review of PR #506. Before it, any non-200 counted as a refusal, so a 500
@@ -200,6 +204,11 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
 Not covered yet:
 - Approved `mail.send` requests (`approvals` → `gmail_send`) are protected by the approval claim, which allows one
   execution. They are not in the effects ledger.
+  - A 200 without a message id now raises `GmailUnclearReply` in `gmail_send`, for every caller, so it is never
+    recorded as success without a receipt.
+  - The approval path still records any error after the claim as failed, even when the outcome is unknown (a 5xx
+    after acceptance). It never resends (the claim allows one execution), but the record can wrongly say "failed".
+    This is part of B-12.
 - Monitor alert mails (`monitor.py`) call `gmail_send` directly.
 - Both are follow-ups. The mail test was the owner-facing path with no protection at all.
 

@@ -35,6 +35,7 @@ class Gmail(FakeGoogle):
         self.gate = None  # a threading.Event the send waits on (concurrency)
         self.store = {}  # Gmail id -> raw, every message Gmail kept
         self.searches = 0
+        self.lag = 0  # the first `lag` lookups find nothing (Gmail's search index lags a just-accepted message)
 
     def _keep(self, raw):
         self.sent.append(raw)
@@ -59,6 +60,8 @@ class Gmail(FakeGoogle):
                 return httpx.Response(int(mode.split(":")[1]), json={"error": "backendError"})
             if mode == "noid":
                 return httpx.Response(200, json={})
+            if mode == "nojson":
+                return httpx.Response(200, text="ok")
             return httpx.Response(200, json={"id": gid, "threadId": "th-" + gid})
         q = parse_qs(urlparse(u).query)
         if u.startswith(admin.GMAIL + "/messages?") and "q" in q:
@@ -66,7 +69,7 @@ class Gmail(FakeGoogle):
             if self.search_mode == "fail":
                 return httpx.Response(503)
             want = q["q"][0].removeprefix("rfc822msgid:")
-            hits = [] if self.search_mode == "hide" else [
+            hits = [] if self.search_mode == "hide" or self.searches <= self.lag else [
                 {"id": gid} for gid, raw in self.store.items()
                 if (email.message_from_bytes(base64.urlsafe_b64decode(raw))["Message-ID"] or "").strip() == want]
             return httpx.Response(200, json={"messages": hits} if hits else {})
@@ -91,6 +94,7 @@ def connect(c, g):
 @pytest.fixture
 def mail(env, monkeypatch):  # noqa: F811
     monkeypatch.setenv("AGOS_TOOL_BACKOFF_SCALE", "0")
+    monkeypatch.setattr(admin, "MAIL_LOOKUP_DELAYS", (0.0, 0.0, 0.0))
     effects.reset()
     tool_contract.reset_counts()
     g = Gmail()
@@ -185,7 +189,7 @@ def test_accepted_then_error_is_found_by_message_id_never_resent(mail, status):
     assert again["replayed"] and again["id"] == "gm-1" and len(g.sent) == 1
 
 
-@pytest.mark.parametrize("mode", ["accept:500", "accept:503", "noid", "drop"])
+@pytest.mark.parametrize("mode", ["accept:500", "accept:503", "noid", "nojson", "drop"])
 @pytest.mark.parametrize("search", ["hide", "fail"])
 def test_unclear_answer_not_resolved_is_held_never_resent(mail, mode, search):
     """Accepted by Gmail, but not findable (Message-ID rewritten) or the lookup fails: unknown, never a second send."""
@@ -193,7 +197,7 @@ def test_unclear_answer_not_resolved_is_held_never_resent(mail, mode, search):
     g.send_mode, g.search_mode = mode, search
     r = post(c, K1)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
-    assert len(g.sent) == 1 and g.searches == 1
+    assert len(g.sent) == 1 and g.searches == len(admin.MAIL_LOOKUP_DELAYS)
     g.send_mode, g.search_mode = "ok", "ok"
     for _ in range(2):
         r = post(c, K1)
@@ -229,7 +233,6 @@ def test_token_failure_sends_nothing_and_may_retry(mail, monkeypatch):
         raise admin.HTTPException(502, "token refresh failed")
     monkeypatch.setattr(admin, "access_token", no_token)
     assert post(c, K1).status_code == 502 and not g.sent
-    monkeypatch.undo()
 
 
 def test_unknown_outcome_is_held_never_resent(mail):
@@ -326,3 +329,65 @@ def test_no_agent_can_reach_the_self_test():
     out = asyncio.run(tool_registry.call("owner_mail_self_test", {"spec": {"to": "x@y.z", "idempotency_key": K1}},
                                          every))
     assert out.startswith(tool_contract.ERROR_MARK)
+
+
+# ------------------------------------------------------------------ independent re-review of 4deda068
+def test_found_on_a_later_lookup_when_the_index_lags(mail):
+    """Gmail kept the message, answered 503, and its search finds it only on the second lookup: resolved, one send."""
+    c, g = mail
+    g.send_mode, g.lag = "accept:503", 1
+    r = post(c, K1)
+    assert r.status_code == 200 and r.json()["receipt"]["resolved_by"] == "rfc822msgid", r.text
+    assert g.searches == 2 and len(g.sent) == 1
+
+
+def test_the_lookup_waits_between_attempts(mail, monkeypatch):
+    c, g = mail
+    slept = []
+
+    async def sleep(s):
+        slept.append(s)
+    monkeypatch.setattr(admin, "MAIL_LOOKUP_DELAYS", (0.0, 2.0, 5.0))
+    monkeypatch.setattr(admin.asyncio, "sleep", sleep)
+    g.send_mode, g.search_mode = "accept:500", "hide"
+    assert post(c, K1).status_code == 409
+    assert slept == [2.0, 5.0] and g.searches == 3 and sum(admin.MAIL_LOOKUP_DELAYS) < 40  # the contract's timeout
+
+
+def test_token_transport_failure_sends_nothing_and_may_retry(mail, monkeypatch):
+    """A network error while refreshing the token happens before the send: a definite failure, not an unknown."""
+    c, g = mail
+    real = admin.access_token
+
+    async def no_token():
+        raise httpx.ConnectError("token endpoint down")
+    monkeypatch.setattr(admin, "access_token", no_token)
+    r = post(c, K1)
+    assert r.status_code == 502 and r.json()["detail"]["code"] != "in_doubt" and not g.sent
+    monkeypatch.setattr(admin, "access_token", real)
+    assert post(c, K1).json()["state"] == "confirmed" and len(g.sent) == 1
+
+
+def test_the_send_uses_the_token_obtained_before_it(mail, monkeypatch):
+    """The token is taken once, before the send: a token failure can never happen after the request might have left."""
+    c, g = mail
+    calls = []
+    real = admin.access_token
+
+    async def counted():
+        calls.append(1)
+        return await real()
+    monkeypatch.setattr(admin, "access_token", counted)
+    assert post(c, K1).status_code == 200
+    assert len(calls) == 2  # one before the send, one for the SENT-label read-back; none inside gmail_send
+
+
+@pytest.mark.parametrize("mode", ["noid", "nojson"])
+def test_gmail_send_never_claims_success_without_a_message_id(mail, mode):
+    """Also for the other callers (approved mail.send, monitor): a 200 without an id is not a receipt."""
+    import asyncio
+    c, g = mail
+    g.send_mode = mode
+    with pytest.raises(admin.GmailUnclearReply):
+        asyncio.run(admin.gmail_send("agos.test@gmail.com", "s", "b"))
+    assert len(g.sent) == 1
