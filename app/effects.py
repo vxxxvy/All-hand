@@ -83,6 +83,7 @@ MATERIAL = re.compile(
     r"url|uri|endpoint|host|path|file(name)?|repo|branch|bucket|table|channel|address|method|id|ids)$", re.I)
 FIELD_DEPTH = 4
 PROBE_TTL = 60.0
+SCAN_PAGE = 1000  # rows asked per page by key_inventory (PostgREST db-max-rows may return fewer)
 
 
 class LedgerUnavailable(RuntimeError):
@@ -111,12 +112,28 @@ def mac_key_path() -> str:
 
 
 def _mac_key() -> tuple[bytes, str]:
+    from . import key_authority  # noqa: PLC0415
     kek = os.environ.get("AGOS_BYOK_KEK", "")
-    src = "kek:" + hashlib.sha256(kek.encode()).hexdigest()[:12] if len(kek) >= 32 else "file:" + mac_key_path()
+    if key_authority.external():
+        # The effects domain key from the keyring (data authority); the KEK is not used. It is fetched on every call,
+        # never kept here: key_authority.domain_key applies the closure gate, reads the keyring entry, and caches the
+        # unwrap for at most DOMAIN_CACHE_S, bound to the wrapped value. A process-lifetime copy here bypassed all
+        # three (independent review of PR #504, F2).
+        from . import vault  # noqa: PLC0415
+        try:
+            k = vault.subkey(MAC_INFO)
+        except vault.VaultError as e:  # authority unreachable or gate closed: no ledger rather than an unkeyed one
+            raise LedgerUnavailable("effects hmac key unavailable") from e
+        return k, hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12]
+    else:
+        src = "kek:" + hashlib.sha256(kek.encode()).hexdigest()[:12] if len(kek) >= 32 else "file:" + mac_key_path()
     if _MAC.get("src") != src:
         if src.startswith("kek:"):
             from . import vault  # noqa: PLC0415
-            k = vault.subkey(MAC_INFO)
+            try:
+                k = vault.subkey(MAC_INFO)
+            except vault.VaultError as e:  # authority unreachable: no ledger rather than an unkeyed one
+                raise LedgerUnavailable("effects hmac key unavailable") from e
         else:
             k = _key_file(mac_key_path())
         _MAC.update(src=src, key=k, id=hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12])
@@ -538,3 +555,97 @@ async def chain_effects(chain: str) -> list[dict]:
 def health() -> dict:
     return {"backend": STATE["backend"] or "unchecked", "reason": STATE["reason"],
             **{k: STATE[k] for k in COUNTERS}}
+
+
+# ------------------------------------------------------------------ key inventory (app/key_migration.py)
+# The input-MAC key is not a ciphertext: rows are not "re-encrypted". Its id (KEY_FIELD in in_fields) tells which
+# key computed a row's hashes. After the move to the external domain key, a row hashed under the legacy KEK-derived
+# key can no longer be compared: the same input would be reported as a replay_conflict (status done) or stay
+# in_doubt (started/unknown). The direction is safe (never a false replay) but these rows need the owner's
+# decision, so they are counted here, never hidden, and they block closing the window until acknowledged/settled.
+def _key_id(k: bytes | None) -> str | None:
+    return hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12] if k else None
+
+
+def _row_key(row: dict) -> str | None:
+    f = row.get("in_fields")
+    if isinstance(f, str):
+        try:
+            f = json.loads(f)
+        except ValueError:
+            return None
+    return (f or {}).get(KEY_FIELD) if isinstance(f, dict) else None
+
+
+def classify_rows(rows: list[dict]) -> dict:
+    from . import key_authority  # noqa: PLC0415
+    cur = _key_id(key_authority.domain_key(MAC_INFO, create=False)) if key_authority.external() else None
+    old = _key_id(key_authority.legacy_subkey(MAC_INFO))
+    out = {"rows": 0, "current": 0, "legacy_failed": 0, "legacy_done_replay_conflict": [],
+           "legacy_needs_settlement": [], "other_key": 0, "no_key": 0}
+    for r in rows:
+        out["rows"] += 1
+        kid = _row_key(r)
+        if kid is None:
+            out["no_key"] += 1  # written before per-field hashes existed: never comparable, already in_doubt
+            continue
+        if cur is not None and kid == cur:
+            out["current"] += 1
+            continue
+        if old is not None and kid != old:
+            out["other_key"] += 1  # e.g. the random file key of an instance without KEK: unrelated to the KEK
+            continue
+        # legacy (or, with the window closed, not provably anything else: counted as legacy, fail closed)
+        if r.get("status") == "failed":
+            out["legacy_failed"] += 1  # re-run allowed regardless of the key: no decision needed
+        elif r.get("status") == "done" and not r.get("review"):
+            out["legacy_done_replay_conflict"].append(r["key"])
+        else:
+            out["legacy_needs_settlement"].append(r["key"])
+    return out
+
+
+async def key_inventory() -> dict:
+    """Read-only: the Postgres ledger through PostgREST (GET only) when configured, read with a proof of
+    completeness (key_authority.pgrest_scan: keyset pages, Content-Range counts; anything short of proven is
+    "incomplete", a blocker), and an in-memory image of the SQLite ledger file when it exists. No DDL, no file, no
+    row is written."""
+    from . import key_authority  # noqa: PLC0415
+    rows, out = [], {}
+    if sb.enabled():
+        async def req(params, prefer):
+            return await _PG._req("GET", params, prefer=prefer)
+
+        async def fingerprint():
+            async with httpx.AsyncClient(timeout=key_authority.fp_timeout()) as c:
+                return await c.get(f"{sb.URL}/rest/v1/rpc/agos_scan_fingerprint", headers=_PG._h(),
+                                   params={"p_table": "run_effects"})
+        try:
+            got, out["postgres_read"] = await key_authority.pgrest_scan(req, "key,status,in_fields,review",
+                                                                        pk="key", page=SCAN_PAGE,
+                                                                        fingerprint=fingerprint, table="run_effects")
+            rows += got
+            out["postgres"] = "ok"
+        except key_authority.IncompleteRead as e:
+            out["postgres"] = "incomplete"  # fails closed: a blocker; the rows of a partial read are not counted
+            out["postgres_error"] = f"incomplete_read: {e}"
+        except (LedgerUnavailable, httpx.HTTPError) as e:
+            # review F1: a 404/"table not found" is never "nothing to inventory" while the store is enabled: a
+            # blocker like any other failure (no substring guess on the error text)
+            out["postgres"] = "error"
+            out["postgres_error"] = type(e).__name__
+    c, why = key_authority.sqlite_image(sqlite_path())
+    out["sqlite"] = why
+    if c is not None:
+        try:
+            c.row_factory = sqlite3.Row
+            have = {r[1] for r in c.execute("pragma table_info(run_effects)")}
+            cols = ["key", "status"] + [x for x in ("in_fields", "review") if x in have]
+            if have:
+                rows += [dict(r) for r in c.execute(f"select {', '.join(cols)} from run_effects")]
+        except sqlite3.DatabaseError:
+            out["sqlite"] = "unreadable"
+        finally:
+            c.close()
+    out.update(classify_rows(rows))
+    return out
