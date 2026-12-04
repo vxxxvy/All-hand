@@ -5,6 +5,9 @@ import time
 import pytest
 
 from app import monitor
+from tests.test_approvals_mail_outcome import ACCOUNT, _msg, env, gm  # noqa: F401
+
+REAL_NOTIFY = monitor._notify
 
 
 @pytest.fixture(autouse=True)
@@ -14,7 +17,7 @@ def clean(monkeypatch):
     monitor.STATE.update(events=[], components={}, alerts_sent=0, alert_errors=0)
     sent = []
 
-    async def notify(subject, body):
+    async def notify(subject, body, aid=None):
         sent.append((subject, body))
     monkeypatch.setattr(monitor, "_notify", notify)
     return sent
@@ -66,24 +69,17 @@ def test_backup_status_file(tmp_path):
     assert monitor.backup_check("", now) == (True, "disabled")
 
 
-def test_notify_only_to_connected_self(monkeypatch, tmp_path):
+def test_notify_only_to_connected_self(gm):  # noqa: F811
+    """The alert mail goes to the connected account itself only, through the ledger (test_monitor_alert_ledger.py)."""
     import json
 
-    from app import admin, vault
-    monkeypatch.setenv("AGOS_VAULT_PATH", str(tmp_path / "v.json"))
-    monkeypatch.setenv("AGOS_BYOK_KEK", "k" * 48)
-    calls = []
-
-    async def send(to, subject, body, extra=None):
-        calls.append(to)
-        return {"id": "1", "to": to}
-    monkeypatch.setattr(admin, "gmail_send", send)
-    real = monitor.__dict__.get("_notify")
-    import importlib
-    m = importlib.reload(monitor)
-    asyncio.run(m._notify("s", "b"))
-    assert calls == []  # not connected: nothing sent
-    vault.put("GOOGLE_ACCOUNT", json.dumps({"email": "owner@example.com"}), "oauth")
-    asyncio.run(m._notify("s", "b"))
-    assert calls == ["owner@example.com"]
-    assert real is not None
+    from app import vault
+    c, g = gm
+    vault.delete("GOOGLE_ACCOUNT")
+    out = asyncio.run(REAL_NOTIFY("s", "b"))
+    assert out["mail"] == "skipped" and not g.sent  # not connected: nothing sent
+    vault.put("GOOGLE_ACCOUNT", json.dumps({"email": ACCOUNT}), "oauth")
+    out = asyncio.run(REAL_NOTIFY("s", "b"))
+    assert out["mail"] == "sent" and len(g.sent) == 1
+    m = _msg(g.sent[0])
+    assert str(m["To"]) == ACCOUNT and ACCOUNT in str(m["From"])

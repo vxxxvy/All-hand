@@ -251,10 +251,11 @@ tool contract and the effects ledger. There is no other path to Gmail.
   label). Exactly one verified match → the ledger row and the request become `done` (`effects.reconcile_done`,
   `approvals.reconcile`, which keeps `in_doubt_result`). Otherwise → 409, still `in_doubt`. It **never sends**.
 - **Gate:** `admin.gmail_send` calls `_mail_gate()` first. It sends only inside a ledger slot of a mail tool
-  (`effects.ACTIVE`, set by `tool_contract.run`, in `admin.LEDGER_MAIL_TOOLS`), or inside a declared out-of-ledger
-  path (`admin.unledgered_mail(name)`, listed in `tool_registry.UNLEDGERED_EFFECTS`, audited as
-  `unledgered_send`). Anything else raises `MailOutsideLedger` before a message is built. A static test checks every
-  `gmail_send` call site.
+  (`effects.ACTIVE`, set by `tool_contract.run`, in `admin.LEDGER_MAIL_TOOLS`: `owner_mail_self_test`,
+  `approved_mail_send`, `monitor_alert_mail`). The out-of-ledger register `tool_registry.UNLEDGERED_EFFECTS` is
+  **empty** since roadmap 1.7, so `admin.unledgered_mail(name)` refuses every name today; a future exception would
+  have to be declared there, listed in `/api/admin/tools` and audited (`unledgered_send`). Anything else raises
+  `MailOutsideLedger` before a message is built. A static test checks every `gmail_send` call site.
 - **Crash safety** (`app/approvals.py`, from #511): claim (pending → approved, lease) → `start()` (approved →
   `executing`, fsynced, fail closed with `store_not_durable`) → the ledger slot → Gmail. `recover_stale()` closes
   stale requests (approved v2 never executing → `failed` sent:false; executing → `in_doubt`). A late `finish()`
@@ -265,11 +266,25 @@ tool contract and the effects ledger. There is no other path to Gmail.
   `finish()`, and after Gmail accepted but before the ledger result. It restarts, restores the request to pending,
   approves again, and checks that nothing is ever sent twice.
 
+### Monitor alert mail (roadmap phase 1.7)
+
+- `app/monitor.py` `check_once()` gives each batch of changes one **alert id** (`monitor.alert_id(check time,
+  changes)`). `_notify()` queues the Telegram notice in the durable Telegram outbox under `monitor:<alert id>`
+  (de-duplicated there) and sends the mail only through `admin.send_monitor_alert` → `tool_contract.run` →
+  builtin `monitor_alert_mail` (`message` / native approval, no agent role), under
+  `effects.key(monitor_alert_chain(alert id), "monitor_alert", "monitor_alert_mail", 1)`.
+- The recipient is **not an input**: always the connected account itself. The builtin refuses to send unless the
+  current chain is its own alert's chain (so even a slot named `monitor_alert_mail` in another run cannot send).
+- Outcomes (`send_monitor_alert`, never raises): `sent` / `replayed` (receipt `agos-monitor-alert-v1`: `alert_id`,
+  `effect_key`, `Message-ID`, `verification` accepted|confirmed, `mac`), `failed` (evidence nothing was sent; the same
+  alert may be tried once more), `in_doubt` (unknown; never re-sent under that key), `refused` (ledger down, tool
+  forbidden, bad id: nothing sent), `skipped` (no account). The last outcome is in `/api/admin/health` →
+  `monitor.last_alert` (owner only).
+- Tests (mock Gmail, no real message): `tests/test_monitor_alert_ledger.py` (slot and receipt, replay,
+  concurrency, unclear answers, refusals, timeout, ledger down, forbidden, no side path, check_once, SIGKILL before
+  the send / after Gmail accepted / before the ledger result → restart → never resent). Mutation: 9/9 killed.
+
 Not covered yet:
-- Monitor alert mails (`monitor.py`) still call `gmail_send` directly, through the **declared, audited** path
-  `unledgered_mail("monitor_alert_mail")` (`tool_registry.UNLEDGERED_EFFECTS`, also shown in
-  `/api/admin/tools` → `unledgered_effects`). They have no ledger slot or per-alert receipt yet. Follow-up: a separate
-  PR (roadmap phase 1.7).
 - Recovery after a crash covers only `mail.send` (`approvals.RECOVER_KINDS`). Other approval kinds (for example
   `tool.call`) can stay `approved` after a crash. They are not resent either (claim accepts only pending).
 - Reconciliation relies on Gmail keeping the supplied `Message-ID`. If it does not, the request stays `in_doubt`

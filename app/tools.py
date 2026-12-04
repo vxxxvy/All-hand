@@ -1079,6 +1079,13 @@ async def _approved_mail_send(spec) -> str:
     return await admin.approved_mail_send(spec if isinstance(spec, dict) else {})
 
 
+async def _monitor_alert_mail(spec) -> str:
+    """Builtin behind a monitor alert mail (only app/admin.py send_monitor_alert reaches it, through the registry, the
+    contract and the effects ledger). Self-addressed; returns the receipt as JSON text, or an error text."""
+    from . import admin
+    return await admin.monitor_alert_mail(spec if isinstance(spec, dict) else {})
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1114,6 +1121,8 @@ TOOLS = {
                              "desc": "اختبار بريد المالك: رسالة واحدة من حساب Google المربوط إلى الحساب نفسه. للمالك وحده من لوحة المالك؛ لا تُعرض على الوكلاء."},
     "approved_mail_send": {"fn": _approved_mail_send, "arg": "spec",
                            "desc": "إرسال بريد وافق عليه المالك في «طلبات AGOS»، عبر سجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "monitor_alert_mail": {"fn": _monitor_alert_mail, "arg": "spec",
+                           "desc": "تنبيه المراقبة بالبريد إلى حساب المالك نفسه، عبر سجل الآثار. داخلي؛ لا يُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1139,7 +1148,8 @@ async def call_builtin(name: str, args) -> str:
         return await ask_owner(args if isinstance(args, dict) and "question" in args else (val or {}))
     if name == "request_email":
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
-    if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send"):
+    if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send",
+                "monitor_alert_mail"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:
