@@ -708,6 +708,9 @@ async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000, finge
 
 
 # ------------------------------------------------------------------ closure attestation
+CLOSURE_STREAM = "legacy-closure"
+
+
 def closure_path() -> str:
     from . import vault  # noqa: PLC0415
     return os.environ.get("AGOS_KEY_CLOSURE_PATH") or os.path.join(os.path.dirname(vault.path()),
@@ -734,6 +737,13 @@ def write_closure(inventory_sha: str, summary: dict) -> dict:
         d = {"schema": CLOSURE_SCHEMA, "env": env_name(), "data_key": TransitData().key_id(),
              "integrity_key": TransitIntegrity().key_id(), "at": int(time.time()), "safe_to_close": True,
              "inventory_sha256": inventory_sha, "summary": summary, "stores": _stores_scope()}
+        from . import anchor  # noqa: PLC0415 (anchor imports this module)
+        seal = None
+        if anchor.enforced():
+            # bound to the external anchor: one step after the certificate it supersedes, so an older certificate
+            # (a restored file) no longer passes closure_status(). The seal is inside the signed body.
+            seal = anchor.new_seal(CLOSURE_STREAM, anchor.content_digest(d), anchor.current(CLOSURE_STREAM))
+            d["anchor"] = seal
         d["mac"] = TransitIntegrity().mac(_closure_body(d))
     p = closure_path()
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".closure.")
@@ -748,12 +758,14 @@ def write_closure(inventory_sha: str, summary: dict) -> dict:
         if os.path.exists(tmp):
             os.remove(tmp)
     _CLOSURE_OK.clear()
+    if seal is not None:
+        anchor.advance(CLOSURE_STREAM, seal)  # AnchorError propagates: the attestation is not reported as done
     return d
 
 
 def closure_status() -> tuple[bool, str]:
     """(True, "attested") when the closure file is present, for this environment and these keys, and its signature
-    verifies at the integrity authority. Cached per file version (size, mtime)."""
+    verifies at the integrity authority. The verification is cached by the file content, keys and stores in use."""
     p = closure_path()
     try:
         with open(p, "rb") as f:
@@ -764,14 +776,23 @@ def closure_status() -> tuple[bool, str]:
     scope = _stores_scope()
     # Cached by the file's content, not its size and mtime (F5), and by the keys and the stores in use.
     ck = (p, hashlib.sha256(raw).hexdigest(), env_name(), TransitData().key_id(), t.key_id(), canon(scope))
-    if _CLOSURE_OK.get("k") == ck:
-        return True, "attested"
     try:
         d = json.loads(raw)
     except ValueError:
         return False, "legacy_closure_invalid"
     if not isinstance(d, dict):
         return False, "legacy_closure_invalid"
+    from . import anchor  # noqa: PLC0415
+    if anchor.enforced():
+        # freshness is checked even when the signature check is cached: another attestation elsewhere (same env)
+        # moves the anchor without touching this file. anchor.check reads the anchor every time (never cached).
+        body = {k: v for k, v in d.items() if k not in ("mac", "anchor")}
+        try:
+            anchor.check(CLOSURE_STREAM, d.get("anchor"), anchor.content_digest(body))
+        except anchor.AnchorError as e:
+            return False, f"legacy_closure_{e}"
+    if _CLOSURE_OK.get("k") == ck:
+        return True, "attested"
     if (d.get("schema") != CLOSURE_SCHEMA or d.get("env") != env_name() or d.get("safe_to_close") is not True
             or d.get("data_key") != TransitData().key_id() or d.get("integrity_key") != t.key_id()):
         return False, "legacy_closure_invalid"
