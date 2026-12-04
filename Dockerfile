@@ -13,6 +13,11 @@ COPY app ./app
 COPY web ./web
 RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin agent
 USER agent
+# The deployed version, verifiable by content at /api/admin/health (owner only): pass the commit when building,
+# e.g. docker compose build --build-arg AGOS_BUILD_COMMIT=$(git rev-parse HEAD) --build-arg AGOS_BUILD_TIME=$(date -u +%FT%TZ)
+ARG AGOS_BUILD_COMMIT=unknown
+ARG AGOS_BUILD_TIME=unknown
+ENV AGOS_BUILD_COMMIT=${AGOS_BUILD_COMMIT} AGOS_BUILD_TIME=${AGOS_BUILD_TIME}
 ENV PORT=8000
 EXPOSE 8000
 # exec: uvicorn must be PID 1 so it receives SIGTERM on deploy and can record interrupted runs.

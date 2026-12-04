@@ -120,7 +120,7 @@ def test_disabled_without_secrets(env):
     assert r.status_code == 403
     st = c.get("/api/admin/whatsapp", headers=H).json()
     assert st["enabled"] is False and set(st["missing"]) == {"WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"}
-    assert c.get("/health").json()["whatsapp"] == {"enabled": False}
+    assert c.get("/api/admin/health", headers=H).json()["whatsapp"] == {"enabled": False}
     with pytest.raises(whatsapp.WhatsAppError, match="disabled"):
         approvals.create("whatsapp.send", "", {"to": USER, "text": "x"})
     assert {"WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN",
@@ -326,7 +326,7 @@ def test_no_token_in_logs_or_errors(env, graph, caplog):
     assert c.post(f"/api/admin/requests/{rid}/approve", headers=H).status_code == 409  # no silent retry
     blobs = [bad.text, caplog.text, json.dumps(approvals.listing()), open(whatsapp.path()).read(),
              c.get("/api/admin/whatsapp", headers=H).text, c.get("/api/admin/whatsapp/inbox", headers=H).text,
-             c.get("/health").text, _post(c, b"{}", sig="sha256=" + "1" * 64).text,
+             c.get("/health").text, c.get("/api/admin/health", headers=H).text, _post(c, b"{}", sig="sha256=" + "1" * 64).text,
              c.get("/api/whatsapp/webhook", params={"hub.mode": "subscribe", "hub.verify_token": "x",
                                                     "hub.challenge": "1"}).text]
     for b in blobs:

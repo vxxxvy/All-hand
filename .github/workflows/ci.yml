@@ -87,7 +87,9 @@ jobs:
           AGOS_IT_POSTGREST_BIN: ${{ runner.temp }}/postgrest/postgrest
           AGOS_REQUIRE_EMBED: "1"      # tests/test_memory_hybrid.py must load the real embedding model here
           AGOS_EMBED_CACHE: ${{ runner.temp }}/models
-      - run: docker build -t all-hand .
+      - run: docker build --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand .
+      - name: the image knows the commit it was built from (owner diagnostics, /api/admin/health build.commit)
+        run: docker run --rm -e EXPECT=${{ github.sha }} all-hand python -c "import os; c = os.environ['AGOS_BUILD_COMMIT']; print(c); assert c == os.environ['EXPECT']"
       - name: the image can build every report format (PDF needs its Arabic font)
         run: docker run --rm all-hand python -c "from app import formats; a = formats.available(); print(a); assert all(a.values()); [formats.build(f, '# عنوان\n\n| أ | ب |\n|---|---|\n| 1 | 2 |', 't') for f in ('docx', 'xlsx', 'pptx', 'pdf', 'csv')]"
       - name: the image loads the baked embedding model offline (vector memory)

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { api } from "@/lib/api";
+import { api, health, HEALTH_DETAILS } from "@/lib/api";
 
 export function useHash(): [string[], (h: string) => void] {
   const parse = () => (location.hash.replace(/^#\/?/, "") || "").split("/").filter(Boolean);
@@ -18,7 +18,7 @@ export function usePoll<T>(path: string | null, every: (d: T | null) => number, 
     if (!path) return;
     let alive = true, t: any;
     const run = async () => {
-      try { const d = await api<T>(path); if (!alive) return; ref.current = d; setData(d); setError(null); }
+      try { const d = path === HEALTH_DETAILS ? await health<T>() : await api<T>(path); if (!alive) return; ref.current = d; setData(d); setError(null); }
       catch (e) { if (alive) setError((e as Error).message); }
       if (alive) t = setTimeout(run, every(ref.current));
     };

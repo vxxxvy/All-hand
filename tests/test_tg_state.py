@@ -581,7 +581,9 @@ def test_missing_table_uses_sqlite_and_says_why(bot, monkeypatch):  # bot: vault
     h = tg_state.health()
     assert {k: h[k] for k in ("backend", "reason", "last_error")} == {"backend": "sqlite", "reason": "migration_003_not_applied", "last_error": None}
     assert set(h["sqlite_storage"]) == {"mount", "fstype", "persistent"}  # where the file lives (evidence)
-    assert TestClient(app).get("/health").json()["telegram_state"]["backend"] == "sqlite"
+    monkeypatch.setenv("AGOS_ADMIN_CODE", "health-test-admin-code-0123")
+    assert TestClient(app).get("/api/admin/health", headers={"X-Admin-Code": "health-test-admin-code-0123"}).json()[
+        "telegram_state"]["backend"] == "sqlite"
 
 
 # ------------------------------------------------------------------ recovery of result delivery
