@@ -190,7 +190,7 @@ function Telegram() {
   );
 }
 
-const REQ_ST: Record<string, [string, "ok" | "bad" | "warn" | "idle" | "run"]> = { pending: ["بانتظارك", "warn"], approved: ["موافق عليه", "run"], done: ["نُفذ", "ok"], failed: ["فشل التنفيذ", "bad"], rejected: ["مرفوض", "idle"], expired: ["انتهى", "idle"] };
+const REQ_ST: Record<string, [string, "ok" | "bad" | "warn" | "idle" | "run"]> = { pending: ["بانتظارك", "warn"], approved: ["موافق عليه", "run"], executing: ["قيد التنفيذ", "run"], done: ["نُفذ", "ok"], failed: ["فشل التنفيذ", "bad"], in_doubt: ["نتيجة غير معروفة: لم يُعَد التنفيذ", "warn"], rejected: ["مرفوض", "idle"], expired: ["انتهى", "idle"] };
 function Requests() {
   const { d, err, load } = useLoad<any>("/api/admin/requests");
   const { busy, run } = useAct(load);

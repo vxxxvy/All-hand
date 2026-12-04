@@ -5,6 +5,7 @@ key (replay, unknown outcome held, restart, concurrency), and the answer tells "
 import asyncio
 import base64
 import email
+import email.message
 import hashlib
 import json
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +20,13 @@ from tests.test_admin_vault import CODE, FakeGoogle, H, env  # noqa: F401  (env 
 
 K1 = "owner-test-key-0000000001"
 K2 = "owner-test-key-0000000002"
+
+
+# Malformed 200 answers (roadmap P0 review of #511): each must be inconclusive, never a verdict.
+BAD = {"badjson": lambda: httpx.Response(200, text="{not json"),
+       "notobj": lambda: httpx.Response(200, json=["x"]),
+       "badshape": lambda: httpx.Response(200, json={"messages": "x", "emailAddress": 7, "labelIds": "SENT",
+                                                     "payload": []})}
 
 
 class Gmail(FakeGoogle):
@@ -36,6 +44,11 @@ class Gmail(FakeGoogle):
         self.store = {}  # Gmail id -> raw, every message Gmail kept
         self.searches = 0
         self.lag = 0  # the first `lag` lookups find nothing (Gmail's search index lags a just-accepted message)
+        self.queries = []  # every search query Gmail received
+        self.incoming = {}  # Gmail id -> (raw, labels): messages that arrived in the mailbox (not sent by AGOS)
+        self.on_search = None  # called as on_search(self, n) before the n-th search is answered (index changes)
+        self.mailbox = "agos.test@gmail.com"  # the address users/me/profile answers (the token's real mailbox)
+        self.profile_mode = "ok"  # ok | fail
 
     def _keep(self, raw):
         self.sent.append(raw)
@@ -66,18 +79,48 @@ class Gmail(FakeGoogle):
         q = parse_qs(urlparse(u).query)
         if u.startswith(admin.GMAIL + "/messages?") and "q" in q:
             self.searches += 1
+            if self.on_search:
+                self.on_search(self, self.searches)
             if self.search_mode == "fail":
                 return httpx.Response(503)
-            want = q["q"][0].removeprefix("rfc822msgid:")
+            if self.search_mode in BAD:
+                return BAD[self.search_mode]()
+            query = q["q"][0]
+            self.queries.append(query)
+            terms = query.split()
+            want = next(t for t in terms if t.startswith("rfc822msgid:")).removeprefix("rfc822msgid:")
+            sent_only = "in:sent" in terms
+            pool = [(gid, raw, self.labels) for gid, raw in self.store.items()]
+            pool += [(gid, raw, labels) for gid, (raw, labels) in self.incoming.items()]
             hits = [] if self.search_mode == "hide" or self.searches <= self.lag else [
-                {"id": gid} for gid, raw in self.store.items()
-                if (email.message_from_bytes(base64.urlsafe_b64decode(raw))["Message-ID"] or "").strip() == want]
+                {"id": gid} for gid, raw, labels in pool
+                if (not sent_only or "SENT" in labels)
+                and (email.message_from_bytes(base64.urlsafe_b64decode(raw))["Message-ID"] or "").strip() == want]
+            if self.search_mode == "paged":
+                return httpx.Response(200, json={"messages": hits, "nextPageToken": "p2"})
             return httpx.Response(200, json={"messages": hits} if hits else {})
+        if u.startswith(admin.GMAIL + "/profile"):
+            if self.profile_mode == "fail":
+                return httpx.Response(503)
+            if self.profile_mode in BAD:
+                return BAD[self.profile_mode]()
+            return httpx.Response(200, json={"emailAddress": self.mailbox})
         if u.startswith(admin.GMAIL + "/messages/gm-"):
             if self.read_mode == "fail":
                 return httpx.Response(503)
-            assert q["format"] == ["minimal"]
-            return httpx.Response(200, json={"id": u.rsplit("/", 1)[1].split("?")[0], "labelIds": self.labels})
+            if self.read_mode in BAD:
+                return BAD[self.read_mode]()
+            gid = u.rsplit("/", 1)[1].split("?")[0]
+            raw, labels = self.incoming.get(gid) or (self.store.get(gid), self.labels)
+            if raw is None:
+                return httpx.Response(404)
+            if q["format"] == ["minimal"]:
+                return httpx.Response(200, json={"id": gid, "labelIds": labels})
+            assert q["format"] == ["metadata"]  # headers only: the body is never read
+            m = email.message_from_bytes(base64.urlsafe_b64decode(raw))
+            want = {h.lower() for h in q.get("metadataHeaders", [])}
+            hs = [{"name": k, "value": str(v)} for k, v in m.items() if k.lower() in want]
+            return httpx.Response(200, json={"id": gid, "labelIds": labels, "payload": {"headers": hs}})
         return super().handler(req)
 
 
@@ -146,13 +189,22 @@ def test_replay_survives_a_restart(mail):
 
 
 def test_accepted_is_not_reported_as_confirmed(mail):
+    """Gmail returned an id but the read-back failed: accepted (the provider's answer), never confirmed."""
     c, g = mail
-    g.labels = ["DRAFT"]  # Gmail took it but the read-back shows no SENT label
-    j = post(c, K1).json()
-    assert j["state"] == "accepted" and j["receipt"]["confirm_note"] == "no SENT label yet"
     g.read_mode = "fail"
     j = post(c, K2).json()
     assert j["state"] == "accepted" and j["receipt"]["confirm_error"] == "HTTPException" and "confirmed_at" not in j["receipt"]
+
+
+def test_read_back_without_sent_label_is_in_doubt_not_accepted(mail):
+    """P0 (roadmap phase 1.2): a read-back that shows no SENT label contradicts the send; it is no longer a note on an
+    accepted receipt. The outcome is unknown and the key is held, never sent again."""
+    c, g = mail
+    g.labels = ["DRAFT"]
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    g.labels = ["SENT"]
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1
 
 
 @pytest.mark.parametrize("status", sorted(admin.GMAIL_DEFINITE_REFUSAL))
@@ -182,7 +234,7 @@ def test_accepted_then_error_is_found_by_message_id_never_resent(mail, status):
     r = post(c, K1)
     assert r.status_code == 200, r.text
     j = r.json()
-    assert j["receipt"]["resolved_by"] == "rfc822msgid" and j["receipt"]["unclear_answer"] == f"HTTP {status}"
+    assert j["receipt"]["resolved_by"] == "in:sent rfc822msgid" and j["receipt"]["unclear_answer"] == f"HTTP {status}"
     assert j["state"] == "confirmed" and j["id"] == "gm-1" and len(g.sent) == 1
     g.send_mode = "ok"
     again = post(c, K1).json()
@@ -197,7 +249,8 @@ def test_unclear_answer_not_resolved_is_held_never_resent(mail, mode, search):
     g.send_mode, g.search_mode = mode, search
     r = post(c, K1)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
-    assert len(g.sent) == 1 and g.searches == len(admin.MAIL_LOOKUP_DELAYS)
+    # not found: the whole window is searched; a failed lookup ends it at once (a gap is never a verdict)
+    assert len(g.sent) == 1 and g.searches == (len(admin.MAIL_LOOKUP_DELAYS) if search == "hide" else 1)
     g.send_mode, g.search_mode = "ok", "ok"
     for _ in range(2):
         r = post(c, K1)
@@ -337,8 +390,8 @@ def test_found_on_a_later_lookup_when_the_index_lags(mail):
     c, g = mail
     g.send_mode, g.lag = "accept:503", 1
     r = post(c, K1)
-    assert r.status_code == 200 and r.json()["receipt"]["resolved_by"] == "rfc822msgid", r.text
-    assert g.searches == 2 and len(g.sent) == 1
+    assert r.status_code == 200 and r.json()["receipt"]["resolved_by"] == "in:sent rfc822msgid", r.text
+    assert g.searches == len(admin.MAIL_LOOKUP_DELAYS) and len(g.sent) == 1  # the whole window, never the first hit
 
 
 def test_the_lookup_waits_between_attempts(mail, monkeypatch):
@@ -379,7 +432,7 @@ def test_the_send_uses_the_token_obtained_before_it(mail, monkeypatch):
         return await real()
     monkeypatch.setattr(admin, "access_token", counted)
     assert post(c, K1).status_code == 200
-    assert len(calls) == 2  # one before the send, one for the SENT-label read-back; none inside gmail_send
+    assert len(calls) == 1  # one before the send, reused by the read-back; none inside gmail_send
 
 
 @pytest.mark.parametrize("mode", ["noid", "nojson"])
@@ -390,4 +443,178 @@ def test_gmail_send_never_claims_success_without_a_message_id(mail, mode):
     g.send_mode = mode
     with pytest.raises(admin.GmailUnclearReply):
         asyncio.run(admin.gmail_send("agos.test@gmail.com", "s", "b"))
+    assert len(g.sent) == 1
+
+
+# ------------------------------------------------------------------ P0: proof of sending (roadmap phase 1)
+def _raw(mid, frm="stranger@example.org", to="agos.test@gmail.com"):
+    m = email.message.EmailMessage()
+    m["From"], m["To"], m["Subject"], m["Message-ID"] = frm, to, "re", mid
+    m.set_content("x")
+    return base64.urlsafe_b64encode(m.as_bytes()).decode()
+
+
+def test_incoming_message_id_collision_is_not_a_send_receipt(mail):
+    """An incoming message that carries the test's Message-ID (anyone can write any Message-ID) must not be taken as
+    proof that AGOS sent it. Gmail answered 500 and kept nothing: the outcome stays unknown, no receipt."""
+    c, g = mail
+    g.incoming["gm-in-1"] = (_raw(admin.mail_test_message_id(K1)), ["INBOX", "UNREAD"])
+    g.send_mode = "refuse:500"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert not g.sent and all(q.split()[0] == "in:sent" for q in g.queries) and g.queries
+
+
+@pytest.mark.parametrize("frm,to,labels", [
+    ("stranger@example.org", "agos.test@gmail.com", ["SENT"]),   # wrong sender, even if labelled SENT
+    ("agos.test@gmail.com", "someone@example.org", ["SENT"]),     # wrong recipient
+    ("agos.test@gmail.com", "agos.test@gmail.com", ["INBOX"]),    # right headers, but not a sent message
+])
+def test_lookup_hit_with_wrong_metadata_is_not_a_receipt(mail, frm, to, labels):
+    c, g = mail
+    g.incoming["gm-in-1"] = (_raw(admin.mail_test_message_id(K1), frm, to), labels)
+    g.send_mode = "refuse:503"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert not g.sent
+
+
+def test_lookup_in_another_mailbox_is_not_a_receipt(mail):
+    """The token answers for another mailbox than the connected account: nothing it finds proves AGOS's send."""
+    c, g = mail
+    g.send_mode, g.mailbox = "accept:500", "other@gmail.com"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and len(g.sent) == 1
+
+
+def test_read_back_in_another_mailbox_is_not_confirmed(mail):
+    c, g = mail
+    g.mailbox = "other@gmail.com"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and len(g.sent) == 1
+
+
+def test_read_back_with_another_message_id_is_in_doubt(mail, monkeypatch):
+    c, g = mail
+    real = admin.mail_test_message_id
+    monkeypatch.setattr(admin, "gmail_metadata", _meta_with_mid("<other@x>", admin.gmail_metadata))
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and real(K1) != "<other@x>"
+
+
+def _meta_with_mid(mid, real):
+    async def meta(gid, *, token):
+        out = await real(gid, token=token)
+        return {**out, "message_id": mid}
+    return meta
+
+
+def test_multiple_sent_matches_are_in_doubt(mail):
+    """Two sent messages with the one deterministic Message-ID: something sent twice. Not a single receipt."""
+    c, g = mail
+    mid = admin.mail_test_message_id(K1)
+    g.store["gm-x1"] = _raw(mid, "agos.test@gmail.com", "agos.test@gmail.com")
+    g.store["gm-x2"] = _raw(mid, "agos.test@gmail.com", "agos.test@gmail.com")
+    g.send_mode = "refuse:500"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+
+
+def test_lookup_read_back_failure_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode, g.read_mode = "accept:500", "fail"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and len(g.sent) == 1
+
+
+def test_verified_lookup_receipt_carries_the_proof(mail):
+    c, g = mail
+    g.send_mode = "accept:502"
+    j = post(c, K1).json()
+    rec = j["receipt"]
+    assert j["state"] == "confirmed" and rec["resolved_by"] == "in:sent rfc822msgid"
+    assert rec["proof"] == {"message_id": admin.mail_test_message_id(K1), "from": "agos.test@gmail.com",
+                            "to": ["agos.test@gmail.com"], "mailbox": "agos.test@gmail.com", "sent_label": True}
+
+
+# ------------------------------------------------------------------ owner review of #511 (2a69e124)
+def test_one_valid_and_one_invalid_candidate_is_in_doubt(mail):
+    """A sent message that passes every check and another sent message with the same Message-ID that fails one:
+    uniqueness is decided on ALL candidates, so this is in_doubt, not a receipt."""
+    c, g = mail
+    mid = admin.mail_test_message_id(K1)
+    g.store["gm-ok"] = _raw(mid, "agos.test@gmail.com", "agos.test@gmail.com")
+    g.store["gm-bad"] = _raw(mid, "stranger@example.org", "agos.test@gmail.com")
+    g.send_mode = "refuse:500"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+
+
+def test_a_further_result_page_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode, g.search_mode = "accept:500", "paged"
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt" and len(g.sent) == 1
+
+
+@pytest.mark.parametrize("where", ["profile", "search", "read"])
+@pytest.mark.parametrize("bad", sorted(BAD))
+def test_malformed_lookup_answers_are_in_doubt(mail, where, bad):
+    c, g = mail
+    g.send_mode = "accept:500"
+    setattr(g, {"profile": "profile_mode", "search": "search_mode", "read": "read_mode"}[where], bad)
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert len(g.sent) == 1
+    g.send_mode, g.profile_mode, g.search_mode, g.read_mode = "ok", "ok", "ok", "ok"
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1  # held, never resent
+
+
+@pytest.mark.parametrize("where", ["profile", "read"])
+@pytest.mark.parametrize("bad", sorted(BAD))
+def test_malformed_read_back_after_an_id_is_only_accepted(mail, where, bad):
+    """Gmail returned an id; a malformed read-back proves nothing more: accepted, never confirmed."""
+    c, g = mail
+    setattr(g, "profile_mode" if where == "profile" else "read_mode", bad)
+    j = post(c, K1).json()
+    assert j["state"] == "accepted" and j["receipt"]["confirm_error"] and "confirmed_at" not in j["receipt"]
+
+
+# ------------------------------------------------------------------ owner re-review of 6dd8b143 (index lag)
+def _dup_on(n):
+    """From the n-th search on, a second SENT message with the same Message-ID becomes visible (lagging index)."""
+    def hook(g, k):
+        if k >= n and g.store:
+            g.incoming["gm-dup"] = (next(iter(g.store.values())), ["SENT"])
+    return hook
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_a_second_message_appearing_in_a_later_lookup_is_in_doubt(mail, n):
+    """The first lookup sees exactly one valid sent message; a later lookup also sees a second one with the same
+    Message-ID. Stopping at the first hit would have confirmed it: it must be in_doubt, never confirmed, never resent."""
+    c, g = mail
+    g.send_mode, g.on_search = "accept:503", _dup_on(n)
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert g.searches == n and len(g.sent) == 1
+    g.send_mode, g.on_search = "ok", None
+    assert post(c, K1).status_code == 409 and len(g.sent) == 1
+
+
+def test_a_lookup_failing_after_a_hit_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode = "accept:503"
+    g.on_search = lambda g, k: setattr(g, "search_mode", "fail" if k == 2 else "ok")
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
+    assert len(g.sent) == 1
+
+
+def test_a_candidate_gone_in_the_last_lookup_is_in_doubt(mail):
+    c, g = mail
+    g.send_mode = "accept:503"
+    g.on_search = lambda g, k: setattr(g, "search_mode", "hide" if k == len(admin.MAIL_LOOKUP_DELAYS) else "ok")
+    r = post(c, K1)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "in_doubt", r.text
     assert len(g.sent) == 1

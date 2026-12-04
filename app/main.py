@@ -54,13 +54,14 @@ async def lifespan(_app):
     tgr = asyncio.create_task(telegram_api.recover_loop()) if telegram_api.enabled() else None
     rev = asyncio.create_task(_effect_reviews_loop())
     ops = asyncio.create_task(_operations_loop())
+    rqs = asyncio.create_task(_requests_recovery_loop())
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
         from . import tool_contract
         tool_contract.snapshot()
     except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
         print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
     yield
-    for t in (mon, res, tgr, rev, ops):
+    for t in (mon, res, tgr, rev, ops, rqs):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
@@ -78,6 +79,20 @@ async def _effect_reviews_loop(every: float = 600):
                 print(f"effects: filed {n} owner review request(s) left unfiled", flush=True)
         except Exception as e:  # noqa: BLE001  ledger unavailable: the marks hold the slots; try again later
             print(f"effects review sweep failed: {type(e).__name__}", flush=True)
+        await asyncio.sleep(every)
+
+
+async def _requests_recovery_loop(every: float = 60):
+    """AGOS Requests a stopped process left approved/executing (app/approvals.py recover_stale): closed as failed
+    (provably not sent) or in_doubt once their lease has passed, at startup and then every minute. Never resends."""
+    from . import approvals
+    while True:
+        try:
+            if approvals.enabled():
+                for r in approvals.recover_stale():
+                    print(f"requests: {r['id']} recovered as {r['status']} (process stopped mid-execution)", flush=True)
+        except Exception as e:  # noqa: BLE001  requests file unreadable: the next round tries again
+            print(f"requests recovery failed: {type(e).__name__}", flush=True)
         await asyncio.sleep(every)
 
 

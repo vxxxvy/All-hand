@@ -22,6 +22,7 @@ import re
 import secrets as pysecrets
 import time
 from email.message import EmailMessage
+from email.utils import getaddresses, parseaddr
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -376,15 +377,175 @@ async def gmail_labels(msg_id: str) -> list[str]:
     return [str(x) for x in (r.json().get("labelIds") or [])]
 
 
-async def gmail_find_sent(message_id_header: str) -> list[str]:
-    """Gmail ids of the account's messages whose RFC 822 Message-ID is `message_id_header` (no content is read)."""
-    tok = await access_token()
+class GmailBadResponse(Exception):
+    """Gmail answered 200 with a body that is not the expected JSON shape (not JSON, not an object, a field of the
+    wrong type, another message's id, a further result page). It proves nothing either way: inconclusive."""
+
+
+# One lookup asks for up to this many candidates. A further page (nextPageToken) or a full page means the candidate
+# list may be incomplete, so uniqueness cannot be decided: inconclusive. More than one candidate is in_doubt anyway.
+MAIL_LOOKUP_MAX = 10
+
+
+def _json_obj(r: httpx.Response) -> dict:
+    try:
+        j = r.json()
+    except ValueError as e:
+        raise GmailBadResponse("not JSON") from e
+    if not isinstance(j, dict):
+        raise GmailBadResponse("not a JSON object")
+    return j
+
+
+async def gmail_find_sent(message_id_header: str, *, token: str | None = None) -> list[str]:
+    """Gmail ids of ALL the account's SENT messages whose RFC 822 Message-ID is `message_id_header` (no content is
+    read). `in:sent` is required: a Message-ID is chosen by whoever writes the message, so an incoming message may
+    carry the same one (roadmap P0). Every hit is only a candidate (see resolve_unclear_send).
+    Raises GmailBadResponse if the answer is malformed or may be incomplete (another page, a full page)."""
+    tok = token or await access_token()
     async with _http() as c:
-        r = await c.get(f"{GMAIL}/messages", params={"q": f"rfc822msgid:{message_id_header}", "maxResults": 5},
+        r = await c.get(f"{GMAIL}/messages", params={"q": f"in:sent rfc822msgid:{message_id_header}",
+                                                    "maxResults": MAIL_LOOKUP_MAX},
                         headers={"authorization": f"Bearer {tok}"})
     if r.status_code != 200:
         raise HTTPException(502, f"Gmail: {r.status_code}")
-    return [str(m.get("id")) for m in (r.json().get("messages") or []) if m.get("id")]
+    j = _json_obj(r)
+    msgs = j.get("messages", [])
+    if not isinstance(msgs, list) or not all(isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
+                                             for m in msgs):
+        raise GmailBadResponse("search: unexpected shape")
+    if j.get("nextPageToken") or len(msgs) >= MAIL_LOOKUP_MAX:
+        raise GmailBadResponse("search: the candidate list may be incomplete")
+    return [m["id"] for m in msgs]
+
+
+async def gmail_mailbox(*, token: str) -> str:
+    """The address of the mailbox this token really reads (users/me/profile), lower-cased: the account identity that a
+    lookup or read-back proves something about. Not the address stored at connect time."""
+    async with _http() as c:
+        r = await c.get(f"{GMAIL}/profile", headers={"authorization": f"Bearer {token}"})
+    if r.status_code != 200:
+        raise HTTPException(502, f"Gmail: {r.status_code}")
+    addr = _json_obj(r).get("emailAddress")
+    if not isinstance(addr, str) or "@" not in addr:
+        raise GmailBadResponse("profile: no emailAddress")
+    return addr.strip().lower()
+
+
+async def gmail_metadata(msg_id: str, *, token: str) -> dict:
+    """Labels and the Message-ID/From/To headers of one message (format=metadata: the body is never read).
+    Raises GmailBadResponse on an unexpected shape."""
+    async with _http() as c:
+        r = await c.get(f"{GMAIL}/messages/{quote(msg_id, safe='')}",
+                        params={"format": "metadata", "metadataHeaders": ["Message-ID", "From", "To"]},
+                        headers={"authorization": f"Bearer {token}"})
+    if r.status_code != 200:
+        raise HTTPException(502, f"Gmail: {r.status_code}")
+    j = _json_obj(r)
+    labels, payload = j.get("labelIds"), j.get("payload")
+    headers = payload.get("headers") if isinstance(payload, dict) else None
+    if (not isinstance(labels, list) or not all(isinstance(x, str) for x in labels) or not isinstance(headers, list)
+            or not all(isinstance(h, dict) and isinstance(h.get("name"), str) and isinstance(h.get("value"), str)
+                       for h in headers)):
+        raise GmailBadResponse("metadata: unexpected shape")
+    if j.get("id") != msg_id:
+        raise GmailBadResponse("metadata: another message id")
+    return {"id": msg_id, "labels": list(labels),
+            "message_id": _hdr(j, "Message-ID").strip(), "from": parseaddr(_hdr(j, "From"))[1].strip().lower(),
+            "to": sorted({a.strip().lower() for _, a in getaddresses([_hdr(j, "To")]) if a.strip()})}
+
+
+def sent_proof_problems(meta: dict, *, message_id_header: str, sender: str, to: str, mailbox: str) -> list[str]:
+    """Deterministic checks that a read-back is evidence that AGOS's account sent this exact message (no LLM).
+    An empty list means: exact Message-ID, From is the connected account, To is exactly the intended recipient, the
+    token's mailbox is the connected account, and Gmail shows the SENT label."""
+    sender, to = sender.strip().lower(), to.strip().lower()
+    out = []
+    if meta.get("message_id") != message_id_header:
+        out.append("message_id_mismatch")
+    if mailbox != sender:
+        out.append("mailbox_mismatch")
+    if meta.get("from") != sender:
+        out.append("sender_mismatch")
+    if meta.get("to") != [to]:
+        out.append("recipient_mismatch")
+    if "SENT" not in (meta.get("labels") or []):
+        out.append("no_sent_label")
+    return out
+
+
+def sent_proof(meta: dict, mailbox: str) -> dict:
+    return {"message_id": meta["message_id"], "from": meta["from"], "to": meta["to"], "mailbox": mailbox,
+            "sent_label": "SENT" in meta["labels"]}
+
+
+async def sent_candidates(message_id_header: str, *, sender: str, to: str, token: str) -> tuple[str, list[dict]]:
+    """One complete lookup: the token's mailbox and EVERY sent message carrying the Message-ID, each with what
+    sent_proof_problems() finds (empty = it passes). Raises on any Gmail or parsing error: inconclusive."""
+    mailbox = await gmail_mailbox(token=token)
+    out = []
+    for gid in await gmail_find_sent(message_id_header, token=token):
+        meta = await gmail_metadata(gid, token=token)
+        out.append({**meta, "problems": sent_proof_problems(meta, message_id_header=message_id_header, sender=sender,
+                                                            to=to, mailbox=mailbox)})
+    return mailbox, out
+
+
+async def resolve_unclear_send(message_id_header: str, *, sender: str, to: str, token: str, unclear: str) -> dict:
+    """After an answer that leaves the send open: look the message up in EVERY lookup of MAIL_LOOKUP_DELAYS (never
+    stopping at the first hit, since Gmail's index can lag). It is resolved only if every lookup completed, all of
+    them together saw exactly ONE candidate, the last lookup still sees it, and it passed every check each time.
+    Anything else raises MailOutcomeUnknown (never a resend): no candidate, several in one lookup or across lookups
+    (even if only one passes), a candidate that fails a check, or any lookup that failed in any way (HTTP,
+    transport, malformed or incomplete answer)."""
+    # The whole window is always used (review of #511): Gmail's index can lag, so a second message with the same
+    # Message-ID may appear only in a later lookup. Every lookup must complete, and the union of the candidates seen
+    # across all of them must be exactly one message, seen in the last lookup, passing every check each time.
+    seen: dict[str, list[dict]] = {}
+    mailbox, n, cands = "", len(MAIL_LOOKUP_DELAYS), []
+    for i, wait in enumerate(MAIL_LOOKUP_DELAYS):
+        if wait:
+            await asyncio.sleep(wait)
+        try:
+            mailbox, cands = await sent_candidates(message_id_header, sender=sender, to=to, token=token)
+        except Exception as e:  # noqa: BLE001 - any failure of the lookup is inconclusive, never a verdict
+            raise MailOutcomeUnknown(f"{unclear}; lookup {i + 1}/{n} failed ({type(e).__name__})") from e
+        if len(cands) > 1:
+            ok = sum(1 for m in cands if not m["problems"])
+            raise MailOutcomeUnknown(f"{unclear}; {len(cands)} sent messages carry the Message-ID ({ok} pass the "
+                                     f"checks, lookup {i + 1}/{n})")
+        for m in cands:
+            seen.setdefault(m["id"], []).append(m)
+        if len(seen) > 1:
+            raise MailOutcomeUnknown(f"{unclear}; {len(seen)} different sent messages carry the Message-ID across "
+                                     f"lookups (up to {i + 1}/{n})")
+    if not seen:
+        raise MailOutcomeUnknown(f"{unclear}; not found by Message-ID after {n} lookups")
+    if not cands:
+        raise MailOutcomeUnknown(f"{unclear}; the candidate is no longer found in lookup {n}/{n}")
+    bad = sorted({p for m in next(iter(seen.values())) for p in m["problems"]})
+    if bad:
+        raise MailOutcomeUnknown(f"{unclear}; the only candidate fails: {','.join(bad)}")
+    m = cands[0]
+    return {"message_id": m["id"], "thread_id": None, "resolved_by": "in:sent rfc822msgid", "unclear_answer": unclear,
+            "proof": sent_proof(m, mailbox)}
+
+
+async def confirm_sent(gid: str, message_id_header: str, *, sender: str, to: str, token: str) -> dict:
+    """Read-back after Gmail returned an id. Returns {"state": "confirmed", proof} when every check passes, or
+    {"state": "accepted", "confirm_error"} when the read-back itself was inconclusive (an HTTP, transport or parsing
+    error: Gmail's id is the only evidence, so accepted, never confirmed). A read-back that contradicts the send (no
+    SENT label, other headers, other mailbox) raises MailOutcomeUnknown: not a note on an accepted receipt."""
+    try:
+        mailbox = await gmail_mailbox(token=token)
+        meta = await gmail_metadata(gid, token=token)
+    except Exception as e:  # noqa: BLE001 - an inconclusive read-back is never a verdict either way
+        return {"state": "accepted", "confirm_error": type(e).__name__}
+    probs = sent_proof_problems(meta, message_id_header=message_id_header, sender=sender, to=to, mailbox=mailbox)
+    if probs:
+        raise MailOutcomeUnknown(f"read-back of {gid} contradicts the send: {','.join(probs)}")
+    return {"state": "confirmed", "confirmed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "labels": [x for x in meta["labels"] if x in ("SENT", "INBOX", "UNREAD")], "proof": sent_proof(meta, mailbox)}
 
 
 class MailOutcomeUnknown(Exception):
@@ -407,14 +568,16 @@ def mail_test_message_id(key: str) -> str:
 async def mail_self_test(spec: dict) -> str:
     """The owner_mail_self_test builtin (reached only through tool_registry/tool_contract with the effects ledger, from
     mail_test below). Sends one message from the connected account to itself and returns a receipt (JSON text):
-    - "accepted": Gmail returned a message id (or the message was found by its Message-ID after an unclear answer).
-    - "confirmed": the message was read back by id and carries the SENT label.
+    - "accepted": Gmail returned a message id and the read-back could not be done (Gmail's id is the only evidence).
+    - "confirmed": the message was read back (by id, or found with `in:sent` by its Message-ID after an unclear answer)
+      and every check of sent_proof_problems() passed: exact Message-ID, sender, recipient, mailbox, SENT label.
+      A read-back that contradicts the send is not a note on an accepted receipt: it raises MailOutcomeUnknown.
     How each send outcome is classified (owner review of PR #506):
     - nothing left AGOS (no account, no token, connection refused before the request was sent), or Gmail answered
       with a status in GMAIL_DEFINITE_REFUSAL: an error text, the ledger marks it failed, and the same key may try
       again;
     - anything else (5xx, a lost answer, a 200 without an id): the message may have been accepted. It is looked up by
-      its deterministic Message-ID: found means accepted (no second send); not found or the lookup failing raises
+      its deterministic Message-ID: exactly one verified sent message resolves it (no second send); anything else raises
       MailOutcomeUnknown, so the ledger records "unknown" and never sends again under this key. Not finding it is
       not proof that it was not accepted."""
     from . import effects
@@ -448,34 +611,12 @@ async def mail_self_test(spec: dict) -> str:
         unclear, sent = type(e).__name__, None
     rec = {"schema": "agos-mail-test-v1", "state": "accepted", "to": to, "message_id_header": mid,
            "idempotency_key_sha": hashlib.sha256(key.encode()).hexdigest()[:32], "accepted_at": now}
-    if unclear:
-        found, err = [], None
-        for wait in MAIL_LOOKUP_DELAYS:
-            if wait:
-                await asyncio.sleep(wait)
-            try:
-                found = await gmail_find_sent(mid)
-            except (HTTPException, httpx.HTTPError) as e:
-                err = e
-                continue
-            if found:
-                break
-        if not found:
-            why = f"lookup failed ({type(err).__name__})" if err is not None else "not found by Message-ID"
-            raise MailOutcomeUnknown(f"{unclear}; {why} after {len(MAIL_LOOKUP_DELAYS)} lookups")
-        rec.update(message_id=found[0], thread_id=None, resolved_by="rfc822msgid", unclear_answer=unclear,
-                   matches=len(found))
+    if unclear:  # only a verified sent message resolves it; otherwise MailOutcomeUnknown (the ledger holds the key)
+        rec.update(await resolve_unclear_send(mid, sender=acct["email"], to=to, token=tok, unclear=unclear))
+        rec.update(state="confirmed", confirmed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     else:
         rec.update(message_id=sent["id"], thread_id=sent["thread_id"])
-    try:
-        labels = await gmail_labels(rec["message_id"])
-        rec["labels"] = [x for x in labels if x in ("SENT", "INBOX", "UNREAD")]
-        if "SENT" in labels:
-            rec["state"], rec["confirmed_at"] = "confirmed", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        else:
-            rec["confirm_note"] = "no SENT label yet"
-    except (HTTPException, httpx.HTTPError) as e:  # accepted stays accepted: never upgraded without the read-back
-        rec["confirm_error"] = type(e).__name__
+        rec.update(await confirm_sent(sent["id"], mid, sender=acct["email"], to=to, token=tok))
     rec["mac"] = effects.mac({k: v for k, v in rec.items() if k != "mac"})
     return json.dumps(rec, ensure_ascii=False, sort_keys=True)
 
@@ -553,6 +694,10 @@ async def requests_list(request: Request, status: str = "", x_admin_code: str | 
     require_admin(request, x_admin_code)
     if not approvals.enabled():
         raise HTTPException(503, "مركز الطلبات غير مفعّل على هذا الخادم.")
+    try:  # what a stopped process left open is shown honestly (closed as failed/in_doubt, never resent)
+        approvals.recover_stale()
+    except approvals.ApprovalError:
+        pass
     return {"requests": _appr(approvals.listing, status)[:100], "counts": _appr(approvals.counts),
             "kinds": approvals.KINDS}
 
@@ -588,11 +733,10 @@ async def execute_request(req_id: str, actor: str) -> dict:
         except whatsapp.WhatsAppError as e:
             raise HTTPException(409, whatsapp.ERR_AR.get(str(e), str(e))) from e
     r = _appr(approvals.claim, req_id, actor)
+    if r["kind"] == "mail.send":
+        return await _execute_mail_request(r)
     try:
-        if r["kind"] == "mail.send":
-            p = r["payload"]
-            out = await gmail_send(p["to"], p["subject"], p["body"], {"X-AGOS-Request": r["id"]})
-        elif r["kind"] == "browser.session_read":  # one read-only render with the owner's authorized session
+        if r["kind"] == "browser.session_read":  # one read-only render with the owner's authorized session
             from . import browser_sessions
             out = await browser_sessions.execute_request(r, actor)
         elif r["kind"] == "tool.call":  # the stored arguments, once (claim() above is the once)
@@ -630,6 +774,104 @@ async def execute_request(req_id: str, actor: str) -> dict:
         approvals.finish(req_id, False, {"error": type(e).__name__})
         raise HTTPException(502, "تعذّر التنفيذ؛ سُجّل الطلب كفاشل.") from e
     return approvals.finish(req_id, True, out)
+
+
+def request_message_id(req_id: str) -> str:
+    """The Message-ID of an approved mail.send: deterministic per request, so an unclear answer can be resolved by a
+    verified lookup in the account (never by sending again)."""
+    return f"<agos-rq-{hashlib.sha256(b'agos-request-v1|' + req_id.encode()).hexdigest()[:32]}@agos.invalid>"
+
+
+IN_DOUBT_AR = ("قد يكون Gmail قبل الرسالة ولا دليل على ذلك أو على عكسه؛ سُجّل الطلب «نتيجة غير معروفة» ولن يُعاد "
+               "إرساله تلقائيًا. تحقق من «المرسل» في Gmail.")
+
+
+async def _execute_mail_request(r: dict) -> dict:
+    """An approved mail.send, already claimed (pending → approved, once). Outcomes (roadmap P0):
+    - failed: only with evidence that nothing was sent: no account, no token (taken before the send), the connection
+      never made, or a status in GMAIL_DEFINITE_REFUSAL;
+    - done: Gmail returned an id (state accepted, or confirmed by a verified read-back), or an unclear answer was
+      resolved by exactly one verified sent message (state confirmed);
+    - in_doubt: anything else (5xx, 408/409, a lost answer, a 200 without an id, a read-back that contradicts the
+      send). Never retried: claim() accepts only pending requests; the owner decides.
+    Every mail.send carries request_message_id() so that the lookup can tell AGOS's message from any other."""
+    p, req_id = r["payload"], r["id"]
+    acct = google_account("send mail")
+    mid = request_message_id(req_id)
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    base = {"schema": "agos-mail-request-v1", "to": p["to"], "message_id_header": mid, "accepted_at": now}
+
+    def failed(err: str):
+        approvals.finish(req_id, False, {**base, "error": err, "sent": False})
+        return HTTPException(502, f"تعذّر الإرسال ولم يُرسل شيء: {err}")
+
+    if not acct.get("email"):
+        raise failed("حساب Google غير مربوط.")
+    try:
+        approvals.start(req_id)  # durable before anything can leave: a crash after it is recovered as in_doubt
+    except approvals.ApprovalError as e:  # recovered, changed meanwhile, or not durable: nothing is sent
+        if str(e) == "store_not_durable":
+            # The executing record may be visible but is not proven durable, so Gmail is never called. Best effort:
+            # record that nothing was sent. If that write fails too, the request stays approved/executing and
+            # recover_stale() closes it later (failed or in_doubt): never a send either way.
+            try:
+                approvals.finish(req_id, False, {**base, "error": "requests store not durable", "sent": False})
+            except Exception:  # noqa: BLE001
+                pass
+        raise HTTPException(409, approvals.ERR_AR.get(str(e), str(e))) from e
+    try:
+        return await asyncio.wait_for(_send_mail_request(r, acct, mid, base, failed), MAIL_EXEC_TIMEOUT)
+    except HTTPException:  # already recorded (failed or in_doubt) by the step that raised it
+        raise
+    except Exception as e:  # noqa: BLE001 - a timeout or anything unrecorded: the send may have happened
+        why = "execution timed out" if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else type(e).__name__
+        approvals.finish(req_id, False, {**base, "unclear_answer": why, "why": why}, in_doubt=True)
+        raise HTTPException(409, IN_DOUBT_AR) from e
+
+
+# Below approvals.lease_seconds() (300 s by default), so a live execution is never taken for a stopped one.
+MAIL_EXEC_TIMEOUT = 150.0
+
+
+async def _send_mail_request(r: dict, acct: dict, mid: str, base: dict, failed) -> dict:
+    p, req_id = r["payload"], r["id"]
+    try:
+        tok = await access_token()  # before the send: a token failure is a definite failure
+    except HTTPException as e:
+        raise failed(f"إذن Google ({e.detail})") from e
+    except httpx.HTTPError as e:
+        raise failed(f"إذن Google ({type(e).__name__})") from e
+    unclear, sent = "", None
+    try:
+        sent = await gmail_send(p["to"], p["subject"], p["body"], {"Message-ID": mid, "X-AGOS-Request": req_id},
+                                token=tok)
+    except GmailUnclearReply as e:
+        unclear = str(e)
+    except GmailSendError as e:
+        if e.status in GMAIL_DEFINITE_REFUSAL:
+            raise failed(f"رفض Gmail الإرسال (HTTP {e.status})") from e
+        unclear = f"HTTP {e.status}"
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise failed(f"تعذّر الاتصال بـ Gmail ({type(e).__name__})") from e
+    except httpx.HTTPError as e:  # the request may have left: unknown
+        unclear = type(e).__name__
+    except Exception as e:  # noqa: BLE001 - anything unexpected after the request may have left: unknown, not failed
+        unclear = type(e).__name__
+    try:
+        if unclear:
+            res = {**base, **await resolve_unclear_send(mid, sender=acct["email"], to=p["to"], token=tok,
+                                                       unclear=unclear)}
+            res.update(state="confirmed", confirmed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        else:
+            res = {**base, "id": sent["id"], "message_id": sent["id"], "thread_id": sent["thread_id"],
+                   "from": sent["from"], "state": "accepted"}
+            res.update(await confirm_sent(sent["id"], mid, sender=acct["email"], to=p["to"], token=tok))
+    except Exception as e:  # noqa: BLE001 - after the send nothing here proves it did not happen: in_doubt, never failed
+        why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconciliation error: {type(e).__name__}"
+        approvals.finish(req_id, False, {**base, "unclear_answer": unclear or "read-back", "why": why}, in_doubt=True)
+        raise HTTPException(409, IN_DOUBT_AR) from e
+    res.setdefault("id", res.get("message_id"))
+    return approvals.finish(req_id, True, res)
 
 
 def reject_request(req_id: str, actor: str, reason: str = "") -> dict:

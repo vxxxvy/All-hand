@@ -175,13 +175,31 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
   - **Every other answer is unclear.** This covers 5xx, 408, 409 and other statuses, a timeout or a broken
     connection after the request left, and a 200 without an id. Gmail may have kept the message, so AGOS looks it
     up by its own `Message-ID`. Each key has one fixed id, `<agos-mt-…@agos.invalid>`, sent as a header. The lookup
-    is `messages?q=rfc822msgid:`:
-    - If the message is found, the receipt comes from the lookup (`resolved_by="rfc822msgid"`, `unclear_answer`).
-      Then the `SENT` label is checked.
-    - The lookup is tried up to three times, waiting 0, 2 and 5 s (`MAIL_LOOKUP_DELAYS`), because Gmail's search
-      index can lag a message it has just accepted. The total stays far below the contract's 40 s timeout.
-    - If it is still not found, or every lookup fails, the outcome is **unknown** (409 `in_doubt`). The same key is
-      never resent, even after a restart.
+    is `messages?q=in:sent rfc822msgid:<id>`. A Message-ID is chosen by whoever writes a message, so an incoming
+    message can carry the same one; a hit is therefore only a candidate. It counts as evidence only if every check
+    of `admin.sent_proof_problems()` passes (deterministic, no LLM): exact `Message-ID`, `From` is the connected
+    account, `To` is exactly the intended recipient, the token's mailbox (`users/me/profile`) is the connected
+    account, and the `SENT` label is present (read with `format=metadata`, headers only, never the body):
+    - Exactly one verified sent message resolves it: `state="confirmed"`, `resolved_by="in:sent rfc822msgid"`,
+      `unclear_answer`, and a `proof` object with the checked fields.
+    - Candidates that fail a check are never a receipt (roadmap P0: incoming Message-ID collision, wrong sender,
+      recipient or mailbox). More than one verified match is also **unknown**: it means a duplicate.
+    - Uniqueness is decided on **all** search results, not on the ones that pass (review of #511): every hit is
+      read back (`admin.sent_candidates`), and the lookup resolves only if there is exactly one candidate in total
+      and it passes every check. One valid plus one invalid candidate with the same Message-ID is **unknown**.
+    - The search asks for `maxResults=MAIL_LOOKUP_MAX` (10). An answer with a `nextPageToken`, or a full page, means
+      the results may be incomplete: inconclusive (`GmailBadResponse`), never a verdict.
+    - Malformed 200 answers (invalid JSON, not an object, or missing/mistyped fields) from the profile, the search or
+      the metadata read-back, and a read-back of another message id, raise `GmailBadResponse`. They are
+      inconclusive: never `failed`, never a resend. Any other error while reconciling is inconclusive too.
+    - The lookup always runs **all** three times, waiting 0, 2 and 5 s (`MAIL_LOOKUP_DELAYS`), because Gmail's
+      search index can lag: a second message with the same Message-ID may appear only in a later lookup. It never
+      stops at the first hit (owner re-review of `6dd8b143`). The total stays far below the contract's 40 s timeout.
+    - It resolves only if every lookup completed, no lookup saw more than one candidate, all lookups together saw
+      exactly **one** message id, the last lookup still sees it, and it passed every check in every lookup.
+    - Otherwise the outcome is **unknown** (409 `in_doubt`): not found, a failed or malformed lookup (it ends the
+      window at once: a gap is never a verdict), two candidates in one lookup or across lookups, a candidate gone
+      in the last lookup, or a check failed in any lookup. The same key is never resent, even after a restart.
     - Limit: if Gmail does not keep the supplied `Message-ID`, an accepted message cannot be found, and the outcome
       stays in doubt. That is the safe direction: no duplicate, and the owner reviews it.
     - This rule comes from the owner's review of PR #506. Before it, any non-200 counted as a refusal, so a 500
@@ -189,16 +207,18 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
 - **Run id:** each request has its own run id, so the per-run call limit counts that request, not every retry of
   the key. Without this, the fourth retry would have been refused instead of replayed. A regression test covers it.
 - **Receipt** (JSON, keyed `mac` = `effects.mac`; it stores a hash of the key, never the key itself):
-  - `state="accepted"`: Gmail returned a message id.
-  - `state="confirmed"`: the message was read back by id (`format=minimal`, so no content is read) and carries the
-    `SENT` label.
-  - If the read-back fails or shows no `SENT` label, the state stays `accepted`, with `confirm_error` or
-    `confirm_note` saying why. It is never upgraded without proof.
+  - `state="accepted"`: Gmail returned a message id, but the read-back could not be done (`confirm_error`). The
+    provider's id is the only evidence; it is never upgraded without the read-back.
+  - `state="confirmed"`: the message was read back (by id, or found as above) and passed every check of
+    `sent_proof_problems()`; the receipt carries `proof`.
+  - A read-back that **contradicts** the send (no `SENT` label, another Message-ID, sender, recipient or mailbox)
+    is not a note on an accepted receipt any more: the outcome is **unknown** (409 `in_doubt`) and the key is held.
 - **Clients:** the web UI and the v4 UI keep one `Idempotency-Key` per intended test until a receipt arrives. If
   no key is sent, the server issues one and returns it.
 - **Tests:** `tests/test_mail_test_ledger.py` uses a mock Gmail transport, so it sends no real message. It covers
   replay, restart, unknown outcome, definite refusals (4xx) versus unclear answers (5xx after
-  acceptance, found or not found by Message-ID, lookup failure), refusal, concurrency on the same key, account change, ledger down, forbidden
+  acceptance, found or not found by Message-ID, lookup failure), incoming Message-ID collision, wrong sender,
+  recipient or mailbox, multiple matches, a read-back without `SENT`, refusal, concurrency on the same key, account change, ledger down, forbidden
   tier, key validation, authentication, and that no agent can reach the tool.
 
 Not covered yet:
@@ -206,11 +226,36 @@ Not covered yet:
   execution. They are not in the effects ledger.
   - A 200 without a message id now raises `GmailUnclearReply` in `gmail_send`, for every caller, so it is never
     recorded as success without a receipt.
-  - The approval path still records any error after the claim as failed, even when the outcome is unknown (a 5xx
-    after acceptance). It never resends (the claim allows one execution), but the record can wrongly say "failed".
-    This is part of B-12.
-- Monitor alert mails (`monitor.py`) call `gmail_send` directly.
-- Both are follow-ups. The mail test was the owner-facing path with no protection at all.
+  - Outcomes (`admin._execute_mail_request`, roadmap P0): `failed` only with evidence that nothing was sent (no
+    account, token failure before the send, connection never made, a status in `GMAIL_DEFINITE_REFUSAL`); `done`
+    when Gmail returned an id (`accepted`, or `confirmed` by a verified read-back) or an unclear answer was resolved
+    by exactly one verified sent message; **`in_doubt`** for every other answer (5xx, 408/409, a lost answer, a 200
+    without an id, a read-back that contradicts the send). `in_doubt` is final in the requests file and never
+    retried (claim accepts only pending). Each request carries a deterministic `Message-ID`
+    (`admin.request_message_id`, `<agos-rq-…@agos.invalid>`) so the verified lookup can find it.
+    Tests: `tests/test_approvals_mail_outcome.py` (mock transport).
+  - Any reconciliation error, an unexpected executor error, or the execution timeout (`admin.MAIL_EXEC_TIMEOUT`,
+    150 s, `asyncio.wait_for`) after the send may have started records **`in_doubt`**, never `failed`.
+  - **Crash safety** (review of #511, `app/approvals.py`): `claim()` (pending → approved) records `claim_v=2` and a
+    lease (`lease_until`, `AGOS_REQUEST_LEASE_S`, default 300 s). Before calling Gmail, `_execute_mail_request`
+    calls `approvals.start()` (approved → **`executing`**). Every write is fsynced (the temp file, then the directory
+    after the rename) before the external effect. If any of these steps fails, including the directory fsync,
+    `_save()` raises `ApprovalError("store_not_durable")` (fail closed): the transition does not count, Gmail is never
+    called, and the executor tries to record `failed` with `sent: false`. If that write fails too, the request stays
+    `approved`/`executing` and `recover_stale()` closes it later as `failed`/`in_doubt`, never with a send. `approvals.recover_stale()` runs at startup and every 60 s (`app/main.py`) and when the
+    requests are listed; once the lease has passed it closes stale requests without ever sending again:
+    - `approved` with `claim_v=2`, never `executing`: nothing was sent (the send only starts after the executing
+      record is on disk) → `failed` with `sent: false` and `recovered`;
+    - `executing`, or `approved` by older code (no `claim_v`, no executing step) → `in_doubt`.
+    - A late `finish()` after recovery keeps the recovered status and only stores `late_result` for the owner.
+    - Tests: `tests/test_approvals_mail_crash.py` kills a separate process (SIGKILL) after the claim, before the
+      send, after Gmail accepted and before `finish()`, restarts the app and checks that nothing is resent and a
+      second approve is refused (409).
+    - Limit: recovery covers only `mail.send` (`approvals.RECOVER_KINDS`). Other approval kinds (for example
+      `tool.call`) can still stay `approved` after a crash; they are not resent either (claim accepts only pending).
+  - Remaining: these requests are still outside the effects ledger (roadmap phase 1.5, next PR).
+- Monitor alert mails (`monitor.py`) call `gmail_send` directly (self-addressed alerts, counted as sent or error;
+  an unclear answer is counted as an error). Follow-up: move them behind the registry/ledger (roadmap phase 1.7).
 
 ## Tests
 

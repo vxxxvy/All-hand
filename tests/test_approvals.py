@@ -119,8 +119,10 @@ def test_reject_and_failed_send_are_recorded(env):
         else httpx.Response(500))
     try:
         r2 = approvals.create("mail.send", "t", {"to": "a@b.co", "subject": "s", "body": "b"})
-        assert c.post(f"/api/admin/requests/{r2['id']}/approve", headers=H).status_code == 502
-        assert next(x for x in approvals.listing() if x["id"] == r2["id"])["status"] == "failed"
+        # Gmail answered 500: the message may have been accepted, so the request is in_doubt, not failed
+        # (roadmap P0; tests/test_approvals_mail_outcome.py covers every outcome)
+        assert c.post(f"/api/admin/requests/{r2['id']}/approve", headers=H).status_code == 409
+        assert next(x for x in approvals.listing() if x["id"] == r2["id"])["status"] == "in_doubt"
         assert c.post(f"/api/admin/requests/{r2['id']}/approve", headers=H).status_code == 409  # no silent retry
     finally:
         admin.GOOGLE_TRANSPORT = None
