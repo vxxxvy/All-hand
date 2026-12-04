@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import contextvars
 import hashlib
 import hmac
 import json
@@ -340,9 +342,48 @@ class GmailUnclearReply(Exception):
 GMAIL_DEFINITE_REFUSAL = frozenset({400, 401, 403, 404, 413, 429})
 
 
+# Every message AGOS sends goes through gmail_send, and gmail_send sends only (a) inside a guarded effects-ledger slot
+# of one of LEDGER_MAIL_TOOLS (tool_contract.run sets effects.ACTIVE after the ledger recorded the intent), or (b)
+# under one of the declared, registered out-of-ledger paths in tool_registry.UNLEDGERED_EFFECTS, each send audited.
+# Anything else is refused before a message is even built (MailOutsideLedger): there is no silent side path.
+LEDGER_MAIL_TOOLS = ("owner_mail_self_test", "approved_mail_send")
+_UNLEDGERED: contextvars.ContextVar[str] = contextvars.ContextVar("agos_unledgered_mail", default="")
+
+
+class MailOutsideLedger(RuntimeError):
+    """A send was attempted outside the effects ledger and outside every declared path: nothing was sent."""
+
+
+@contextlib.contextmanager
+def unledgered_mail(path: str):
+    """A declared out-of-ledger mail path (tool_registry.UNLEDGERED_EFFECTS), e.g. the monitor's alert mail until it
+    moves behind the ledger (roadmap 1.7). Unknown names are refused."""
+    from . import tool_registry
+    if path not in tool_registry.UNLEDGERED_EFFECTS:
+        raise MailOutsideLedger(f"undeclared mail path {path!r}")
+    t = _UNLEDGERED.set(path)
+    try:
+        yield
+    finally:
+        _UNLEDGERED.reset(t)
+
+
+def _mail_gate() -> str:
+    from . import effects, tool_registry
+    act = effects.ACTIVE.get()
+    if act and act[0] and act[1] in LEDGER_MAIL_TOOLS:
+        return "ledger:" + act[1]
+    path = _UNLEDGERED.get()
+    if path and path in tool_registry.UNLEDGERED_EFFECTS:
+        tool_registry.audit("unledgered_send", path, "server", "mail (outside the effects ledger, declared)")
+        return "declared:" + path
+    raise MailOutsideLedger("لا يُرسل بريد خارج سجل الآثار (effects ledger).")
+
+
 async def gmail_send(to: str, subject: str, body: str, extra: dict | None = None, *, token: str | None = None) -> dict:
-    """Sends one message from the connected account. Callers decide who may trigger it (owner-only routes).
-    `token`: an access token the caller already obtained, so that a token failure is known to precede the send."""
+    """Sends one message from the connected account, only through the effects ledger or a declared path (see
+    _mail_gate). `token`: an access token the caller already obtained, so that a token failure precedes the send."""
+    _mail_gate()  # before anything: a refused send never builds or sends a message
     acct = google_account("send mail")
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
@@ -786,73 +827,84 @@ IN_DOUBT_AR = ("قد يكون Gmail قبل الرسالة ولا دليل على
                "إرساله تلقائيًا. تحقق من «المرسل» في Gmail.")
 
 
-async def _execute_mail_request(r: dict) -> dict:
-    """An approved mail.send, already claimed (pending → approved, once). Outcomes (roadmap P0):
-    - failed: only with evidence that nothing was sent: no account, no token (taken before the send), the connection
-      never made, or a status in GMAIL_DEFINITE_REFUSAL;
-    - done: Gmail returned an id (state accepted, or confirmed by a verified read-back), or an unclear answer was
-      resolved by exactly one verified sent message (state confirmed);
-    - in_doubt: anything else (5xx, 408/409, a lost answer, a 200 without an id, a read-back that contradicts the
-      send). Never retried: claim() accepts only pending requests; the owner decides.
-    Every mail.send carries request_message_id() so that the lookup can tell AGOS's message from any other."""
-    p, req_id = r["payload"], r["id"]
-    acct = google_account("send mail")
-    mid = request_message_id(req_id)
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    base = {"schema": "agos-mail-request-v1", "to": p["to"], "message_id_header": mid, "accepted_at": now}
-
-    def failed(err: str):
-        approvals.finish(req_id, False, {**base, "error": err, "sent": False})
-        return HTTPException(502, f"تعذّر الإرسال ولم يُرسل شيء: {err}")
-
-    if not acct.get("email"):
-        raise failed("حساب Google غير مربوط.")
-    try:
-        approvals.start(req_id)  # durable before anything can leave: a crash after it is recovered as in_doubt
-    except approvals.ApprovalError as e:  # recovered, changed meanwhile, or not durable: nothing is sent
-        if str(e) == "store_not_durable":
-            # The executing record may be visible but is not proven durable, so Gmail is never called. Best effort:
-            # record that nothing was sent. If that write fails too, the request stays approved/executing and
-            # recover_stale() closes it later (failed or in_doubt): never a send either way.
-            try:
-                approvals.finish(req_id, False, {**base, "error": "requests store not durable", "sent": False})
-            except Exception:  # noqa: BLE001
-                pass
-        raise HTTPException(409, approvals.ERR_AR.get(str(e), str(e))) from e
-    try:
-        return await asyncio.wait_for(_send_mail_request(r, acct, mid, base, failed), MAIL_EXEC_TIMEOUT)
-    except HTTPException:  # already recorded (failed or in_doubt) by the step that raised it
-        raise
-    except Exception as e:  # noqa: BLE001 - a timeout or anything unrecorded: the send may have happened
-        why = "execution timed out" if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else type(e).__name__
-        approvals.finish(req_id, False, {**base, "unclear_answer": why, "why": why}, in_doubt=True)
-        raise HTTPException(409, IN_DOUBT_AR) from e
-
-
-# Below approvals.lease_seconds() (300 s by default), so a live execution is never taken for a stopped one.
+# Below approvals.lease_seconds() (300 s by default), so a live execution is never taken for a stopped one; above the
+# contract's own timeout for approved_mail_send (140 s), which records the ledger slot as unknown first.
 MAIL_EXEC_TIMEOUT = 150.0
+MAIL_REQUEST_TOOL = "approved_mail_send"
+MAIL_REQUEST_TASK = "mail_request"
+# Each execution of an approved mail.send records the detail of its outcome here (one dict per execution, shared with
+# the builtin through a context variable: the contract reduces an exception to a generic text).
+MAIL_OUTCOME: contextvars.ContextVar[dict | None] = contextvars.ContextVar("agos_mail_outcome", default=None)
 
 
-async def _send_mail_request(r: dict, acct: dict, mid: str, base: dict, failed) -> dict:
-    p, req_id = r["payload"], r["id"]
+def mail_request_chain(req_id: str) -> str:
+    """The effects-ledger chain of an approved mail.send: derived from the request id only (never from the attempt),
+    so the slot is the same for every execution, restart or re-approval of that request."""
+    return "mail-request:" + hashlib.sha256(b"agos-mail-request-v1|" + req_id.encode()).hexdigest()[:40]
+
+
+def mail_request_effect_key(req_id: str) -> str:
+    from . import effects
+    return effects.key(mail_request_chain(req_id), MAIL_REQUEST_TASK, MAIL_REQUEST_TOOL, 1)
+
+
+def mail_payload_sha(payload: dict) -> str:
+    return hashlib.sha256(json.dumps({k: payload.get(k) for k in ("to", "subject", "body")}, ensure_ascii=False,
+                                     sort_keys=True).encode()).hexdigest()
+
+
+async def approved_mail_send(spec: dict) -> str:
+    """The approved_mail_send builtin: reached only from _execute_mail_request below, through tool_registry and
+    tool_contract.run, i.e. after the effects ledger recorded the intent under mail_request_effect_key(). Sends the
+    STORED payload of an executing mail.send request once and returns its receipt (JSON). Outcomes:
+    - an error text (contract: failed): evidence that nothing was sent (the request is not executing, the payload
+      hash differs, no account, no token, the connection never made, a status in GMAIL_DEFINITE_REFUSAL);
+    - a receipt: Gmail returned an id (accepted, or confirmed by a verified read-back), or an unclear answer was
+      resolved by exactly one verified sent message (confirmed);
+    - raises MailOutcomeUnknown (contract: unknown → in_doubt): anything else. Never retried; the owner reconciles
+      by Message-ID (reconcile_request) or decides."""
+    from . import effects
+    out = MAIL_OUTCOME.get()
+    out = out if out is not None else {}
+    req_id, want_sha = str(spec.get("request_id") or ""), str(spec.get("payload_sha") or "")
+
+    def failed(err: str) -> str:
+        out.update(kind="failed", error=err)
+        return f"خطأ: {err} لم يُرسل شيء."
+    r = approvals.get(req_id)
+    if not r or r.get("kind") != "mail.send" or r.get("status") != "executing":
+        return failed("الطلب ليس قيد التنفيذ.")
+    p = r["payload"]
+    if mail_payload_sha(p) != want_sha:
+        return failed("محتوى الطلب تغيّر بعد الموافقة.")
+    acct = google_account("send mail")
+    if not acct.get("email"):
+        return failed("حساب Google غير مربوط.")
+    mid = request_message_id(req_id)
+    act = effects.ACTIVE.get() or ("", "")
+    base = {"schema": "agos-mail-request-v2", "request_id": req_id, "effect_key": act[0], "to": p["to"],
+            "message_id_header": mid, "accepted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    out["base"] = base
     try:
         tok = await access_token()  # before the send: a token failure is a definite failure
     except HTTPException as e:
-        raise failed(f"إذن Google ({e.detail})") from e
+        return failed(f"إذن Google ({e.detail})")
     except httpx.HTTPError as e:
-        raise failed(f"إذن Google ({type(e).__name__})") from e
+        return failed(f"إذن Google ({type(e).__name__})")
     unclear, sent = "", None
     try:
         sent = await gmail_send(p["to"], p["subject"], p["body"], {"Message-ID": mid, "X-AGOS-Request": req_id},
                                 token=tok)
+    except MailOutsideLedger as e:  # raised before anything is built or sent
+        return failed(str(e))
     except GmailUnclearReply as e:
         unclear = str(e)
     except GmailSendError as e:
         if e.status in GMAIL_DEFINITE_REFUSAL:
-            raise failed(f"رفض Gmail الإرسال (HTTP {e.status})") from e
+            return failed(f"رفض Gmail الإرسال (HTTP {e.status})")
         unclear = f"HTTP {e.status}"
     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-        raise failed(f"تعذّر الاتصال بـ Gmail ({type(e).__name__})") from e
+        return failed(f"تعذّر الاتصال بـ Gmail ({type(e).__name__})")
     except httpx.HTTPError as e:  # the request may have left: unknown
         unclear = type(e).__name__
     except Exception as e:  # noqa: BLE001 - anything unexpected after the request may have left: unknown, not failed
@@ -868,10 +920,145 @@ async def _send_mail_request(r: dict, acct: dict, mid: str, base: dict, failed) 
             res.update(await confirm_sent(sent["id"], mid, sender=acct["email"], to=p["to"], token=tok))
     except Exception as e:  # noqa: BLE001 - after the send nothing here proves it did not happen: in_doubt, never failed
         why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconciliation error: {type(e).__name__}"
-        approvals.finish(req_id, False, {**base, "unclear_answer": unclear or "read-back", "why": why}, in_doubt=True)
-        raise HTTPException(409, IN_DOUBT_AR) from e
+        out.update(kind="in_doubt", why=why, unclear_answer=unclear or "read-back")
+        raise MailOutcomeUnknown(why) from e
     res.setdefault("id", res.get("message_id"))
-    return approvals.finish(req_id, True, res)
+    res["verification"] = res.get("state")
+    res["mac"] = effects.mac({k: v for k, v in res.items() if k != "mac"})
+    out.update(kind="ok")
+    return json.dumps(res, ensure_ascii=False, sort_keys=True)
+
+
+async def _execute_mail_request(r: dict) -> dict:
+    """An approved mail.send, already claimed (pending → approved, once). It runs only through the tool registry, the
+    tool contract and the effects ledger (approved_mail_send, under mail_request_effect_key(request id)):
+    - approvals.start() (approved → executing, durable) before anything can leave;
+    - the ledger records the intent (started) before Gmail is called; a slot that already acted is replayed with its
+      receipt, a slot whose outcome is unknown (or started by a stopped process) is never run again;
+    Outcomes: done (a receipt: accepted or confirmed), failed (evidence that nothing was sent, including the ledger
+    refusing to record the intent), in_doubt (anything else). in_doubt is never retried; reconcile_request() may
+    resolve it by Message-ID and Gmail proofs only."""
+    from . import effects, receipts, tool_contract, tool_registry
+    p, req_id = r["payload"], r["id"]
+    acct = google_account("send mail")
+    mid = request_message_id(req_id)
+    base = {"schema": "agos-mail-request-v2", "request_id": req_id, "effect_key": mail_request_effect_key(req_id),
+            "to": p["to"], "message_id_header": mid}
+
+    def failed(err: str, code: int = 502):
+        approvals.finish(req_id, False, {**base, "error": err, "sent": False})
+        return HTTPException(code, f"تعذّر الإرسال ولم يُرسل شيء: {err}")
+
+    def in_doubt(why: str, unclear: str):
+        approvals.finish(req_id, False, {**base, "unclear_answer": unclear, "why": why[:300]}, in_doubt=True)
+        return HTTPException(409, IN_DOUBT_AR)
+
+    if not acct.get("email"):
+        raise failed("حساب Google غير مربوط.")
+    spec = tool_registry.get(MAIL_REQUEST_TOOL)
+    eff = tool_registry.effective(spec) if spec else None
+    if eff is None or eff.tier == "forbidden":
+        raise failed("أداة إرسال البريد المعتمد محظورة بقرار المالك.", 409)
+    try:
+        approvals.start(req_id)  # durable before anything can leave: a crash after it is recovered as in_doubt
+    except approvals.ApprovalError as e:  # recovered, changed meanwhile, or not durable: nothing is sent
+        if str(e) == "store_not_durable":
+            # The executing record may be visible but is not proven durable, so Gmail is never called. Best effort:
+            # record that nothing was sent. If that write fails too, the request stays approved/executing and
+            # recover_stale() closes it later (failed or in_doubt): never a send either way.
+            try:
+                approvals.finish(req_id, False, {**base, "error": "requests store not durable", "sent": False})
+            except Exception:  # noqa: BLE001
+                pass
+        raise HTTPException(409, approvals.ERR_AR.get(str(e), str(e))) from e
+    chain, outcome = mail_request_chain(req_id), {}
+    toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(MAIL_REQUEST_TASK),
+            approvals.RUN_ID.set(chain), tool_contract.LAST_STATUS.set(""), MAIL_OUTCOME.set(outcome))
+    try:
+        text = await asyncio.wait_for(
+            tool_contract.run(eff, {"request_id": req_id, "payload_sha": mail_payload_sha(p)}, tool_registry.execute),
+            MAIL_EXEC_TIMEOUT)
+        status = tool_contract.LAST_STATUS.get()
+    except Exception as e:  # noqa: BLE001 - a timeout or anything unrecorded: the send may have happened
+        why = "execution timed out" if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else type(e).__name__
+        raise in_doubt(why, why) from e
+    finally:
+        for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS,
+                           MAIL_OUTCOME), toks):
+            var.reset(t)
+    tool_registry.audit("mail_request", MAIL_REQUEST_TOOL, "owner", status or "error", run_id=chain)
+    if status in ("ok", "replayed"):
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            raise in_doubt("the recorded receipt is unreadable", "receipt") from None
+        if not isinstance(rec, dict) or rec.get("request_id") != req_id:
+            raise in_doubt("the recorded receipt is not this request's", "receipt")
+        return approvals.finish(req_id, True, {**rec, "replayed": status == "replayed"})
+    if status in ("refused", "invalid_input", "limit"):  # the contract never ran the tool: nothing was sent
+        raise failed(text[:300] if status != "refused" else "تعذّر تسجيل الإجراء في سجل الآثار قبل تنفيذه.",
+                     503 if status == "refused" else 502)
+    if status == "error":  # the ledger knows whether this was a definite failure or an unknown outcome
+        try:
+            row = await effects.row(mail_request_effect_key(req_id))
+        except Exception:  # noqa: BLE001 - unreadable now: whether it was sent is not known
+            row = None
+        if row and row.get("status") == "failed" and outcome.get("kind") == "failed":
+            raise failed(outcome.get("error") or text[:300])
+    # in_doubt / held / replay_conflict / timeout / an unknown error: the send may have happened
+    raise in_doubt(outcome.get("why") or f"ledger: {status or 'error'}", outcome.get("unclear_answer") or status or "?")
+
+
+async def reconcile_request(req_id: str, actor: str) -> dict:
+    """The owner asks AGOS to settle an in_doubt mail.send. Nothing is ever sent: the message is looked up by its
+    Message-ID with the same verified window as an unclear answer (resolve_unclear_send). Exactly one verified sent
+    message settles it (request done, ledger row done, both with the receipt); anything else leaves it in_doubt."""
+    from . import effects
+    r = approvals.get(req_id)
+    if not r:
+        raise HTTPException(404, "الطلب غير موجود.")
+    if r.get("kind") != "mail.send" or r.get("status") != "in_doubt":
+        raise HTTPException(409, "المصالحة متاحة فقط لطلب بريد نتيجته غير معروفة.")
+    acct = google_account("reconcile mail")
+    if not acct.get("email"):
+        raise HTTPException(409, "حساب Google غير مربوط.")
+    p, mid, k = r["payload"], request_message_id(req_id), mail_request_effect_key(req_id)
+    try:
+        tok = await access_token()
+        found = await resolve_unclear_send(mid, sender=acct["email"], to=p["to"], token=tok, unclear="reconcile")
+    except Exception as e:  # noqa: BLE001 - nothing proves it either way: stays in_doubt
+        why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconcile error: {type(e).__name__}"
+        tool_registry_audit("mail_reconcile", actor, "in_doubt")
+        raise HTTPException(409, {"code": "in_doubt", "why": why}) from e
+    rec = {"schema": "agos-mail-request-v2", "request_id": req_id, "effect_key": k, "to": p["to"],
+           "message_id_header": mid, **found, "state": "confirmed", "verification": "confirmed",
+           "reconciled_by": actor[:20], "confirmed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    rec["id"] = rec.get("message_id")
+    rec["mac"] = effects.mac({x: v for x, v in rec.items() if x != "mac"})
+    try:
+        rec["ledger_updated"] = await effects.reconcile_done(k, json.dumps(rec, ensure_ascii=False, sort_keys=True))
+    except Exception:  # noqa: BLE001 - the Gmail proof stands; the ledger row stays unknown (never re-run either way)
+        rec["ledger_updated"] = False
+    try:
+        out = approvals.reconcile(req_id, rec, actor)
+    except approvals.ApprovalError as e:
+        raise HTTPException(409, approvals.ERR_AR.get(str(e), str(e))) from e
+    tool_registry_audit("mail_reconcile", actor, "done")
+    return out
+
+
+def tool_registry_audit(event: str, actor: str, detail: str) -> None:
+    from . import tool_registry
+    tool_registry.audit(event, MAIL_REQUEST_TOOL, actor, detail)
+
+
+@router.post("/api/admin/requests/{req_id}/reconcile")
+async def requests_reconcile(req_id: str, request: Request, x_admin_code: str | None = Header(None)):
+    """Settle an in_doubt mail.send by its Message-ID and Gmail's proofs only. Never sends."""
+    actor = require_admin(request, x_admin_code)
+    if not approvals.enabled():
+        raise HTTPException(503, "مركز الطلبات غير مفعّل على هذا الخادم.")
+    return {"request": await reconcile_request(req_id, actor)}
 
 
 def reject_request(req_id: str, actor: str, reason: str = "") -> dict:

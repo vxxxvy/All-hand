@@ -441,8 +441,13 @@ def test_gmail_send_never_claims_success_without_a_message_id(mail, mode):
     import asyncio
     c, g = mail
     g.send_mode = mode
+
+
+    async def go():
+        with admin.unledgered_mail("monitor_alert_mail"):  # the declared monitor path
+            return await admin.gmail_send("agos.test@gmail.com", "s", "b")
     with pytest.raises(admin.GmailUnclearReply):
-        asyncio.run(admin.gmail_send("agos.test@gmail.com", "s", "b"))
+        asyncio.run(go())
     assert len(g.sent) == 1
 
 

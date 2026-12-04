@@ -221,41 +221,59 @@ retry after a lost answer sent a second message. It now runs as an owner-authori
   recipient or mailbox, multiple matches, a read-back without `SENT`, refusal, concurrency on the same key, account change, ledger down, forbidden
   tier, key validation, authentication, and that no agent can reach the tool.
 
+## Approved `mail.send` requests: through the effects ledger (roadmap phase 1.5)
+
+Every approved `mail.send` request (`approvals` → `admin._execute_mail_request`) sends through the registry, the
+tool contract and the effects ledger. There is no other path to Gmail.
+
+- **Registry:** the builtin `approved_mail_send` (`side_effect=message`, tier `approval`, native approval). No agent
+  role has it. Calling it through the registry only refuses (`خطأ`).
+- **Contract:** `tool_contract.BUILTIN["approved_mail_send"]`: input `request_id` and `payload_sha` (sha256 of the
+  stored payload), never idempotent, so it is never retried.
+- **Ledger:** `effects.CHAIN = admin.mail_request_chain(req_id)` (`"mail-request:" + sha256(id)[:40]`), task
+  `mail_request`, step 1. The key comes from the **request id**, not the attempt (`admin.mail_request_effect_key`).
+  The ledger records the intent (`started`) **before** Gmail is called, then the proven result:
+  - `done`: Gmail returned an id (`accepted`, or `confirmed` by a verified read-back), or an unclear answer was
+    resolved by exactly one verified sent message. The receipt (schema `agos-mail-request-v2`) carries
+    `request_id`, `effect_key`, `message_id_header`, `verification` and its `mac`. The same receipt is stored on the
+    approval request, so the two are linked.
+  - `failed`: only with evidence that nothing was sent (the request is not executing, the payload hash differs, no
+    account, a token failure before the send, a connection never made, a status in `GMAIL_DEFINITE_REFUSAL`, or the
+    ledger unavailable before the send → 503).
+  - `unknown` → the request is **`in_doubt`**: every other answer (5xx after the send, 408/409, a lost answer, a
+    200 without an id, an inconclusive or contradicting lookup, an exception, the execution timeout).
+- **Same request again** (a restored/rolled-back requests file, a second approval, two concurrent executions): the
+  ledger slot is the request's. `done` is **replayed** with its receipt and never resent. `started`/`unknown` stays
+  `in_doubt` (an `effect.review` request is filed). Other content under the same request id is a conflict and is
+  never sent. A replayed receipt must carry the same `request_id`.
+- **Reconciliation:** `POST /api/admin/requests/{id}/reconcile` (owner only), for an `in_doubt` `mail.send` only. It
+  looks the message up by its `Message-ID` with the same verified lookup (sender, recipient, mailbox, `SENT`
+  label). Exactly one verified match → the ledger row and the request become `done` (`effects.reconcile_done`,
+  `approvals.reconcile`, which keeps `in_doubt_result`). Otherwise → 409, still `in_doubt`. It **never sends**.
+- **Gate:** `admin.gmail_send` calls `_mail_gate()` first. It sends only inside a ledger slot of a mail tool
+  (`effects.ACTIVE`, set by `tool_contract.run`, in `admin.LEDGER_MAIL_TOOLS`), or inside a declared out-of-ledger
+  path (`admin.unledgered_mail(name)`, listed in `tool_registry.UNLEDGERED_EFFECTS`, audited as
+  `unledgered_send`). Anything else raises `MailOutsideLedger` before a message is built. A static test checks every
+  `gmail_send` call site.
+- **Crash safety** (`app/approvals.py`, from #511): claim (pending → approved, lease) → `start()` (approved →
+  `executing`, fsynced, fail closed with `store_not_durable`) → the ledger slot → Gmail. `recover_stale()` closes
+  stale requests (approved v2 never executing → `failed` sent:false; executing → `in_doubt`). A late `finish()`
+  keeps the recovered status.
+- **Tests** (mock Gmail transport, no real message): `tests/test_mail_send_ledger.py`,
+  `tests/test_approvals_mail_outcome.py`, and `tests/test_approvals_mail_crash.py`. The crash test kills a separate
+  process (SIGKILL) after the claim, before the send, after Gmail accepted, after the ledger result but before
+  `finish()`, and after Gmail accepted but before the ledger result. It restarts, restores the request to pending,
+  approves again, and checks that nothing is ever sent twice.
+
 Not covered yet:
-- Approved `mail.send` requests (`approvals` → `gmail_send`) are protected by the approval claim, which allows one
-  execution. They are not in the effects ledger.
-  - A 200 without a message id now raises `GmailUnclearReply` in `gmail_send`, for every caller, so it is never
-    recorded as success without a receipt.
-  - Outcomes (`admin._execute_mail_request`, roadmap P0): `failed` only with evidence that nothing was sent (no
-    account, token failure before the send, connection never made, a status in `GMAIL_DEFINITE_REFUSAL`); `done`
-    when Gmail returned an id (`accepted`, or `confirmed` by a verified read-back) or an unclear answer was resolved
-    by exactly one verified sent message; **`in_doubt`** for every other answer (5xx, 408/409, a lost answer, a 200
-    without an id, a read-back that contradicts the send). `in_doubt` is final in the requests file and never
-    retried (claim accepts only pending). Each request carries a deterministic `Message-ID`
-    (`admin.request_message_id`, `<agos-rq-…@agos.invalid>`) so the verified lookup can find it.
-    Tests: `tests/test_approvals_mail_outcome.py` (mock transport).
-  - Any reconciliation error, an unexpected executor error, or the execution timeout (`admin.MAIL_EXEC_TIMEOUT`,
-    150 s, `asyncio.wait_for`) after the send may have started records **`in_doubt`**, never `failed`.
-  - **Crash safety** (review of #511, `app/approvals.py`): `claim()` (pending → approved) records `claim_v=2` and a
-    lease (`lease_until`, `AGOS_REQUEST_LEASE_S`, default 300 s). Before calling Gmail, `_execute_mail_request`
-    calls `approvals.start()` (approved → **`executing`**). Every write is fsynced (the temp file, then the directory
-    after the rename) before the external effect. If any of these steps fails, including the directory fsync,
-    `_save()` raises `ApprovalError("store_not_durable")` (fail closed): the transition does not count, Gmail is never
-    called, and the executor tries to record `failed` with `sent: false`. If that write fails too, the request stays
-    `approved`/`executing` and `recover_stale()` closes it later as `failed`/`in_doubt`, never with a send. `approvals.recover_stale()` runs at startup and every 60 s (`app/main.py`) and when the
-    requests are listed; once the lease has passed it closes stale requests without ever sending again:
-    - `approved` with `claim_v=2`, never `executing`: nothing was sent (the send only starts after the executing
-      record is on disk) → `failed` with `sent: false` and `recovered`;
-    - `executing`, or `approved` by older code (no `claim_v`, no executing step) → `in_doubt`.
-    - A late `finish()` after recovery keeps the recovered status and only stores `late_result` for the owner.
-    - Tests: `tests/test_approvals_mail_crash.py` kills a separate process (SIGKILL) after the claim, before the
-      send, after Gmail accepted and before `finish()`, restarts the app and checks that nothing is resent and a
-      second approve is refused (409).
-    - Limit: recovery covers only `mail.send` (`approvals.RECOVER_KINDS`). Other approval kinds (for example
-      `tool.call`) can still stay `approved` after a crash; they are not resent either (claim accepts only pending).
-  - Remaining: these requests are still outside the effects ledger (roadmap phase 1.5, next PR).
-- Monitor alert mails (`monitor.py`) call `gmail_send` directly (self-addressed alerts, counted as sent or error;
-  an unclear answer is counted as an error). Follow-up: move them behind the registry/ledger (roadmap phase 1.7).
+- Monitor alert mails (`monitor.py`) still call `gmail_send` directly, through the **declared, audited** path
+  `unledgered_mail("monitor_alert_mail")` (`tool_registry.UNLEDGERED_EFFECTS`, also shown in
+  `/api/admin/tools` → `unledgered_effects`). They have no ledger slot or per-alert receipt yet. Follow-up: a separate
+  PR (roadmap phase 1.7).
+- Recovery after a crash covers only `mail.send` (`approvals.RECOVER_KINDS`). Other approval kinds (for example
+  `tool.call`) can stay `approved` after a crash. They are not resent either (claim accepts only pending).
+- Reconciliation relies on Gmail keeping the supplied `Message-ID`. If it does not, the request stays `in_doubt`
+  and the owner decides.
 
 ## Tests
 

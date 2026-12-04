@@ -64,7 +64,8 @@ def _mcp_http(e: mcp_client.McpError) -> HTTPException:
 async def tools_list(request: Request, x_admin_code: str | None = Header(None)):
     require_admin(request, x_admin_code)
     return {"tools": tool_registry.listing(), "tiers": tool_registry.TIER_AR, "side_effects": tool_registry.SIDE_AR,
-            "never_auto": list(tool_registry.NEVER_AUTO), "writable": tool_registry.writable()}
+            "never_auto": list(tool_registry.NEVER_AUTO), "writable": tool_registry.writable(),
+            "unledgered_effects": tool_registry.UNLEDGERED_EFFECTS}
 
 
 @router.get("/api/admin/tools/manifest")

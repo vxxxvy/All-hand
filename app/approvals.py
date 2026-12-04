@@ -359,6 +359,22 @@ def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> lis
     return changed
 
 
+def reconcile(req_id: str, result: dict, actor: str) -> dict:
+    """in_doubt → done for a mail.send settled afterwards by a verified Gmail proof (admin.reconcile_request). Nothing
+    is executed. The earlier in_doubt result is kept beside the new receipt."""
+    with _LOCKED():
+        d = _load()
+        r = next((x for x in d["requests"] if x["id"] == req_id), None)
+        if not r:
+            raise ApprovalError("not_found")
+        if r.get("kind") != "mail.send" or r["status"] != "in_doubt":
+            raise ApprovalError("not_in_doubt")
+        r.update(status="done", reconciled=int(time.time()), reconciled_by=actor[:20],
+                 result={**result, "in_doubt_result": r.get("result")})
+        _save(d)
+        return dict(r)
+
+
 def reject(req_id: str, actor: str, reason: str = "") -> dict:
     with _LOCKED():
         d = _load()
@@ -390,7 +406,8 @@ ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing
           "bad_tool": "اسم الأداة غير صالح", "bad_args": "مدخلات الأداة يجب أن تكون كائن JSON",
           "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف", "bad_review": "طلب مراجعة غير صالح",
           "not_approved": "تغيّرت حالة الطلب قبل التنفيذ؛ لم يُرسل شيء",
-          "store_not_durable": "تعذّر حفظ سجل الطلبات على القرص بشكل دائم؛ لم يُنفَّذ شيء"}
+          "store_not_durable": "تعذّر حفظ سجل الطلبات على القرص بشكل دائم؛ لم يُنفَّذ شيء",
+          "not_in_doubt": "الطلب ليس بنتيجة غير معروفة"}
 
 
 async def request_email(spec) -> str:

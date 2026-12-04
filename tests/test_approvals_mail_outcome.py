@@ -267,7 +267,7 @@ def test_unexpected_error_in_the_executor_is_in_doubt(gm, monkeypatch):
 
     async def boom(*a, **k):
         raise RuntimeError("unexpected")
-    monkeypatch.setattr(admin, "_send_mail_request", boom)
+    monkeypatch.setattr(admin, "approved_mail_send", boom)
     r = _req()
     assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
     assert _status(r["id"]) == "in_doubt"

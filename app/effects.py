@@ -26,8 +26,9 @@ is stored beside it, with one hash per input field (`in_fields`: hashes only, ne
 - the ledger cannot be written: the action does not run (fail closed).
 
 Storage: public.run_effects (migration 006) through PostgREST when configured and present, else a SQLite file next
-to the vault on the data volume. Outside a run (CHAIN unset: approvals executed by the owner, ad-hoc calls) there is
-nothing to guard: approvals are already claimed once by app/approvals.py.
+to the vault on the data volume. Outside a run (CHAIN unset: ad-hoc calls) there is
+nothing to guard. Approved mail.send requests set their own chain (admin.mail_request_chain, keyed by the request id)
+and run inside a slot; ACTIVE names that slot so admin.gmail_send can refuse any send outside the ledger.
 """
 from __future__ import annotations
 
@@ -51,6 +52,10 @@ GUARDED = ("message", "money", "write_external")
 CHAIN: contextvars.ContextVar[str] = contextvars.ContextVar("agos_chain", default="")
 SLOTS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("agos_effect_slots", default=None)
 _SLOT_LOCK = threading.Lock()
+# The guarded slot that is running right now: (ledger key, tool name), set by tool_contract.run only after
+# begin() said "run" (the intent is recorded) and only for the duration of that call. A send path that requires the
+# ledger (admin.gmail_send) checks it, so no message leaves outside a recorded effect.
+ACTIVE: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar("agos_effect_active", default=None)
 
 
 def start(chain: str) -> None:
@@ -546,6 +551,19 @@ async def finish(k: str, status: str, text: str) -> None:
     b = await backend()
     await b.update(k, None, {"status": final, "result": (text or "")[:RESULT_MAX], "updated_at": _iso(time.time())})
     STATE["recorded"] += 1
+
+
+async def reconcile_done(k: str, text: str) -> bool:
+    """Owner reconciliation of an unknown outcome (admin.reconcile_request): proof found afterwards (for mail: the one
+    verified sent message by its Message-ID) turns the row into done with that receipt. Only from unknown or started:
+    a done or failed row is never rewritten. Nothing runs again. Returns whether the row changed."""
+    b = await backend()
+    ch = {"status": "done", "result": (text or "")[:RESULT_MAX], "updated_at": _iso(time.time())}
+    return await b.update(k, "unknown", ch) or await b.update(k, "started", ch)
+
+
+async def row(k: str) -> dict | None:
+    return await (await backend()).get(k)
 
 
 async def chain_effects(chain: str) -> list[dict]:
