@@ -19,7 +19,7 @@ from app.main import app
 from tests.test_tg_state import (FakeRun, _msg, _no_live_runs, _sqlite_only, _tasks, db_bytes,  # noqa: F401
                                  expire_leases,
                                  restart, rows)
-from tests.test_telegram import _pair, _setup, _update, bot  # noqa: F401 (bot is a fixture)
+from tests.test_telegram import _asked, _pair, _setup, _update, bot  # noqa: F401 (bot is a fixture)
 
 
 def _no_launch(monkeypatch):
@@ -499,7 +499,7 @@ def test_answer_reaches_an_agent_waiting_in_this_process_once(bot):
 
     async def flow():
         t = asyncio.create_task(telegram.ask("runR", "كم عدد الفروع؟"))
-        await asyncio.sleep(0.05)
+        await _asked("runR")
         upd = {"update_id": 41, "message": _msg(41, "ثلاثة")}
         await tg_state.receive_update(telegram._bot(), 41, "message", upd)
         k = tg_state.ukey(telegram._bot(), 41)

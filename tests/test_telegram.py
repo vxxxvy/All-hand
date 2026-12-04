@@ -1,6 +1,7 @@
 """Telegram owner channel against a mock Bot API: setup, webhook secret, one-owner pairing, tasks from the phone,
 secrets via the bot (stored, message deleted, never echoed), agent questions (ask_owner), plan buttons, requests."""
 import asyncio
+import time
 import hashlib
 import json
 
@@ -15,6 +16,20 @@ CODE = "test-admin-code-0123456789"
 H = {"x-admin-code": CODE}
 TOKEN = "123456789:AAH" + "x" * 32
 OWNER_KEY = "owner-browser-key-0123456789abcdef"
+
+
+async def _asked(run_id, timeout=10.0):
+    """Wait until telegram.ask() has stored a new question and told the run (owner_question is emitted after open_ask).
+    Call it right after create_task(telegram.ask(...)), before any other await: the task has not run yet, so the count
+    taken here is the count before this question. A fixed 50 ms sleep was not always enough on a loaded CI runner
+    (main dcccbc8b): the task was cancelled before the question existed, and an answer to no open question is correctly
+    not stored, so the test failed with no product bug."""
+    def n():
+        return sum(e["type"] == "owner_question" for e in main.RUNS[run_id].events)
+    before, deadline = n(), time.monotonic() + timeout
+    while n() <= before:
+        assert time.monotonic() < deadline, f"{run_id}: the question was not stored within {timeout} s"
+        await asyncio.sleep(0.01)
 
 
 class FakeBot:
@@ -182,7 +197,7 @@ def test_ask_owner_round_trip_and_timeout(bot, monkeypatch):
 
     async def flow():
         task = asyncio.create_task(telegram.ask("runQ", "ما اسم المورد الذي تتعامل معه؟"))
-        await asyncio.sleep(0.05)
+        await _asked("runQ")
         await telegram._on_message({"message_id": 5, "text": "مورد الشرق", "from": {"id": 555}, "chat": {"id": 555, "type": "private"}})
         return await task
 
@@ -195,7 +210,7 @@ def test_ask_owner_round_trip_and_timeout(bot, monkeypatch):
     async def sensitive():
         monkeypatch.setattr(telegram, "ASK_TIMEOUT", 5)
         task = asyncio.create_task(telegram.ask("runQ", "أرسل رمز التحقق", "PORTAL_OTP"))
-        await asyncio.sleep(0.05)
+        await _asked("runQ")
         await telegram._on_message({"message_id": 6, "text": "834211", "from": {"id": 555}, "chat": {"id": 555, "type": "private"}})
         return await task
 
