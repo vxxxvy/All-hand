@@ -529,15 +529,59 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, req.get("decided_by", ""), "at_approval", args, run_id=req.get("run_id", ""))
         return False, {"error": "الأداة محظورة الآن؛ لم يُنفَّذ شيء."}
-    t1 = sandbox.WORKSPACE.set(p.get("workspace") or "adhoc")
-    t2 = approvals.RUN_ID.set(req.get("run_id", ""))
+    from . import effects, receipts, tool_contract
+    # The effects ledger slot of an approved call is the request's (approved_call_chain(request id)): a guarded tool
+    # (message / money / write_external) records its intent before acting, a restored or re-approved request is
+    # replayed or held, never executed twice; read/compute tools are not guarded and run as before.
+    chain = approved_call_chain(req.get("id", ""))
+    toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
+            effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
+            tool_contract.LAST_STATUS.set(""))
     try:
-        from . import tool_contract
         out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
+        status = tool_contract.LAST_STATUS.get()
     finally:
-        sandbox.WORKSPACE.reset(t1)
-        approvals.RUN_ID.reset(t2)
-    ok = not out.startswith("خطأ")
+        for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
+                           tool_contract.LAST_STATUS), toks):
+            var.reset(t)
+    ok = status in ("ok", "replayed", "pending") and not out.startswith("خطأ")
+    k = approved_call_effect_key(req.get("id", ""), name) if effects.GUARDED and eff.side_effect in effects.GUARDED else ""
+    outcome = "done" if ok else await _approved_outcome(status, k)
     audit("approval_executed" if ok else "approval_failed", name, req.get("decided_by", ""), req.get("id", ""), args,
           run_id=req.get("run_id", ""))
-    return ok, {"tool": name, "output": out[:4000]} if ok else {"tool": name, "error": out[:1000]}
+    base = {"tool": name, "status": status or "error", "outcome": outcome, "effect_key": k}
+    if ok:
+        return True, {**base, "output": out[:4000], "replayed": status == "replayed"}
+    return False, {**base, "error": out[:1000]}
+
+
+APPROVED_CALL_TASK = "approved_call"
+# Contract outcomes that leave the effect of an approved call unknown (never re-executed: the owner decides)
+_UNKNOWN_STATUSES = ("in_doubt", "held", "replay_conflict", "timeout")
+
+
+def approved_call_chain(req_id: str) -> str:
+    """The effects-ledger chain of an approved tool.call: from the request id only (never the attempt)."""
+    import hashlib
+    return "approved-call:" + hashlib.sha256(b"agos-approved-call-v1|" + req_id.encode()).hexdigest()[:40]
+
+
+def approved_call_effect_key(req_id: str, tool: str) -> str:
+    from . import effects
+    return effects.key(approved_call_chain(req_id), APPROVED_CALL_TASK, tool, 1)
+
+
+async def _approved_outcome(status: str, k: str) -> str:
+    """failed (evidence nothing took effect) or in_doubt (unknown) for an approved call that did not succeed."""
+    if status in ("invalid_input", "limit", "refused"):  # the contract never ran the tool
+        return "failed"
+    if status in _UNKNOWN_STATUSES:
+        return "in_doubt" if k else "failed"  # a timeout of an unguarded read/compute tool changed nothing outside
+    if k:  # a guarded tool answered with an error: the ledger knows whether it was definite (failed) or unknown
+        from . import effects
+        try:
+            row = await effects.row(k)
+        except Exception:  # noqa: BLE001 - unreadable now: whether it took effect is not known
+            return "in_doubt"
+        return "failed" if row and row.get("status") == "failed" else "in_doubt"
+    return "failed"
