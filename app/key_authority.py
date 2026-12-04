@@ -564,13 +564,25 @@ def _content_range(r) -> tuple[int | None, int | None, int]:
 DIGEST_COL = "agos_row_digest"  # PostgREST computed field (migration 007): sha256 of the whole row version
 
 
+def fp_timeout() -> float:
+    """Client timeout of one agos_scan_fingerprint call. The chain is linear in the rows (measured: 8.5M rows in
+    ~83 s on PG18), so the default is generous; a timeout is an IncompleteRead (a blocker), never a pass. The
+    database's own statement_timeout for the API role also applies (Supabase sets one: raise it for the
+    maintenance window if a table is that large, docs/ops/KEY_ROTATION.md)."""
+    try:
+        return max(5.0, float(os.environ.get("AGOS_KEY_INVENTORY_FP_TIMEOUT_S") or 600))
+    except ValueError:
+        return 600.0
+
+
 def rows_fingerprint(pairs) -> str:
-    """The aggregate agos_scan_fingerprint computes in SQL, recomputed from (key, row digest) pairs: rows in
-    byte order of the key (COLLATE "C" = UTF-8 byte order = Python str order), each hex(sha256(key)) + digest."""
-    h = hashlib.sha256()
+    """The chain agos_scan_fingerprint computes in SQL (migration 007), recomputed from (key, row digest) pairs:
+    rows in byte order of the key (COLLATE "C" = UTF-8 byte order = Python str order);
+    h0 = hex(sha256(b"")), h = hex(sha256(h + hex(sha256(key)) + digest)) per row. Constant memory on both sides."""
+    h = hashlib.sha256(b"").hexdigest()
     for k, d in sorted(pairs, key=lambda x: x[0].encode()):
-        h.update((hashlib.sha256(k.encode()).hexdigest() + d).encode())
-    return h.hexdigest()
+        h = hashlib.sha256((h + hashlib.sha256(k.encode()).hexdigest() + d).encode()).hexdigest()
+    return h
 
 
 async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000, fingerprint=None,
@@ -589,8 +601,8 @@ async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000, finge
     end: the end is a page holding exactly the remaining count. Checked on every page: status 200/206, a JSON
     list, lo = 0, hi-lo+1 = rows returned, every row has a string key and a 64-hex digest, no key seen twice.
     At the end: fingerprint before = fingerprint recomputed from the rows read = fingerprint after (same count, same
-    digest). That proves the rows returned are exactly the committed state of the table at both instants, whatever
-    was written in between. Anything else is an IncompleteRead. HTTP 200 or an empty page proves nothing."""
+    digest). That proves the SET of rows returned equals the table's committed state at both instants (a row changed
+    and restored byte-identically in between is not seen; the state certified is still the state). Anything else is an IncompleteRead. HTTP 200 or an empty page proves nothing."""
     def check(r):
         if r.status_code not in (200, 206):
             raise IncompleteRead(f"HTTP {r.status_code}")
@@ -605,7 +617,10 @@ async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000, finge
     async def fp() -> dict:
         if fingerprint is None:
             raise IncompleteRead("no consistency fingerprint (migration 007 not applied): not a consistent read")
-        r = await fingerprint()
+        try:
+            r = await fingerprint()
+        except Exception as e:  # noqa: BLE001 (a transport failure is "no proof", never a crash or a count)
+            raise IncompleteRead(f"fingerprint: {type(e).__name__}") from None
         if r.status_code == 404 or (r.status_code >= 400 and "PGRST202" in (r.text or "")):
             raise IncompleteRead("no consistency fingerprint (migration 007 not applied): not a consistent read")
         if r.status_code != 200:
@@ -626,7 +641,13 @@ async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000, finge
         params = {"select": sel, "order": f"{pk}.asc", "limit": str(page)}
         if last is not None:
             params[pk] = f"gt.{last}"
-        r = await req(params, "count=exact")
+        try:
+            r = await req(params, "count=exact")
+        except IncompleteRead:
+            raise
+        except Exception as e:  # noqa: BLE001 (review F1: once the fingerprint proved the table exists, a 404, a
+            # "schema missing", a transport error on a page is never "no table": the read is incomplete, a blocker)
+            raise IncompleteRead(f"page {pages + 1}: {type(e).__name__}") from None
         batch = check(r)
         lo, hi, remaining = _content_range(r)
         pages += 1

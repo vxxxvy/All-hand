@@ -482,3 +482,126 @@ def test_without_007_the_inventory_fails_closed_and_never_falls_back_to_counting
     tg_state.reset()
     effects.reset()
     assert key_migration.close_check(attest=True, ack_effects=True)["safe_to_close"] is True
+
+
+# ------------------------------------------------------------------ independent review of 75b84c2f (F1-F3)
+def _page_status_fault(table, at_page=2, status=404, code="PGRST205"):
+    """A fault on the Nth page GET of `table` only (the fingerprint succeeded: the table exists)."""
+    st = {"n": 0}
+
+    def fault(method, path, r):
+        if method == "GET" and path.startswith(f"/{table}?") and "order=" in path:
+            st["n"] += 1
+            if st["n"] == at_page:
+                return status, {"content-type": "application/json"}, json.dumps(
+                    {"code": code, "message": "Could not find the table in the schema cache"}).encode()
+        return r.status_code, dict(r.headers), r.content
+    return fault, st
+
+
+def test_review_f1_tg_404_mid_scan_is_a_blocker(db):
+    """F1 (HIGH): a 404 on page 2 (gateway, schema-cache reload) used to become "missing" (not a blocker): the rows
+    of page 1, a legacy row among them, were dropped and a certificate was signed. Now: incomplete, no certificate."""
+    _fill_tg(db)
+    asyncio.run(tg_state.migrate_keys())
+    k = "aaa:pending:legacy"  # sorts first: on page 1, the page that was read before the fault
+    db.psql(f"insert into public.telegram_state (key, kind, status, rev, sealed) values ({_sq(k)}, 'pending', "
+            f"'open', 'r', {_sq(_legacy_tg_token(k, {'x': 1}))})")
+    assert key_migration.inventory()["safe_to_close"] is False
+    db.fault, st = _page_status_fault("telegram_state")
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    db.fault = None
+    assert st["n"] >= 2
+    assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path()), "FAIL-OPEN: certificate issued"
+    assert any("tg_state.postgres" in b and "incomplete_read" in b for b in chk["blocking"]), chk["blocking"]
+
+
+def test_review_f1_fx_404_mid_scan_is_a_blocker(db):
+    _fill_fx(db)
+    old = effects._key_id(_legacy(effects.MAC_INFO))
+    db.psql("update public.run_effects set status='started', in_fields = jsonb_build_object('__key', "
+            f"{_sq(old)}) where key = 'fx-000001'")
+    assert key_migration.inventory(ack_effects=True)["safe_to_close"] is False
+    db.fault, st = _page_status_fault("run_effects")
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    db.fault = None
+    assert st["n"] >= 2
+    assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path()), "FAIL-OPEN: certificate issued"
+    assert any("effects.postgres" in b for b in chk["blocking"]), chk["blocking"]
+
+
+@pytest.mark.parametrize("status,code", [(404, "PGRST205"), (404, ""), (400, "42P01"), (401, ""), (503, "")])
+def test_review_f1_any_page_failure_after_the_fingerprint_is_incomplete(db, status, code):
+    _fill_tg(db)
+    db.fault, _ = _page_status_fault("telegram_state", at_page=3, status=status, code=code)
+    with pytest.raises(ka.IncompleteRead):
+        asyncio.run(tg_state.PostgRESTBackend(db.url, db.key).scan("key"))
+    db.fault = None
+
+
+def test_review_f1_page_transport_error_is_incomplete():
+    import httpx
+
+    async def fp():
+        return httpx.Response(200, json={"table": "t", "rows": 1, "digest": "0" * 64})
+
+    async def req(params, prefer):
+        raise httpx.ConnectError("reset")
+    with pytest.raises(ka.IncompleteRead, match="page 1: ConnectError"):
+        asyncio.run(ka.pgrest_scan(req, "key", fingerprint=fp, table="t"))
+
+    async def fp_err():
+        raise httpx.ReadTimeout("slow")
+    with pytest.raises(ka.IncompleteRead, match="fingerprint: ReadTimeout"):
+        asyncio.run(ka.pgrest_scan(req, "key", fingerprint=fp_err, table="t"))
+
+
+def test_review_f1_missing_postgres_table_is_a_blocker(db):
+    inv = key_migration.inventory()
+    assert inv["safe_to_close"] is True  # empty tables: nothing blocks
+    inv["tg_state"] = {"postgres": "missing", "sqlite": "absent"}
+    assert any("tg_state.postgres: missing" in x for x in key_migration._blockers(inv, ack_effects=True))
+
+
+@pytest.mark.parametrize("tmpl", ["p:{i:04d} ", "p:{i:04d}%2C&x=1+", "p:{i:04d}\\\\", "p:{i:04d}\u00a0z",
+                                  "p:{i:04d}*", "p:{i:04d}\t", "{i:04d}", "p:{i:04d}\U0001f600"])
+def test_review_reserved_characters_in_keys(db, tmpl):
+    for i in range(120):
+        k = tmpl.format(i=i)
+        db.psql(f"insert into public.telegram_state (key, kind, status, rev) values ({_sq(k)}, 'pending', 'o', 'r')")
+    rows, read = asyncio.run(tg_state.PostgRESTBackend(db.url, db.key).scan("key"))
+    assert sorted(r["key"] for r in rows) == sorted(_db_keys(db, "telegram_state"))
+    assert read["consistent"] is True and read["fingerprint"] == _db_fingerprint(db, "telegram_state")
+
+
+def test_review_f2_fingerprint_is_a_constant_memory_chain(db):
+    """F2: string_agg over every row is one datum (1 GB cap, ~8.4M rows): the window could never close on a large
+    ledger. The function is now a row-by-row chain; the client mirrors it exactly."""
+    src = db.psql("select prosrc from pg_proc where proname = 'agos_scan_fingerprint'")
+    assert "string_agg" not in src and "for r in select" in src.lower()
+    assert db.psql("select provolatile from pg_proc where proname = 'agos_scan_fingerprint'") == "s"  # STABLE
+    _fill_fx(db)
+    read = asyncio.run(effects.key_inventory())["postgres_read"]
+    assert read["consistent"] is True and read["fingerprint"] == _db_fingerprint(db, "run_effects")
+    assert _db_fingerprint(db, "telegram_state") == ka.rows_fingerprint([])  # empty table: h0 on both sides
+
+
+def test_review_f3_007_applies_without_006_and_effects_then_fail_closed(tmp_path):
+    s = pg_stack.Stack(str(tmp_path / "pg"), max_rows=MAX_ROWS)
+    s.init()
+    try:
+        s.migrate("003_telegram_state.sql")
+        s.migrate("007_key_inventory_snapshot.sql")  # used to fail: type public.run_effects does not exist
+        assert s.psql("select count(*) from pg_proc where proname = 'agos_row_digest'") == "1"
+        assert json.loads(s.psql("select public.agos_scan_fingerprint('telegram_state')"))["rows"] == 0
+        with pytest.raises(RuntimeError, match="run_effects"):  # a call-time error: no proof (fail closed)
+            s.psql("select public.agos_scan_fingerprint('run_effects')")
+        s.migrate("006_run_effects.sql")
+        s.migrate("007_key_inventory_snapshot.sql")  # applied again: idempotent, now with the run_effects digest
+        assert s.psql("select count(*) from pg_proc where proname = 'agos_row_digest'") == "2"
+        assert json.loads(s.psql("select public.agos_scan_fingerprint('run_effects')"))["rows"] == 0
+        s.migrate("007_key_inventory_snapshot.down.sql")
+        assert s.psql("select count(*) from pg_proc where proname in ('agos_row_digest', 'agos_scan_fingerprint')") \
+            == "0"
+    finally:
+        s.stop()

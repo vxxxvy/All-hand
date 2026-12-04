@@ -184,7 +184,7 @@ def _blockers(inv: dict, ack_effects: bool) -> list[str]:
             for k in ("unreadable", "unclassified"):
                 if t.get(k):
                     b.append(f"tg_state.{where}: {len(t[k])} {k} sealed rows")
-        elif t not in ("absent", "missing", "ok"):
+        elif t not in ("absent", "ok"):  # "missing" is a blocker too (review F1)
             b.append(f"tg_state.{where}: {t}")
     e = inv["effects"]
     if e.get("postgres") == "error":

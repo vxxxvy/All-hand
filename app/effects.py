@@ -608,7 +608,7 @@ async def key_inventory() -> dict:
             return await _PG._req("GET", params, prefer=prefer)
 
         async def fingerprint():
-            async with httpx.AsyncClient(timeout=30) as c:
+            async with httpx.AsyncClient(timeout=key_authority.fp_timeout()) as c:
                 return await c.get(f"{sb.URL}/rest/v1/rpc/agos_scan_fingerprint", headers=_PG._h(),
                                    params={"p_table": "run_effects"})
         try:
@@ -621,7 +621,10 @@ async def key_inventory() -> dict:
             out["postgres"] = "incomplete"  # fails closed: a blocker; the rows of a partial read are not counted
             out["postgres_error"] = f"incomplete_read: {e}"
         except (LedgerUnavailable, httpx.HTTPError) as e:
-            out["postgres"] = "missing" if "404" in str(e) or "42P01" in str(e) or "PGRST205" in str(e) else "error"
+            # review F1: a 404/"table not found" is never "nothing to inventory" while the store is enabled: a
+            # blocker like any other failure (no substring guess on the error text)
+            out["postgres"] = "error"
+            out["postgres_error"] = type(e).__name__
     c, why = key_authority.sqlite_image(sqlite_path())
     out["sqlite"] = why
     if c is not None:

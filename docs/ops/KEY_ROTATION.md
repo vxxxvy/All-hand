@@ -41,6 +41,9 @@ vault write    transit/keys/agos-integrity type=hmac key_size=32
    `browser_sessions/`، وتصدير جدولي `telegram_state` و`run_effects` إن كان Postgres مستخدمًا.
 2. تطبيق `migrations/007_key_inventory_snapshot.sql` (بموافقة المالك؛ دالتان للقراءة فقط) ثم التحقق:
    `select public.agos_scan_fingerprint('telegram_state')` يعيد كائنًا لا null. بدونه يفشل الجرد مغلقًا.
+   يتطلب 003؛ إن طُبق 006 لاحقًا فأعد تطبيق 007 (آمن التكرار). البصمة سلسلة خطية بذاكرة ثابتة (قيس: 8.5 مليون صف في
+   نحو 83 ثانية على PG18)؛ مهلة العميل `AGOS_KEY_INVENTORY_FP_TIMEOUT_S` (افتراضيًا 600 ثانية)، و`statement_timeout`
+   لدور الواجهة في القاعدة يسري أيضًا: ارفعه لنافذة الصيانة إن كان الجدول بهذا الحجم. انتهاء المهلة مانع، لا نجاح.
    ثم إيقاف التطبيق وكل مثيل legacy (نافذة صيانة؛ لا كتابة أثناء الجرد)، ثم في بيئة الأداة:
    `AGOS_KEY_AUTHORITY=vault-transit AGOS_KEY_LEGACY_READ=1` مع بقاء `AGOS_BYOK_KEK` مؤقتًا.
 3. تشغيل تجريبي: `python -m app.key_migration` — لا يكتب أي ملف (ولا ينشئ مفتاح مجال أو ملف قفل)، ويطبع الجرد لكل

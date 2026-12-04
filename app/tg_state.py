@@ -449,7 +449,7 @@ class PostgRESTBackend:
         async def fingerprint():
             kw = {"transport": TRANSPORT} if TRANSPORT else {}
             try:
-                async with httpx.AsyncClient(timeout=30, **kw) as c:
+                async with httpx.AsyncClient(timeout=key_authority.fp_timeout(), **kw) as c:
                     return await c.get(f"{self.url}/rest/v1/rpc/agos_scan_fingerprint", headers=self._h(),
                                        params={"p_table": TABLE})
             except httpx.HTTPError as e:
@@ -1283,7 +1283,9 @@ async def key_inventory() -> dict:
             rows, read = await PostgRESTBackend(store.URL, store.KEY).scan("key,sealed,expires_at")
             out["postgres"] = {**_classify(rows, t), "read": read}
         except _SchemaMissing:
-            out["postgres"] = "missing"
+            # store enabled but the table answers "not found": never "nothing to inventory" (review F1); with
+            # migration 007 a proven read needs the table, so this is an incomplete read, a blocker
+            out["postgres"] = {"error": "incomplete_read: telegram_state not found (schema missing or a 404)"}
         except key_authority.IncompleteRead as e:
             out["postgres"] = {"error": f"incomplete_read: {e}"}  # fails closed: a blocker, never a count
         except Unavailable as e:
