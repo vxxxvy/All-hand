@@ -148,13 +148,26 @@ def embedder():
         return _EMB["obj"]
 
 
+async def embedder_async():
+    """embedder() off the event loop: the first call loads the model (seconds, or a download without a baked cache),
+    which must never stall every other request of the process (the owner's /api/admin/health, webhooks, runs)."""
+    if _EMB["tried"]:
+        return _EMB["obj"]
+    return await asyncio.to_thread(embedder)
+
+
+def loaded_embedder():
+    """The embedder if it was already loaded, else None. Never loads it (status() must answer at once)."""
+    return _EMB["obj"] if _EMB["tried"] else None
+
+
 def reset_embedder():
     with _EMB_LOCK:
         _EMB.update(obj=None, reason="", tried=False)
 
 
 async def embed(texts: list[str]) -> list[list[float]] | None:
-    e = embedder()
+    e = await embedder_async()
     if e is None or not texts:
         return None
     return await asyncio.to_thread(e.embed, texts)
@@ -506,12 +519,12 @@ class Hybrid:
         self._probe["at"] = 0.0  # re-probe on the next call
 
     def status(self) -> dict:
-        e = embedder()
+        e = loaded_embedder()  # never loads the model: status answers at once
         b = self.backend()
         on = b is self._local or self._probe["ok"]
         return {"backend": (b.name if on else "off"), "durable": bool(on and b.durable),
                 "reason": "" if on else self._probe["reason"], "graph": on, "vector": bool(on and e),
-                "embedder": e.name if e else None, "embedder_note": _EMB["reason"], "dim": DIM, **self.stats}
+                "embedder": e.name if e else None, "embedder_note": _EMB["reason"] if _EMB["tried"] else "not loaded yet (loads in the background at startup or on first use)", "dim": DIM, **self.stats}
 
     # ---------------------------------------------------------------- write path
     async def index(self, space: str, items: list[dict], hints: dict | None = None) -> dict:
@@ -543,7 +556,7 @@ class Hybrid:
         return {"indexed": len(items), "entities": len(all_ents), "edges": len(all_edges), "verified": ver}
 
     async def _vectors(self, b, space, items) -> int:
-        e = embedder()
+        e = await embedder_async()
         if e is None:
             return 0
         have = await b.vector_shas(space, e.name, [i["id"] for i in items])
@@ -566,7 +579,7 @@ class Hybrid:
         if b is None:
             return {"ok": False, "reason": self._probe["reason"], "items": len(items)}
         try:
-            e = embedder()
+            e = await embedder_async()
             missing = []
             if e is not None and items:
                 have = await b.vector_shas(space, e.name, [i["id"] for i in items])
@@ -609,7 +622,7 @@ class Hybrid:
         """New items that likely contradict an active one: same subject and kind, very close meaning, different
         numbers. Recorded as conflicts_with edges and returned; nothing is overwritten."""
         b = await self.ready()
-        e = embedder()
+        e = await embedder_async()
         cands = [n for n in new if n.get("kind") not in ("task", "note") and numbers(n.get("content"))]
         if b is None or e is None or not cands:
             return []
@@ -669,7 +682,7 @@ class Hybrid:
         ids = {i["id"] for i in items}
         meta = {"vector": 0, "graph": 0, "seeds": []}
         try:
-            e = embedder()
+            e = await embedder_async()
             if e is not None:
                 missing = [i for i in items if i.get("kind") != "note"][:BACKFILL_BATCH * 4]
                 n = await self._vectors(b, space, missing[:BACKFILL_BATCH]) if missing else 0

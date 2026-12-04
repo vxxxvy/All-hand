@@ -55,18 +55,27 @@ async def lifespan(_app):
     rev = asyncio.create_task(_effect_reviews_loop())
     ops = asyncio.create_task(_operations_loop())
     rqs = asyncio.create_task(_requests_recovery_loop())
+    # the image: load the baked model off the event loop, at once
+    warm = asyncio.create_task(_warm_embedder()) if os.environ.get("AGOS_EMBED_WARM") == "1" else None
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
         from . import tool_contract
         tool_contract.snapshot()
     except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
         print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
     yield
-    for t in (mon, res, tgr, rev, ops, rqs):
+    for t in (mon, res, tgr, rev, ops, rqs, warm):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
     # finishes a run before it is killed, the final save overwrites this snapshot.
     await shutdown_runs()
+
+
+async def _warm_embedder():
+    try:
+        await memory.hybrid.embedder_async()
+    except Exception as e:  # noqa: BLE001  embedder() degrades by itself; this only logs
+        print(f"embedder warm-up failed: {type(e).__name__}", flush=True)
 
 
 async def _effect_reviews_loop(every: float = 600):
