@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 
-from . import key_authority
+from . import anchor, key_authority
 
 NAME = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
 # Known integrations: a name outside this list is allowed (custom) but marked as such.
@@ -197,20 +197,55 @@ def _locked():
                 os.close(fd)
 
 
+ANCHOR_STREAM = "vault"
+
+
+def _content_digest(d: dict) -> str:
+    return anchor.content_digest({k: v for k, v in d.items() if k != "anchor"})
+
+
 def _load() -> dict:
     try:
         with open(path(), encoding="utf-8") as f:
             d = json.load(f)
     except FileNotFoundError:
-        return {"version": 1, "secrets": {}, "audit": []}
+        d = {"version": 1, "secrets": {}, "audit": []}
+        absent = True
     except ValueError as e:
         raise VaultError("vault_corrupt") from e
+    else:
+        absent = False
+    # Rollback protection (app/anchor.py): an older copy of this file (a revoked secret back, a removed reader back)
+    # or the file deleted once the anchor exists is refused, every time it is read. No-op when AGOS_ANCHOR=off.
+    try:
+        anchor.check(ANCHOR_STREAM, None if absent else d.get("anchor"), _content_digest(d))
+    except anchor.AnchorError as e:
+        raise VaultError(f"vault_{e}") from e
     d.setdefault("secrets", {})
     d.setdefault("audit", [])
     return d
 
 
 def _save(d: dict) -> None:
+    """Atomic write; with the anchor on: the new content is sealed one step after the seal it was loaded with,
+    written, then the anchor is advanced by CAS. If the advance fails the change is on disk but NOT protected:
+    VaultError is raised so the caller does not report it as done (the next read repairs a one-step gap)."""
+    seal = None
+    if anchor.enforced():
+        try:
+            seal = anchor.new_seal(ANCHOR_STREAM, _content_digest(d), d.get("anchor"))
+        except anchor.AnchorError as e:
+            raise VaultError(f"vault_{e}") from e
+        d["anchor"] = seal
+    _write(d)
+    if seal is not None:
+        try:
+            anchor.advance(ANCHOR_STREAM, seal)
+        except anchor.AnchorError as e:
+            raise VaultError(f"vault_{e}") from e
+
+
+def _write(d: dict) -> None:
     p = path()
     os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".vault.")
@@ -670,3 +705,44 @@ def rewrap_all(actor: str = "rotation") -> dict:
     except key_authority.KeyAuthorityError as ex:
         raise VaultError(str(ex)) from ex
     return {"entries": n, "domain_keys": k}
+
+
+def accept_restore(actor: str, reason: str) -> dict:
+    """The owner's explicit decision to keep the vault file as it is now (after a restore from a backup that the
+    anchor refuses as a rollback). Audited first; the anchor is advanced by CAS to a new seq that chains this
+    content (app/anchor.accept_restore); the file is re-sealed. Returns the signed receipt (no value in it).
+    CLI: python -m app.anchor --accept-restore vault --actor owner --reason "...". Never automatic."""
+    if not str(reason or "").strip() or not str(actor or "").strip():
+        raise ValueError("an actor and a reason are required")
+    with _locked():
+        try:
+            with open(path(), encoding="utf-8") as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = {"version": 1, "secrets": {}, "audit": []}
+        except ValueError as e:
+            raise VaultError("vault_corrupt") from e
+        d.setdefault("secrets", {})
+        d.setdefault("audit", [])
+        _append_audit({"name": "*", "action": "accept_restore", "at": int(time.time()), "actor": actor[:24],
+                       "reason": reason[:120]})
+        try:
+            seal, receipt = anchor.accept_restore(ANCHOR_STREAM, _content_digest(d), actor, reason)
+        except anchor.AnchorError as e:
+            raise VaultError(f"vault_{e}") from e
+        d["anchor"] = seal
+        _write(d)
+    return receipt
+
+
+def anchor_init() -> dict:
+    """Seals the existing vault now (AGOS_ANCHOR=vault-kv), so that an older copy is refused from this point on
+    (otherwise the first change seals it). Idempotent: an already sealed vault is left as it is. Returns the anchor's
+    {seq, head} only. CLI: python -m app.anchor --init vault."""
+    if not anchor.enforced():
+        raise VaultError("vault_anchor_not_configured")
+    with _locked():
+        d = _load()  # checked: an unsealed file with an existing anchor is refused here (use accept_restore)
+        if d.get("anchor") is None:
+            _save(d)
+    return {"stream": ANCHOR_STREAM, "anchor": anchor.current(ANCHOR_STREAM)}
