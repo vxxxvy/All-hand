@@ -11,7 +11,7 @@ import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { AskProvider, Logo, Pill } from "@/components/bits";
-import { api, setUnauthorizedHandler } from "@/lib/api";
+import { api, setUnauthorizedHandler, HEALTH_DETAILS } from "@/lib/api";
 import { useHash, usePoll, useTheme } from "@/lib/hooks";
 import { ago, RUN_STATUS, RUN_TONE } from "@/lib/labels";
 import { cn } from "@/lib/utils";
@@ -55,7 +55,7 @@ function Center({ children }: { children: React.ReactNode }) {
 function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void }) {
   const [path, go] = useHash();
   const runsQ = usePoll<RunRow[]>("/api/runs", (d) => (d || []).some((r) => r.status === "running") ? 4000 : 20000);
-  const healthQ = usePoll<any>("/health", () => 30000);
+  const healthQ = usePoll<any>(HEALTH_DETAILS, () => 30000);
   const [palette, setPalette] = React.useState(false);
   React.useEffect(() => {
     const f = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((x) => !x); } };

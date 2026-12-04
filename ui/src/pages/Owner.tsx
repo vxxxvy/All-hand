@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { AppCtx } from "@/App";
 import { Empty, Pill, Section, useAsk } from "@/components/bits";
-import { api } from "@/lib/api";
+import { api, HEALTH_DETAILS } from "@/lib/api";
 import { fmtN, fmtT } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
@@ -82,7 +82,7 @@ function Stat({ label, value, tone }: { label: string; value: React.ReactNode; t
 }
 
 function Overview() {
-  const { d: h, err, load } = useLoad<any>("/health");
+  const { d: h, err, load } = useLoad<any>(HEALTH_DETAILS);
   if (err) return <Err text={err} retry={load} />;
   if (!h) return <Loading />;
   const holds = Object.entries(h.model_holds || {}) as [string, any][];
@@ -91,7 +91,7 @@ function Overview() {
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <Stat label="الخادم" value={`يعمل منذ ${Math.round(h.uptime_s / 3600)} ساعة`} tone="ok" />
+        <Stat label="الخادم" value={`يعمل منذ ${Math.round(h.uptime_s / 3600)} ساعة · الإصدار ${(h.build?.commit || "unknown").slice(0, 8)}`} tone="ok" />
         <Stat label="مهام تعمل الآن" value={fmtN(h.runs_live)} />
         <Stat label="السجل الدائم" value={h.history === "supabase" ? "قاعدة البيانات" : "الذاكرة المؤقتة"} tone={h.history === "supabase" ? "ok" : "warn"} />
         <Stat label="النماذج المدفوعة" value={h.models?.paid_allowed ? "مسموحة" : "ممنوعة (مجاني فقط)"} tone={h.models?.paid_allowed ? "warn" : "ok"} />

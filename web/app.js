@@ -200,7 +200,10 @@ $("#followGoal").addEventListener("keydown", (e) => { if (e.key === "Enter" && (
 const HEALTH = {hold: null, until: "", ok: null};
 async function checkHealth() {
   try {
-    const r = await fetch("/health", {cache: "no-store"});
+    // diagnostics are the owner's (/api/admin/health, session cookie); without a session only liveness is public
+    let r = await fetch("/api/admin/health", {cache: "no-store"});
+    if (r.status === 401 || r.status === 403 || r.status === 503) r = await fetch("/health", {cache: "no-store"});
+    if (!r.ok) throw new Error("health " + r.status);
     const h = await r.json();
     const holds = h.model_holds || [];
     HEALTH.ok = true;
