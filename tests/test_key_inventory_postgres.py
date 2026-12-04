@@ -41,6 +41,7 @@ def pg(tmp_path_factory):
     s.init()
     s.migrate("003_telegram_state.sql")
     s.migrate("006_run_effects.sql")
+    s.migrate("007_key_inventory_snapshot.sql")
     s.start_rest()
     yield s
     s.stop()
@@ -101,6 +102,10 @@ def _db_keys(pg, table) -> list[str]:
     return json.loads(pg.psql(f"select coalesce(json_agg(key order by key), '[]') from public.{table}"))
 
 
+def _db_fingerprint(pg, table) -> str:
+    return json.loads(pg.psql(f"select public.agos_scan_fingerprint('{table}')"))["digest"]
+
+
 def test_max_rows_really_caps_a_single_request(db):
     """Precondition, not assumed: the server returns at most MAX_ROWS rows whatever limit is asked (the old code's
     limit=100000 would have read 50 of 237 rows and not noticed)."""
@@ -116,8 +121,10 @@ def test_tg_inventory_reads_every_page_and_finds_the_legacy_row_on_the_last(db):
     keys = [r["key"] for r in rows]
     assert sorted(keys) == _db_keys(db, "telegram_state") and len(set(keys)) == len(keys) == N_FILL + 1
     assert keys[-1] == LEGACY_TG  # the last page
-    assert read == {"rows": N_FILL + 1, "pages": 5, "largest_page": MAX_ROWS, "requested_page": tg_state.SCAN_PAGE,
-                    "complete": True}
+    assert {k: read[k] for k in ("rows", "pages", "largest_page", "requested_page", "complete", "consistent")} == {
+        "rows": N_FILL + 1, "pages": 5, "largest_page": MAX_ROWS, "requested_page": tg_state.SCAN_PAGE,
+        "complete": True, "consistent": True}
+    assert read["fingerprint"] == _db_fingerprint(db, "telegram_state")
     inv = key_migration.inventory()
     p = inv["tg_state"]["postgres"]
     assert p["legacy_active"] == 1 and p["current"] == 3 and p["read"]["rows"] == N_FILL + 1
@@ -239,14 +246,22 @@ def test_fx_inventory_reads_every_page_and_finds_the_legacy_row_on_the_last(db):
     e = inv["effects"]
     assert e["postgres"] == "ok" and e["rows"] == N_FILL + 1 and e["current"] == N_FILL
     assert e["legacy_done_replay_conflict"] == [LEGACY_FX]  # found on the last page
-    assert e["postgres_read"] == {"rows": N_FILL + 1, "pages": 5, "largest_page": MAX_ROWS,
-                                  "requested_page": effects.SCAN_PAGE, "complete": True}
+    rd = e["postgres_read"]
+    assert {k: rd[k] for k in ("rows", "pages", "largest_page", "requested_page", "complete", "consistent")} == {
+        "rows": N_FILL + 1, "pages": 5, "largest_page": MAX_ROWS, "requested_page": effects.SCAN_PAGE,
+        "complete": True, "consistent": True}
+    assert rd["fingerprint"] == _db_fingerprint(db, "run_effects")
     assert key_migration.close_check(attest=True, ack_effects=False)["safe_to_close"] is False
     assert not os.path.exists(ka.closure_path())
     # the same read, key by key, against the database's own list
     async def req(params, prefer):
         return await effects._PG._req("GET", params, prefer=prefer)
-    rows, _ = asyncio.run(ka.pgrest_scan(req, "key", page=effects.SCAN_PAGE))
+    async def fp():
+        import httpx
+        async with httpx.AsyncClient() as c:
+            return await c.get(f"{db.url}/rest/v1/rpc/agos_scan_fingerprint", params={"p_table": "run_effects"},
+                               headers=effects._PG._h())
+    rows, _ = asyncio.run(ka.pgrest_scan(req, "key", page=effects.SCAN_PAGE, fingerprint=fp, table="run_effects"))
     keys = [r["key"] for r in rows]
     assert keys == _db_keys(db, "run_effects") and len(set(keys)) == N_FILL + 1
     chk = key_migration.close_check(attest=True, ack_effects=True)  # acknowledged: only now
@@ -283,3 +298,187 @@ def test_keys_with_reserved_characters_page_correctly(db):
     except ka.IncompleteRead as e:
         pytest.fail(f"reserved characters broke the cursor (failed closed): {e}")
     assert sorted(r["key"] for r in rows) == _db_keys(db, "telegram_state") and read["pages"] == 3
+
+
+# ------------------------------------------------------------------ PR #504 review round 3, HIGH: consistency
+# Counting rows before and after a paged read does not prove the rows read are one consistent state: a row already
+# read can be rewritten (count unchanged), or a row not yet read deleted while a row is inserted behind the cursor
+# (count unchanged). Each test below performs that write between two pages, through an independent writer (psql,
+# its own connection, as another app instance would), and requires the inventory to fail closed: incomplete_read,
+# a blocker, no closure certificate, and the migration writes nothing.
+def _between_pages(table, write, at_page=3):
+    state = {"n": 0}
+
+    def fault(method, path, r):
+        if method == "GET" and path.startswith(f"/{table}?") and "order=" in path:
+            state["n"] += 1
+            if state["n"] == at_page:
+                write()
+        return r.status_code, dict(r.headers), r.content
+    return fault, state
+
+
+def _tg_snapshot(pg) -> str:
+    return pg.psql("select md5(string_agg(key || coalesce(sealed, '') || rev, ',' order by key)) "
+                   "from public.telegram_state")
+
+
+def _rewrite_read_row_to_legacy(pg):
+    """An independent writer re-seals a row the scan already read (page 1) under the legacy key: same count."""
+    k = "pending:0:cur"
+    pg.psql(f"update public.telegram_state set sealed = {_sq(_legacy_tg_token(k, {'late': 1}))} "
+            f"where key = {_sq(k)}")
+
+
+def _balanced_delete_insert(pg):
+    """One row not yet read is deleted, one legacy row inserted before the cursor (already passed): same count."""
+    k = "aaa:pending:late-legacy"
+    pg.psql("begin; delete from public.telegram_state where key = (select max(key) from public.telegram_state "
+            f"where key like 'upd:%'); insert into public.telegram_state (key, kind, status, rev, sealed) values "
+            f"({_sq(k)}, 'pending', 'open', 'r', {_sq(_legacy_tg_token(k, {'late': 1}))}); commit;")
+
+
+@pytest.mark.parametrize("write", [_rewrite_read_row_to_legacy, _balanced_delete_insert])
+def test_tg_same_count_write_during_the_read_blocks_closure(db, write):
+    _fill_tg(db)
+    asyncio.run(tg_state.migrate_keys())  # nothing legacy left: without the write the window could close
+    assert key_migration.inventory()["safe_to_close"] is True
+    fault, st = _between_pages("telegram_state", lambda: write(db))
+    db.fault = fault
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert st["n"] >= 3, "the write really happened between two pages"
+    assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path()), chk
+    assert any("tg_state.postgres: incomplete_read" in b and "consistent" in b for b in chk["blocking"]), chk
+    # the write is real and the next inventory, with no concurrent writer, sees it as legacy (not a false alarm)
+    db.fault = None
+    inv = key_migration.inventory()
+    assert inv["tg_state"]["postgres"]["legacy_active"] == 1 and inv["safe_to_close"] is False
+    print(f"RECEIPT same-count write {write.__name__}:", json.dumps({"blocking": chk["blocking"],
+                                                                    "closure_written": False}))
+
+
+def test_tg_same_count_write_makes_the_migration_write_nothing(db):
+    _fill_tg(db)
+    before = _tg_snapshot(db)
+    fault, _ = _between_pages("telegram_state", lambda: db.psql(
+        "update public.telegram_state set rev = 'r2' where key = 'pending:1:cur'"))
+    db.fault = fault
+    res = asyncio.run(tg_state.migrate_keys())
+    assert res["resealed"] == 0 and res["error"].startswith("incomplete_read"), res
+    db.fault = None
+    after = _tg_snapshot(db)
+    db.psql("update public.telegram_state set rev = 'r' where key = 'pending:1:cur'")
+    assert _tg_snapshot(db) == before and after != before  # only the independent writer's own change happened
+
+
+def test_fx_row_rewritten_during_the_read_blocks_closure(db):
+    """Effects ledger: a done row already read is re-keyed under the legacy MAC key by an independent writer."""
+    _fill_fx(db)
+    db.psql(f"delete from public.run_effects where key = {_sq(LEGACY_FX)}")
+    db.psql("insert into public.run_effects (key, chain, run_id, tool, side_effect, status, in_fields) select "
+            "'zz-pad', chain, run_id, tool, side_effect, status, in_fields from public.run_effects limit 1")
+    assert key_migration.inventory(ack_effects=False)["safe_to_close"] is True
+    old = effects._key_id(_legacy(effects.MAC_INFO))
+    fault, _ = _between_pages("run_effects", lambda: db.psql(
+        f"update public.run_effects set in_fields = jsonb_build_object('__key', {_sq(old)}) where key = 'fx-000001'"))
+    db.fault = fault
+    chk = key_migration.close_check(attest=True, ack_effects=False)
+    assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path()), chk
+    assert any(b.startswith("effects.postgres: incomplete_read") for b in chk["blocking"]), chk
+
+
+def test_certificate_names_the_table_states_it_was_computed_from(db):
+    _fill_tg(db)
+    asyncio.run(tg_state.migrate_keys())
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert chk["safe_to_close"] is True
+    with open(ka.closure_path()) as f:
+        cert = json.load(f)
+    pr = cert["summary"]["postgres_reads"]
+    assert pr["telegram_state"] == {"rows": N_FILL + 1, "fingerprint": _db_fingerprint(db, "telegram_state"),
+                                    "consistent": True}
+    assert pr["run_effects"]["fingerprint"] == _db_fingerprint(db, "run_effects") and pr["run_effects"]["rows"] == 0
+    assert ka.closure_status() == (True, "attested")  # signed by the integrity authority, verifies
+    print("RECEIPT closure certificate postgres_reads:", json.dumps(pr))
+
+
+def test_non_ascii_keys_fingerprint_matches_the_server(db):
+    """The client orders keys by UTF-8 bytes, the server by COLLATE "C": the same order for any text."""
+    for k in ("pending:ب:1", "pending:a:2", "pending:Z:3", "pending:é:4", "pending:\U0001F600:5", "pending:ا:6"):
+        db.psql(f"insert into public.telegram_state (key, kind, status, rev) values ({_sq(k)}, 'pending', 'o', 'r')")
+    rows, read = asyncio.run(tg_state.PostgRESTBackend(db.url, db.key).scan("key"))
+    assert read["consistent"] is True and read["fingerprint"] == _db_fingerprint(db, "telegram_state")
+
+
+def test_tampered_fingerprint_answer_fails_closed(db):
+    _fill_tg(db)
+
+    def fault(method, path, r):
+        if "/rpc/agos_scan_fingerprint" in path:
+            d = r.json()
+            d["digest"] = "0" * 64
+            return r.status_code, dict(r.headers), json.dumps(d).encode()
+        return r.status_code, dict(r.headers), r.content
+    db.fault = fault
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path())
+    assert any("tg_state.postgres: incomplete_read: not a consistent read" in b for b in chk["blocking"]), chk
+
+
+def test_unknown_table_is_refused_by_the_function(db):
+    assert db.psql("select public.agos_scan_fingerprint('runs') is null") == "t"
+    assert db.psql("select public.agos_scan_fingerprint('telegram_state; drop table runs') is null") == "t"
+
+
+def test_function_execute_is_service_role_only(db):
+    for fn in ("public.agos_scan_fingerprint(text)", "public.agos_row_digest(public.telegram_state)",
+               "public.agos_row_digest(public.run_effects)"):
+        assert db.psql(f"select has_function_privilege('service_role', '{fn}', 'execute')") == "t"
+        assert db.psql(f"select has_function_privilege('anon', '{fn}', 'execute')") == "f"
+    import httpx
+    r = httpx.get(f"{db.url}/rest/v1/rpc/agos_scan_fingerprint", params={"p_table": "telegram_state"})
+    assert r.status_code in (401, 403), r.status_code  # anon (no key): refused
+
+
+def test_interrupted_read_blocks_then_a_rerun_recovers(db):
+    """PostgREST dies in the middle of the read: a blocker, nothing written, no lock or state left behind; once it
+    is back the same inventory completes."""
+    _fill_tg(db)
+    asyncio.run(tg_state.migrate_keys())
+    before = _tg_snapshot(db)
+    fault, _ = _between_pages("telegram_state", lambda: db.rest.kill(), at_page=2)
+    db.fault = fault
+    try:
+        chk = key_migration.close_check(attest=True, ack_effects=True)
+    finally:
+        db.fault = None
+        db.rest.wait()
+        db.start_rest()
+    assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path()), chk
+    assert any(b.startswith("tg_state.postgres:") for b in chk["blocking"]), chk
+    assert _tg_snapshot(db) == before
+    tg_state.reset()
+    effects.reset()
+    chk = key_migration.close_check(attest=True, ack_effects=True)
+    assert chk["safe_to_close"] is True and os.path.exists(ka.closure_path())
+
+
+def test_without_007_the_inventory_fails_closed_and_never_falls_back_to_counting(db):
+    _fill_tg(db)
+    asyncio.run(tg_state.migrate_keys())
+    db.migrate("007_key_inventory_snapshot.down.sql")
+    db.migrate("007_key_inventory_snapshot.down.sql")  # the rollback is idempotent
+    try:
+        db.wait_schema_settled()
+        tg_state.reset()
+        effects.reset()
+        chk = key_migration.close_check(attest=True, ack_effects=True)
+        assert chk["safe_to_close"] is False and not os.path.exists(ka.closure_path())
+        assert any("no consistency fingerprint" in b for b in chk["blocking"]), chk
+    finally:
+        db.migrate("007_key_inventory_snapshot.sql")
+        db.migrate("007_key_inventory_snapshot.sql")  # idempotent
+        db.wait_schema_settled()
+    tg_state.reset()
+    effects.reset()
+    assert key_migration.close_check(attest=True, ack_effects=True)["safe_to_close"] is True

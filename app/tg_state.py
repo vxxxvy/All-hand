@@ -445,7 +445,17 @@ class PostgRESTBackend:
 
         async def req(params, prefer):
             return await self._req("GET", params, prefer=prefer)
-        return await key_authority.pgrest_scan(req, select, pk="key", page=SCAN_PAGE)
+
+        async def fingerprint():
+            kw = {"transport": TRANSPORT} if TRANSPORT else {}
+            try:
+                async with httpx.AsyncClient(timeout=30, **kw) as c:
+                    return await c.get(f"{self.url}/rest/v1/rpc/agos_scan_fingerprint", headers=self._h(),
+                                       params={"p_table": TABLE})
+            except httpx.HTTPError as e:
+                raise Unavailable(f"postgrest: {type(e).__name__}") from None
+        return await key_authority.pgrest_scan(req, select, pk="key", page=SCAN_PAGE, fingerprint=fingerprint,
+                                               table=TABLE)
 
     async def select(self, filters: dict, limit: int = 200, order: str = "created_at") -> list[dict]:
         r = await self._req("GET", {**self._params(filters), "select": "*", "order": f"{order}.asc", "limit": str(limit)})

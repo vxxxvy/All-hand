@@ -606,9 +606,15 @@ async def key_inventory() -> dict:
     if sb.enabled():
         async def req(params, prefer):
             return await _PG._req("GET", params, prefer=prefer)
+
+        async def fingerprint():
+            async with httpx.AsyncClient(timeout=30) as c:
+                return await c.get(f"{sb.URL}/rest/v1/rpc/agos_scan_fingerprint", headers=_PG._h(),
+                                   params={"p_table": "run_effects"})
         try:
             got, out["postgres_read"] = await key_authority.pgrest_scan(req, "key,status,in_fields,review",
-                                                                        pk="key", page=SCAN_PAGE)
+                                                                        pk="key", page=SCAN_PAGE,
+                                                                        fingerprint=fingerprint, table="run_effects")
             rows += got
             out["postgres"] = "ok"
         except key_authority.IncompleteRead as e:

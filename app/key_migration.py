@@ -278,6 +278,19 @@ def run(apply: bool) -> dict:
     return out
 
 
+def _pg_read_proofs(inv: dict) -> dict:
+    """The consistency proofs of the Postgres reads the attestation rests on (key_authority.pgrest_scan): rows and
+    fingerprint per table, so the signed certificate names the exact table states it was computed from."""
+    out = {}
+    tg = (inv.get("tg_state") or {}).get("postgres")
+    if isinstance(tg, dict) and isinstance(tg.get("read"), dict):
+        out["telegram_state"] = {k: tg["read"].get(k) for k in ("rows", "fingerprint", "consistent")}
+    fx = (inv.get("effects") or {}).get("postgres_read")
+    if isinstance(fx, dict):
+        out["run_effects"] = {k: fx.get(k) for k in ("rows", "fingerprint", "consistent")}
+    return out
+
+
 def close_check(attest: bool, ack_effects: bool) -> dict:
     _require(window=False)
     inv = inventory(ack_effects)
@@ -287,6 +300,7 @@ def close_check(attest: bool, ack_effects: bool) -> dict:
         summary = {"vault_v2": inv["vault"]["v2_ok"], "operations_rows": inv["operations"].get("rows", 0),
                    "effects_legacy_done_acknowledged": len(inv["effects"]["legacy_done_replay_conflict"]),
                    "window_open_at_check": inv["legacy_window_open"],
+                   "postgres_reads": _pg_read_proofs(inv),
                    "quarantined_ops": sorted(u["id"] for u in inv["operations"].get("unverifiable") or []
                                              if u["quarantine"] == "ok")}
         d = key_authority.write_closure(inv["sha256"], summary)

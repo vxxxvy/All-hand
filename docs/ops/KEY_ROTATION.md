@@ -39,7 +39,9 @@ vault write    transit/keys/agos-integrity type=hmac key_size=32
 1. نسخة احتياطية كاملة مُتحقَّق منها (`deploy/BACKUPS.md`، `deploy/OFFSITE.md`) وتسجيل SHA-256 للملفات:
    `vault.json`، `keyring.json`، `accounts.bin`، `operations.sqlite3`، `telegram_state.sqlite3`، `run_effects.sqlite3`،
    `browser_sessions/`، وتصدير جدولي `telegram_state` و`run_effects` إن كان Postgres مستخدمًا.
-2. إيقاف التطبيق (نافذة صيانة؛ لا كتابة أثناء الجرد)، ثم في بيئة الأداة:
+2. تطبيق `migrations/007_key_inventory_snapshot.sql` (بموافقة المالك؛ دالتان للقراءة فقط) ثم التحقق:
+   `select public.agos_scan_fingerprint('telegram_state')` يعيد كائنًا لا null. بدونه يفشل الجرد مغلقًا.
+   ثم إيقاف التطبيق وكل مثيل legacy (نافذة صيانة؛ لا كتابة أثناء الجرد)، ثم في بيئة الأداة:
    `AGOS_KEY_AUTHORITY=vault-transit AGOS_KEY_LEGACY_READ=1` مع بقاء `AGOS_BYOK_KEK` مؤقتًا.
 3. تشغيل تجريبي: `python -m app.key_migration` — لا يكتب أي ملف (ولا ينشئ مفتاح مجال أو ملف قفل)، ويطبع الجرد لكل
    مخزن (`inventory`) وما سيتغيّر (`would`). يُسجَّل `inventory.sha256`. أي `bad_seal` في الخزنة يُراجع يدويًا.
@@ -47,7 +49,8 @@ vault write    transit/keys/agos-integrity type=hmac key_size=32
    محتواها الخام رمزًا رمزًا (`operations.unverifiable[].tokens`: current/legacy/plain/foreign/unclassified) لأن اسم
    الحقل نفسه غير موثوق. كل صف منها يمنع الإغلاق — والنافذة مفتوحة أو مغلقة — حتى يُسوّى صراحةً (الخطوة 4أ).
    قراءة Postgres (`telegram_state`، `run_effects`) تتم عبر PostgREST بصفحات keyset على المفتاح الأساسي مع
-   `Prefer: count=exact` و`Content-Range` لكل صفحة وعدّ قبل القراءة وبعدها (`read`: rows/pages/largest_page). أي قراءة
+   `Prefer: count=exact` و`Content-Range` لكل صفحة، وبصمة اتساق من الخادم قبل القراءة وبعدها تُقارن بالبصمة المحسوبة من
+   الصفوف المقروءة (`read`: rows/pages/largest_page/consistent/fingerprint؛ يتطلب migration 007). أي قراءة
    لا يُثبت اكتمالها (`incomplete_read`) مانع، والهجرة لا تكتب شيئًا عندها. قيمة `db-max-rows` في PostgREST لا تؤثر على
    الصحة (الصفحة القصيرة ليست نهاية)، لكن يجب إيقاف التطبيق: كتابة أثناء القراءة تُكتشف وتُفشل الجرد.
 4. التطبيق: `python -m app.key_migration --apply`. يعيد التشفير (الخزنة، القيم المختومة في العمليات ومنها رموز OTP

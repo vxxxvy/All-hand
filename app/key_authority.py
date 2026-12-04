@@ -549,6 +549,7 @@ class IncompleteRead(Exception):
     """A PostgREST read whose completeness could not be proven: the inventory/migration fails closed on it."""
 
 
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _RANGE = re.compile(r"^(?:(\d+)-(\d+)|\*)/(\d+)$")
 
 
@@ -560,17 +561,36 @@ def _content_range(r) -> tuple[int | None, int | None, int]:
     return (int(lo) if lo is not None else None), (int(hi) if hi is not None else None), total
 
 
-async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000) -> tuple[list[dict], dict]:
-    """Every row of a PostgREST table, with a proof of completeness, or IncompleteRead.
+DIGEST_COL = "agos_row_digest"  # PostgREST computed field (migration 007): sha256 of the whole row version
 
-    `req(params, prefer) -> httpx.Response` sends one GET. Keyset pagination on the primary key (order=pk.asc,
-    pk=gt.<last key of the previous page>): a fixed, total order on a unique column, so no row is skipped or
-    repeated by an offset that shifts. Each page asks for Prefer: count=exact and must carry Content-Range
-    "lo-hi/remaining" (remaining = rows still after the cursor, counted by the server). PostgREST's db-max-rows
-    may cap any page below `page`: a short page is therefore NOT the end; the end is a page holding exactly the
-    remaining count. Checked on every page: status 200/206, a JSON list, lo = 0, hi-lo+1 = rows returned, no key
-    seen twice. At the end: rows read = the total counted before the first page = a total counted again after the
-    last (a write during the read is an IncompleteRead, not a guess). HTTP 200 or an empty page proves nothing."""
+
+def rows_fingerprint(pairs) -> str:
+    """The aggregate agos_scan_fingerprint computes in SQL, recomputed from (key, row digest) pairs: rows in
+    byte order of the key (COLLATE "C" = UTF-8 byte order = Python str order), each hex(sha256(key)) + digest."""
+    h = hashlib.sha256()
+    for k, d in sorted(pairs, key=lambda x: x[0].encode()):
+        h.update((hashlib.sha256(k.encode()).hexdigest() + d).encode())
+    return h.hexdigest()
+
+
+async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000, fingerprint=None,
+                      table: str = "") -> tuple[list[dict], dict]:
+    """Every row of a PostgREST table as ONE consistent state, with a proof, or IncompleteRead.
+
+    `req(params, prefer) -> httpx.Response` sends one GET on the table; `fingerprint() -> httpx.Response` calls
+    rpc/agos_scan_fingerprint(p_table=`table`) (migration 007), which returns in one statement (one MVCC snapshot)
+    the row count and a digest of every row (key + sha256 of the whole row). Without it there is no proof: the read
+    fails closed ("no consistency fingerprint"); counting rows is not a proof (a row already read can be rewritten,
+    or a delete and an insert can balance, without the count changing).
+
+    Keyset pagination on the primary key (order=pk.asc, pk=gt.<last key>): a fixed total order on a unique column.
+    Each page selects the server's per-row digest (agos_row_digest) next to the columns, from the same row version.
+    Each page must carry Content-Range "lo-hi/remaining"; db-max-rows may cap any page, so a short page is not the
+    end: the end is a page holding exactly the remaining count. Checked on every page: status 200/206, a JSON
+    list, lo = 0, hi-lo+1 = rows returned, every row has a string key and a 64-hex digest, no key seen twice.
+    At the end: fingerprint before = fingerprint recomputed from the rows read = fingerprint after (same count, same
+    digest). That proves the rows returned are exactly the committed state of the table at both instants, whatever
+    was written in between. Anything else is an IncompleteRead. HTTP 200 or an empty page proves nothing."""
     def check(r):
         if r.status_code not in (200, 206):
             raise IncompleteRead(f"HTTP {r.status_code}")
@@ -582,15 +602,28 @@ async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000) -> tu
             raise IncompleteRead("body is not a list")
         return body
 
-    async def count() -> int:
-        r = await req({"select": pk, "limit": "1"}, "count=exact")
-        check(r)
-        return _content_range(r)[2]
+    async def fp() -> dict:
+        if fingerprint is None:
+            raise IncompleteRead("no consistency fingerprint (migration 007 not applied): not a consistent read")
+        r = await fingerprint()
+        if r.status_code == 404 or (r.status_code >= 400 and "PGRST202" in (r.text or "")):
+            raise IncompleteRead("no consistency fingerprint (migration 007 not applied): not a consistent read")
+        if r.status_code != 200:
+            raise IncompleteRead(f"fingerprint: HTTP {r.status_code}")
+        try:
+            d = r.json()
+        except ValueError:
+            raise IncompleteRead("fingerprint: body is not JSON") from None
+        if (not isinstance(d, dict) or d.get("table") != table or not isinstance(d.get("rows"), int)
+                or isinstance(d.get("rows"), bool) or not _HEX64.match(str(d.get("digest") or ""))):
+            raise IncompleteRead("fingerprint: malformed answer")
+        return d
 
-    total = await count()
-    rows, seen, last, pages, biggest = [], set(), None, 0, 0
+    before = await fp()
+    sel = f"{select},{DIGEST_COL}"
+    rows, pairs, seen, last, pages, biggest = [], [], set(), None, 0, 0
     while True:
-        params = {"select": select, "order": f"{pk}.asc", "limit": str(page)}
+        params = {"select": sel, "order": f"{pk}.asc", "limit": str(page)}
         if last is not None:
             params[pk] = f"gt.{last}"
         r = await req(params, "count=exact")
@@ -608,23 +641,31 @@ async def pgrest_scan(req, select: str, pk: str = "key", page: int = 1000) -> tu
                 raise IncompleteRead(f"page {pages}: a row without {pk}")
             if k in seen:
                 raise IncompleteRead(f"page {pages}: duplicate row")
+            d = x.pop(DIGEST_COL, None)
+            if not isinstance(d, str) or not _HEX64.match(d):
+                raise IncompleteRead(f"page {pages}: a row without its digest")
             seen.add(k)
+            pairs.append((k, d))
         rows += batch
         biggest = max(biggest, len(batch))
         if len(batch) == remaining:
             break  # everything still after the cursor was in this page
         if not batch:
             raise IncompleteRead(f"page {pages}: empty page while {remaining} rows remain")
-        if len(rows) > total:
-            raise IncompleteRead(f"read {len(rows)} rows, more than the {total} counted")
+        if len(rows) > before["rows"]:
+            raise IncompleteRead(f"read {len(rows)} rows, more than the {before['rows']} counted")
         last = batch[-1][pk]
-    if len(rows) != total:
-        raise IncompleteRead(f"read {len(rows)} rows, {total} counted before the read")
-    again = await count()
-    if again != total:
-        raise IncompleteRead(f"{total} rows counted before the read, {again} after (written during the read)")
-    return rows, {"rows": total, "pages": pages, "largest_page": biggest, "requested_page": page,
-                  "complete": True}
+    after = await fp()
+    got = rows_fingerprint(pairs)
+    if len(rows) != before["rows"] or got != before["digest"]:
+        raise IncompleteRead(f"not a consistent read: the {len(rows)} rows read differ from the table's state "
+                             f"before the read ({before['rows']} rows; written during the read)")
+    if (after["rows"], after["digest"]) != (before["rows"], before["digest"]):
+        raise IncompleteRead(f"not a consistent read: the table changed during the read ({before['rows']} rows "
+                             f"before, {after['rows']} after)")
+    return rows, {"rows": len(rows), "pages": pages, "largest_page": biggest, "requested_page": page,
+                  "complete": True, "consistent": True, "fingerprint": got,
+                  "snapshots": [before.get("snapshot"), after.get("snapshot")]}
 
 
 # ------------------------------------------------------------------ closure attestation
