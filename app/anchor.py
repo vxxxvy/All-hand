@@ -35,7 +35,8 @@ Every refusal raises AnchorError(status). There is no silent fallback. The owner
 after review: accept_restore() advances the anchor (CAS) to a NEW seq that chains the restored content, and returns
 a signed receipt. The old head stays in the anchor's KV version history.
 
-Mode (AGOS_ANCHOR): "off" (default: today's production, unchanged; /health says the gap is open) or "vault-kv".
+Mode (AGOS_ANCHOR): "off" (default: today's production, unchanged: the gap stays open, and
+`python -m app.anchor --status` says so) or "vault-kv". Any other value is "invalid" and fails closed (never off).
 Configuration (vault-kv): AGOS_KMS_ADDR / AGOS_KMS_CACERT (the same service as the key authority, or another one),
 AGOS_ANCHOR_MOUNT (default "agos-anchor", a KV v2 mount with cas_required=true), AGOS_ANCHOR_TOKEN_FILE (the anchor
 identity's token, read on every call, never cached or logged). The MAC uses the integrity authority
@@ -80,13 +81,18 @@ class AnchorError(Exception):
     """A refusal or an unavailable anchor: str(e) is one of REFUSALS. Never carries a value or a token."""
 
 
+INVALID = "invalid"
+
+
 def mode() -> str:
+    """"off" only when unset or explicitly "off". Any other unknown value (a typo such as "vault_kv") is "invalid":
+    enforced, and every check/advance refuses with anchor_not_configured. A typo never silently disables protection."""
     m = (os.environ.get("AGOS_ANCHOR") or OFF).strip().lower()
-    return m if m in (OFF, VAULT_KV) else OFF
+    return m if m in (OFF, VAULT_KV) else INVALID
 
 
 def enforced() -> bool:
-    return mode() == VAULT_KV
+    return mode() != OFF
 
 
 # ------------------------------------------------------------------ the external store (Vault KV v2)
@@ -178,6 +184,8 @@ class VaultKV:
 
 def store():
     """The anchor store in use (tests replace it with a double that has the same contract)."""
+    if mode() != VAULT_KV:
+        raise AnchorError("anchor_not_configured")
     return VaultKV()
 
 
@@ -214,7 +222,10 @@ def head_of(stream: str, seq: int, prev: str, digest: str) -> str:
 
 
 def new_seal(stream: str, digest: str, prev_seal: dict | None) -> dict:
-    """The seal of the next committed state after `prev_seal` (None: the first one)."""
+    """The seal of the next committed state after `prev_seal` (None: the first one). An invalid mode refuses here,
+    before the store is written."""
+    if mode() == INVALID:
+        raise AnchorError("anchor_not_configured")
     seq = int(prev_seal["seq"]) + 1 if prev_seal else 1
     prev = prev_seal["head"] if prev_seal else ""
     s = {"schema": SEAL_SCHEMA, "stream": stream, "env": key_authority.env_name(), "seq": seq, "prev": prev,

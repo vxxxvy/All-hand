@@ -419,6 +419,18 @@ def test_off_mode_is_unchanged(tmp_path, monkeypatch):
     assert anchor.status()["mode"] == "off" and "not detected" in anchor.status()["note"]
 
 
+@pytest.mark.parametrize("typo", ["vault_kv", "vaultkv", "on", "VAULT-KV-X"])
+def test_a_mistyped_mode_fails_closed_never_off(tmp_path, monkeypatch, typo):
+    ops_env.setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGOS_ANCHOR", typo)
+    assert anchor.mode() == anchor.INVALID and anchor.enforced()
+    with pytest.raises(vault.VaultError, match="anchor_not_configured"):
+        vault.put("API_TOKEN", VALUE)
+    assert not os.path.exists(_vp()) or "API_TOKEN" not in open(_vp()).read()  # refused before the write
+    with pytest.raises(anchor.AnchorError, match="anchor_not_configured"):
+        anchor.check("vault", None, "0" * 64)
+
+
 def test_status_never_contains_the_token(env):
     vault.put("API_TOKEN", VALUE)
     s = json.dumps(anchor.status())
