@@ -291,6 +291,10 @@ def numbers(text: str) -> set[str]:
 
 
 # ============================================================ backends
+# edges that record an item's history (app/memory.py supersede / conflicts), not what its text says: kept on an edit
+LIFECYCLE_RELS = ("supersedes", "conflicts_with")
+
+
 class Unavailable(RuntimeError):
     pass
 
@@ -372,6 +376,13 @@ class LocalBackend:
             del self.edg[space][gid]
         for i in ids:
             self.status.get(space, {}).pop(i, None)
+
+    async def drop_text_edges(self, space, ids):
+        """The edges items derived from their text (not their supersedes/conflicts_with history)."""
+        ids = set(ids)
+        for gid in [g for g, e in self.edg.get(space, {}).items()
+                    if e.get("item_id") in ids and e["rel"] not in LIFECYCLE_RELS]:
+            del self.edg[space][gid]
 
     async def clear(self, space):
         for d in (self.vec, self.ent, self.edg, self.status):
@@ -483,6 +494,13 @@ class PostgrestBackend:
             await self._req("DELETE", "memory_edges", headers=self._h(),
                             params={"space": f"eq.{space}", "or": f"(src.in.({lst}),dst.in.({lst}))"})
 
+    async def drop_text_edges(self, space, ids):
+        ids = [i for i in ids if re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", i)]
+        if ids:
+            await self._req("DELETE", "memory_edges", headers=self._h(),
+                            params={"space": f"eq.{space}", "item_id": f"in.({','.join(ids)})",
+                                    "rel": f"not.in.({','.join(LIFECYCLE_RELS)})"})
+
     async def clear(self, space):
         for t in ("memory_edges", "memory_entities", "memory_vectors"):
             await self._req("DELETE", t, headers=self._h(), params={"space": f"eq.{space}"})
@@ -527,8 +545,10 @@ class Hybrid:
                 "embedder": e.name if e else None, "embedder_note": _EMB["reason"] if _EMB["tried"] else "not loaded yet (loads in the background at startup or on first use)", "dim": DIM, **self.stats}
 
     # ---------------------------------------------------------------- write path
-    async def index(self, space: str, items: list[dict], hints: dict | None = None) -> dict:
+    async def index(self, space: str, items: list[dict], hints: dict | None = None, edited: bool = False) -> dict:
         """Embed and link new or edited items. hints: {item_id: {"entities": [...], "relations": [...]}}.
+        edited: the items' text changed: the links their old text asserted are removed before the new ones are
+        written, so graph recall never reaches an edited item through what it no longer says (history edges stay).
         Never raises: memory indexing must not break a run; failures are counted and shown in /health."""
         b = await self.ready()
         items = [i for i in items if i.get("id") and i.get("kind") != "note"]
@@ -546,6 +566,8 @@ class Hybrid:
                 all_edges += edges
                 known += [e for e in ents if e not in known]
             await b.put_entities(space, list({e["id"]: e for e in all_ents}.values()))
+            if edited:
+                await b.drop_text_edges(space, [it["id"] for it in items])
             await b.put_edges(space, list({e["id"]: e for e in all_edges}.values()))
             self.stats["indexed"] += len(items)
         except Exception as e:  # noqa: BLE001

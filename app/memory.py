@@ -294,7 +294,7 @@ class MemoryStore:
                            for o in self._mem[sh]):
                         raise MemoryDuplicate(item_id)
                     it.update(changes, content_key=key)
-                    await hybrid.HYBRID.index(sh, [dict(it)])  # edited text: new vector, new links
+                    await hybrid.HYBRID.index(sh, [dict(it)], edited=True)  # edited text: new vector, new links
                     return normalise(dict(it))
             return None
         async with httpx.AsyncClient(timeout=15) as c:
@@ -320,7 +320,7 @@ class MemoryStore:
         row.pop("space", None)
         row.pop("content_key", None)
         row["created_at"] = _epoch(row["created_at"])
-        await hybrid.HYBRID.index(sh, [dict(row)])  # edited text: new vector, new links
+        await hybrid.HYBRID.index(sh, [dict(row)], edited=True)  # edited text: new vector, new links
         return normalise(row)
 
     def set_local_status(self, sh: str, item_id: str, status: str, by: str | None) -> bool:

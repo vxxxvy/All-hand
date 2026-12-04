@@ -270,3 +270,35 @@ async def test_real_model_end_to_end_recall(monkeypatch):
     assert "vector" in sig.get("m1", {}) and "m2" not in sig
     assert "m1" in {i["id"] for i in memory.recall("كم ميزانية التسويق؟", items, signals=sig)}
 
+
+
+# ============================================================ edit: the graph follows the new text
+async def test_an_edit_removes_the_links_the_old_text_asserted_and_keeps_history():
+    rel = {"e1": {"relations": [{"s": "متجر نفحة", "st": "project", "r": "يورد_من", "o": "مصنع الشرق",
+                                 "ot": "organization"}]}}
+    await _put(SPACE, [_item("e1", "نفحة تشتري العبوات من مصنع الشرق", subject="متجر نفحة", kind="project")], rel)
+    await _put(SPACE, [_item("e0", "نفحة كانت تشتري من مورد محلي", subject="متجر نفحة")])
+    sh = memory.space_hash(SPACE)
+    assert await mh.HYBRID.supersede(sh, ["e0"], "e1")
+    b = mh.HYBRID._local
+    east = mh.entity_id(sh, "organization", "مصنع الشرق")
+    sha0 = (await b.vector_shas(sh, mh.HASH_MODEL, ["e1"]))["e1"]
+    _, sig = await _signals(SPACE, "ما علاقة مصنع الشرق؟")
+    assert sig["e1"]["graph"]["hops"] == 1  # before: reached through what the text says
+
+    await memory.STORE.update(SPACE, "e1", {"content": "نفحة تشتري العبوات من مصنع الغرب"})
+    edges = await b.edges(sh)
+    assert not [e for e in edges if east in (e["src"], e["dst"])]  # the old text's links are gone ...
+    assert [e for e in edges if e["rel"] == "supersedes" and e["src"] == "e1" and e["dst"] == "e0"]  # history stays
+    assert [e for e in edges if e["src"] == "e1" and e["rel"] == "about"]  # the subject is still linked
+    assert (await b.vector_shas(sh, mh.HASH_MODEL, ["e1"]))["e1"] != sha0  # re-embedded from the new text
+    _, sig = await _signals(SPACE, "ما علاقة مصنع الشرق؟")
+    assert "graph" not in sig.get("e1", {})  # ... so graph recall no longer reaches it through them
+
+
+async def test_a_new_item_is_not_treated_as_an_edit():
+    await _put(SPACE, [_item("n1", "مبيعات متجر نفحة 40 ألف ريال", subject="متجر نفحة")])
+    sh = memory.space_hash(SPACE)
+    before = {e["id"] for e in await mh.HYBRID._local.edges(sh)}
+    await _put(SPACE, [_item("n2", "مبيعات مقهى الورد 90 ألف ريال", subject="مقهى الورد")])
+    assert before <= {e["id"] for e in await mh.HYBRID._local.edges(sh)}

@@ -242,3 +242,62 @@ def test_migration_refuses_clearly_when_pgvector_is_in_an_unexpected_schema(pg):
             pg.psql(file=os.path.join(pg_stack.ROOT, "migrations", "004_memory_hybrid.sql"), db=db)
     finally:
         pg.psql(f"drop database if exists {db}", db="postgres")
+
+
+async def test_an_edit_relinks_the_graph_on_postgres_and_keeps_history(use_pg):
+    pg = use_pg
+    sh = memory.space_hash(SPACE)
+    rel = {"q1": {"relations": [{"s": "متجر نفحة", "st": "project", "r": "يورد_من", "o": "مصنع الشرق",
+                                 "ot": "organization"}]}}
+    q1 = _item("q1", "نفحة تشتري العبوات من مصنع الشرق", subject="متجر نفحة", kind="project")
+    q0 = _item("q0", "نفحة كانت تشتري من مورد محلي", subject="متجر نفحة")
+    await memory.STORE.add(SPACE, [q0, q1])
+    await mh.HYBRID.index(sh, [q0, q1], rel)
+    assert await mh.HYBRID.supersede(sh, ["q0"], "q1")
+    east = mh.entity_id(sh, "organization", "مصنع الشرق")
+    assert _count(pg, "memory_edges", f"item_id = 'q1' and (src = '{east}' or dst = '{east}')") >= 1
+    sha0 = pg.psql("select content_sha from public.memory_vectors where item_id = 'q1'")
+
+    assert await memory.STORE.update(SPACE, "q1", {"content": "نفحة تشتري العبوات من مصنع الغرب"})
+    assert _count(pg, "memory_edges", f"src = '{east}' or dst = '{east}'") == 0
+    assert _count(pg, "memory_edges", "src = 'q1' and rel = 'supersedes' and dst = 'q0'") == 1
+    # the subject is still linked (to each entity of that name: identity is type + name, so topic and project)
+    about = pg.psql("select string_agg(distinct e.name, '|') from public.memory_edges g join public.memory_entities e "
+                    "on e.id = g.dst where g.src = 'q1' and g.rel = 'about'")
+    assert about == "متجر نفحة"
+    assert pg.psql("select content_sha from public.memory_vectors where item_id = 'q1'") != sha0
+    sig = await mh.HYBRID.signals(sh, "ما علاقة مصنع الشرق؟", await memory.STORE.list(SPACE))
+    assert "graph" not in sig.get("q1", {})
+
+
+async def test_graph_vector_and_conflicts_survive_a_restart(use_pg, monkeypatch):
+    """What one process wrote, a new process (fresh store, hybrid layer and embedder) recalls with the same why."""
+    sh = memory.space_hash(SPACE)
+    rel = {"r1": {"relations": [{"s": "متجر نفحة", "st": "project", "r": "يورد_من", "o": "مصنع الشرق",
+                                 "ot": "organization"}]}}
+    r1 = _item("r1", "نفحة تشتري العبوات من مصنع الشرق", subject="متجر نفحة", kind="project")
+    r2 = _item("r2", "تأخر الشحن ثلاثة أسابيع في الربع الماضي", subject="مصنع الشرق")
+    r3 = _item("r3", "ميزانية التسويق 5000 ريال", subject="متجر نفحة")
+    await memory.STORE.add(SPACE, [r1, r2, r3])
+    await mh.HYBRID.index(sh, [r1, r2, r3], rel)
+    r4 = _item("r4", "ميزانية التسويق 7000 ريال", subject="متجر نفحة")
+    await memory.STORE.add(SPACE, [r4])
+    await mh.HYBRID.index(sh, [r4])
+    found = await mh.HYBRID.conflicts(sh, [r4], [r3])
+    assert [c for c in found if c["old"] == "r3"]
+    goal = "ما مخاطر متجر نفحة؟"
+    before = await mh.HYBRID.signals(sh, goal, await memory.STORE.list(SPACE))
+
+    monkeypatch.setattr(mh, "HYBRID", mh.Hybrid())  # the restart: nothing kept in process memory
+    monkeypatch.setattr(memory, "STORE", memory.MemoryStore())
+    mh.reset_embedder()
+    items = await memory.STORE.list(SPACE)
+    assert {"r1", "r2", "r3", "r4"} <= {i["id"] for i in items}
+    after = await mh.HYBRID.signals(sh, goal, items)
+    assert after["r2"]["graph"]["hops"] == before["r2"]["graph"]["hops"] == 2
+    assert "vector" in after["r1"]
+    assert mh.HYBRID.status()["backend"] == "postgres" and mh.HYBRID.status()["durable"] is True
+    g = await mh.HYBRID.graph(sh)
+    assert [e for e in g.get("edges", []) if e.get("rel") == "conflicts_with"]
+    hit = {i["id"]: i for i in memory.recall(goal, items, signals=after)}
+    assert "graph" in hit["r2"]["why"]
