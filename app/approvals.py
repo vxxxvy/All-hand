@@ -7,21 +7,27 @@ pending → approved → done | failed | in_doubt, or pending → rejected, unde
 message. in_doubt: the external action may have happened and nothing proves either way (app/admin.py,
 _execute_mail_request); it is final here and never retried automatically.
 
-mail.send adds a durable step before the external effect: approved → executing (start(), fsynced) → done | failed |
+Every kind that executes (all but effect.review, which only records the owner's decision) adds a durable step before
+it acts: approved → executing (start(), fsynced, with a lease longer than the execution budget) → done | failed |
 in_doubt. A process killed in between leaves the request approved or executing; recover_stale() (at startup and every
-minute, app/main.py) closes it once its lease has passed, never by sending again:
-- approved by this code (claim_v=2) but never executing: nothing was sent (the send is attempted only after the
-  executing record is on disk) → failed, with the reason;
-- executing (or approved by older code, which had no executing step): the send may have happened → in_doubt.
+minute, app/main.py) closes it once its lease has passed, per kind, never by executing again:
+- effect.review: nothing executes → done (reviewed, executed: false);
+- approved by this code (claim_v=3; claim_v=2 for mail.send) but never executing: nothing was executed (execution
+  starts only after the executing record is on disk) → failed, with the reason;
+- executing (or approved by older code, which had no executing step for that kind): crash_effect() says whether it can
+  have changed anything outside AGOS. No (browser.session_read; a tool.call whose recorded AND registered side effect
+  is read/compute) → failed (interrupted, no external effect); otherwise (mail, WhatsApp, account registration, tool
+  promotion, any other tool) → in_doubt: the owner decides, nothing is retried.
 A late finish() after recovery keeps the recovered status and only records the late result (owner decides).
 
 Storage: one JSON file next to the vault (`AGOS_REQUESTS_PATH`, default /data/vault/requests.json, mode 600). It is a
 file, not a DB table, so it needs no production migration. Limits: 50 pending requests overall and 3 per run, so a
 public visitor's tasks cannot flood the owner's queue.
 
-Kinds: `email.send` (the original mail flow) and `tool.call` (a tool in the approval tier, see app/tool_registry.py).
-A `tool.call` request stores the tool name, the exact arguments and their sha256; approval executes exactly those
-arguments once, after re-checking that the tool still exists and is not forbidden.
+Kinds: KINDS. A `tool.call` request (a tool in the approval tier, see app/tool_registry.py) stores the tool name, the
+exact arguments and their sha256; approval executes exactly those arguments once, after re-checking that the tool still
+exists and is not forbidden, inside the effects ledger under the request's own slot (approved_call_chain): a guarded
+tool (message / money / write_external) is replayed, never repeated, and an unknown outcome is in_doubt.
 """
 from __future__ import annotations
 
@@ -280,7 +286,7 @@ def claim(req_id: str, actor: str) -> dict:
         if r["status"] != "pending":
             raise ApprovalError("not_pending")
         now = time.time()
-        r.update(status="approved", decided=int(now), decided_by=actor[:20], claim_v=2,
+        r.update(status="approved", decided=int(now), decided_by=actor[:20], claim_v=CLAIM_V,
                  lease_until=round(now + lease_seconds(), 3))
         _save(d)
         return dict(r)
@@ -295,9 +301,11 @@ def lease_seconds() -> float:
         return 300.0
 
 
-def start(req_id: str) -> dict:
+def start(req_id: str, lease_s: float | None = None) -> dict:
     """approved → executing, durably, right before the external effect. Raises ApprovalError("not_approved") if the
-    request is not (any more) approved: then nothing may be sent."""
+    request is not (any more) approved: then nothing may be sent. `lease_s`: the execution budget of this request
+    (above lease_seconds() for long tools, app/admin.py exec_budget), so a live execution is never recovered under
+    it."""
     with _LOCKED():
         d = _load()
         r = next((x for x in d["requests"] if x["id"] == req_id), None)
@@ -306,7 +314,8 @@ def start(req_id: str) -> dict:
         if r["status"] != "approved":
             raise ApprovalError("not_approved")
         now = time.time()
-        r.update(status="executing", started=round(now, 3), lease_until=round(now + lease_seconds(), 3))
+        r.update(status="executing", started=round(now, 3),
+                 lease_until=round(now + max(lease_seconds(), float(lease_s or 0)), 3))
         _save(d)
         return dict(r)
 
@@ -327,12 +336,45 @@ def finish(req_id: str, ok: bool, result: dict, *, in_doubt: bool = False) -> di
         return dict(r)
 
 
-RECOVER_KINDS = ("mail.send",)
+# claim_v: 2 = mail.send has a durable executing step (#511); 3 = every executing kind has one (approvals recovery for
+# all kinds). An "approved" request of claim_v 3 was provably never started: nothing was executed.
+CLAIM_V = 3
+RECOVER_KINDS = tuple(KINDS)
+# What a request left `executing` by a stopped process may have done, per kind (or per tool side effect for
+# tool.call). "none": nothing outside AGOS can have changed (a read or a sandboxed computation) → failed;
+# anything else → in_doubt (the owner decides; never re-executed automatically).
+_NO_EXTERNAL_EFFECT = ("read", "compute")
+
+
+def crash_effect(r: dict) -> str:
+    """'none' if a stopped execution of this request cannot have changed anything outside AGOS, else 'possible'."""
+    kind, p = r.get("kind"), r.get("payload") or {}
+    if kind == "browser.session_read":  # one read-only render with the owner's session
+        return "none"
+    if kind == "tool.call" and p.get("side_effect") in _NO_EXTERNAL_EFFECT:
+        try:  # the request's record AND the tool as registered now must both say so
+            from . import tool_registry
+            spec = tool_registry.get(str(p.get("tool") or ""))
+        except Exception:  # noqa: BLE001 - cannot tell: assume it could have acted
+            return "possible"
+        if spec is not None and spec.side_effect in _NO_EXTERNAL_EFFECT:
+            return "none"
+    return "possible"
+
+
+def _never_started(r: dict) -> bool:
+    """approved (not executing) by code that always records `executing` before acting: nothing was executed."""
+    v = r.get("claim_v") or 0
+    return r["status"] == "approved" and (v >= 3 or (v == 2 and r.get("kind") == "mail.send"))
 
 
 def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> list[dict]:
     """Close the requests a stopped process left open (see the module doc). Never executes or resends anything.
-    Returns the requests it changed."""
+    Returns the requests it changed. Per request whose lease has passed:
+    - a review (effect.review): the owner's decision was recorded by the claim; nothing executes → done;
+    - approved and provably never started (_never_started) → failed, executed: false;
+    - executing (or approved by older code without an executing step for this kind): crash_effect() 'none' →
+      failed (interrupted; no external effect by class); 'possible' → in_doubt."""
     now = time.time() if now is None else now
     changed = []
     with _LOCKED():
@@ -345,14 +387,27 @@ def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> lis
                 lease = (r.get("decided") or 0) + lease_seconds()
             if lease > now:
                 continue
-            if r["status"] == "approved" and r.get("claim_v") == 2:
+            mail = r.get("kind") == "mail.send"
+            if r.get("kind") in REVIEW_ONLY:
+                r.update(status="done", finished=int(now), result={
+                    "reviewed": True, "executed": False, "recovered": True,
+                    "evidence": "a review executes nothing; the decision was recorded when it was claimed"})
+            elif _never_started(r):
+                res = {"error": "interrupted after approval, before execution started", "executed": False,
+                       "recovered": True, "evidence": "no executing record: execution starts only after it"}
+                if mail:
+                    res.update(error="interrupted after approval, before the send was attempted", sent=False,
+                               evidence="no executing record: the send is attempted only after it")
+                r.update(status="failed", finished=int(now), result=res)
+            elif crash_effect(r) == "none":
                 r.update(status="failed", finished=int(now), result={
-                    "error": "interrupted after approval, before the send was attempted", "sent": False,
-                    "recovered": True, "evidence": "no executing record: the send is attempted only after it"})
+                    "error": f"process stopped while {r['status']}", "executed": "interrupted", "recovered": True,
+                    "external_effect": False, "evidence": "read-only or sandboxed: no effect outside AGOS"})
             else:
+                why = (f"process stopped while {r['status']}: the message may have been sent" if mail else
+                       f"process stopped while {r['status']}: the action may have taken effect")
                 r.update(status="in_doubt", finished=int(now), result={
-                    "why": f"process stopped while {r['status']}: the message may have been sent",
-                    "recovered": True, "unclear_answer": "process stopped"})
+                    "why": why, "recovered": True, "unclear_answer": "process stopped"})
             changed.append(dict(r))
         if changed:
             _save(d)

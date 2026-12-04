@@ -62,6 +62,12 @@ class WhatsAppError(Exception):
     pass
 
 
+class WhatsAppUnclear(WhatsAppError):
+    """The request may have reached Meta and the message may have been sent: the outcome is unknown (in_doubt), never
+    "failed" and never retried. Raised after the connection was made (a read timeout, a dropped answer) or on an
+    answer that is not a definite refusal (5xx, 408)."""
+
+
 ERR_AR = {
     "disabled": "واتساب غير مفعّل: أدخل الأسرار الأربعة في الخزنة أولًا.",
     "bad_recipient": "رقم المستلم غير صالح (أرقام فقط بالصيغة الدولية بلا +).",
@@ -426,16 +432,23 @@ async def execute(req: dict) -> dict:
     try:
         async with httpx.AsyncClient(timeout=20, transport=TRANSPORT) as c:
             r = await c.post(url, json=_graph_body(p), headers={"authorization": f"Bearer {token}"})
-    except httpx.HTTPError as e:
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:  # never connected: nothing was sent
         raise WhatsAppError(f"network:{type(e).__name__}") from None
+    except httpx.HTTPError as e:  # connected, then no (complete) answer: the message may have been sent
+        raise WhatsAppUnclear(f"network:{type(e).__name__}") from None
     if r.status_code != 200:
         try:
             err = r.json().get("error") or {}
             detail = f"Graph {r.status_code} code={err.get('code')} {str(err.get('message', ''))[:200]}"
         except ValueError:
             detail = f"Graph {r.status_code}"
+        if r.status_code >= 500 or r.status_code == 408:  # not a definite refusal: it may have been sent
+            raise WhatsAppUnclear(_scrub(detail, token))
         raise WhatsAppError(_scrub(detail, token))
-    mid = ((r.json().get("messages") or [{}])[0] or {}).get("id", "")
+    try:  # 200: Meta accepted the message; an unreadable body does not undo that
+        mid = str(((r.json().get("messages") or [{}])[0] or {}).get("id", ""))
+    except (ValueError, AttributeError, IndexError, TypeError):
+        mid = ""
     with _LOCK:
         d = _load()
         d["sent"].append({"id": _clip(mid, 200), "request": req["id"], "to": p["to"], "type": p["type"],

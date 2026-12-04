@@ -909,45 +909,115 @@ async def execute_request(req_id: str, actor: str) -> dict:
     r = _appr(approvals.claim, req_id, actor)
     if r["kind"] == "mail.send":
         return await _execute_mail_request(r)
+    return await _execute_other_request(r, actor)
+
+
+# Execution budget of a claimed request other than mail.send (asyncio.wait_for), and the lease around it: the lease
+# always ends EXEC_LEASE_MARGIN after the budget, so recover_stale() never takes a live execution for a stopped one.
+EXEC_TIMEOUT = 240.0
+EXEC_LEASE_MARGIN = 60.0
+
+
+def exec_budget(r: dict) -> float:
+    """Seconds a claimed request may execute. tool.call: its contract's whole run (every attempt, the backoffs, and a
+    margin) so the contract's own timeout (which records the ledger slot first) always fires before this one."""
+    if r.get("kind") == "tool.call":
+        from . import tool_contract, tool_registry
+        spec = tool_registry.get(r["payload"].get("tool", ""))
+        if spec is not None:
+            c = tool_contract.contract_of(tool_registry.effective(spec) or spec)
+            n = max(1, c.retry.attempts if c.idempotent else 1)
+            back = sum(c.retry.backoff_s * 2 ** (k - 2) for k in range(2, n + 1))
+            return float(c.timeout_s) * n + back + 30.0
+    return EXEC_TIMEOUT
+
+
+async def _execute_other_request(r: dict, actor: str) -> dict:
+    """A claimed request of any kind but mail.send. Every kind that executes is recorded durably as `executing`
+    (approvals.start) before it does anything, so a stopped process is recovered per kind (approvals.recover_stale:
+    failed when nothing outside AGOS can have changed, in_doubt otherwise) and never executed again. Outcomes:
+    done; failed only with evidence that nothing took effect; in_doubt when the effect is unknown (never retried)."""
+    req_id, kind = r["id"], r["kind"]
+    if kind in approvals.REVIEW_ONLY:  # the owner reviewed it: recorded, nothing is executed
+        return approvals.finish(req_id, True, {"reviewed": True, "executed": False})
+    budget = exec_budget(r)
     try:
-        if r["kind"] == "browser.session_read":  # one read-only render with the owner's authorized session
-            from . import browser_sessions
-            out = await browser_sessions.execute_request(r, actor)
-        elif r["kind"] == "tool.call":  # the stored arguments, once (claim() above is the once)
-            from . import tool_registry
-            ok, out = await tool_registry.execute_approved(r)
-            if not ok:  # recorded as failed by the handler below
-                raise HTTPException(502, out.get("error") or "تعذّر التنفيذ.")
-        elif r["kind"] == "account.register":  # owner-assisted signup: account record + hand-off, never auto-filled
-            from . import accounts
+        approvals.start(req_id, lease_s=budget + EXEC_LEASE_MARGIN)  # durable before anything is executed
+    except approvals.ApprovalError as e:  # recovered, changed meanwhile, or not durable: nothing is executed
+        if str(e) == "store_not_durable":
             try:
-                out = await accounts.execute_registration(r, actor)
-            except accounts.AccountError as e:
-                raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
-        elif r["kind"] == "tool.promote":  # sha256 re-checked; any change cancels the approval
-            from . import toolsmith
-            try:
-                out = toolsmith.promote(r, actor)
-            except toolsmith.ToolsmithError as e:
-                raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
-                                    if str(e) == "hash_mismatch" else str(e)) from e
-        elif r["kind"] in approvals.REVIEW_ONLY:  # the owner reviewed it: recorded, nothing is executed
-            out = {"reviewed": True, "executed": False}
-        elif r["kind"] == "whatsapp.send":
-            from . import whatsapp
-            try:
-                out = await whatsapp.execute(r)
-            except whatsapp.WhatsAppError as e:
-                raise HTTPException(502, whatsapp.ERR_AR.get(str(e), str(e))) from e
-        else:  # pragma: no cover - KINDS is closed
-            raise HTTPException(400, "نوع طلب غير مدعوم.")
-    except HTTPException as e:
-        approvals.finish(req_id, False, {"error": str(e.detail)})
-        raise
-    except Exception as e:  # network errors etc.: recorded, never silently retried
-        approvals.finish(req_id, False, {"error": type(e).__name__})
-        raise HTTPException(502, "تعذّر التنفيذ؛ سُجّل الطلب كفاشل.") from e
+                approvals.finish(req_id, False, {"error": "requests store not durable", "executed": False})
+            except Exception:  # noqa: BLE001 - stays approved: recover_stale() closes it as failed (never started)
+                pass
+        raise HTTPException(409, approvals.ERR_AR.get(str(e), str(e))) from e
+    possible = approvals.crash_effect(r) == "possible"
+
+    def failed(err: str, code: int = 502, **kw):
+        approvals.finish(req_id, False, {"error": err[:1000], **kw})
+        return HTTPException(code, err[:1000])
+
+    def in_doubt(why: str, **kw):
+        approvals.finish(req_id, False, {"why": why[:300], **kw}, in_doubt=True)
+        return HTTPException(409, IN_DOUBT_ACTION_AR)
+
+    try:
+        out = await asyncio.wait_for(_run_kind(r, actor), budget)
+    except _Outcome as o:
+        raise (in_doubt(o.why, **o.extra) if o.unknown else failed(o.why, o.code, **o.extra)) from None
+    except HTTPException as e:  # a handler's own definite refusal (checked before it acted)
+        raise failed(str(e.detail), e.status_code) from None
+    except Exception as e:  # noqa: BLE001 - a timeout or anything unexpected: unknown if it could have acted
+        why = "execution timed out" if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else type(e).__name__
+        if possible:
+            raise in_doubt(why, unclear_answer=why) from e
+        raise failed(f"{why} (read-only: nothing outside AGOS changed)", 502, external_effect=False) from e
     return approvals.finish(req_id, True, out)
+
+
+class _Outcome(Exception):
+    def __init__(self, why: str, unknown: bool, code: int = 502, **extra):
+        super().__init__(why)
+        self.why, self.unknown, self.code, self.extra = why, unknown, code, extra
+
+
+IN_DOUBT_ACTION_AR = ("لا يُعرف إن كان الإجراء قد نُفّذ؛ سُجّل الطلب «نتيجة غير معروفة» ولن يُعاد تنفيذه تلقائيًا. "
+                      "تحقق منه بنفسك ثم قرّر.")
+
+
+async def _run_kind(r: dict, actor: str) -> dict:
+    kind = r["kind"]
+    if kind == "browser.session_read":  # one read-only render with the owner's authorized session
+        from . import browser_sessions
+        return await browser_sessions.execute_request(r, actor)
+    if kind == "tool.call":  # the stored arguments, once (claim() is the once), through the contract and ledger
+        from . import tool_registry
+        ok, out = await tool_registry.execute_approved(r)
+        if ok:
+            return out
+        extra = {k: out[k] for k in ("tool", "status", "effect_key") if out.get(k)}
+        raise _Outcome(out.get("error") or "تعذّر التنفيذ.", out.get("outcome") == "in_doubt", **extra)
+    if kind == "account.register":  # owner-assisted signup: account record + hand-off, never auto-filled
+        from . import accounts
+        try:
+            return await accounts.execute_registration(r, actor)
+        except accounts.AccountError as e:
+            raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
+    if kind == "tool.promote":  # sha256 re-checked; any change cancels the approval
+        from . import toolsmith
+        try:
+            return toolsmith.promote(r, actor)
+        except toolsmith.ToolsmithError as e:
+            raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
+                                if str(e) == "hash_mismatch" else str(e)) from e
+    if kind == "whatsapp.send":
+        from . import whatsapp
+        try:
+            return await whatsapp.execute(r)
+        except whatsapp.WhatsAppUnclear as e:  # it may have been sent: never "failed", never resent
+            raise _Outcome(str(e), True, unclear_answer=str(e)[:200], sent="unknown") from None
+        except whatsapp.WhatsAppError as e:
+            raise _Outcome(whatsapp.ERR_AR.get(str(e), str(e)), False, sent=False) from None
+    raise HTTPException(400, "نوع طلب غير مدعوم.")  # pragma: no cover - KINDS is closed
 
 
 def request_message_id(req_id: str) -> str:
