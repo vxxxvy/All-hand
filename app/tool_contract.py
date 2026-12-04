@@ -131,6 +131,15 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  auth={"kind": "owner_session", "names": ["owner (admin gate) + Google account in the vault"]},
                  output={"type": "text", "verifier": "text_not_error",
                          "note": "receipt: accepted (Gmail id) or confirmed (the message is in SENT)"})),
+    # an approved mail.send (app/admin.py _execute_mail_request): the stored payload of one executing request, by id
+    # and payload hash, through the effects ledger under a key derived from the request id; never offered to an agent
+    "approved_mail_send": ({"type": "object", "required": ["request_id", "payload_sha"], "properties": {
+        "request_id": {"type": "string", "pattern": r"^req_[0-9a-f]{6,40}$"},
+        "payload_sha": {"type": "string", "pattern": r"^[0-9a-f]{64}$"}}},
+        Contract("1", timeout_s=140, idempotent=False, limits=Limits(1_000, 8_000, 3),
+                 auth={"kind": "owner_approval", "names": ["owner approval (AGOS Requests) + Google account in the vault"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: request_id, effect_key, Message-ID, accepted or confirmed"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
@@ -470,6 +479,7 @@ async def run(spec, args, runner) -> str:
                         held_by=led["row"]["key"][:16])
     attempts = max(1, c.retry.attempts if c.idempotent else 1)
     text, status, facts = "", "error", {}
+    active = effects.ACTIVE.set((led["key"], spec.name) if led else None)  # the recorded slot, for this call only
     try:
         text, status, facts = await _attempts(spec, c, args, runner, entry, attempts)
     except asyncio.CancelledError:
@@ -477,6 +487,8 @@ async def run(spec, args, runner) -> str:
             await asyncio.shield(effects.finish(led["key"], "cancelled", ""))
         done("error", "", error="cancelled")
         raise
+    finally:
+        effects.ACTIVE.reset(active)
     if led:
         ambiguous = status == "error" and (bool(facts.get("exception")) or spec.is_mcp)
         try:

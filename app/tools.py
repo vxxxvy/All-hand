@@ -1072,6 +1072,13 @@ async def _owner_mail_self_test(spec) -> str:
     return await admin.mail_self_test(spec if isinstance(spec, dict) else {})
 
 
+async def _approved_mail_send(spec) -> str:
+    """Builtin behind an approved mail.send (only app/admin.py _execute_mail_request reaches it, through the registry,
+    the contract and the effects ledger). Returns the receipt as JSON text, or an error text (nothing was sent)."""
+    from . import admin
+    return await admin.approved_mail_send(spec if isinstance(spec, dict) else {})
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1105,6 +1112,8 @@ TOOLS = {
                          "desc": "طلب تسجيل حساب جديد في خدمة، فقط إن أذن المالك بها في سياسة التسجيل وبهوية سمح بها. يُسجَّل طلب في «طلبات AGOS» ولا يُنشأ شيء قبل موافقته، ثم يكمل المالك النموذج والشروط وأي تحقق بنفسه. المدخل: {\"spec\": {\"service\": \"example.com\", \"identifier\": \"owner@example.com\", \"purpose\": \"...\"}}"},
     "owner_mail_self_test": {"fn": _owner_mail_self_test, "arg": "spec",
                              "desc": "اختبار بريد المالك: رسالة واحدة من حساب Google المربوط إلى الحساب نفسه. للمالك وحده من لوحة المالك؛ لا تُعرض على الوكلاء."},
+    "approved_mail_send": {"fn": _approved_mail_send, "arg": "spec",
+                           "desc": "إرسال بريد وافق عليه المالك في «طلبات AGOS»، عبر سجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1130,7 +1139,7 @@ async def call_builtin(name: str, args) -> str:
         return await ask_owner(args if isinstance(args, dict) and "question" in args else (val or {}))
     if name == "request_email":
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
-    if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test"):
+    if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:

@@ -127,7 +127,8 @@ async def _notify(subject: str, body: str) -> None:
     if not acct.get("email"):
         return
     try:
-        await admin.gmail_send(acct["email"], subject, body)
+        with admin.unledgered_mail("monitor_alert_mail"):  # declared and audited; behind the ledger in phase 1.7
+            await admin.gmail_send(acct["email"], subject, body)
         STATE["alerts_sent"] += 1
     except Exception:  # noqa: BLE001
         STATE["alert_errors"] += 1

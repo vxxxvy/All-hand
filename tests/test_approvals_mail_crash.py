@@ -55,6 +55,11 @@ if point == "after_claim":
     approvals.start = lambda *a, **k: die()
 if point == "before_finish":
     approvals.finish = lambda *a, **k: die()
+if point == "before_ledger_result":  # Gmail accepted, the ledger has not recorded the result yet
+    from app import effects
+    async def _die(*a, **k):
+        die()
+    effects.finish = _die
 asyncio.run(admin.execute_request(req_id, "owner"))
 print("NOT KILLED")
 '''
@@ -73,6 +78,7 @@ def _kept(path):
     ("before_send", "executing", "in_doubt"),
     ("after_accept", "executing", "in_doubt"),
     ("before_finish", "executing", "in_doubt"),
+    ("before_ledger_result", "executing", "in_doubt"),
 ])
 def test_killed_mid_execution_is_recovered_never_resent(env, monkeypatch, tmp_path, point, on_disk, recovered):  # noqa: F811
     _connect()
@@ -83,7 +89,7 @@ def test_killed_mid_execution_is_recovered_never_resent(env, monkeypatch, tmp_pa
                        "PYTHONPATH": ROOT}, capture_output=True, text=True, timeout=60)
     assert p.returncode == -signal.SIGKILL, (p.returncode, p.stdout, p.stderr[-2000:])
     n_kept = len(_kept(kept))
-    assert n_kept == (1 if point in ("after_accept", "before_finish") else 0)
+    assert n_kept == (1 if point in ("after_accept", "before_finish", "before_ledger_result") else 0)
     assert approvals.get(r["id"])["status"] == on_disk  # what the killed process left behind
 
     # a new process: the parent stands in for the restarted app; its Gmail would accept any send
@@ -109,6 +115,22 @@ def test_killed_mid_execution_is_recovered_never_resent(env, monkeypatch, tmp_pa
         again = c.post(f"/api/admin/requests/{r['id']}/approve", headers=H)
         assert again.status_code == 409  # never executed again
     assert not sends and len(_kept(kept)) == n_kept  # no second message, ever
+
+    # the requests file is rolled back (backup restore) and the owner approves again: the effects ledger, keyed by
+    # the request id, still holds the slot once the killed process may have started the send
+    from tests.test_mail_send_ledger import _back_to_pending
+    _back_to_pending(r["id"])
+    with TestClient(app) as c:
+        again = c.post(f"/api/admin/requests/{r['id']}/approve", headers=H)
+    if point == "after_claim":  # nothing was started in the ledger: this is the one and only send
+        assert again.status_code == 200 and len(sends) == 1 and n_kept == 0
+    elif point == "before_finish":  # the ledger recorded the receipt before the kill: replayed, not resent
+        st = approvals.get(r["id"])
+        assert again.status_code == 200 and st["status"] == "done" and st["result"]["replayed"] is True
+        assert st["result"]["request_id"] == r["id"] and not sends and len(_kept(kept)) == n_kept
+    else:
+        assert again.status_code == 409 and approvals.get(r["id"])["status"] == "in_doubt"
+        assert not sends and len(_kept(kept)) == n_kept
 
 
 def test_a_live_execution_is_not_recovered_under_it(env, monkeypatch):  # noqa: F811

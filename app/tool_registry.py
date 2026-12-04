@@ -107,10 +107,20 @@ BUILTIN_POLICY = {
     # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
     # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
     "owner_mail_self_test": ("message", "approval"),
+    # an approved mail.send (AGOS Requests): the owner's approval is the approval (native), no role has it; it runs
+    # only through tool_contract.run and the effects ledger under a key derived from the request id (app/admin.py)
+    "approved_mail_send": ("message", "approval"),
 }
-NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test")
+# Declared external effects that do NOT yet go through the effects ledger. Listed in the tools page/manifest and every
+# use is audited (event unledgered_send); admin.gmail_send refuses any send that is neither in a ledger slot nor here.
+UNLEDGERED_EFFECTS = {
+    "monitor_alert_mail": {"side_effect": "message", "via": "app/monitor.py _notify (self-addressed alert mail)",
+                           "status": "outside the effects ledger until roadmap phase 1.7 (next PR)"},
+}
+NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
+                   "approved_mail_send")
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
-                "owner_mail_self_test")
+                "owner_mail_self_test", "approved_mail_send")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:
