@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 
 import httpx
 import ops_env
@@ -955,3 +956,143 @@ def test_unverifiable_row_content_is_not_trusted_by_field_name_or_position(kms, 
     inv = key_migration.inventory(ack_effects=True)
     u = {x["id"]: x for x in inv["operations"]["unverifiable"]}
     assert u[s["bad"]]["quarantine"] == "bad_record" and inv["safe_to_close"] is False
+
+
+# ------------------------------------------------------------------ independent final review of PR #504 (F1-F5)
+# None of these call ka.clear_cache() before asserting: that call is what hid the cache window from the tests (F4).
+def _accounts_save(d):
+    with accounts._LOCK:
+        accounts._save(d)
+
+
+def _accounts_load():
+    with accounts._LOCK:
+        return accounts._load()
+
+
+def test_keyring_restored_without_the_domain_never_writes_under_an_orphan_key(kms):
+    """F1: the keyring is restored from a backup taken before the domain existed, while the process runs. The next
+    write must go under a key that the keyring holds, so the data survives the cache expiring or a restart."""
+    _accounts_save({"version": 1, "accounts": {"a1": {"service": "x"}}})  # creates K1 and caches its unwrap
+    d = ka._kr_load()
+    k1_wrapped = d["domains"].pop("agos-accounts-v1")["wrapped"]
+    ka._kr_save(d)
+    _accounts_save({"version": 1, "accounts": {"a2": {"service": "y"}}})
+    e = ka._kr_load()["domains"].get("agos-accounts-v1")
+    assert e is not None and e["wrapped"] != k1_wrapped  # a new key, persisted before it was used
+    ka.clear_cache()  # = the cache expired / the process restarted
+    assert _accounts_load()["accounts"] == {"a2": {"service": "y"}}
+
+
+def test_another_process_recreating_the_domain_key_is_followed_at_once(kms):
+    """F1: the keyring was lost and another process (no cache) created the domain anew (K2). This process, with K1's
+    unwrap still cached, must write under K2: the cache is bound to the wrapped value it was computed from."""
+    _accounts_save({"version": 1, "accounts": {}})  # this process caches K1
+    os.remove(ka.keyring_path())
+    mine = dict(ka._CACHE)
+    ka._CACHE.clear()
+    _accounts_save({"version": 1, "accounts": {"b": {"service": "other"}}})  # the other process: creates K2
+    ka._CACHE.clear()
+    ka._CACHE.update(mine)  # back to this process, K1 still cached
+    _accounts_save({"version": 1, "accounts": {"a": {"service": "mine"}}})
+    ka.clear_cache()
+    assert _accounts_load()["accounts"] == {"a": {"service": "mine"}}  # written under K2, readable by anyone
+
+
+def test_a_revoked_data_token_takes_effect_within_the_cache_bound(kms, monkeypatch):
+    """F4: the documented bound (DOMAIN_CACHE_S) is asserted without clearing the cache."""
+    _accounts_save({"version": 1, "accounts": {"a": {"service": "s"}}})
+    kms.deny_data(monkeypatch)
+    assert _accounts_load()["accounts"]  # inside the window: still served, as documented
+    t = time.monotonic() + ka.DOMAIN_CACHE_S + 1
+    monkeypatch.setattr(ka.time, "monotonic", lambda: t)
+    with pytest.raises((accounts.AccountError, vault.VaultError), match="kms_denied|accounts_unreadable"):
+        _accounts_load()
+    with pytest.raises((accounts.AccountError, vault.VaultError)):
+        _accounts_save({"version": 1, "accounts": {}})
+
+
+def test_removing_the_closure_stops_domain_keys_at_once(kms):
+    """The closure gate runs on every call, cache or not."""
+    _accounts_save({"version": 1, "accounts": {"a": {"service": "s"}}})
+    os.remove(ka.closure_path())
+    with pytest.raises(vault.VaultError, match="legacy_closure_unattested"):
+        vault.subkey(b"agos-accounts-v1")
+
+
+def test_effects_mac_key_follows_revocation_and_the_closure_gate(kms, monkeypatch):
+    """F2: the effects ledger's MAC key is not kept for the life of the process in external mode."""
+    k1, id1 = effects._mac_key()
+    assert effects._mac_key() == (k1, id1)
+    os.remove(ka.closure_path())  # the gate closes: no ledger, at once
+    with pytest.raises(effects.LedgerUnavailable):
+        effects._mac_key()
+    assert key_migration.close_check(attest=True, ack_effects=False)["safe_to_close"] is True
+    assert effects._mac_key() == (k1, id1)
+    kms.deny_data(monkeypatch)  # revoked: no ledger once the bound has passed
+    t = time.monotonic() + ka.DOMAIN_CACHE_S + 1
+    monkeypatch.setattr(ka.time, "monotonic", lambda: t)
+    with pytest.raises(effects.LedgerUnavailable):
+        effects._mac_key()
+
+
+def test_closure_without_postgres_is_refused_by_a_runtime_that_uses_postgres(kms, monkeypatch):
+    """F3: attested from a shell without the Postgres settings (telegram_state/run_effects never inventoried)."""
+    vault.put("BRAVE_API_KEY", VALUE)
+    with open(ka.closure_path(), encoding="utf-8") as f:
+        assert json.load(f)["stores"] == {"postgres": False}
+    monkeypatch.setattr(store, "URL", "http://db.example:3000")
+    monkeypatch.setattr(store, "KEY", "k")
+    with pytest.raises(vault.VaultError, match="legacy_closure_scope"):
+        vault.access("BRAVE_API_KEY", "owner", "t")
+    monkeypatch.setattr(store, "URL", "")
+    assert vault.access("BRAVE_API_KEY", "owner", "t") == VALUE
+
+
+def test_closure_for_another_database_is_refused(kms, monkeypatch):
+    """F3: the attestation names the database it inventoried (a hash of its URL)."""
+    vault.put("BRAVE_API_KEY", VALUE)
+    with open(ka.closure_path(), encoding="utf-8") as f:
+        good = json.load(f)
+    monkeypatch.setattr(store, "URL", "http://db-a.example:3000")
+    monkeypatch.setattr(store, "KEY", "k")
+    a = {**good, "stores": ka._stores_scope()}
+    with ka.maintenance():
+        a["mac"] = ka.TransitIntegrity().mac(ka._closure_body(a))
+    with open(ka.closure_path(), "w", encoding="utf-8") as f:
+        json.dump(a, f)
+    assert vault.access("BRAVE_API_KEY", "owner", "t") == VALUE  # signed for db-a, running on db-a
+    monkeypatch.setattr(store, "URL", "http://db-b.example:3000")
+    with pytest.raises(vault.VaultError, match="legacy_closure_scope"):
+        vault.access("BRAVE_API_KEY", "owner", "t")
+
+
+def test_closure_without_a_stores_field_is_refused(kms):
+    """F3: an attestation from before this field existed is not trusted (it cannot say what it covered)."""
+    vault.put("BRAVE_API_KEY", VALUE)
+    with open(ka.closure_path(), encoding="utf-8") as f:
+        d = json.load(f)
+    d.pop("stores")
+    with ka.maintenance():
+        d["mac"] = ka.TransitIntegrity().mac(ka._closure_body(d))
+    with open(ka.closure_path(), "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    with pytest.raises(vault.VaultError, match="legacy_closure_scope"):
+        vault.access("BRAVE_API_KEY", "owner", "t")
+
+
+def test_a_replaced_closure_with_the_same_size_and_mtime_is_verified_again(kms):
+    """F5: the verification cache is keyed by the content, not by (size, mtime)."""
+    vault.put("BRAVE_API_KEY", VALUE)
+    p = ka.closure_path()
+    assert vault.access("BRAVE_API_KEY", "owner", "t") == VALUE  # verified and cached
+    st = os.stat(p)
+    with open(p, encoding="utf-8") as f:
+        raw = f.read()
+    flipped = raw.replace('"safe_to_close": true', '"safe_to_close": fals')  # same length, now unsigned content
+    assert len(flipped) == len(raw) and flipped != raw
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(flipped)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))  # touch -r: same size, same mtime
+    with pytest.raises(vault.VaultError, match="legacy_closure_invalid"):
+        vault.access("BRAVE_API_KEY", "owner", "t")

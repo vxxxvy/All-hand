@@ -114,12 +114,21 @@ def mac_key_path() -> str:
 def _mac_key() -> tuple[bytes, str]:
     from . import key_authority  # noqa: PLC0415
     kek = os.environ.get("AGOS_BYOK_KEK", "")
-    if key_authority.external():  # the effects domain key from the keyring (data authority); the KEK is not used
-        src = "ext:" + key_authority.env_name() + ":" + key_authority.keyring_path()
+    if key_authority.external():
+        # The effects domain key from the keyring (data authority); the KEK is not used. It is fetched on every call,
+        # never kept here: key_authority.domain_key applies the closure gate, reads the keyring entry, and caches the
+        # unwrap for at most DOMAIN_CACHE_S, bound to the wrapped value. A process-lifetime copy here bypassed all
+        # three (independent review of PR #504, F2).
+        from . import vault  # noqa: PLC0415
+        try:
+            k = vault.subkey(MAC_INFO)
+        except vault.VaultError as e:  # authority unreachable or gate closed: no ledger rather than an unkeyed one
+            raise LedgerUnavailable("effects hmac key unavailable") from e
+        return k, hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12]
     else:
         src = "kek:" + hashlib.sha256(kek.encode()).hexdigest()[:12] if len(kek) >= 32 else "file:" + mac_key_path()
     if _MAC.get("src") != src:
-        if src.startswith(("kek:", "ext:")):
+        if src.startswith("kek:"):
             from . import vault  # noqa: PLC0415
             try:
                 k = vault.subkey(MAC_INFO)

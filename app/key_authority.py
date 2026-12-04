@@ -371,36 +371,54 @@ def domain_key(info: bytes, *, create: bool = True) -> bytes | None:
     """External mode: the random 256-bit key of one encrypted store, created once and kept only wrapped. The
     wrapped key is bound (AAD) to the domain and the environment, so it cannot be swapped with another domain's.
     create=False (every decryption, the dry-run inventory): only an existing key is unwrapped; None when the domain
-    has none yet. Nothing is written: no keyring entry, no lock file."""
+    has none yet. Nothing is written: no keyring entry, no lock file.
+
+    The keyring entry is read on every call (a local file). Only the unwrap is cached, keyed by the wrapped value
+    itself (independent review of PR #504, F1). If the keyring is replaced, restored or lost, or another process
+    created the domain anew, the entry differs. The cache can then never hand out a key that the keyring does not
+    hold, and data is never written under a key that is persisted nowhere."""
     dom = info.decode()
-    a = data_authority()
-    ck = (env_name(), a.key_id(), dom, keyring_path())
+    a = data_authority()  # the closure gate, on every call
+    ad = aad("domain-key", domain=dom)
+    with read_lock(keyring_path() + ".lock"):
+        e = _kr_load()["domains"].get(dom)
+    if e is None and not create:
+        return None
+    if e is None:
+        with _kr_locked():
+            d = _kr_load()
+            e = d["domains"].get(dom)
+            if e is None:
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                k = AESGCM.generate_key(bit_length=256)
+                e = {"kid": a.key_id(), "wrapped": a.wrap(k, ad), "created": int(time.time())}
+                d["domains"][dom] = e
+                _kr_save(d)
+                _cache_put(a, dom, e["wrapped"], k)
+                return k
+    return _unwrap_cached(a, dom, str(e["wrapped"]), ad)
+
+
+def _cache_key(a, dom: str, wrapped: str) -> tuple:
+    return (env_name(), a.key_id(), dom, keyring_path(), hashlib.sha256(wrapped.encode()).hexdigest())
+
+
+def _cache_put(a, dom: str, wrapped: str, k: bytes) -> None:
+    with _CACHE_LOCK:
+        _CACHE[_cache_key(a, dom, wrapped)] = (k, time.monotonic() + DOMAIN_CACHE_S)
+
+
+def _unwrap_cached(a, dom: str, wrapped: str, ad: bytes) -> bytes:
+    """The plaintext of exactly this wrapped value: from the cache for at most DOMAIN_CACHE_S (the documented bound on
+    how late a revoked data token takes effect), else unwrapped by the authority."""
+    ck = _cache_key(a, dom, wrapped)
     with _CACHE_LOCK:
         hit = _CACHE.get(ck)
         if hit and hit[1] > time.monotonic():
             return hit[0]
-    ad = aad("domain-key", domain=dom)
-    if not create:
-        with read_lock(keyring_path() + ".lock"):
-            e = _kr_load()["domains"].get(dom)
-        if e is None:
-            return None
-        k = a.unwrap(e["wrapped"], ad)
-        with _CACHE_LOCK:
-            _CACHE[ck] = (k, time.monotonic() + DOMAIN_CACHE_S)
-        return k
-    with _kr_locked():
-        d = _kr_load()
-        e = d["domains"].get(dom)
-        if e is None:
-            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-            k = AESGCM.generate_key(bit_length=256)
-            d["domains"][dom] = {"kid": a.key_id(), "wrapped": a.wrap(k, ad), "created": int(time.time())}
-            _kr_save(d)
-        else:
-            k = a.unwrap(e["wrapped"], ad)
-    with _CACHE_LOCK:
-        _CACHE[ck] = (k, time.monotonic() + DOMAIN_CACHE_S)
+        _CACHE.pop(ck, None)
+    k = a.unwrap(wrapped, ad)
+    _cache_put(a, dom, wrapped, k)
     return k
 
 
@@ -700,12 +718,22 @@ def _closure_body(d: dict) -> bytes:
     return b"agos-legacy-closure|" + canon({k: v for k, v in d.items() if k != "mac"})
 
 
+def _stores_scope() -> dict:
+    """Which shared stores this process uses: the attestation names them, and the runtime refuses an attestation that
+    did not inventory a store it uses (independent review of PR #504, F3). An inventory run from a shell without
+    the Postgres settings skipped telegram_state and run_effects, and its attestation was still accepted."""
+    from . import store  # noqa: PLC0415
+    if not store.enabled():
+        return {"postgres": False}
+    return {"postgres": True, "postgres_url_sha256": hashlib.sha256(store.URL.rstrip("/").encode()).hexdigest()[:24]}
+
+
 def write_closure(inventory_sha: str, summary: dict) -> dict:
     """Signed by the integrity authority. Written only by app/key_migration.py after an inventory with no blocker."""
     with maintenance():
         d = {"schema": CLOSURE_SCHEMA, "env": env_name(), "data_key": TransitData().key_id(),
              "integrity_key": TransitIntegrity().key_id(), "at": int(time.time()), "safe_to_close": True,
-             "inventory_sha256": inventory_sha, "summary": summary}
+             "inventory_sha256": inventory_sha, "summary": summary, "stores": _stores_scope()}
         d["mac"] = TransitIntegrity().mac(_closure_body(d))
     p = closure_path()
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p) or ".", prefix=".closure.")
@@ -728,23 +756,30 @@ def closure_status() -> tuple[bool, str]:
     verifies at the integrity authority. Cached per file version (size, mtime)."""
     p = closure_path()
     try:
-        st = os.stat(p)
+        with open(p, "rb") as f:
+            raw = f.read()
     except FileNotFoundError:
         return False, "legacy_closure_unattested"
-    ck = (p, st.st_size, st.st_mtime_ns, env_name())
+    t = TransitIntegrity()
+    scope = _stores_scope()
+    # Cached by the file's content, not its size and mtime (F5), and by the keys and the stores in use.
+    ck = (p, hashlib.sha256(raw).hexdigest(), env_name(), TransitData().key_id(), t.key_id(), canon(scope))
     if _CLOSURE_OK.get("k") == ck:
         return True, "attested"
     try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
+        d = json.loads(raw)
     except ValueError:
         return False, "legacy_closure_invalid"
-    t = TransitIntegrity()
+    if not isinstance(d, dict):
+        return False, "legacy_closure_invalid"
     if (d.get("schema") != CLOSURE_SCHEMA or d.get("env") != env_name() or d.get("safe_to_close") is not True
             or d.get("data_key") != TransitData().key_id() or d.get("integrity_key") != t.key_id()):
         return False, "legacy_closure_invalid"
     if not t.verify(_closure_body(d), str(d.get("mac") or "")):
         return False, "legacy_closure_invalid"
+    st = d.get("stores")
+    if not isinstance(st, dict) or (scope["postgres"] and st != scope):
+        return False, "legacy_closure_scope"  # the inventory did not cover a store this process uses (or another DB)
     _CLOSURE_OK["k"] = ck
     return True, "attested"
 
