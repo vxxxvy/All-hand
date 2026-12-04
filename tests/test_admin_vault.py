@@ -144,5 +144,60 @@ def test_google_oauth_pkce_mail_and_disconnect(env, monkeypatch):
 
 def test_health_does_not_leak(env):
     vault.put("GITHUB_TOKEN", "ghp_LEAKCHECK")
-    h = TestClient(app).get("/health").json()
+    c = TestClient(app)
+    assert c.get("/health").json() == {"status": "ok"}  # public: the minimum, nothing about the vault
+    h = c.get("/api/admin/health", headers=H).json()
     assert h["vault"]["enabled"] and h["admin"] and "ghp_LEAKCHECK" not in json.dumps(h)
+
+
+# ------------------------------------------------------------------ public /health vs owner diagnostics (audit B-2/B-3)
+def test_public_health_exposes_only_status_even_with_live_state(env, monkeypatch):
+    """Everything the old public /health showed is present in the process (run ids waiting to resume, a provider
+    error with a host name, a search error, vault entries, the ledger): none of it is in the public answer."""
+    from app import main, resumer, tools
+    monkeypatch.setitem(tools.STATS, "tavily_last_error", "HTTPStatusError: 432 quota for key tvly-LEAK at api.tavily")
+    monkeypatch.setattr(resumer, "status", lambda: {"enabled": True, "resumed": ["run_LEAKRUNID1"],
+                                                    "waiting": ["run_LEAKRUNID2"]})
+    monkeypatch.setattr(main, "llm_holds", lambda: {"https://provider.LEAKHOST/v1": {"kind": "quota", "until": 1}})
+    vault.put("GITHUB_TOKEN", "ghp_LEAKCHECK")
+    c = TestClient(app)
+    r = c.get("/health")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+    for leak in ("LEAK", "run_", "tavily", "vault", "effects", "uptime", "runs_live", "monitor", "admin", "build"):
+        assert leak not in r.text
+    d = c.get("/api/admin/health", headers=H).json()  # the owner still sees all of it
+    assert d["auto_resume"]["waiting"] == ["run_LEAKRUNID2"] and "LEAKHOST" in json.dumps(d["model_holds"])
+    assert d["search"]["tavily_last_error"].startswith("HTTPStatusError") and "ghp_LEAKCHECK" not in json.dumps(d)
+
+
+def test_health_details_requires_the_owner(env, monkeypatch):
+    c = TestClient(app)
+    assert c.get("/api/admin/health").status_code == 401
+    assert c.get("/api/admin/health", headers={"x-admin-code": "wrong-code-0123456789"}).status_code == 401
+    for _ in range(admin.FAIL_MAX):
+        c.get("/api/admin/health", headers={"x-admin-code": "wrong-code-0123456789"})
+    assert c.get("/api/admin/health", headers=H).status_code == 429  # same lockout as every admin route
+    admin._FAILS.clear()
+    assert c.get("/api/admin/health", headers=H).status_code == 200
+
+
+def test_health_details_reports_the_build_commit(env, monkeypatch):
+    c = TestClient(app)
+    monkeypatch.delenv("AGOS_BUILD_COMMIT", raising=False)
+    assert c.get("/api/admin/health", headers=H).json()["build"]["commit"] == "unknown"
+    monkeypatch.setenv("AGOS_BUILD_COMMIT", "69c7a8240c66dfd97b88c1a632eb6f2d939f824d")
+    assert c.get("/api/admin/health", headers=H).json()["build"]["commit"] == "69c7a8240c66dfd97b88c1a632eb6f2d939f824d"
+    monkeypatch.setenv("AGOS_BUILD_COMMIT", "<script>x</script>")
+    assert c.get("/api/admin/health", headers=H).json()["build"]["commit"] == "unknown"  # never echoed unchecked
+    assert "build" not in c.get("/health").json()
+
+
+def test_every_ui_reads_diagnostics_from_the_owner_route():
+    """The three UIs (classic app.js, shell.js, the built v4 bundle) read details from /api/admin/health and use
+    the public /health only as a liveness fallback: a UI left on /health would silently show nothing."""
+    import glob
+    root = os.path.join(os.path.dirname(__file__), "..", "web")
+    bundles = glob.glob(os.path.join(root, "v4", "assets", "index-*.js"))
+    assert len(bundles) == 1, bundles
+    for p in [os.path.join(root, "app.js"), os.path.join(root, "shell.js"), bundles[0]]:
+        assert "/api/admin/health" in open(p, encoding="utf-8").read(), p

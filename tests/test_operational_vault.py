@@ -164,8 +164,16 @@ def test_there_is_no_unchecked_read_path():
     import ast
     assert not hasattr(vault, "get")
     allowed = {"access", "read", "exists", "put", "rotate", "revoke", "delete", "set_policy", "describe", "listing",
-               "audit", "access_log", "status", "expiring", "configured", "fingerprint", "path", "subkey", "redact",
-               "readers_of", "remember", "VaultError", "MAX_VALUE", "KNOWN", "PRINCIPAL"}
+               "audit", "access_log", "status", "expiring", "configured", "fingerprint", "path", "subkey", "subkeys", "redact",
+               "readers_of", "remember", "VaultError", "MAX_VALUE", "KNOWN", "PRINCIPAL",
+               # maintenance (app/key_migration.py only): re-encrypt in place, audited, return counts, never values
+               # (tests/test_key_authority.py::test_maintenance_paths_return_no_values)
+               "migrate_to_envelope", "rewrap_all",
+               # read-only key inventory (app/key_migration.py only): classifies entries, returns counts and names
+               "inventory", "file_mark",
+               # rollback anchor (app/anchor.py CLI only, ADR-0002): seal now / the owner's explicit acceptance of
+               # a restore; audited, return the anchor head or a receipt, never a value
+               "anchor_init", "accept_restore"}
     for p in _app_files():
         if p.endswith(os.path.join("app", "vault.py")):
             src = open(p, encoding="utf-8").read()

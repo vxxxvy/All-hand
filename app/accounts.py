@@ -79,10 +79,15 @@ def _load() -> dict:
             raw = f.read()
     except FileNotFoundError:
         return {"version": 1, "accounts": {}}
-    try:
-        d = json.loads(AESGCM(_key()).decrypt(raw[:12], raw[12:], b"agos-accounts"))
-    except (InvalidTag, ValueError) as e:
-        raise AccountError("accounts_unreadable") from e
+    d = None
+    for k in vault.subkeys(KEY_INFO):  # current key, then the legacy one inside the migration window
+        try:
+            d = json.loads(AESGCM(k).decrypt(raw[:12], raw[12:], b"agos-accounts"))
+            break
+        except (InvalidTag, ValueError):
+            continue
+    if d is None:
+        raise AccountError("accounts_unreadable")
     d.setdefault("accounts", {})
     return d
 

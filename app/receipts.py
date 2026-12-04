@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
-import hmac
 import json
 import time
 from types import MappingProxyType
@@ -69,8 +68,13 @@ class LedgerBroken(Exception):
 class Ledger:
     """Append-only. add() returns a read-only view; export() returns plain copies for storage."""
 
-    def __init__(self, run_id: str, stored: list | None = None, *, mac_key: bytes | None = None):
+    def __init__(self, run_id: str, stored: list | None = None, *, mac_key=None):
+        """mac_key: None (unkeyed run ledger), raw key bytes (local HMAC), or a signer object with
+        mac(msg) -> str and verify(msg, tag) -> bool (app/key_authority.py: the external integrity authority)."""
         self.run_id = run_id
+        if isinstance(mac_key, (bytes, bytearray)):
+            from .key_authority import LocalIntegrity  # noqa: PLC0415
+            mac_key = LocalIntegrity(bytes(mac_key))
         self._mac_key = mac_key
         self._items: list[dict] = []
         for rec in stored or []:
@@ -109,13 +113,16 @@ class Ledger:
         for k, rec in enumerate(self._items, 1):
             if rec.get("seq") != k or rec.get("prev") != prev or digest(rec) != rec.get("hash"):
                 return False, k
-            if self._mac_key and not hmac.compare_digest(str(rec.get("mac") or ""), self._mac(rec["hash"])):
+            if self._mac_key and not self._mac_key.verify(self._msg(rec["hash"]), str(rec.get("mac") or "")):
                 return False, k  # the chain was rebuilt (or a receipt added) without the key
             prev = rec["hash"]
         return True, None
 
+    def _msg(self, h: str) -> bytes:
+        return f"agos-receipt|{self.run_id}|{h}".encode()
+
     def _mac(self, h: str) -> str:
-        return hmac.new(self._mac_key, f"agos-receipt|{self.run_id}|{h}".encode(), hashlib.sha256).hexdigest()
+        return self._mac_key.mac(self._msg(h))
 
     @property
     def keyed(self) -> bool:

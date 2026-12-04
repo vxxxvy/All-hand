@@ -200,7 +200,10 @@ $("#followGoal").addEventListener("keydown", (e) => { if (e.key === "Enter" && (
 const HEALTH = {hold: null, until: "", ok: null};
 async function checkHealth() {
   try {
-    const r = await fetch("/health", {cache: "no-store"});
+    // diagnostics are the owner's (/api/admin/health, session cookie); without a session only liveness is public
+    let r = await fetch("/api/admin/health", {cache: "no-store"});
+    if (r.status === 401 || r.status === 403 || r.status === 503) r = await fetch("/health", {cache: "no-store"});
+    if (!r.ok) throw new Error("health " + r.status);
     const h = await r.json();
     const holds = h.model_holds || [];
     HEALTH.ok = true;
@@ -746,7 +749,8 @@ async function adminApi(path, opts = {}) {
   const r = await fetch(path, {...opts, headers: {"content-type": "application/json", "x-admin-code": adminCode(), ...(opts.headers || {})}});
   let j = {}; try { j = await r.json(); } catch { /* empty */ }
   if (!r.ok) {
-    const e = new Error(typeof j.detail === "string" ? j.detail : `خطأ ${r.status}`); e.status = r.status; throw e;
+    const e = new Error(typeof j.detail === "string" ? j.detail : (j.detail && j.detail.message) || `خطأ ${r.status}`);
+    e.status = r.status; throw e;
   }
   return j;
 }
@@ -953,9 +957,17 @@ $("#mailRefresh").onclick = async () => {
       : `<li class="muted small">صندوق الوارد فارغ.</li>`;
   } catch (e) { $("#mailList").innerHTML = ""; adminMsg(e.message, true); }
 };
+// One Idempotency-Key per intended test: kept until the server answers with a receipt, so a retry after a lost
+// answer is replayed by the effects ledger instead of sending a second message.
+let mailTestKey = null;
 $("#mailTest").onclick = async () => {
-  try { const r = await adminApi("/api/admin/mail/test", {method: "POST"}); adminMsg(`أُرسلت رسالة اختبار إلى ${r.to}.`); }
-  catch (e) { adminMsg(e.message, true); }
+  mailTestKey = mailTestKey || ("mt-" + crypto.randomUUID().replace(/-/g, ""));
+  try {
+    const r = await adminApi("/api/admin/mail/test", {method: "POST", headers: {"Idempotency-Key": mailTestKey}});
+    mailTestKey = null;
+    const st = r.state === "confirmed" ? "أُكّد وصولها إلى «المرسل»" : "قبلها Gmail (لم يُؤكَّد بعد)";
+    adminMsg(`رسالة اختبار إلى ${r.to}: ${st}${r.replayed ? " — نتيجة مسجلة سابقًا، لم تُرسل مرة ثانية" : ""}.`);
+  } catch (e) { adminMsg(e.message, true); }
 };
 // ---------- Authorized browser sessions (owner logs in himself; AGOS never sees the password) ----------
 const BS_ST = {active: "سارية", revoked: "ملغاة", expired: "منتهية"};

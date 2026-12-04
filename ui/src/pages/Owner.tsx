@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { AppCtx } from "@/App";
 import { Empty, Pill, Section, useAsk } from "@/components/bits";
-import { api } from "@/lib/api";
+import { api, HEALTH_DETAILS } from "@/lib/api";
 import { fmtN, fmtT } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
@@ -82,7 +82,7 @@ function Stat({ label, value, tone }: { label: string; value: React.ReactNode; t
 }
 
 function Overview() {
-  const { d: h, err, load } = useLoad<any>("/health");
+  const { d: h, err, load } = useLoad<any>(HEALTH_DETAILS);
   if (err) return <Err text={err} retry={load} />;
   if (!h) return <Loading />;
   const holds = Object.entries(h.model_holds || {}) as [string, any][];
@@ -91,7 +91,7 @@ function Overview() {
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <Stat label="الخادم" value={`يعمل منذ ${Math.round(h.uptime_s / 3600)} ساعة`} tone="ok" />
+        <Stat label="الخادم" value={`يعمل منذ ${Math.round(h.uptime_s / 3600)} ساعة · الإصدار ${(h.build?.commit || "unknown").slice(0, 8)}`} tone="ok" />
         <Stat label="مهام تعمل الآن" value={fmtN(h.runs_live)} />
         <Stat label="السجل الدائم" value={h.history === "supabase" ? "قاعدة البيانات" : "الذاكرة المؤقتة"} tone={h.history === "supabase" ? "ok" : "warn"} />
         <Stat label="النماذج المدفوعة" value={h.models?.paid_allowed ? "مسموحة" : "ممنوعة (مجاني فقط)"} tone={h.models?.paid_allowed ? "warn" : "ok"} />
@@ -271,6 +271,8 @@ function Secrets() {
 }
 
 function Google() {
+  // one Idempotency-Key per intended test, kept until a receipt arrives: a retry is replayed, never a second message
+  const mailKey = React.useRef<string | null>(null);
   const { d, err, load } = useLoad<any>("/api/admin/google");
   const { busy, run } = useAct(load);
   const ask = useAsk();
@@ -292,7 +294,7 @@ function Google() {
       ) : (
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" disabled={!!busy} onClick={async () => { const r = await run("inbox", () => api("/api/admin/mail/inbox?limit=10"), "جُلب البريد"); if (r) setInbox(r.messages); }} data-testid="g-inbox"><Inbox /> آخر الرسائل</Button>
-          <Button variant="outline" disabled={!!busy} onClick={() => run("test", () => api("/api/admin/mail/test", { method: "POST" }), (r) => `أُرسلت رسالة اختبار إلى ${r.to}`)} data-testid="g-test"><Send /> رسالة اختبار لنفسك</Button>
+          <Button variant="outline" disabled={!!busy} onClick={() => { mailKey.current = mailKey.current || "mt-" + crypto.randomUUID().replace(/-/g, ""); run("test", () => api("/api/admin/mail/test", { method: "POST", headers: { "Idempotency-Key": mailKey.current! } }), (r) => { mailKey.current = null; return `رسالة اختبار إلى ${r.to}: ${r.state === "confirmed" ? "أُكّد وصولها إلى «المرسل»" : "قبلها Gmail (لم يُؤكَّد بعد)"}${r.replayed ? " — نتيجة مسجلة سابقًا، لم تُرسل مرة ثانية" : ""}`; }); }} data-testid="g-test"><Send /> رسالة اختبار لنفسك</Button>
           <Button variant="ghost" className="text-destructive" disabled={!!busy} onClick={async () => { if (await ask({ title: "فصل حساب Google؟", ok: "افصل", danger: true })) run("disc", () => api("/api/admin/google/disconnect", { method: "POST" }), "فُصل الحساب"); }}><Trash2 /> افصل</Button>
         </div>
       )}

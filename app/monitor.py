@@ -157,7 +157,7 @@ async def check_once() -> dict:
         bad = sorted(_FAILING)
         await _notify("AGOS تنبيه: " + ("، ".join(bad) + " متعطل" if bad else "عادت كل المكونات للعمل"),
                       "تغيرت حالة مكونات AGOS:\n" + "\n".join(lines) +
-                      f"\n\nالمتعطل الآن: {', '.join(bad) or 'لا شيء'}\nhttps://agos.waslareev.dpdns.org/health")
+                      f"\n\nالمتعطل الآن: {', '.join(bad) or 'لا شيء'}\nالتفاصيل للمالك في لوحة المالك (/api/admin/health)")
     return status()
 
 

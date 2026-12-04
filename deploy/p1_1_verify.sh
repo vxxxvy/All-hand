@@ -33,8 +33,8 @@ storage() {
   dc exec -T "$APP" sh -c "findmnt -T '$dir' || cat /proc/self/mountinfo | grep -F ' $dir ' || true"
   echo "## writable by the app user"
   dc exec -T "$APP" sh -c "id; test -w '$dir' && echo writable=yes || echo writable=NO"
-  echo "## /health -> telegram_state"
-  dc exec -T "$APP" python -c 'import json, os, urllib.request; h = json.load(urllib.request.urlopen("http://127.0.0.1:%s/health" % os.environ.get("PORT", "8000"), timeout=10)); print(json.dumps(h.get("telegram_state"), ensure_ascii=False))'
+  echo "## /api/admin/health -> telegram_state (owner diagnostics; the admin code is read inside the container, never printed)"
+  dc exec -T "$APP" python -c 'import json, os, urllib.request; rq = urllib.request.Request("http://127.0.0.1:%s/api/admin/health" % os.environ.get("PORT", "8000"), headers={"X-Admin-Code": os.environ["AGOS_ADMIN_CODE"]}); h = json.load(urllib.request.urlopen(rq, timeout=10)); print(json.dumps(h.get("telegram_state"), ensure_ascii=False))'
 }
 
 grants() {

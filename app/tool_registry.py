@@ -104,9 +104,13 @@ BUILTIN_POLICY = {
     # drafts and tests a tool in isolation, then files a tool.promote request (native approval: promotion is the
     # owner's decision, app/toolsmith.py)
     "toolsmith": ("compute", "approval"),
+    # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
+    # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
+    "owner_mail_self_test": ("message", "approval"),
 }
-NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith")
-_OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith")
+NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test")
+_OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
+                "owner_mail_self_test")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:

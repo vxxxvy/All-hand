@@ -59,6 +59,13 @@ function detail(body: any, status: number): string {
   return `تعذر الطلب (HTTP ${status})`;
 }
 
+/* diagnostics are the owner's (/api/admin/health); the public /health answers liveness only ({status}) */
+export const HEALTH_DETAILS = "/api/admin/health";
+export async function health<T = any>(): Promise<T> {
+  try { return await api<T>(HEALTH_DETAILS); }
+  catch (e) { if (e instanceof ApiError && [401, 403, 503].includes(e.status)) return api<T>("/health"); throw e; }
+}
+
 export async function api<T = any>(path: string, opts: RequestInit & { json?: any } = {}): Promise<T> {
   const { json, headers, ...rest } = opts;
   let r: Response;

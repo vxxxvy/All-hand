@@ -53,7 +53,9 @@ def _jwt(secret: str, role: str) -> str:
 
 
 class Stack:
-    def __init__(self, work: str):
+    def __init__(self, work: str, max_rows: int | None = None):
+        self.max_rows = max_rows  # PostgREST db-max-rows: caps every response, as a production gateway may
+        self.fault = None  # tests: fn(method, path, response) -> (status, headers, body) to corrupt one response
         self.pg_bin, self.rest_bin = binaries()
         self.work = work
         self.data = os.path.join(work, "pgdata")
@@ -117,7 +119,8 @@ class Stack:
         with open(conf, "w") as f:
             f.write(f'db-uri = "postgres://agos_admin@127.0.0.1:{self.pg_port}/agos"\n'
                     f'db-schemas = "public"\ndb-anon-role = "anon"\njwt-secret = "{self.jwt_secret}"\n'
-                    f'server-host = "127.0.0.1"\nserver-port = {self.rest_port}\n')
+                    f'server-host = "127.0.0.1"\nserver-port = {self.rest_port}\n'
+                    + (f"db-max-rows = {int(self.max_rows)}\n" if self.max_rows else ""))
         self.rest = subprocess.Popen([self.rest_bin, conf], stdout=open(os.path.join(self.work, "rest.log"), "w"),
                                      stderr=subprocess.STDOUT)
         self.wait_ready()
@@ -210,6 +213,7 @@ class Stack:
 
     def _start_proxy(self) -> None:
         upstream = f"http://127.0.0.1:{self.rest_port}"
+        stack = self
 
         class H(BaseHTTPRequestHandler):
             def _go(self):
@@ -223,14 +227,17 @@ class Stack:
                     self.send_response(502)
                     self.end_headers()
                     return
-                self.send_response(r.status_code)
-                for k, v in r.headers.items():
+                status, headers, content = r.status_code, dict(r.headers), r.content
+                if stack.fault is not None:
+                    status, headers, content = stack.fault(self.command, path, r)
+                self.send_response(status)
+                for k, v in headers.items():
                     if k.lower() in ("content-type", "content-range"):
                         self.send_header(k, v)
-                self.send_header("content-length", str(len(r.content)))
+                self.send_header("content-length", str(len(content)))
                 self.end_headers()
                 try:
-                    self.wfile.write(r.content)
+                    self.wfile.write(content)
                 except (BrokenPipeError, ConnectionResetError):  # the client gave up (cancelled run task)
                     pass
             do_GET = do_POST = do_PATCH = do_DELETE = _go

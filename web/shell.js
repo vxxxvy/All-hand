@@ -159,7 +159,12 @@
   }
   async function loadSystem() {
     let hj, fj = null;
-    try { hj = await (await fetch("/health", {cache: "no-store"})).json(); }
+    try {
+      let r = await fetch("/api/admin/health", {cache: "no-store"});  // owner diagnostics; public /health is liveness only
+      if (r.status === 401 || r.status === 403 || r.status === 503) r = await fetch("/health", {cache: "no-store"});
+      if (!r.ok) throw new Error("health " + r.status);
+      hj = await r.json();
+    }
     catch { q("#caps").innerHTML = cap("bad", "الخادم", "لا يستجيب الآن"); q("#sysMini").innerHTML = '<span class="dot bad"></span> الخادم لا يستجيب'; return; }
     try { fj = (await (await fetch("/api/formats", {cache: "no-store"})).json()).formats; } catch { /* optional */ }
     const m = hj.models || {}, tg = hj.telegram || {}, ar = hj.auto_resume || {}, mon = hj.monitor?.components || {};

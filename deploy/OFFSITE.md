@@ -18,7 +18,7 @@ Every `OFFSITE_CHECK_S` (default 900 s) it reads `backups/db/STATUS`. When a new
    more than `OFFSITE_MAX_MB` (8000 MB), so a bug can't silently push you past a 10 GB free tier.
 5. writes `backups/offsite/STATUS` and `data/backup-status/OFFSITE_STATUS`:
    `OK <UTC> uploaded=<ts> sets=N bytes=B pruned=K verify=download`, `FAILED <UTC> <stage>: <error>` or `DISABLED`.
-   The app monitor (`/health` → `monitor.components.offsite`) fails if the last result failed or is older than 30 h.
+   The app monitor (`/api/admin/health` → `monitor.components.offsite`, owner only) fails if the last result failed or is older than 30 h.
 
 Remote layout: `<remote>/<ts>/{agos_<ts>.dump.age, roles_<ts>.sql.age, manifest_<ts>.tsv.age, vault_<ts>.tar.age, agos_<ts>.sha256.age, SHA256SUMS}`.
 
@@ -107,7 +107,8 @@ sudo docker compose --profile offsite run --rm offsite once && cat backups/offsi
 sudo docker compose --profile offsite up -d offsite
 # app: add OFFSITE_STATUS_PATH=/backup-status/OFFSITE_STATUS to its environment, then
 sudo docker compose up -d app
-curl -s https://agos.waslareev.dpdns.org/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["monitor"]["components"].get("offsite"))'
+# /health is public liveness only ({"status": "ok"}); the monitor's components are owner diagnostics:
+sudo docker compose exec -T app python -c 'import json, os, urllib.request; rq = urllib.request.Request("http://127.0.0.1:8000/api/admin/health", headers={"X-Admin-Code": os.environ["AGOS_ADMIN_CODE"]}); print(json.load(urllib.request.urlopen(rq, timeout=10))["monitor"]["components"].get("offsite"))'
 ```
 
 ## Restore from the remote (needs the owner's private key; restoring into production needs owner approval)

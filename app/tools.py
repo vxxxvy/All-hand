@@ -1065,6 +1065,13 @@ async def _account_register(spec) -> str:
     return await accounts.account_register(spec)
 
 
+async def _owner_mail_self_test(spec) -> str:
+    """Builtin behind the owner's mail test (only app/admin.py mail_test reaches it, through the registry and the
+    effects ledger). Returns the receipt as JSON text, or an error text (nothing confirmed)."""
+    from . import admin
+    return await admin.mail_self_test(spec if isinstance(spec, dict) else {})
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1096,6 +1103,8 @@ TOOLS = {
                         "desc": "حين تحتاج صفحة إلى تسجيل دخول أو رمز تحقق أو تحقق بخطوتين أو CAPTCHA أو موافقة يدوية: تفتح الصفحة في جلسة متصفح معزولة للمهمة ويُرسل للمالك رابط قصير الأجل ليكمل الخطوة بنفسه، ثم تُستأنف المهمة بالجلسة نفسها. لا تحاول حل CAPTCHA أو تخمين رمز. المدخل: {\"spec\": {\"url\": \"https://...\", \"reason\": \"login|otp|mfa|captcha|approval\", \"purpose\": \"...\"}}"},
     "account_register": {"fn": _account_register, "arg": "spec",
                          "desc": "طلب تسجيل حساب جديد في خدمة، فقط إن أذن المالك بها في سياسة التسجيل وبهوية سمح بها. يُسجَّل طلب في «طلبات AGOS» ولا يُنشأ شيء قبل موافقته، ثم يكمل المالك النموذج والشروط وأي تحقق بنفسه. المدخل: {\"spec\": {\"service\": \"example.com\", \"identifier\": \"owner@example.com\", \"purpose\": \"...\"}}"},
+    "owner_mail_self_test": {"fn": _owner_mail_self_test, "arg": "spec",
+                             "desc": "اختبار بريد المالك: رسالة واحدة من حساب Google المربوط إلى الحساب نفسه. للمالك وحده من لوحة المالك؛ لا تُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1121,7 +1130,7 @@ async def call_builtin(name: str, args) -> str:
         return await ask_owner(args if isinstance(args, dict) and "question" in args else (val or {}))
     if name == "request_email":
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
-    if name in ("browser_handoff", "account_register", "toolsmith"):
+    if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:
