@@ -7,6 +7,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # The embedding model of the vector memory (app/memory_hybrid.py), downloaded once at build time and read-only at
 # run time: no network is needed (HF_HUB_OFFLINE) and the build fails if the model cannot be loaded.
 ENV AGOS_EMBED_CACHE=/opt/models
+# load the baked model in the background at startup (app/main.py _warm_embedder), never on the event loop
+ENV AGOS_EMBED_WARM=1
 RUN mkdir -p /opt/models && python -c "from fastembed import TextEmbedding as T; m = T('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_dir='/opt/models'); v = list(m.embed(['اختبار']))[0]; assert len(v) == 384" && chmod -R a+rX /opt/models
 ENV HF_HUB_OFFLINE=1
 COPY app ./app
