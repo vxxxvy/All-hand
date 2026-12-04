@@ -282,9 +282,35 @@ async def _memory_status() -> dict:
     return {"hybrid": memory.hybrid.HYBRID.status()}
 
 
+PUBLIC_HEALTH_KEYS = ("status",)
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ok", "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
+    """Public liveness (load balancers, uptime checks, deploy scripts): the minimum, nothing else. No run ids, no
+    provider or search errors, no counts, no vault or ledger state, no configuration: those were public before
+    (audit B-2) and are now behind the owner's authentication at /api/admin/health."""
+    return {"status": "ok"}
+
+
+def build_info() -> dict:
+    """The commit this image was built from (Dockerfile ARG AGOS_BUILD_COMMIT; audit B-3: the deployed version must
+    be verifiable by content, not assumed)."""
+    c = os.environ.get("AGOS_BUILD_COMMIT", "").strip()
+    return {"commit": c if re.fullmatch(r"[0-9a-f]{7,40}", c) else "unknown",
+            "built_at": os.environ.get("AGOS_BUILD_TIME", "").strip()[:32] or "unknown"}
+
+
+@app.get("/api/admin/health")
+async def health_details(request: Request, x_admin_code: str | None = Header(default=None)):
+    """Detailed diagnostics for the owner only (Telegram owner session or X-Admin-Code, admin.require_admin: the same
+    gate, rate limit and lockout as every admin route). Never public."""
+    admin_api.require_admin(request, x_admin_code)
+    return await _health_details()
+
+
+async def _health_details() -> dict:
+    return {"status": "ok", "build": build_info(), "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
             "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets
             "memory": await _memory_status(),  # hybrid memory: backend, embedder, graph/vector on, counters; no content

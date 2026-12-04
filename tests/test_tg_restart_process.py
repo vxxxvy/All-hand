@@ -221,7 +221,8 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     _wait(lambda: False, 1.0)
     assert len(tg.calls) == n_after_start  # nothing processed again
     assert n_after_start >= n_status
-    h = httpx.get(d.url + "/health", timeout=5).json()
+    assert httpx.get(d.url + "/health", timeout=5).json() == {"status": "ok"}
+    h = httpx.get(d.url + "/api/admin/health", headers={"X-Admin-Code": CODE}, timeout=5).json()
     assert h["telegram_state"]["backend"] == "sqlite" and h["telegram_state"]["reason"] == "no_database_configured"
     d.kill9()
     tg.close()

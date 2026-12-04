@@ -139,7 +139,8 @@ def test_health_lists_providers_without_secrets(monkeypatch):
     from fastapi.testclient import TestClient
     from app.main import app
     monkeypatch.setenv("TAVILY_API_KEY", "".join(["tvly-", "SECRET123"]))  # built at run time (join is not constant-folded)
-    body = TestClient(app).get("/health").json()
+    monkeypatch.setenv("AGOS_ADMIN_CODE", "health-test-admin-code-0123")
+    body = TestClient(app).get("/api/admin/health", headers={"X-Admin-Code": "health-test-admin-code-0123"}).json()
     names = {p["name"] for p in body["providers"]}
     assert {"Tavily", "DuckDuckGo", "Google News", "Wikipedia", "Crossref", "arXiv", "GitHub"} <= names
     assert "SECRET123" not in json.dumps(body)

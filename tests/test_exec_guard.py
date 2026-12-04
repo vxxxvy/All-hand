@@ -80,7 +80,7 @@ def test_off_by_default_changes_nothing(monkeypatch):
     c = TestClient(main.app)
     assert c.get("/api/admin/exec", headers=H).status_code == 404
     assert c.post("/api/admin/exec/tokens", json={"label": "x"}, headers=H).status_code == 404
-    assert c.get("/health").json()["exec_guard"] == {"enabled": False}
+    assert c.get("/api/admin/health", headers=H).json()["exec_guard"] == {"enabled": False}
     box = FakeBox()
     monkeypatch.setenv("SANDBOX_SECRET", "s")
     monkeypatch.setattr(tools, "SANDBOX_TRANSPORT", box.transport())
@@ -317,7 +317,7 @@ def test_admin_endpoints(guard):
     assert c.delete(f"/api/admin/exec/tokens/{tid}", headers=H).status_code == 200
     assert c.delete(f"/api/admin/exec/tokens/{tid}", headers=H).status_code == 404
     assert c.delete("/api/admin/exec/tokens/../x", headers=H).status_code == 404
-    h = c.get("/health").json()["exec_guard"]
+    h = c.get("/api/admin/health", headers=H).json()["exec_guard"]
     assert h["enabled"] and h["today"]["runs"] == 1 and "tokens" not in h and tid not in json.dumps(h)
 
 

@@ -23,7 +23,7 @@ cd /opt/agos-project && sudo bash deploy/p1_1_verify.sh storage
 - `docker inspect … .Mounts` للحاوية `app`.
 - `findmnt -T` لمجلد ملف SQLite داخل الحاوية.
 - ما إذا كان المجلد قابلًا للكتابة لمستخدم التطبيق.
-- `/health` ← `telegram_state`.
+- `/api/admin/health` ← `telegram_state` (تشخيص المالك؛ `/health` العام يعيد `{"status": "ok"}` فقط).
 
 **المقبول:**
 
