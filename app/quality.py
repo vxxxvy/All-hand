@@ -177,8 +177,8 @@ def _no_digits(text: str) -> str:
 
 
 async def _wb_population(iso3: str) -> tuple[float | None, str | None]:
-    from .tools import world_bank
-    res = await world_bank(f"{iso3} SP.POP.TOTL")
+    from . import tool_registry  # the registered world_bank tool, through the registry's gateway like any call
+    res, _, _ = await tool_registry.call_data("world_bank", f"{iso3} SP.POP.TOTL", {"world_bank"}, caller="quality_check")
     m = re.search(r"- \d{4}: ([\d,]+)", res)
     src = re.search(r"المصدر: (\S+)", res)
     return (_f(m.group(1)), src.group(1) if src else None) if m else (None, None)

@@ -27,17 +27,27 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 
+log = logging.getLogger("agos.tool_contract")
+
 # ------------------------------------------------------------------ the contract
 ERROR_MARK = "خطأ"
 # The outcome of the last run() in this context (task-local: contextvars): "ok", "replayed", "in_doubt", ... For
 # owner-initiated callers that must tell a fresh action from a replayed one (app/admin.py mail_test).
 LAST_STATUS: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_last_status", default="")
+# Who asked for the call: "agent" (a role's tool call) or an orchestrator component such as "research_manager".
+# Recorded on the usage line; per-run limits are counted per caller so the manager's own budget and the agents'
+# contract limit stay separate (as before), while every call of both is checked, limited and logged here.
+CALLER: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_caller", default="agent")
+# Set only by the registry while it runs a tool it has admitted (tool_registry.execute / call_data). The builtin
+# implementations refuse to run without it: there is no path to a tool that skips the registry and this contract.
+GATEWAY: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_gateway", default="")
 PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
@@ -329,6 +339,9 @@ _MEM: list[dict] = []
 KEEP = 2000
 ROTATE_BYTES = 5_000_000
 _CALLS: dict[tuple[str, str], int] = {}
+# A usage line that could not be written to the durable log. Never silent: counted here (shown in /api/health),
+# kept in memory, and the next call is refused until the log can be written again (audit_ready).
+USAGE_STATE: dict = {"unrecorded": 0, "refused_no_log": 0, "last_error": ""}
 
 
 def _dir() -> str:
@@ -369,9 +382,27 @@ def log_usage(entry: dict) -> dict:
                 fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            except OSError:
+            except OSError as e:
                 entry["durable"] = False
+                USAGE_STATE["unrecorded"] += 1
+                USAGE_STATE["last_error"] = type(e).__name__
+                log.error("tool usage line not written (%s): %s %s", type(e).__name__, entry.get("tool"),
+                          entry.get("status"))
     return entry
+
+
+def audit_ready() -> str:
+    """'' when the durable usage log can take a line now, else the reason. Checked before a tool runs, so a call
+    whose record cannot be kept does not run (no unrecorded execution). Without a writable data directory (tests,
+    a read-only deployment) the log is in-memory by design and this is ''."""
+    from . import tool_registry  # noqa: PLC0415
+    if not tool_registry.writable():
+        return ""
+    try:
+        os.close(os.open(usage_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
+    except OSError as e:
+        return type(e).__name__
+    return ""
 
 
 def usage(limit: int = 200, tool: str | None = None) -> list[dict]:
@@ -408,9 +439,9 @@ def stats() -> dict[str, dict]:
     return out
 
 
-def count_call(run_id: str, tool: str) -> int:
+def count_call(run_id: str, tool: str, caller: str = "agent") -> int:
     with _LOCK:
-        k = (run_id or "adhoc", tool)
+        k = (run_id or "adhoc", tool if caller == "agent" else f"{tool}@{caller}")
         _CALLS[k] = _CALLS.get(k, 0) + 1
         if len(_CALLS) > 50_000:
             _CALLS.clear()
@@ -440,6 +471,9 @@ async def run(spec, args, runner) -> str:
     entry = {"at": round(time.time(), 3), "tool": spec.name, "version": c.version, "run_id": run_id[:64],
              "task": (receipts.TASK.get() or "")[:64], "agent": (receipts.AGENT.get() or "")[:64],
              "in_sha": _sha(args), "in_bytes": size_of(args), "attempts": 0}
+    caller = CALLER.get()
+    if caller != "agent":
+        entry["caller"] = caller[:64]
     t0 = time.monotonic()
 
     def done(status, text, **kw):
@@ -457,10 +491,16 @@ async def run(spec, args, runner) -> str:
     if err:
         return done("invalid_input", f"{ERROR_MARK}: مدخل الأداة {spec.name} لا يطابق مخططها ({err}). لم يُنفَّذ شيء؛ "
                     "صحّح المدخل وفق وصف الأداة.", error=err)
-    n = count_call(run_id, spec.name)
+    n = count_call(run_id, spec.name, caller)
     if n > c.limits.max_calls_per_run:
         return done("limit", f"{ERROR_MARK}: بلغت الأداة {spec.name} حدها في هذه المهمة ({c.limits.max_calls_per_run} "
                     "استدعاء). لم يُنفَّذ شيء؛ أكمل بما لديك.", error="per-run limit")
+    why = audit_ready()
+    if why:  # the record of this call could not be kept: it does not run
+        USAGE_STATE["refused_no_log"] += 1
+        USAGE_STATE["last_error"] = why
+        return done("refused", f"{ERROR_MARK}: سجل استخدام الأدوات غير قابل للكتابة الآن ({why})، فلم تُنفَّذ الأداة "
+                    f"{spec.name} (لا تنفيذ دون سجل). أكمل دونها واذكر ذلك.", error=f"usage log: {why}")
     from . import effects  # noqa: PLC0415
     led = None
     if effects.guarded(spec):  # an external action inside a run chain: at most once across resumes (app/effects.py)

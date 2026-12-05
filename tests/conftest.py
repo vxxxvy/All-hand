@@ -21,6 +21,9 @@ def _fresh_search_state(monkeypatch):
     for p in tools.registry.REGISTRY.values():  # circuit breakers and counters are process-wide too
         p.fails, p.open_until, p.last_error = 0, 0.0, ""
         p.stats = {k: 0 for k in p.stats}
+    from app import tool_contract
+    with tool_contract._LOCK:  # per-run tool call counts: tests without a run id share "adhoc"; each test is its own run
+        tool_contract._CALLS.clear()
     yield
     tools._cache.clear()
 

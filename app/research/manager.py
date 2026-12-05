@@ -270,16 +270,20 @@ def _year(s: str) -> int | None:
     return int(m.group(0)) if m else None
 
 
+# The gateway's statuses for a call that did not run (tool_contract.run / tool_registry.call_data).
+NOT_RUN = frozenset({"refused", "limit", "invalid_input"})
+
+
 # ---------------------------------------------------------------- the manager
 class ResearchManager:
     def __init__(self, goal: str, emit=None, llm=None, budget: Budget | None = None, state: dict | None = None,
                  reuse: dict | None = None, persist=None, clock=time.monotonic, today: date | None = None):
-        from .. import tools  # the same reader, search chain and World Bank client as the agents' tools
-        self.tools = tools
+        from .. import tools  # formatting helpers only (excerpt, result lines, marks); every search and read runs
+        self.tools = tools    # through the tool registry's gateway (self._tool), never a tool function directly
         self.goal, self.emit_fn, self.llm, self.persist = goal, emit, llm, persist
         self.budget = budget or Budget()
         self.clock, self.today = clock, today or date.today()
-        self.policy = acc.Access(fetch=lambda u: self.tools.fetch_raw(u, timeout=8.0))
+        self.policy = acc.Access(fetch=self._policy_fetch)
         self._sem = asyncio.Semaphore(max(1, self.budget.concurrency))
         self._search_sem = asyncio.Semaphore(2)  # providers rate-limit bursts; two searches at a time
         self._open_locks: dict[str, asyncio.Lock] = {}
@@ -418,26 +422,25 @@ class ResearchManager:
                 c["facets"].append(facet)
 
     @staticmethod
-    def _tool_ok(name: str) -> bool:
-        """The manager's own searches and reads are the registered read tools (web_search, research_sources,
-        world_bank, fetch_url) run by the orchestrator: the owner's tier applies (only `auto` runs unasked; an
-        approval or forbidden tier stops the manager using it, the agents' calls go through tool_registry.call)."""
-        from .. import tool_registry  # noqa: PLC0415
-        try:
-            return tool_registry.tier_of(name) == "auto"
-        except Exception:  # noqa: BLE001 - an unreadable policy never loosens: not run
-            return False
+    async def _tool(name: str, args, agent: bool = False, mode: str = "") -> tuple[str, object, str]:
+        """Every search and read of the manager: a registered read tool through the registry's gateway
+        (tool_registry.call_data): the owner's effective tier (only `auto` runs), the tool contract (schema, per-run
+        limit, usage-log check, timeout, retry, output verification) and its usage line. (text, data, status); data
+        is None when nothing ran. An agent's call through the manager is recorded as the agent's."""
+        from .. import tool_registry as reg  # noqa: PLC0415
+        return await reg.call_data(name, args, reg.MANAGER_TOOLS, caller="agent" if agent else reg.MANAGER, mode=mode)
+
+    async def _policy_fetch(self, url: str) -> dict:
+        """robots.txt for the access policy: a fetch_url read (raw form) through the gateway like any other."""
+        _, raw, status = await self._tool("fetch_url", url, mode="raw")
+        return raw if isinstance(raw, dict) else {"ok": False, "status": None, "error": status or "refused", "url": url}
 
     @staticmethod
-    def _usage(name: str, status: str, detail: str, t0: float, error: str = "") -> None:
-        """One usage-log line per manager call (the same log as tool_contract.run): no call without a record."""
-        from .. import tool_contract  # noqa: PLC0415
-        try:
-            tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": status,
-                                     "detail": f"research_manager: {detail}"[:200], "attempts": 1,
-                                     "ms": int((time.monotonic() - t0) * 1000), **({"error": error} if error else {})})
-        except Exception:  # noqa: BLE001 - the log failing never stops research
-            pass
+    def _not_run(text: str, status: str) -> str:
+        """Why the gateway ran nothing, as the manager's failure code."""
+        if status == "refused" and "ليست تلقائية" in text:
+            return "tool_not_auto"
+        return {"limit": "budget_exhausted"}.get(status, status or "refused")
 
     async def _search(self, facet: str, query: str, kinds: tuple[str, ...]):
         st = self.state
@@ -448,23 +451,22 @@ class ResearchManager:
                 return
             tool = "web_search" if kind == "web" else "research_sources"
             entry = {"facet": facet, "query": query, "kind": kind, "results": 0, "provider": "", "error": ""}
-            if not self._tool_ok(tool):
-                entry["error"] = f"tool_not_auto:{tool}"
-                self._usage(tool, "refused", f"tier ({kind})", time.monotonic())
-                st["searches"].append(entry)
-                await self.emit("research_search", entry)
-                continue
             st["used"]["searches"] += 1
-            t0 = time.monotonic()
             await self._search_sem.acquire()
             try:
-                if kind == "web":
-                    res, src, err = await self.tools.search_results(query)
-                    entry.update(results=len(res), provider=src.split(" — ")[0], error=err)
+                text, data, status = await self._tool(tool, query if kind == "web" else f"{kind}: {query}")
+                if data is None and status in NOT_RUN:  # the gateway ran nothing (tier, limit, schema, log)
+                    st["used"]["searches"] -= 1
+                    why = self._not_run(text, status)
+                    entry["error"] = f"{why}:{tool}" if why == "tool_not_auto" else why
+                elif data is None:  # it ran and failed (raised, timed out)
+                    entry["error"] = status or "error"
+                elif kind == "web":
+                    res, src = data["results"], data["source"]
+                    entry.update(results=len(res), provider=src.split(" — ")[0], error=data["error"])
                     await self._add_candidates(facet, res, entry["provider"] or "web", query)
                 else:
-                    names = specialized.available(kind)
-                    got = await registry.fan_out(names, query) if names else {}
+                    names, got = data["names"], data["got"]
                     ok = {n: r for n, r in got.items() if r}
                     entry.update(results=sum(len(r) for r in ok.values()), provider=" + ".join(ok) or "",
                                  error="" if ok else ("no_provider" if not names else "no_results"))
@@ -474,15 +476,13 @@ class ResearchManager:
                 entry["error"] = type(e).__name__
             finally:
                 self._search_sem.release()
-            self._usage(tool, "error" if entry["error"] and not entry["results"] else "ok", f"search ({kind})", t0,
-                        entry["error"])
             st["searches"].append(entry)
             await self.emit("research_search", entry)
 
     async def _official(self, facet: str):
         """World Bank indicators: official, keyless figures recorded as read evidence."""
         c = self.state.get("country")
-        if not c or not self._tool_ok("world_bank"):
+        if not c:
             return
         for ind in WB_INDICATORS.get(facet, []):
             url = f"https://data.worldbank.org/indicator/{ind}?locations={c['iso']}"
@@ -493,10 +493,12 @@ class ResearchManager:
             if self.state["used"]["searches"] >= self.budget.max_searches:
                 return
             self.state["used"]["searches"] += 1
-            t0 = time.monotonic()
-            txt = await self.tools.world_bank(f"{c['iso']} {ind}")
+            text, data, status = await self._tool("world_bank", f"{c['iso']} {ind}")
+            if data is None and status in NOT_RUN:  # not run (tier, limit, log): no reading, the budget is not spent
+                self.state["used"]["searches"] -= 1
+                return
+            txt = str(data) if data is not None else text
             ok = txt.startswith(self.tools.READ_MARK)
-            self._usage("world_bank", "ok" if ok else "error", "official indicator", t0, "" if ok else "no data")
             page = txt[len(self.tools.READ_MARK):].split("]", 1)[0] if ok else url
             rd = self._reading(page, facet, {
                 "status": 200 if ok else None, "failure": None if ok else ("not_found" if "لا بيانات" in txt else "network_error"),
@@ -659,26 +661,28 @@ class ResearchManager:
             cap = self.budget.max_agent_opens if agent else self.budget.max_opens
             if st["used"][used] >= cap or (not agent and self.out_of_time()):
                 return {"url": url, "failure": "budget_exhausted", "facets": [facet] if facet else []}
-            if not self._tool_ok("fetch_url"):  # agent calls are checked in agent_tool; the manager's own here
-                self._usage("fetch_url", "refused", "tier", time.monotonic())
-                return {"url": url, "failure": "tool_not_auto", "facets": [facet] if facet else []}
             why = await self.policy.check(url, crawl=False)
             if why:
                 rd = self._reading(url, facet, {"failure": why, "method": "robots"}, provider=provider)
                 await self._record(rd, task)
                 return rd
             st["used"][used] += 1
-            t0 = time.monotonic()
             async with self._sem:
                 try:
-                    raw = await asyncio.wait_for(self.tools.read_url(url), timeout=self.budget.open_timeout)
+                    text, raw, status = await asyncio.wait_for(self._tool("fetch_url", url, agent=agent),
+                                                               timeout=self.budget.open_timeout)
                 except asyncio.TimeoutError:
-                    raw = {"url": url, "status": None, "failure": "timeout", "method": "httpx"}
+                    text, raw, status = "", {"url": url, "status": None, "failure": "timeout", "method": "httpx"}, "timeout"
                 except Exception as e:  # noqa: BLE001  a broken page never breaks the run
-                    raw = {"url": url, "status": None, "failure": "network_error", "notes": [type(e).__name__]}
+                    text, raw, status = "", {"url": url, "status": None, "failure": "network_error",
+                                             "notes": [type(e).__name__]}, "error"
+            if not isinstance(raw, dict) and status in NOT_RUN:  # the gateway ran nothing (tier, limit, schema, log)
+                st["used"][used] -= 1
+                return {"url": url, "failure": self._not_run(text, status), "facets": [facet] if facet else []}
+            if not isinstance(raw, dict):  # it ran and failed without a page (raised, timed out): a failed read
+                raw = {"url": url, "status": None, "failure": "timeout" if status == "timeout" else "network_error",
+                       "notes": [text[:200]]}
             self.policy.record(url, raw.get("failure"), raw.get("retry_after"))
-            self._usage("fetch_url", "error" if raw.get("failure") else "ok", "open" + (" (agent)" if agent else ""), t0,
-                        str(raw.get("failure") or ""))
             rd = self._reading(raw.get("url") or url, facet, raw, cls=source_class(url, hint), provider=provider)
             if normalize_url(rd["url"]) != k:  # redirected: remember under the asked URL too
                 rd["asked"] = url
@@ -694,7 +698,8 @@ class ResearchManager:
         routes = list(c.get("fulltext") or [])
         if c.get("doi"):
             try:
-                routes += [u for u in await specialized.open_access(c["doi"]) if u not in routes]
+                _, oa, _ = await self._tool("research_sources", f"academic: {c['doi']}", mode="open_access")
+                routes += [u for u in (oa or []) if u not in routes]
             except Exception:  # noqa: BLE001
                 pass
         routes.append(c["url"])
@@ -875,9 +880,10 @@ class ResearchManager:
             return self.render_reading(rd), ([rd["url"]] if not rd.get("failure") and rd.get("useful", True) else [])
         if name == "web_search":
             q = re.sub(r"\s+", " ", val).strip()[:200]
-            res, src, err = await self.tools.search_results(q)
-            if err or not res:
-                return await self.tools.web_search(q), None
+            text, data, _ = await self._tool("web_search", q, agent=True)
+            res, src = (data or {}).get("results") or [], (data or {}).get("source") or ""
+            if not res:  # no results, an error or not run: the gateway's own answer, as the agent's tool says it
+                return text, None
             facet = "agent"
             await self._add_candidates(facet, res, src.split(" — ")[0], q)
             lines = [f"المصدر: {src}"] + [self.tools._result_line(i, r, " + " in src) for i, r in enumerate(res, 1)]
@@ -888,12 +894,11 @@ class ResearchManager:
             kind, _, q = val.partition(":")
             kind, q = kind.strip().lower(), re.sub(r"\s+", " ", q).strip()[:200]
             if kind not in specialized.KINDS or not q:
-                return await self.tools.research_sources(val), None
-            names = specialized.available(kind)
-            got = await registry.fan_out(names, q) if names else {}
-            ok = {n: r for n, r in got.items() if r}
+                return await self.tools.call_tool(name, args, allowed), None
+            text, data, _ = await self._tool("research_sources", f"{kind}: {q}", agent=True)
+            ok = {n: r for n, r in ((data or {}).get("got") or {}).items() if r}
             if not ok:
-                return await self.tools.research_sources(val), None
+                return text, None
             for n, r in ok.items():
                 await self._add_candidates("agent", r, n, q)
             merged = registry.merge(list(ok.values()))[:10]

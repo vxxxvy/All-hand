@@ -1136,8 +1136,23 @@ async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
     return await tool_registry.call(name, args, allowed)
 
 
+class NotThroughGateway(RuntimeError):
+    """A builtin tool was asked to run outside the tool registry's gateway (tool_registry.execute / call_data)."""
+
+
+def _gate(name: str) -> None:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        raise NotThroughGateway(name)
+
+
 async def call_builtin(name: str, args) -> str:
-    """Runs a builtin tool with no permission check; only the tool registry calls this."""
+    """Runs a builtin tool with no permission check; only the tool registry calls this, and only inside its gateway
+    (the role, tier and contract checks ran first). Called any other way it refuses and runs nothing."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ "
+                "لم يُنفَّذ شيء.")
     spec = TOOLS[name]
     val = args.get(spec["arg"]) if isinstance(args, dict) else args
     if val is None and isinstance(args, dict) and len(args) == 1:
@@ -1156,3 +1171,63 @@ async def call_builtin(name: str, args) -> str:
             val = args
         return await spec["fn"](val if isinstance(val, dict) else str(val or ""))
     return await spec["fn"](str(val or ""))
+
+
+# ------------------------------------------------------------------ structured results, through the gateway
+# The research manager needs the data behind four registered read tools, not their rendered text. These are those
+# same tools (same providers, reader, breakers and cache), run by tool_registry.call_data inside the gateway: the
+# registry's role and tier checks and the tool contract (schema, per-run limit, timeout, retry, output verification,
+# usage log) apply to every call. Each returns (data, text); the text is what the contract verifies and logs.
+async def _data_web_search(q: str, mode: str):
+    _gate("web_search")
+    res, src, err = await search_results(q)
+    data = {"results": res, "source": src, "error": err}
+    if err:
+        return data, (err if err.startswith("خطأ") else f"خطأ: {err}")
+    if not res:
+        keyed = os.environ.get("TAVILY_API_KEY") or os.environ.get("BRAVE_API_KEY")
+        return data, "لا نتائج." + ("" if keyed else " (محرك البحث المجاني يرفض الطلبات مؤقتًا؛ لا تكرر البحث نفسه. افتح رابطًا معروفًا بـ fetch_url إن كان متاحًا لك، أو استخدم world_bank للبيانات السكانية والاقتصادية.)")
+    return data, _clip("\n".join([f"المصدر: {src}"] + [_result_line(i, r, " + " in src) for i, r in enumerate(res, 1)]))
+
+
+async def _data_research_sources(spec: str, mode: str):
+    _gate("research_sources")
+    kind, _, q = str(spec or "").partition(":")
+    kind, q = kind.strip().lower(), re.sub(r"\s+", " ", q).strip()[:200]
+    if mode == "open_access":  # legal open copies of one DOI (Unpaywall), for an academic result
+        urls = await specialized.open_access(q) if kind == "academic" and q else []
+        return urls, ("\n".join(urls) if urls else "لا نسخ مفتوحة معروفة.")
+    if kind not in specialized.KINDS or not q:
+        return None, "خطأ: المدخل «النوع: الاستعلام»، والأنواع: academic أو code."
+    names = specialized.available(kind)
+    got = await registry.fan_out(names, q) if names else {}
+    data = {"names": names, "got": got}
+    ok = [n for n, r in got.items() if r]
+    if not ok:
+        return data, "لا نتائج."
+    merged = registry.merge([got[n] for n in ok])[:10]
+    return data, _clip("\n".join([f"المصدر: {' + '.join(ok)}"] + [_result_line(i, r, True) for i, r in enumerate(merged, 1)]), 6000)
+
+
+async def _data_world_bank(spec: str, mode: str):
+    _gate("world_bank")
+    txt = await world_bank(spec)
+    return txt, txt
+
+
+async def _data_fetch_url(url: str, mode: str):
+    _gate("fetch_url")
+    url = str(url or "").strip()
+    if mode == "raw":  # robots.txt and other policy reads: the raw response, no page parsing
+        raw = await fetch_raw(url, timeout=8.0)
+        if not raw.get("ok"):
+            return raw, f"خطأ: تعذّرت قراءة {url} ({raw.get('error') or raw.get('failure') or 'network_error'})"
+        return raw, f"HTTP {raw.get('status')} — {raw.get('url') or url} ({len(raw.get('body') or b'')} bytes)"
+    rd = await read_url(url)
+    if rd.get("failure"):
+        return rd, f"خطأ: تعذّرت قراءة {url} ({rd['failure']})"
+    return rd, f"HTTP {rd.get('status') or 200} — {rd.get('url') or url}\n{(rd.get('text') or '')[:MAX_OUT]}"
+
+
+DATA = {"web_search": _data_web_search, "research_sources": _data_research_sources,
+        "world_bank": _data_world_bank, "fetch_url": _data_fetch_url}

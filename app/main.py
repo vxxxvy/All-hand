@@ -24,7 +24,7 @@ from . import admin as admin_api
 from . import browser_sessions as browser_sessions_api
 from . import accounts as accounts_api
 from . import approvals
-from . import assumptions, exec_guard, export, intake, memory, store, tools, vault
+from . import assumptions, exec_guard, export, intake, memory, store, tool_contract, tools, vault
 from . import report as report_mod
 from .research import browser, documents, evidence
 from .research import manager as research_manager
@@ -349,7 +349,8 @@ async def _health_details() -> dict:
             "telegram": telegram_api.status(),
             "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
-            "exec_guard": exec_guard.status(), "effects": await _effects_health()}
+            "exec_guard": exec_guard.status(), "effects": await _effects_health(),
+            "tool_usage_log": dict(tool_contract.USAGE_STATE)}  # lines not written durably; calls refused for no log
 
 
 async def _effects_health() -> dict:

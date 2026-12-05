@@ -509,8 +509,61 @@ async def execute(spec: ToolSpec, args) -> str:
             out = f"خطأ: خادم MCP «{spec.server}»: {e}"
         audit("mcp_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
         return out
-    from . import tools
-    return await tools.call_builtin(spec.name, args)
+    from . import tool_contract, tools
+    tok = tool_contract.GATEWAY.set(spec.name)  # admitted by the registry: the builtin may run (tools._gate)
+    try:
+        return await tools.call_builtin(spec.name, args)
+    finally:
+        tool_contract.GATEWAY.reset(tok)
+
+
+# The registered read tools an orchestrator component (the research manager) runs for its own research. A fixed
+# set: the manager has no other tools, and these run only while their effective tier is `auto`.
+MANAGER = "research_manager"
+MANAGER_TOOLS = frozenset({"web_search", "research_sources", "world_bank", "fetch_url"})
+
+
+async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: str = "") -> tuple[str, object, str]:
+    """The same gate as `call` for a caller that needs the tool's data rather than its text: (text, data, status).
+
+    Name and role (`allowed`), then the owner's effective tier: only `auto` runs here (an approval-tier read is not
+    filed on the caller's behalf, and a forbidden one never runs); then tool_contract.run: input schema, per-run limit
+    (counted per caller), usage-log check, timeout, retry, output verification and the usage line. The data is that of
+    the attempt the contract accepted; None when nothing ran. Only builtin tools with a structured form (tools.DATA)."""
+    from . import tool_contract, tools
+    spec = get(name) if isinstance(name, str) else None
+    fn = tools.DATA.get(name) if spec is not None and spec.source == "builtin" else None
+    if spec is None or name not in allowed or fn is None:
+        tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
+                                 "detail": "unknown" if spec is None else ("role" if name not in allowed else "no data form"),
+                                 "caller": caller[:64], "attempts": 0})
+        return _refused(name, allowed), None, "refused"
+    eff = effective(spec)
+    if eff.tier != "auto":
+        if eff.tier == "forbidden":
+            audit("refused_forbidden", name, caller, "", args if isinstance(args, (dict, str)) else None)
+        tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
+                                 "detail": f"tier {eff.tier}", "caller": caller[:64], "attempts": 0})
+        return (f"خطأ: الأداة '{name}' ليست تلقائية (مستواها: {eff.tier}) فلا تُشغَّل هنا. لم يُنفَّذ شيء.",
+                None, "refused")
+    box: dict = {}
+
+    async def runner(s, a):
+        box.pop("data", None)
+        tok = tool_contract.GATEWAY.set(s.name)
+        try:
+            data, text = await fn(tool_contract.canonical(s, a), mode)
+        finally:
+            tool_contract.GATEWAY.reset(tok)
+        box["data"] = data
+        return text
+
+    ctok = tool_contract.CALLER.set(caller)
+    try:
+        text = await tool_contract.run(eff, args, runner)
+    finally:
+        tool_contract.CALLER.reset(ctok)
+    return text, box.get("data"), tool_contract.LAST_STATUS.get()
 
 
 async def execute_approved(req: dict) -> tuple[bool, dict]:
