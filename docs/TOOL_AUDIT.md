@@ -67,9 +67,9 @@
 | web_search، fetch_url، world_bank | حقيقي | في CI بخادم ويب مزيّف فقط. اختبارات الشبكة (`tests/integration/test_network_research.py`، `RUN_NETWORK_TESTS=1`) لا تعمل في CI. شغّلتها من بيئة العمل: نجح `test_crossref_live_and_auto_open` وفشل اختبارا arXiv وstats.gov.sa بسبب اعتراض TLS في بيئة العمل نفسها (`CERTIFICATE_VERIFY_FAILED`)؛ القارئ يستخدم `trust_env=False` عمدًا ولم يُضعَّف | **mock-only في CI**؛ **UNVERIFIED حيًّا** |
 | research_sources | حقيقي | Crossref حيّ من بيئة العمل (اختبار واحد) | **تحقق حي جزئي** (Crossref فقط) |
 | calculate، read_file، write_file | حقيقي محلي | في CI | **verified (CI)** |
-| run_python، run_shell، toolsmith | حقيقي في Sandbox / Docker | سجل CI للتشغيل 47455514372 (`-rs`) أثبت أن `test_real_docker_isolation` **تُخطّي** («docker with python:3.12-slim not available») في كل تشغيل سابق؛ يسحب CI الصورة الآن ويفرض `AGOS_REQUIRE_DOCKER_IT=1` (T-8) | **UNVERIFIED حتى ينجح أول تشغيل CI بعد T-8**؛ ثم verified (CI) |
+| run_python، run_shell، toolsmith | حقيقي في Sandbox / Docker | بعد T-8: CI 47457152898 على `dc4cacb4` (1728 passed / 9 skipped) لم يعد فيه `test_real_docker_isolation` ضمن المتخطّى: الحاوية الحقيقية (بلا شبكة، جذر للقراءة، uid 65534، بلا بيئة المضيف) عملت ونجحت | **verified (CI، Docker محلي على العدّاء)**؛ لا على خادم الإنتاج |
 | ask_owner | Telegram حقيقي | يستخدمه المالك في الإنتاج بحسب ما ذكره؛ لم أتحقق منه | **UNVERIFIED** |
-| browser_handoff، read_with_session | Browser Worker | اختبار Docker الشامل يحتاج `AGOS_DOCKER_E2E=1` | **mock-only** |
+| browser_handoff، read_with_session | Browser Worker | `tests/integration/test_browser_sessions_live.py` (كود العامل الحقيقي + Chromium حقيقي ضد موقع اختبار محلي `*.test`) كان يُتخطّى في CI لغياب Playwright؛ يعمل في CI بعد P2 (Playwright مثبت) — نجح محليًا 2/2. وDocker E2E ما زال يحتاج `AGOS_DOCKER_E2E=1` | **verified locally / CI بعد أول تشغيل لـP2**؛ لا موقع خارجي حي (UNVERIFIED) |
 | request_email، والأدوات البريدية الثلاث | Gmail API | بمحاكٍ فقط | **mock-only** |
 | account_register | تسجيل طلب | تسجيل الطلب حقيقي، والتسجيل نفسه يدوي للمالك | تسجيل الطلب verified (CI) |
 | MCP | خادم خارجي | خادم stdio حقيقي من fixtures المستودع (`tests/mcp_fixtures`)، لا خادم طرف ثالث | **verified ضد خادم اختبار فقط** |

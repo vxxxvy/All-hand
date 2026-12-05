@@ -25,7 +25,10 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
       store.set("agos_tid", id); setStep("code"); setCode(""); setLeft(45);
     } catch (x) {
       const a = x as ApiError;
-      setErr({ msg: a.message, link: a.data?.link });
+      // detail is a plain string for most refusals (403/429/502); a string has a legacy .link() method, so read the
+      // link only from an object detail, never call .replace on a function (blank page on a wrong ID, B-29)
+      const link = a.data && typeof a.data === "object" && typeof a.data.link === "string" ? a.data.link : null;
+      setErr({ msg: a.message, link });
     } finally { setBusy(false); }
   }
   async function verify(v = code) {

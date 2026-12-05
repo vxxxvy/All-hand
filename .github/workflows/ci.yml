@@ -40,7 +40,24 @@ jobs:
         with:
           python-version: "3.12"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri rclone age  # rclone + age: off-server backup tests
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements-dev.txt playwright==1.65.3
+      # The v4 UI (docs/UI_VERIFICATION.md): the committed bundle web/v4 (what the image serves) must be exactly what
+      # ui/ builds from its lockfile, and that bundle is driven in a real Chromium by tests/browser in `pytest -q`
+      # below (AGOS_REQUIRE_BROWSER=1: a missing browser fails, never skips). A green vite build alone proves nothing.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: build the UI from the lockfile (tsc + vite)
+        working-directory: ui
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: the committed web/v4 is byte-identical to the fresh build
+        run: |
+          set -euo pipefail
+          drift="$(git status --porcelain --untracked-files=all web/v4)"
+          if [ -n "$drift" ]; then echo "$drift"; echo "web/v4 differs from a fresh build of ui/: rebuild and commit it"; exit 1; fi
+      - run: python -m playwright install --with-deps chromium
       - name: install PostgREST (pinned version, checksum verified)
         run: |
           set -euo pipefail
@@ -90,6 +107,7 @@ jobs:
           AGOS_IT_POSTGREST_BIN: ${{ runner.temp }}/postgrest/postgrest
           AGOS_REQUIRE_EMBED: "1"      # tests/test_memory_hybrid.py must load the real embedding model here
           AGOS_REQUIRE_DOCKER_IT: "1"  # tests/test_operational_toolsmith.py must run the real container here
+          AGOS_REQUIRE_BROWSER: "1"    # tests/browser must drive the real Chromium here
           AGOS_EMBED_CACHE: ${{ runner.temp }}/models
       - run: docker build --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand .
       - name: the image knows the commit it was built from (owner diagnostics, /api/admin/health build.commit)
