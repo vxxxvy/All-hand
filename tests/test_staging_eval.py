@@ -115,6 +115,14 @@ def test_a_temporary_marker_path_cannot_open_the_real_run(tmp_path):
     assert se.MARKER_PATH == "/etc/agos-staging"
 
 
+@pytest.mark.parametrize("value", ["", " ", "/etc/agos-staging", "/tmp/agos-staging"])
+def test_the_marker_variable_is_refused_whenever_present(value):
+    """Review of fe1dc7b0 (NIT): presence is refused, an empty value included, even when it names the fixed path."""
+    with pytest.raises(se.Refused, match="AGOS_STAGING_MARKER is set"):
+        se.guard("real", Path("/tmp/x"), {**STAGING, "AGOS_STAGING_MARKER": value}, exists=NO_MARKERS,
+                 read=_read("agos-staging stage-1"), hostname=HOST, lstat=ROOT_MARKER)
+
+
 def test_a_temporary_marker_in_a_real_subprocess_is_refused(tmp_path):
     fake = tmp_path / "agos-staging"
     import socket

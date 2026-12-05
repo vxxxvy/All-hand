@@ -125,7 +125,7 @@ def guard(model: str, out: Path, env=os.environ, exists=os.path.exists, read=Non
         if prod:
             raise Refused(f"refused: production credentials in the environment ({', '.join(prod)}); a staging "
                           "evaluation runs without them")
-        if env.get(MARKER_ENV):
+        if MARKER_ENV in env:  # present at all, even empty: the path is fixed and the variable is refused
             raise Refused(f"refused: {MARKER_ENV} is set; the staging marker path is fixed at {MARKER_PATH}")
         why = marker_problem(MARKER_PATH, lstat)
         if why:
