@@ -247,10 +247,64 @@ def test_a_line_lost_after_the_call_is_counted_not_silent(on, tmp_path):  # noqa
     assert e in tool_contract._MEM
 
 
+def test_no_data_directory_refuses_every_tool_outside_the_test_mode(on, monkeypatch):  # noqa: F811
+    """Review of 6dec8bdd: a missing or read-only data directory used to mean "in-memory log, run anyway". It is a
+    refusal now; nothing runs whose record would vanish with the process."""
+    _, seen = _setup(on)
+    on.setattr(tool_registry, "writable", lambda: False)
+    monkeypatch.delenv(tool_contract.EPHEMERAL_ENV, raising=False)
+    before = tool_contract.USAGE_STATE["refused_no_log"]
+    text, data, st = run(tool_registry.call_data("web_search", "cold coffee", tool_registry.MANAGER_TOOLS,
+                                                 caller=tool_registry.MANAGER))
+    assert st == "refused" and data is None and not seen and "سجل استخدام" in text
+    assert tool_contract.USAGE_STATE["refused_no_log"] == before + 1
+    out = run(tool_registry.call("calculate", "1+1", {"calculate"}))
+    assert out.startswith(tool_contract.ERROR_MARK) and "سجل استخدام" in out
+    assert "durable tool log unavailable" in tool_contract.audit_ready()
+
+
+@pytest.mark.parametrize("env", ["production", "prod", "PRODUCTION"])
+def test_the_ephemeral_flag_is_ignored_under_a_production_env(monkeypatch, env):
+    monkeypatch.setattr(tool_registry, "writable", lambda: False)
+    monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    monkeypatch.setenv("AGOS_ENV", env)
+    assert not tool_contract.ephemeral_log_allowed() and tool_contract.audit_ready()
+
+
+def test_the_ephemeral_flag_is_ignored_outside_pytest(monkeypatch):
+    import sys
+    monkeypatch.setattr(tool_registry, "writable", lambda: False)
+    monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    monkeypatch.delitem(sys.modules, "_pytest")
+    assert not tool_contract.ephemeral_log_allowed() and tool_contract.audit_ready()
+
+
+def test_a_real_process_with_the_flag_and_no_data_dir_refuses(tmp_path):
+    """The app as it runs in production: a plain Python process (no pytest), the flag set anyway, the data directory
+    absent. audit_ready must refuse."""
+    import subprocess
+    import sys
+    root = pathlib.Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGOS_", "PYTEST"))}
+    env.update(AGOS_TOOL_LOG_EPHEMERAL="1", AGOS_VAULT_PATH=str(tmp_path / "absent" / "vault.json"),
+               PYTHONPATH=str(root))
+    r = subprocess.run([sys.executable, "-c", "from app import tool_contract as t; print(repr(t.audit_ready()))"],
+                       cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert "durable tool log unavailable" in r.stdout
+
+
+def test_the_test_mode_itself_is_explicit(monkeypatch):
+    monkeypatch.setattr(tool_registry, "writable", lambda: False)
+    assert tool_contract.ephemeral_log_allowed() and tool_contract.audit_ready() == ""  # conftest sets the flag
+    monkeypatch.delenv(tool_contract.EPHEMERAL_ENV)
+    assert not tool_contract.ephemeral_log_allowed()
+
+
 def test_the_usage_log_state_is_in_health():
     from app import main
     d = run(main._health_details())
-    assert set(d["tool_usage_log"]) >= {"unrecorded", "refused_no_log", "last_error"}
+    assert set(d["tool_usage_log"]) >= {"unrecorded", "refused_no_log", "last_error", "ready"}
 
 
 def test_usage_lines_are_durable_through_the_gateway(on, tmp_path):  # noqa: F811

@@ -9,7 +9,15 @@ Isolation (docs/STAGING_EVAL.md): runs in this process only, against a fresh tem
 database/production variable (SUPABASE_*, DATABASE_URL, TELEGRAM_*, GOOGLE_*, WHATSAPP_*, OPENROUTER_API_KEY, ...)
 is removed BEFORE the app is imported, so memory, runs, vault and the approval center are in-process and empty. No
 Telegram, mail or WhatsApp credential exists in that vault, so no message can leave. Refuses to start when
-AGOS_ENV=production, without AGOS_EVAL_STAGING=1 (real model), or when the output directory is inside /data.
+AGOS_ENV=production, on a host with production markers (/opt/agos-project, /data/vault), or when the output directory
+is inside /data. The real model additionally needs a positive staging identity (guard): AGOS_ENV=staging,
+AGOS_EVAL_STAGING=1, the root-owned marker /etc/agos-staging (fixed path) for this host name, and no production credential
+in the environment (refused, not silently stripped).
+
+Verdict (exit code): PASS (0) only when at least one case ran and every case finished `done` with all its tasks
+`done`, no error, no failure event, an intact receipt chain and every check passing (the verifier check needs a
+passing verdict, not just a score). Any failure is FAIL (1); otherwise a check that could not run makes the whole
+evaluation INCOMPLETE (2). A refusal before running exits 3.
 
 Per case it records: the model's public configuration (never the key), the input (goal and, for role cases, the
 pinned one-task plan), the output, every task's verifier verdict, the run's receipt ledger (hash chain checked),
@@ -41,22 +49,111 @@ SECRET_ENV = ("AGOS_EVAL_API_KEY",)
 
 
 class Refused(SystemExit):
-    pass
+    def __init__(self, msg: str):
+        print(msg, file=sys.stderr)
+        super().__init__(3)
+        self.msg = msg
+
+    def __str__(self):
+        return self.msg
 
 
-def guard(model: str, out: Path, env=os.environ) -> None:
-    """Refuse anything that could touch production. Raised before the app is imported."""
-    if (env.get("AGOS_ENV") or "").strip().lower() in ("prod", "production"):
+PROD_ENVS = ("prod", "production")
+PROD_MARKERS = ("/opt/agos-project", "/data/vault")  # the production checkout and the production vault volume
+# present in the environment of a real-model run = this is (or was configured like) the production app: refuse
+PROD_CREDENTIALS = ("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "SUPABASE_KEY", "DATABASE_URL", "POSTGRES_DSN",
+                    "AGOS_PG_DSN", "TELEGRAM_BOT_TOKEN", "GOOGLE_REFRESH_TOKEN", "GOOGLE_CLIENT_SECRET", "WHATSAPP_TOKEN",
+                    "OPENROUTER_API_KEY", "APP_ACCESS_CODE", "AGOS_ADMIN_CODE", "AGOS_API_KEY")
+# The staging marker: one fixed path (no variable can move it), a regular file (not a symlink) owned by root and
+# writable by root only, in a directory only root can write; so the user running the evaluation cannot create or
+# replace it. AGOS_STAGING_MARKER, if set at all, is refused for a real-model run (it once moved the path).
+MARKER_PATH = "/etc/agos-staging"
+MARKER_ENV = "AGOS_STAGING_MARKER"
+
+
+def marker_problem(path: str = MARKER_PATH, lstat=os.lstat) -> str:
+    """'' when the marker at `path` and its directory are root-owned and not writable by anyone else, else why."""
+    import stat as st  # noqa: PLC0415
+    try:
+        m = lstat(path)
+    except OSError:
+        return f"no staging marker at {path} (the owner writes `agos-staging <host name>` there, as root)"
+    if not st.S_ISREG(m.st_mode):
+        return f"the staging marker at {path} is not a regular file (symlinks are refused)"
+    if m.st_uid != 0:
+        return f"the staging marker at {path} is not owned by root"
+    if m.st_mode & 0o022:
+        return f"the staging marker at {path} is writable by group or others"
+    try:
+        d = lstat(os.path.dirname(path) or "/")
+    except OSError:
+        return "the staging marker's directory cannot be checked"
+    if not st.S_ISDIR(d.st_mode):
+        return f"the parent of the staging marker ({os.path.dirname(path)}) is not a directory"
+    if d.st_uid != 0 or d.st_mode & 0o022:
+        return f"the directory of the staging marker ({os.path.dirname(path)}) is not root-only writable"
+    return ""
+
+
+def guard(model: str, out: Path, env=os.environ, exists=os.path.exists, read=None, hostname=None,
+          lstat=os.lstat) -> None:
+    """Refuse anything that could touch production. Raised before the app is imported.
+
+    The real model needs a positive staging identity, not only the absence of AGOS_ENV=production: AGOS_ENV must be
+    `staging`, the host must carry the root-owned marker file /etc/agos-staging (fixed path, written once by the
+    owner as root on the staging host) whose content is `agos-staging <this host name>`, no production marker path
+    may exist, and no
+    production credential may be in the environment. No software check can prove a host is not production; these
+    make a run on the production host or with its configuration refuse instead of relying on one variable."""
+    read = read or (lambda p: Path(p).read_text(encoding="utf-8"))
+    hostname = hostname or (lambda: __import__("socket").gethostname())
+    name = (env.get("AGOS_ENV") or "").strip().lower()
+    if name in PROD_ENVS:
         raise Refused("refused: AGOS_ENV is production; this harness runs on staging only")
+    hit = [p for p in PROD_MARKERS if exists(p)]
+    if hit:
+        raise Refused(f"refused: production markers on this host ({', '.join(hit)}); run on a separate staging host")
     if model == "real":
+        if name != "staging":
+            raise Refused("refused: --model real needs AGOS_ENV=staging (an explicit staging identity)")
         if env.get("AGOS_EVAL_STAGING") != "1":
             raise Refused("refused: set AGOS_EVAL_STAGING=1 to confirm this is a staging evaluation")
         for k in ("AGOS_EVAL_MODEL", "AGOS_EVAL_API_KEY"):
             if not env.get(k):
                 raise Refused(f"refused: {k} is required for --model real")
+        prod = [k for k in PROD_CREDENTIALS if env.get(k)]
+        if prod:
+            raise Refused(f"refused: production credentials in the environment ({', '.join(prod)}); a staging "
+                          "evaluation runs without them")
+        if env.get(MARKER_ENV):
+            raise Refused(f"refused: {MARKER_ENV} is set; the staging marker path is fixed at {MARKER_PATH}")
+        why = marker_problem(MARKER_PATH, lstat)
+        if why:
+            raise Refused("refused: " + why)
+        try:
+            content = read(MARKER_PATH).strip()
+        except OSError:
+            raise Refused(f"refused: the staging marker at {MARKER_PATH} cannot be read") from None
+        want = f"agos-staging {hostname()}"
+        if content != want:
+            raise Refused(f"refused: the staging marker at {MARKER_PATH} is not for this host (want `{want}`)")
     o = str(out.resolve())
     if o == "/data" or o.startswith("/data/") or o.startswith("/opt/agos-project"):
         raise Refused("refused: the output directory is inside a production data path")
+
+
+def select(only: str) -> tuple[list[dict], bool]:
+    """The cases to run. Unknown names are refused (a typo must not become an empty, 'passing' evaluation)."""
+    names = {x.strip() for x in only.split(",") if x.strip()}
+    known = {c["role"] for c in ROLE_CASES} | {"multi"}
+    bad = sorted(names - known)
+    if bad:
+        raise Refused(f"refused: unknown case(s) in --only: {', '.join(bad)} (known: {', '.join(sorted(known))})")
+    roles = [c for c in ROLE_CASES if not names or c["role"] in names]
+    multi = not names or "multi" in names
+    if not roles and not multi:
+        raise Refused("refused: no case selected")
+    return roles, multi
 
 
 def isolate(state: Path) -> None:
@@ -130,13 +227,65 @@ def check(spec: dict, text: str, run: dict, can_exec: bool) -> dict:
             ok = bool(set(want) & set(used))
         elif key == "min_tasks":
             ok = len(run.get("tasks") or {}) >= want
-        elif key == "verifier":  # the existing verifier really reviewed at least one task (its `verified` event)
-            ok = any(e.get("type") == "verified" and e.get("score") is not None for e in run.get("events") or [])
-        else:
-            out[key] = {"result": "not_run", "why": "unknown check"}
+        elif key == "verifier":  # the verifier reviewed every task and its last verdict on each is a pass
+            last: dict = {}
+            for e in run.get("events") or []:
+                if e.get("type") == "verified" and e.get("task"):
+                    last[e["task"]] = e
+            tasks = list((run.get("tasks") or {}).keys())
+            ok = bool(last) and all(t in last and last[t].get("pass") is True for t in tasks)
+        else:  # a check the harness does not know is a harness bug, never a silent pass or skip
+            out[key] = {"result": "fail", "why": "unknown check"}
             continue
         out[key] = {"result": "pass" if ok else "fail", "want": want}
     return out
+
+
+def _positive_int(v) -> bool:
+    return type(v) is int and v >= 1  # bool is a subclass of int: excluded by the exact type check
+
+
+def case_verdict(c: dict) -> dict:
+    """PASS / FAIL / INCOMPLETE for one case, with every reason. Status, error, failure events, task states and the
+    receipt chain count, not only the content checks."""
+    why = []
+    if c.get("error"):
+        why.append(f"error: {c['error']}")
+    if c.get("status") != "done":
+        why.append(f"run status {c.get('status')!r}, not 'done'")
+    bad_tasks = [k for k, t in (c.get("tasks") or {}).items() if t.get("status") != "done"]
+    if bad_tasks:
+        why.append(f"tasks not done: {', '.join(bad_tasks)}")
+    if not c.get("tasks"):
+        why.append("no task ran")
+    if c.get("failures"):
+        why.append("failure events: " + ", ".join(sorted({str(e.get("type")) for e in c["failures"]})))
+    summ = (c.get("receipts") or {}).get("summary")
+    if not isinstance(summ, dict):  # no ledger, or no summary of it: no evidence the chain is intact
+        why.append("no receipt ledger summary")
+    elif summ.get("chain_ok") is not True:  # False, None or absent: only a positive verification counts
+        why.append(f"receipt chain not verified (chain_ok={summ.get('chain_ok')!r})")
+    elif not _positive_int(summ.get("count")):  # a real count of at least one receipt; never -1, "1", 0.5, True
+        why.append(f"no valid receipt count (count={summ.get('count')!r})")
+    failed = [k for k, v in (c.get("checks") or {}).items() if v["result"] == "fail"]
+    if failed:
+        why.append("checks failed: " + ", ".join(failed))
+    not_run = [k for k, v in (c.get("checks") or {}).items() if v["result"] == "not_run"]
+    if why:
+        return {"verdict": "FAIL", "why": why + ([f"checks not run: {', '.join(not_run)}"] if not_run else [])}
+    if not_run:
+        return {"verdict": "INCOMPLETE", "why": [f"checks not run: {', '.join(not_run)}"]}
+    return {"verdict": "PASS", "why": []}
+
+
+def overall(cases: list[dict]) -> str:
+    if not cases:
+        return "INCOMPLETE"
+    v = [c["verdict"]["verdict"] for c in cases]
+    return "FAIL" if "FAIL" in v else "INCOMPLETE" if "INCOMPLETE" in v else "PASS"
+
+
+EXIT = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}
 
 
 async def _offline_search(query):  # the shape of tools.search_results: (results, source label, error)
@@ -275,6 +424,7 @@ async def main(argv=None) -> int:
     a = ap.parse_args(argv)
     out = Path(a.out)
     guard(a.model, out)
+    roles, multi = select(a.only)
     secrets = [os.environ.get(k, "") for k in SECRET_ENV]
     state = Path(tempfile.mkdtemp(prefix="agos-eval-state-"))
     isolate(state)
@@ -293,34 +443,42 @@ async def main(argv=None) -> int:
         tools._tavily = _none
         tools.search_results = _offline_search
     make = (lambda role: scripted_model(role)) if a.model == "scripted" else (lambda role: real_model())
-    only = {x.strip() for x in a.only.split(",") if x.strip()}
     cases = []
-    for c in ROLE_CASES:
-        if not only or c["role"] in only:
-            cases.append(await run_case(make, c["goal"], c["role"], c["checks"], can_exec, a.timeout))
-    if not only or "multi" in only:
+    for c in roles:
+        cases.append(await run_case(make, c["goal"], c["role"], c["checks"], can_exec, a.timeout))
+    if multi:
         cases.append(await run_case(make, MULTI_CASE["goal"], None, MULTI_CASE["checks"], can_exec, a.timeout))
+    for c in cases:
+        c["verdict"] = case_verdict(c)
     probe = make(None)
     report = {"evidence": "scripted-model" if a.model == "scripted" else "real-model",
               "model": probe.cfg_public, "can_exec": can_exec,
               "network": "off (scripted self-test)" if offline else "live", "research_manager": manager.ENABLED, "state_dir": str(state),
               "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cases": cases,
               "totals": {k: sum(1 for c in cases for v in c["checks"].values() if v["result"] == k)
-                         for k in ("pass", "fail", "not_run")}}
+                         for k in ("pass", "fail", "not_run")},
+              "verdict": overall(cases),
+              "cases_by_verdict": {k: sum(1 for c in cases if c["verdict"]["verdict"] == k)
+                                   for k in ("PASS", "FAIL", "INCOMPLETE")}}
     await probe.close()
     report = scrub(report, secrets)
     out.mkdir(parents=True, exist_ok=True)
     (out / "staging_eval.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     lines = [f"# AGOS staging evaluation ({report['evidence']})", "", f"model: `{report['model']}` · can_exec: {can_exec}", "",
-             "| case | plan | status | checks (pass/fail/not_run) | receipts (chain ok) | seconds |", "|---|---|---|---|---|---|"]
+             f"**verdict: {report['verdict']}** · cases {report['cases_by_verdict']}", "",
+             "| case | plan | status | verdict | checks (pass/fail/not_run) | receipts (chain ok) | seconds | why |",
+             "|---|---|---|---|---|---|---|---|"]
     for c in cases:
         r = [v["result"] for v in c["checks"].values()]
         s = (c["receipts"]["summary"] or {})
-        lines.append(f"| {c['role']} | {c['plan']} | {c['status']} | {r.count('pass')}/{r.count('fail')}/{r.count('not_run')} "
-                     f"| {s.get('count', 0)} ({s.get('chain_ok')}) | {c['seconds']} |")
+        why = "; ".join(c["verdict"]["why"]).replace("|", "/")
+        lines.append(f"| {c['role']} | {c['plan']} | {c['status']} | {c['verdict']['verdict']} "
+                     f"| {r.count('pass')}/{r.count('fail')}/{r.count('not_run')} "
+                     f"| {s.get('count', 0)} ({s.get('chain_ok')}) | {c['seconds']} | {why} |")
     (out / "staging_eval.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(json.dumps({"evidence": report["evidence"], "totals": report["totals"], "out": str(out)}, ensure_ascii=False))
-    return 0 if report["totals"]["fail"] == 0 else 1
+    print(json.dumps({"evidence": report["evidence"], "verdict": report["verdict"], "totals": report["totals"],
+                      "cases": report["cases_by_verdict"], "out": str(out)}, ensure_ascii=False))
+    return EXIT[report["verdict"]]
 
 
 if __name__ == "__main__":

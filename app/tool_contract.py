@@ -340,7 +340,8 @@ KEEP = 2000
 ROTATE_BYTES = 5_000_000
 _CALLS: dict[tuple[str, str], int] = {}
 # A usage line that could not be written to the durable log. Never silent: counted here (shown in /api/health),
-# kept in memory, and the next call is refused until the log can be written again (audit_ready).
+# kept in memory, and the next call is refused until the log can be written again (audit_ready). No data directory
+# at all is a refusal as well, except in the test suite's explicit ephemeral mode (ephemeral_log_allowed).
 USAGE_STATE: dict = {"unrecorded": 0, "refused_no_log": 0, "last_error": ""}
 
 
@@ -391,13 +392,28 @@ def log_usage(entry: dict) -> dict:
     return entry
 
 
+EPHEMERAL_ENV = "AGOS_TOOL_LOG_EPHEMERAL"
+PROD_ENVS = ("prod", "production")
+
+
+def ephemeral_log_allowed() -> bool:
+    """True only for the test suite: an in-memory usage log (no data directory) is a test convenience, never an
+    operating mode. All three must hold, so no production setting can turn it on: the explicit flag, the process
+    is a pytest run (the app server never imports pytest), and AGOS_ENV is not a production name."""
+    import sys  # noqa: PLC0415
+    from . import key_authority  # noqa: PLC0415
+    return (os.environ.get(EPHEMERAL_ENV) == "1" and "_pytest" in sys.modules
+            and key_authority.env_name().lower() not in PROD_ENVS)
+
+
 def audit_ready() -> str:
     """'' when the durable usage log can take a line now, else the reason. Checked before a tool runs, so a call
-    whose record cannot be kept does not run (no unrecorded execution). Without a writable data directory (tests,
-    a read-only deployment) the log is in-memory by design and this is ''."""
+    whose record cannot be kept does not run (no unrecorded execution). A missing or read-only data directory is a
+    refusal too (fail closed): the in-memory log would vanish with the process. The only exception is the test
+    suite's explicit ephemeral mode (ephemeral_log_allowed)."""
     from . import tool_registry  # noqa: PLC0415
     if not tool_registry.writable():
-        return ""
+        return "" if ephemeral_log_allowed() else "durable tool log unavailable: data directory missing or read-only"
     try:
         os.close(os.open(usage_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
     except OSError as e:

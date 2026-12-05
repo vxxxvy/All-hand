@@ -8,7 +8,7 @@
 وكيل ─► tools.call_tool ─► tool_registry.call (app/tool_registry.py:443)
                               الاسم والدور ← المستوى الفعلي (effective) ← forbidden / approval / auto
                               └─► tool_contract.run (app/tool_contract.py:465)
-                                    حجم المدخل ← المخطط ← حد الاستدعاءات (لكل مستدعٍ) ← قابلية كتابة السجل (audit_ready:394)
+                                    حجم المدخل ← المخطط ← حد الاستدعاءات (لكل مستدعٍ) ← قابلية كتابة السجل الدائم (audit_ready:409؛ غياب مجلد البيانات رفض منذ B-30)
                                     ← سجل الآثار (للأثر الخارجي داخل سلسلة تشغيل) ← المهلة وإعادة المحاولة (_attempts:623)
                                     ← التحقق من المخرج ← سطر الاستخدام (log_usage:370)
                                     └─► tool_registry.execute (:496) يضع GATEWAY ─► tools.call_builtin (app/tools.py:1149)

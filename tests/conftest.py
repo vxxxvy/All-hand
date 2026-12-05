@@ -29,6 +29,16 @@ def _fresh_search_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _ephemeral_tool_log(monkeypatch):
+    """Most tests have no data directory: the tool usage log may stay in memory here, and only here (the flag is
+    honoured inside a pytest process only; app/tool_contract.py ephemeral_log_allowed). Tests of the fail-closed
+    rule delete it."""
+    from app import tool_contract
+    monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _research_manager_off(monkeypatch):
     """Older tests drive agents with scripted models; the research manager is enabled only by tests that test it."""
     from app.research import manager

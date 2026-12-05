@@ -350,7 +350,7 @@ async def _health_details() -> dict:
             "whatsapp": whatsapp_api.status(),
             "monitor": _monitor_status(), "admin": len(os.environ.get("AGOS_ADMIN_CODE", "")) >= 16,
             "exec_guard": exec_guard.status(), "effects": await _effects_health(),
-            "tool_usage_log": dict(tool_contract.USAGE_STATE)}  # lines not written durably; calls refused for no log
+            "tool_usage_log": {**tool_contract.USAGE_STATE, "ready": tool_contract.audit_ready() or "ok"}}  # lines not written durably; calls refused for no log
 
 
 async def _effects_health() -> dict:
