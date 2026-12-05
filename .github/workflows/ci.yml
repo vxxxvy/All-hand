@@ -78,7 +78,10 @@ jobs:
             hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569 server -dev
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health >/dev/null && break; sleep 1; done
           curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"1.21.4"'
-      - run: pytest -q
+      # the toolsmith's real isolation container (app/toolsmith.py AGOS_TOOLSMITH_IMAGE default): without the image
+      # tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped in every CI run (TOOL_AUDIT T-8)
+      - run: docker pull -q python:3.12-slim
+      - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200
           AGOS_REQUIRE_KMS_IT: "1"     # tests/test_key_authority.py must run against the sandbox Vault here
@@ -86,6 +89,7 @@ jobs:
           AGOS_REQUIRE_PG_IT: "1"      # tests/test_tg_state_postgres.py must run here (real Postgres + PostgREST)
           AGOS_IT_POSTGREST_BIN: ${{ runner.temp }}/postgrest/postgrest
           AGOS_REQUIRE_EMBED: "1"      # tests/test_memory_hybrid.py must load the real embedding model here
+          AGOS_REQUIRE_DOCKER_IT: "1"  # tests/test_operational_toolsmith.py must run the real container here
           AGOS_EMBED_CACHE: ${{ runner.temp }}/models
       - run: docker build --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand .
       - name: the image knows the commit it was built from (owner diagnostics, /api/admin/health build.commit)

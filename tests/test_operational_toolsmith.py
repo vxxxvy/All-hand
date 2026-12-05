@@ -1,6 +1,7 @@
 """Toolsmith: static refusal, no host execution, isolated tests, hash-bound owner approval, demotion on any content
 change, execution only through the Orchestrator's registry gate, and a real Docker isolation check."""
 import json
+import os
 import subprocess
 
 import pytest
@@ -130,9 +131,11 @@ def _docker_ok():
         return False
 
 
-@pytest.mark.skipif(not _docker_ok(), reason="docker with python:3.12-slim not available")
+@pytest.mark.skipif(not _docker_ok() and os.environ.get("AGOS_REQUIRE_DOCKER_IT") != "1",
+                    reason="docker with python:3.12-slim not available")
 def test_real_docker_isolation(tmp_path, monkeypatch):
-    """The real container: no network, read-only root, unprivileged user, none of the host's environment."""
+    """The real container: no network, read-only root, unprivileged user, none of the host's environment.
+    CI sets AGOS_REQUIRE_DOCKER_IT=1: there a missing image or docker fails this test instead of skipping it."""
     setup(tmp_path, monkeypatch)
     monkeypatch.setenv("AGOS_TOOLSMITH_DOCKER", "1")
     monkeypatch.setenv("AGOS_HOST_ONLY_MARKER", "host-secret-value-123")
