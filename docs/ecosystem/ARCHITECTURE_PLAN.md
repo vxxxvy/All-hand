@@ -8,11 +8,28 @@ public and licensed sources, open-source integration, a modern UI, and AI capabi
 kept under the existing verification chain and human oversight. It does **not** include
 unauthorized access, exploitation, or bypassing any system's terms of service.
 
+## 0. Non-negotiable architectural constraints
+
+These constraints apply to every module and change in this plan and cannot be relaxed:
+
+1. **The orchestrator is the only coordination point.** No module coordinates directly
+   with another; all coordination flows through the orchestrator.
+2. **No tool call bypasses the permanent log.** Every call is written to the permanent
+   tool log before execution.
+3. **Memory is Graph + Vector (hybrid), never vector-only.** The memory router
+   (World/Experience/Observation/Opinion) sits on top of both stores.
+4. **Agents are ephemeral; state is saved permanently.** No agent holds authoritative
+   state; all state lives in the permanent store.
+5. **No success claim without a receipt.** Every claim is matched to a receipt in the
+   Receipt Ledger; unmatched claims are rejected automatically.
+6. **No self-modification of production code without human review.** Self-healing CI
+   produces a reviewed proposal; it is never auto-merged.
+
 ## 1. Guiding principles (unchanged from the repo)
 
 1. **No claim without a receipt** — every agent output is matched to a receipt in the
    Receipt Ledger; unmatched claims are rejected automatically.
-2. **Architecture before code** — this document plus `VERIFICATION_CHAIN.md` precede any
+2. **Architecture before code** — this document plus `docs/architecture/VERIFICATION_CHAIN.md` precede any
    new module.
 3. **Deterministic hierarchical verification** — agent → supervisor → chief verifier →
    inspector general; the last two are LLM-free.
@@ -52,7 +69,7 @@ unauthorized access, exploitation, or bypassing any system's terms of service.
 ### B. UI/UX overhaul (React/TS, Tailwind)
 - The repo already has a React/TypeScript UI in `ui/` (shadcn-style components, pages for
   Home, Run, Memory, Settings, Ops, Owner, Login).
-- Proposed: a new **dashboard** view (see `UI_MOCKUP.html`) that adds: live run timeline,
+- Proposed: a new **dashboard** view (see `docs/ecosystem/UI_MOCKUP.html`) that adds: live run timeline,
   tool-usage panel, memory browser, and an owner approval queue — all RTL Arabic-first,
   responsive, and matching the existing design system.
 - Keep the existing `web/` static build as the served artifact; the mockup is a proposal

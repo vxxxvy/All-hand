@@ -44,10 +44,17 @@
   .approval .actions{display:flex;gap:8px}
   .btn.sm{padding:6px 12px;font-size:12px}
   .btn.green{background:var(--accent2)} .btn.red{background:var(--danger)}
+  .mock-banner{background:var(--warn);color:#1a1206;font-weight:600;padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}
+  .memory{display:flex;flex-direction:column;gap:8px}
+  .mem-item{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid var(--border)}
+  .mem-item:last-child{border-bottom:none}
+  .mem-item .k{color:var(--muted)}
+  .note{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5}
   @media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
+<div class="mock-banner">⚠️ نموذج تجريبي — جميع الأرقام والبيانات أدناه تجريبية (Mock Data) وليست من النظام الفعلي</div>
 <div class="wrap">
   <header>
     <div class="logo">AGOS <span>Ecosystem</span></div>
@@ -78,6 +85,15 @@
         <div class="tool"><span>ذاكرة / بحث</span><span>12%</span></div><div class="bar"><i style="width:12%"></i></div>
       </div>
     </div>
+    <div class="panel">
+      <h3>متصفح الذاكرة (Memory Browser)</h3>
+      <div class="memory">
+        <div class="mem-item"><span class="k">نوع</span><span>متجهات + رسم بياني (هجين)</span></div>
+        <div class="mem-item"><span class="k">سجلات</span><span>8,412</span></div>
+        <div class="mem-item"><span class="k">أحدث إدخال</span><span>قبل 3 د</span></div>
+        <div class="mem-item"><span class="k">بحث</span><span>متجهات + رسم بياني</span></div>
+      </div>
+    </div>
   </div>
   <div class="panel" style="margin-top:14px">
     <h3>قائمة موافقات المالك</h3>
@@ -89,6 +105,7 @@
       <div><div class="a-title">دمج وحدة LangChain كوحدة مستقلة</div><div class="a-meta">تكامل مفتوح المصدر · اختبار معزول مطلوب</div></div>
       <div class="actions"><button class="btn sm green">موافقة</button><button class="btn sm red">رفض</button></div>
     </div>
+    <div class="note">ملاحظة: أزرار الموافقة والرفض والتشغيل في هذا النموذج غير متصلة بعد بأي API — إنها عناصر واجهة تجريبية فقط.</div>
   </div>
 </div>
 </body>
