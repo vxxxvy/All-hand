@@ -58,27 +58,33 @@ obligations:
 
 Source: https://brave.com/search/api/ (official FAQ, verified).
 
-- **Permanent storage / building a database is prohibited by default.** Brave states: *"If
-  you would like to store the API results in part or whole (for example, to train or tune
-  an LLM), you will need to subscribe to a plan that explicitly grants storage rights.
-  Plans with storage rights grant special permissions which are not covered in the general
-  Terms of Service."* Storing results in part or whole therefore requires a plan that
-  explicitly grants storage rights.
+- **Permanent storage / building a database is prohibited by default.** The Brave Search API
+  Terms of Service prohibit storing, caching or creating a database of Search Results, in
+  whole or in part, other than transient storage required for operation of the application.
+  A plan that grants storage rights is part of an Order Form, but **an Order Form or storage
+  plan alone does not grant a blanket exception**: each intended use (storage, redistribution,
+  training, evaluation) must be covered by explicit contractual text. The prohibition remains
+  the default unless clear contractual language authorizes the specific use.
 - **Transient cache exception.** Operational, transient caching needed to serve a single
   request (e.g. an in-memory cache that is not persisted and not reused to build a
   database) is permitted as normal operation. This is distinct from permanent storage.
 - **No redistribution.** The Brave Search API does not grant rights to third-party content
   such as webpages. Customers who access URLs returned by the API must comply with the
   copyright terms of the page publishers. Do not redistribute raw results.
-- **No training / evaluation / improvement of AI models without a storage-rights plan.**
-  Using results to train or tune an LLM requires a plan that explicitly grants storage
-  rights. Without such a plan, results may not be used to train, evaluate or improve AI
-  models.
-- **Receipt vs. raw content.** AGOS keeps a **permanent Receipt** (the record that a call
-  happened: timestamp, query, tool, outcome) in the Receipt Ledger. That is metadata about
-  the call and is permitted. The **raw search-result content** is subject to the storage
-  restrictions above and must not be persisted merely because AGOS requires a permanent
-  log. Do not save prohibited raw content to satisfy the receipt requirement.
+- **No training / evaluation / improvement of AI models without explicit contractual
+  permission.** The Terms of Service prohibit using Search Results to create, evaluate,
+  train, re-train, fine-tune, benchmark or otherwise improve AI models. Storage rights are
+  **not** automatic permission for redistribution or model training; each use requires
+  explicit contractual authorization. Without clear contractual text covering the specific
+  use, the prohibition stands.
+- **Receipt vs. raw content.** AGOS keeps a **permanent Receipt** in the Receipt Ledger.
+  The permitted Receipt fields are limited to: execution status, tool, timestamp, error
+  code, and (when needed) a result count or a hash of the result. **Raw search-result
+  content must never be included in a Receipt**, and queries are subject to data
+  minimization (store only what is needed, not full query text where a shorter form
+  suffices). The **raw search-result content** is subject to the storage restrictions above
+  and must not be persisted merely because AGOS requires a permanent log. Do not save
+  prohibited raw content to satisfy the receipt requirement.
 
 ### 3.2 GDELT — attribution (mandatory)
 
@@ -151,6 +157,13 @@ the correct statement is **MIT → Apache-2.0 transition (dual state)**. npm met
 early published versions declares MIT; the current declared license must be re-checked at
 integration time.
 
+**Fetch package license (distinct from the repo transition).** The published `mcp-server-fetch`
+package declares its own license in `src/fetch/pyproject.toml` as `license = { text = "MIT" }`
+with an MIT classifier. The MIT → Apache-2.0 transition above describes the monorepo's new
+code and spec contributions; it is **not** attributed to the published fetch package, whose
+own declared license is MIT for the pinned version 2026.12.5. Do not apply the repo-wide
+transition label to a package without its own evidence.
+
 Each MCP server is documented with its repository, pinned version, license, permissions,
 operations, file/network risks and isolation. Execution runs inside the **sandbox**; calls
 go through the **Tool Registry**; every call is subject to deterministic verification and a
@@ -161,7 +174,7 @@ permanent receipt.
 | Server | Package | Official repo | Pinned version | License | Permissions requested | Operations | File/network risk | Isolation |
 |---|---|---|---|---|---|---|---|---|
 | **filesystem** | `@modelcontextprotocol/server-filesystem` | https://github.com/modelcontextprotocol/servers (src/filesystem) | 2.4.2 | MIT → Apache-2.0 transition (see note) | Read/write access to configured directories only | Read, write, create files/folders, delete, move/rename, search within allowed folders | Host filesystem access, restricted to allowed paths passed at startup | Sandbox; allowed paths only; see AGOS rules below |
-| **fetch** | `mcp-server-fetch` (Python, via `uvx mcp-server-fetch`; no npm package) | https://github.com/modelcontextprotocol/servers (src/fetch) | Pin the published PyPI version at integration time | MIT → Apache-2.0 transition (see note) | Outbound HTTP(S) to public URLs | Web content fetching and conversion for LLM usage | Network access is inherent (fetches URLs); verify redirect/SSRF handling at integration time | Sandbox; network only where approved |
+| **fetch** | `mcp-server-fetch` (Python, via `uvx mcp-server-fetch`; no npm package) | https://github.com/modelcontextprotocol/servers (src/fetch) | 2026.12.5 (PyPI: https://pypi.org/project/mcp-server-fetch/2026.12.5/) | MIT (package's own declared license; see note) | Outbound HTTP(S) to public URLs | Web content fetching and conversion for LLM usage | Network access is inherent (fetches URLs); verify redirect/SSRF handling at integration time | Sandbox; network only where approved |
 | **memory** | `@modelcontextprotocol/server-memory` | https://github.com/modelcontextprotocol/servers (src/memory) | 2.2.3 | MIT → Apache-2.0 transition (see note) | Read/write to the memory knowledge graph | Knowledge-graph-based persistent memory (entities/relations) | Writes to a memory file; verify default path and scope at integration time | Sandbox; memory file confined to sandbox |
 | **sequential-thinking** | `@modelcontextprotocol/server-sequential-thinking` | https://github.com/modelcontextprotocol/servers (src/sequentialthinking) | 2.2.1 | MIT → Apache-2.0 transition (see note) | No external access; in-process reasoning | Structured sequential reasoning | None (in-process; no file/network I/O in early versions; verify latest deps) | Sandbox |
 
