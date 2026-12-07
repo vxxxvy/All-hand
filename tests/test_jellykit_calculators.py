@@ -237,6 +237,41 @@ KNOWN = [
 VALID: dict[str, dict] = {}
 for _t, _a, _ in KNOWN:
     VALID.setdefault(_t, _a)
+# Batch-2 text & data utilities: valid inputs so the role-refusal and schema tests cover them too.
+VALID.update({
+    "slugify": {"text": "Hello World"},
+    "word_count": {"text": "a b c"},
+    "reverse_string": {"text": "abc"},
+    "palindrome_check": {"text": "racecar"},
+    "anagram_check": {"a": "listen", "b": "silent"},
+    "base64_encode": {"text": "hello"},
+    "base64_decode": {"text": "aGVsbG8="},
+    "hex_encode": {"text": "hi"},
+    "hex_decode": {"text": "6869"},
+    "url_encode": {"text": "a b"},
+    "url_decode": {"text": "a%20b"},
+    "json_validate": {"text": "[1,2]"},
+    "json_pretty": {"text": "[1,2]"},
+    "csv_to_table": {"text": "a,b"},
+    "md5_hash": {"text": "hello"},
+    "sha1_hash": {"text": "hello"},
+    "sha256_hash": {"text": "hello"},
+    "uuid_generate": {},
+    "luhn_check": {"number": "79927398713"},
+    "isbn_check": {"isbn": "9780306406157"},
+    "password_strength": {"password": "Abc123!x"},
+    "case_convert": {"text": "hello", "case": "upper"},
+    "truncate_text": {"text": "hello world", "length": "5"},
+    "extract_urls": {"text": "see https://x.com"},
+    "extract_emails": {"text": "a@b.com"},
+    "levenshtein": {"a": "kitten", "b": "sitting"},
+    "rot13": {"text": "hello"},
+    "caesar_cipher": {"text": "hello", "shift": "3"},
+    "morse_encode": {"text": "SOS"},
+    "morse_decode": {"text": "... --- ..."},
+    "binary_encode": {"text": "hi"},
+    "binary_decode": {"text": "01101000 01101001"},
+})
 IDS = [f'{t}-{i}' for i, (t, _, _) in enumerate(KNOWN)]
 
 # Malformed or out-of-range input that must come back as an error text (never an exception, never a number).
