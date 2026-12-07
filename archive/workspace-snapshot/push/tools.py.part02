@@ -1,0 +1,570 @@
+    url = WB_URL.format(c=country, i=ind)
+    try:
+        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": UA}) as c:
+            r = await c.get(url)
+        data = r.json()
+    except Exception as e:  # noqa: BLE001
+        return f"خطأ في الجلب: {type(e).__name__}"
+    rows = data[1] if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list) else []
+    vals = [x for x in rows if x.get("value") is not None]
+    if not vals:
+        return f"لا بيانات للمؤشر {ind} في {country}."
+    name = vals[0]["indicator"]["value"]
+    page = f"https://data.worldbank.org/indicator/{ind}?locations={vals[0]['country']['id']}"
+    body = "\n".join(f"- {x['date']}: {x['value']:,}" for x in vals)
+    return f"{READ_MARK}{page}]\nالبنك الدولي — {name} ({vals[0]['country']['value']}):\n{body}\nالمصدر: {page}"
+
+
+def _limits():  # runs in the child before exec
+    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 2**20, 512 * 2**20))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 2**20, 10 * 2**20))
+    resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+    os.setsid()
+
+
+SANDBOX_TRANSPORT = None  # tests: sandbox.mock_sandbox(...)
+
+
+async def _sandbox(path: str, payload: dict) -> dict:
+    from . import exec_guard, sandbox
+    if not exec_guard.active():  # ALLOW_CODE_EXEC unset: exactly the previous path
+        return await sandbox.call(path, payload, transport=SANDBOX_TRANSPORT)
+    try:  # identity, quotas, concurrency, host-load breaker and per-run limits (app/exec_guard.py)
+        if path != "/exec":
+            return await sandbox.call(path, exec_guard.files_payload(payload), transport=SANDBOX_TRANSPORT)
+        async with exec_guard.slot(payload, kind=payload.get("language", "python")) as t:
+            t["result"] = await sandbox.call(path, t["payload"], transport=SANDBOX_TRANSPORT)
+        return t["result"]
+    except exec_guard.Denied as e:
+        return e.as_result()
+
+
+def sandbox_on() -> bool:
+    from . import sandbox
+    return sandbox.configured() or SANDBOX_TRANSPORT is not None
+
+
+async def run_python(code: str) -> str:
+    """Execute Python. With the sandbox (sandbox_worker/: no network, no secrets, own uid per run) it runs there, in
+    the run's workspace. Without it: an isolated child here (empty env, temp dir, CPU/memory limits, 20s)."""
+    if not code:
+        return "خطأ: لا يوجد كود."
+    if sandbox_on():
+        from . import sandbox
+        return _clip(sandbox.format_exec(await _sandbox("/exec", {"language": "python", "code": code, "timeout_s": 60})))
+    from . import exec_guard
+    if exec_guard.active():  # in-process fallback: owner identities only, still under the caps and breaker
+        from . import sandbox
+        try:
+            async with exec_guard.slot({"language": "python", "code": code}, local=True) as t:
+                t["result"] = {"elapsed_s": None}
+                return await _run_local(code)
+        except exec_guard.Denied as e:
+            return sandbox.format_exec(e.as_result())
+    return await _run_local(code)
+
+
+async def _run_local(code: str) -> str:
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "main.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-I", path, cwd=d, env={"PATH": "/usr/bin:/bin", "HOME": d},
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, preexec_fn=_limits)
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=20)
+            except asyncio.TimeoutError:
+                proc.kill()
+                return "خطأ: تجاوز الحد الزمني (20 ثانية)."
+        except Exception as e:  # noqa: BLE001
+            return f"خطأ في التشغيل: {e}"
+    res = f"exit={proc.returncode}\n--- stdout ---\n{out.decode(errors='replace')}"
+    if err:
+        res += f"\n--- stderr ---\n{err.decode(errors='replace')}"
+    return _clip(res)
+
+
+async def run_shell(script: str) -> str:
+    """bash in the run's sandbox workspace (no network). Offered to agents only when the sandbox is configured."""
+    if not script:
+        return "خطأ: لا يوجد أمر."
+    if not sandbox_on():
+        return "خطأ: بيئة التنفيذ غير مفعلة على هذا الخادم."
+    from . import sandbox
+    return _clip(sandbox.format_exec(await _sandbox("/exec", {"language": "bash", "code": script, "timeout_s": 60})))
+
+
+async def write_file(spec: str) -> str:
+    """{"path": "...", "content": "..."} into the run's sandbox workspace."""
+    try:
+        d = json.loads(spec) if isinstance(spec, str) else spec
+        path, content = str(d["path"]), str(d.get("content") or "")
+    except (ValueError, KeyError, TypeError):
+        return 'خطأ: المدخل يجب أن يكون {"path": "...", "content": "..."}.'
+    if not sandbox_on():
+        return "خطأ: بيئة التنفيذ غير مفعلة على هذا الخادم."
+    r = await _sandbox("/files/write", {"path": path, "content": content})
+    return f"كُتب {r.get('path')} ({r.get('size')} B)." if r.get("ok") else f"خطأ: {r.get('failure')}"
+
+
+async def read_file(path: str) -> str:
+    if not sandbox_on():
+        return "خطأ: بيئة التنفيذ غير مفعلة على هذا الخادم."
+    r = await _sandbox("/files/read", {"path": path})
+    if not r.get("ok"):
+        return f"خطأ: {r.get('failure')}"
+    return _clip(r.get("content", "") + ("\n...[قُطع الملف]" if r.get("truncated") else ""))
+
+
+async def request_email(spec) -> str:
+    """Files an outgoing email in AGOS Requests for the owner's approval; never sends anything itself."""
+    from . import approvals
+    return await approvals.request_email(spec)
+
+
+async def read_with_session(spec) -> str:
+    from . import browser_sessions
+    return await browser_sessions.read_with_session(spec)
+
+
+EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
+from . import jellykit  # noqa: E402  (pure-compute tools)
+SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
+
+
+def exec_allowed(tool: str, can_exec: bool) -> bool:
+    if tool == "request_email":  # only where the owner's approvals center exists
+        from . import approvals
+        return approvals.enabled()
+    if tool == "read_with_session":  # only where the owner has an active authorized browser session
+        from . import approvals, browser_sessions
+        return approvals.enabled() and bool(browser_sessions.status().get("active"))
+    if tool == "browser_handoff":  # only with the browser worker and an https public address for the owner's link
+        import os as _os
+        from . import browser_sessions
+        return browser_sessions.enabled() and (_os.environ.get("AGOS_PUBLIC_URL") or "").startswith("https://")
+    if tool == "account_register":  # only where the owner recorded at least one service that allows it
+        from . import accounts, approvals
+        return approvals.enabled() and any(p.get("automation_allowed")
+                                           for p in accounts.signup_policy()["services"].values())
+    if tool == "toolsmith":  # only where an isolation exists (never on the host)
+        from . import approvals, toolsmith
+        return approvals.enabled() and bool(toolsmith.isolation())
+    if tool not in EXEC_TOOLS:
+        return True
+    return can_exec and (tool not in SANDBOX_ONLY or sandbox_on())
+
+
+_CALC_FUNCS = {"round": round, "min": min, "max": max, "abs": abs, "sum": lambda *a: sum(a[0] if len(a) == 1 else a)}
+_CALC_OPS = {"Add": lambda a, b: a + b, "Sub": lambda a, b: a - b, "Mult": lambda a, b: a * b,
+             "Div": lambda a, b: a / b, "FloorDiv": lambda a, b: a // b, "Mod": lambda a, b: a % b}
+CALC_MAX_LINES = 60
+
+
+def _calc_eval(node, env: dict):
+    import ast
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"اسم غير معرّف: {node.id}")
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        v = _calc_eval(node.operand, env)
+        return -v if isinstance(node.op, ast.USub) else v
+    if isinstance(node, ast.BinOp):
+        a, b = _calc_eval(node.left, env), _calc_eval(node.right, env)
+        if isinstance(node.op, ast.Pow):
+            if abs(b) > 100 or abs(a) > 1e12:
+                raise ValueError("أس كبير جدًا")
+            return a ** b
+        op = _CALC_OPS.get(type(node.op).__name__)
+        if not op:
+            raise ValueError("عملية غير مسموحة")
+        return op(a, b)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_calc_eval(e, env) for e in node.elts]
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CALC_FUNCS and not node.keywords:
+        return _CALC_FUNCS[node.func.id](*[_calc_eval(a, env) for a in node.args])
+    raise ValueError("تعبير غير مسموح (أرقام وعمليات حسابية وround/min/max/abs/sum فقط)")
+
+
+async def calculate(program: str) -> str:
+    """Exact arithmetic without running code: lines of `name = expression` or bare expressions.
+    Safe on any server (no code execution), so the free provider can calculate too."""
+    import ast
+    raw = [ln.strip() for ln in str(program or "").replace(";", "\n").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    lines: list[str] = []
+    for ln in raw:  # a bracket left open continues on the next line (agents write multi-line lists and dicts)
+        if lines and sum(lines[-1].count(o) - lines[-1].count(c) for o, c in ("()", "[]", "{}")) > 0:
+            lines[-1] += " " + ln
+        else:
+            lines.append(ln)
+    if not lines:
+        return "خطأ: لا توجد عمليات."
+    env, out = {}, []
+    for ln in lines[:CALC_MAX_LINES]:
+        try:
+            name, expr = (None, ln)
+            m = re.match(r"^([A-Za-z_\u0600-\u06FF][\w\u0600-\u06FF]*)\s*=(?!=)\s*(.+)$", ln)
+            if m:
+                name, expr = m.group(1), m.group(2)
+            if len(expr) > 400:
+                raise ValueError("تعبير طويل جدًا")
+            v = _calc_eval(ast.parse(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", expr.replace("×", "*").replace("÷", "/")), mode="eval").body, env)
+            if isinstance(v, float):
+                v = round(v, 6)
+            if name:
+                env[name] = v
+            out.append(f"{name or expr} = {v:,}" if not isinstance(v, list) else f"{name or expr} = {v}")
+        except ZeroDivisionError:
+            out.append(f"{ln} → خطأ: قسمة على صفر")
+        except (ValueError, SyntaxError, TypeError, OverflowError) as e:
+            out.append(f"{ln} → خطأ: {e}")
+    if len(lines) > CALC_MAX_LINES:
+        out.append(f"...تُجوهلت {len(lines) - CALC_MAX_LINES} سطرًا")
+    return _clip("\n".join(out))
+
+
+async def research_sources(spec: str) -> str:
+    """Specialized sources asked at the same time: academic (Crossref, arXiv, OpenAlex if keyed) or code (GitHub).
+    Input: '<kind>: <query>', e.g. 'academic: coffee consumption Saudi Arabia'. Lists results; it does not read them."""
+    kind, _, q = str(spec or "").partition(":")
+    kind, q = kind.strip().lower(), re.sub(r"\s+", " ", q).strip()[:200]
+    if kind not in specialized.KINDS or not q:
+        return "خطأ: المدخل «النوع: الاستعلام»، والأنواع: academic أو code. مثال: academic: coffee market Saudi Arabia"
+    names = specialized.available(kind)
+    if not names:
+        return f"لا مصادر مفعّلة للنوع {kind}."
+    got = await registry.fan_out(names, q)
+    ok = [n for n, r in got.items() if r]
+    if not ok:
+        why = "؛ ".join(f"{n}: {'مُعطّل مؤقتًا بعد أخطاء متتالية' if r is None else 'لا نتائج أو خطأ'}" for n, r in got.items())
+        return f"لا نتائج. ({why})"
+    results = registry.merge([got[n] for n in ok])[:10]
+    lines = [f"المصدر: {' + '.join(ok)}"] + [_result_line(i, r, True) for i, r in enumerate(results, 1)]
+    lines.append("\nهذه قوائم من فهارس متخصصة (عناوين وملخصات)، لا نصوص قُرئت؛ افتح الرابط بـ fetch_url قبل الاستشهاد برقم منه.")
+    return _clip("\n".join(lines), 6000)
+
+
+async def ask_owner(spec) -> str:
+    """A question to the owner mid-run (Telegram). Sensitive values go to the vault; the agent gets only their name."""
+    from . import approvals, telegram
+    d = spec if isinstance(spec, dict) else {"question": str(spec or "")}
+    q = " ".join(str(d.get("question") or "").split())[:600]
+    if len(q) < 5:
+        return "اكتب السؤال كاملًا في question."
+    name = str(d.get("secret_name") or "").strip().upper() or None
+    if name and (not telegram.SECRET_NAME.match(name) or name in telegram.PROTECTED):
+        return "secret_name يجب أن يكون بالأحرف الإنجليزية الكبيرة، مثل SUPPLIER_PORTAL_PASSWORD."
+    return await telegram.ask(approvals.RUN_ID.get(), q, name)
+
+
+async def _browser_handoff(spec) -> str:
+    from . import browser_sessions
+    return await browser_sessions.browser_handoff(spec)
+
+
+async def _account_register(spec) -> str:
+    from . import accounts
+    return await accounts.account_register(spec)
+
+
+async def _owner_mail_self_test(spec) -> str:
+    """Builtin behind the owner's mail test (only app/admin.py mail_test reaches it, through the registry and the
+    effects ledger). Returns the receipt as JSON text, or an error text (nothing confirmed)."""
+    from . import admin
+    return await admin.mail_self_test(spec if isinstance(spec, dict) else {})
+
+
+async def _approved_mail_send(spec) -> str:
+    """Builtin behind an approved mail.send (only app/admin.py _execute_mail_request reaches it, through the registry,
+    the contract and the effects ledger). Returns the receipt as JSON text, or an error text (nothing was sent)."""
+    from . import admin
+    return await admin.approved_mail_send(spec if isinstance(spec, dict) else {})
+
+
+async def _monitor_alert_mail(spec) -> str:
+    """Builtin behind a monitor alert mail (only app/admin.py send_monitor_alert reaches it, through the registry, the
+    contract and the effects ledger). Self-addressed; returns the receipt as JSON text, or an error text."""
+    from . import admin
+    return await admin.monitor_alert_mail(spec if isinstance(spec, dict) else {})
+
+
+async def _toolsmith(spec) -> str:
+    from . import toolsmith
+    return await toolsmith.toolsmith(spec)
+
+
+TOOLS = {
+    "ask_owner": {"fn": ask_owner, "arg": "spec",
+                  "desc": "سؤال المالك أثناء العمل عبر Telegram وانتظار رده (حتى 20 دقيقة، و3 أسئلة كحد أقصى للمهمة). استخدمه فقط لمعلومة لا تُعرف إلا منه وتغيّر النتيجة. لكلمة مرور أو رمز تحقق أضف secret_name: تُحفظ القيمة في الخزنة ولا تصلك. المدخل: {\"spec\": {\"question\": \"...\"}} أو {\"spec\": {\"question\": \"...\", \"secret_name\": \"OTP_CODE\"}}"},
+    "web_search": {"fn": web_search, "arg": "query", "desc": "بحث في الويب. المدخل: {\"query\": \"...\"}"},
+    "world_bank": {"fn": world_bank, "arg": "query",
+                   "desc": "بيانات رسمية من البنك الدولي (سكان، دخل، تضخم...). المدخل: {\"query\": \"SAU SP.POP.TOTL\"}. رموز مفيدة: SP.POP.TOTL السكان، SP.URB.TOTL سكان المدن، NY.GDP.PCAP.CD نصيب الفرد من الناتج بالدولار، FP.CPI.TOTL.ZG التضخم، SP.POP.1564.TO السكان 15-64"},
+    "research_sources": {"fn": research_sources, "arg": "query",
+                         "desc": "بحث في مصادر متخصصة معًا: أوراق علمية (Crossref وarXiv) أو مستودعات برمجيات (GitHub). المدخل: {\"query\": \"academic: coffee consumption Saudi Arabia\"} أو {\"query\": \"code: web crawler\"}"},
+    "fetch_url": {"fn": fetch_url, "arg": "url", "desc": "قراءة صفحة ويب كنص. المدخل: {\"url\": \"https://...\"}"},
+    "calculate": {"fn": calculate, "arg": "program",
+                  "desc": "حاسبة دقيقة (ليست كودًا): أسطر بصيغة name = expression أو تعبيرات، بأرقام و+ - * / // % ** وround/min/max/abs/sum. مثال: {\"program\": \"units = 5000\\nprice = 9.5\\nrevenue = units * price\"}"},
+    "run_python": {"fn": run_python, "arg": "code",
+                   "desc": "تشغيل كود Python 3 معزول (لا شبكة مضمونة، 20 ثانية). اطبع النتائج بـprint. المدخل: {\"code\": \"...\"}"},
+    "run_shell": {"fn": run_shell, "arg": "script",
+                  "desc": "تشغيل أوامر bash في مساحة عمل المهمة المعزولة (بلا شبكة، 60 ثانية؛ متاح python3 وnumpy وpandas وmatplotlib وjq وsqlite3). الملفات تبقى بين الخطوات. المدخل: {\"script\": \"ls -la && python3 x.py\"}"},
+    "write_file": {"fn": write_file, "arg": "spec",
+                   "desc": "كتابة ملف نصي في مساحة عمل المهمة. المدخل: {\"spec\": {\"path\": \"data/a.csv\", \"content\": \"...\"}}"},
+    "read_file": {"fn": read_file, "arg": "path", "desc": "قراءة ملف نصي من مساحة عمل المهمة. المدخل: {\"path\": \"data/a.csv\"}"},
+    "request_email": {"fn": request_email, "arg": "spec",
+                      "desc": "اقتراح رسالة بريد على المالك. لا تُرسل شيئًا: تُسجَّل في «طلبات AGOS» ولا تُرسل إلا بعد موافقته. استخدمها فقط إذا طلب المستخدم صراحةً إرسال بريد. المدخل: {\"spec\": {\"to\": \"name@example.com\", \"subject\": \"...\", \"body\": \"...\"}}"},
+    "read_with_session": {"fn": read_with_session, "arg": "url",
+                          "desc": "قراءة صفحة تحتاج تسجيل دخول، بجلسة متصفح صرّح بها المالك لهذا النطاق. قراءة فقط، وكل قراءة تحتاج موافقة المالك في «طلبات AGOS»؛ بعد موافقته استدعِها مرة أخرى بالرابط نفسه لتحصل على النص. المدخل: {\"url\": \"https://...\"}"},
+    "browser_handoff": {"fn": _browser_handoff, "arg": "spec",
+                        "desc": "حين تحتاج صفحة إلى تسجيل دخول أو رمز تحقق أو تحقق بخطوتين أو CAPTCHA أو موافقة يدوية: تفتح الصفحة في جلسة متصفح معزولة للمهمة ويُرسل للمالك رابط قصير الأجل ليكمل الخطوة بنفسه، ثم تُستأنف المهمة بالجلسة نفسها. لا تحاول حل CAPTCHA أو تخمين رمز. المدخل: {\"spec\": {\"url\": \"https://...\", \"reason\": \"login|otp|mfa|captcha|approval\", \"purpose\": \"...\"}}"},
+    "account_register": {"fn": _account_register, "arg": "spec",
+                         "desc": "طلب تسجيل حساب جديد في خدمة، فقط إن أذن المالك بها في سياسة التسجيل وبهوية سمح بها. يُسجَّل طلب في «طلبات AGOS» ولا يُنشأ شيء قبل موافقته، ثم يكمل المالك النموذج والشروط وأي تحقق بنفسه. المدخل: {\"spec\": {\"service\": \"example.com\", \"identifier\": \"owner@example.com\", \"purpose\": \"...\"}}"},
+    "owner_mail_self_test": {"fn": _owner_mail_self_test, "arg": "spec",
+                             "desc": "اختبار بريد المالك: رسالة واحدة من حساب Google المربوط إلى الحساب نفسه. للمالك وحده من لوحة المالك؛ لا تُعرض على الوكلاء."},
+    "approved_mail_send": {"fn": _approved_mail_send, "arg": "spec",
+                           "desc": "إرسال بريد وافق عليه المالك في «طلبات AGOS»، عبر سجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "monitor_alert_mail": {"fn": _monitor_alert_mail, "arg": "spec",
+                           "desc": "تنبيه المراقبة بالبريد إلى حساب المالك نفسه، عبر سجل الآثار. داخلي؛ لا يُعرض على الوكلاء."},
+    "toolsmith": {"fn": _toolsmith, "arg": "spec",
+                  "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
+}
+
+
+async def _jellykit_dispatch(name: str, args) -> str:
+    """Run one jellykit pure-compute tool. Only the registry calls this, inside its gateway."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        return f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ لم يُنفَّذ شيء."
+    fn = jellykit.call(name)
+    if fn is None:
+        return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
+    try:
+        return str(fn(args if isinstance(args, dict) else {}))
+    except Exception as e:
+        return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
+
+# ------------------------------------------------------------------ jellykit (pure-compute calculators)
+# Each jellykit tool routes through the same gateway: registry tier/roles, contract schema/limits/usage log.
+_jellykit_tools = {
+    "add": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add")},
+    "add_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add_days")},
+    "area_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("area_converter")},
+    "average_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("average_calculator")},
+    "bmi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bmi_calculator")},
+    "break_even_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("break_even_calculator")},
+    "bytes_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bytes_converter")},
+    "cagr_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("cagr_calculator")},
+    "compound_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("compound_interest")},
+    "date_difference": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("date_difference")},
+    "dice_roller": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("dice_roller")},
+    "discount_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("discount_calculator")},
+    "divide": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("divide")},
+    "duration_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("duration_calculator")},
+    "electricity_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("electricity_cost_calculator")},
+    "exponent_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("exponent_calculator")},
+    "factorial_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("factorial_calculator")},
+    "fibonacci": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fibonacci")},
+    "fraction_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fraction_calculator")},
+    "fuel_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fuel_cost_calculator")},
+    "gcd_lcm": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("gcd_lcm")},
+    "golden_ratio": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("golden_ratio")},
+    "length_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("length_converter")},
+    "logarithm_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("logarithm_calculator")},
+    "markup_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("markup_calculator")},
+    "modulo_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("modulo_calculator")},
+    "multiply": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("multiply")},
+    "number_base_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("number_base_converter")},
+    "percentage_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_calculator")},
+    "percentage_change": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_change")},
+    "prime_checker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("prime_checker")},
+    "profit_margin": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("profit_margin")},
+    "proportion_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("proportion_calculator")},
+    "quadratic_solver": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("quadratic_solver")},
+    "random_name": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_name")},
+    "random_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_number")},
+    "random_picker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_picker")},
+    "ratio_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("ratio_calculator")},
+    "roi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roi_calculator")},
+    "roman_numerals": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roman_numerals")},
+    "rule_of_72": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rule_of_72")},
+    "salary_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("salary_calculator")},
+    "simple_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("simple_interest")},
+    "speed_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("speed_converter")},
+    "split_bill": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("split_bill")},
+    "subtract": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("subtract")},
+    "temperature_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("temperature_converter")},
+    "time_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("time_calculator")},
+    "timestamp_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("timestamp_converter")},
+    "tip_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("tip_calculator")},
+    "unit_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_converter")},
+    "unit_price": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_price")},
+    "unix_timestamp": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unix_timestamp")},
+    "vat_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("vat_calculator")},
+    "volume_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("volume_converter")},
+    "week_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("week_number")},
+    "weight_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weight_converter")},
+    "weighted_average": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weighted_average")},
+    "working_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("working_days")},
+}
+# ------------------------------------------------------------------ jellykit text & data utilities (pure-compute)
+# Same gateway as the calculators: registry tier/roles, contract schema/limits/usage log.
+_textutils_tools = {
+    "slugify": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("slugify")},
+    "word_count": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("word_count")},
+    "reverse_string": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("reverse_string")},
+    "palindrome_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("palindrome_check")},
+    "anagram_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("anagram_check")},
+    "base64_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("base64_encode")},
+    "base64_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("base64_decode")},
+    "hex_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("hex_encode")},
+    "hex_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("hex_decode")},
+    "url_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("url_encode")},
+    "url_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("url_decode")},
+    "json_validate": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("json_validate")},
+    "json_pretty": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("json_pretty")},
+    "csv_to_table": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("csv_to_table")},
+    "md5_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("md5_hash")},
+    "sha1_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("sha1_hash")},
+    "sha256_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("sha256_hash")},
+    "uuid_generate": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("uuid_generate")},
+    "luhn_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("luhn_check")},
+    "isbn_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("isbn_check")},
+    "password_strength": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("password_strength")},
+    "case_convert": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("case_convert")},
+    "truncate_text": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("truncate_text")},
+    "extract_urls": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("extract_urls")},
+    "extract_emails": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("extract_emails")},
+    "levenshtein": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("levenshtein")},
+    "rot13": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rot13")},
+    "caesar_cipher": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("caesar_cipher")},
+    "morse_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("morse_encode")},
+    "morse_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("morse_decode")},
+    "binary_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("binary_encode")},
+    "binary_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("binary_decode")},
+}
+TOOLS.update(_textutils_tools)
+TOOLS.update(_jellykit_tools)
+
+
+
+
+
+
+async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
+    """Every agent tool call: the tool registry checks the name, the role and the tier (auto / owner approval /
+    forbidden) before anything runs (app/tool_registry.py)."""
+    from . import tool_registry
+    return await tool_registry.call(name, args, allowed)
+
+
+class NotThroughGateway(RuntimeError):
+    """A builtin tool was asked to run outside the tool registry's gateway (tool_registry.execute / call_data)."""
+
+
+def _gate(name: str) -> None:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        raise NotThroughGateway(name)
+
+
+async def call_builtin(name: str, args) -> str:
+    """Runs a builtin tool with no permission check; only the tool registry calls this, and only inside its gateway
+    (the role, tier and contract checks ran first). Called any other way it refuses and runs nothing."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ "
+                "لم يُنفَّذ شيء.")
+    spec = TOOLS[name]
+    val = args.get(spec["arg"]) if isinstance(args, dict) else args
+    if val is None and isinstance(args, dict) and len(args) == 1:
+        val = next(iter(args.values()))
+    if val is None and isinstance(args, dict) and name == "world_bank":
+        val = " ".join(str(args.get(k) or "") for k in ("country", "indicator"))
+    if name == "ask_owner":
+        return await ask_owner(args if isinstance(args, dict) and "question" in args else (val or {}))
+    if name == "request_email":
+        return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
+    if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send",
+                "monitor_alert_mail"):
+        return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
+    if name == "write_file":
+        if isinstance(args, dict) and "path" in args:
+            val = args
+        return await spec["fn"](val if isinstance(val, dict) else str(val or ""))
+    if name in jellykit.JK_TOOLS:
+        # pure local computation: registry+contract checks already ran (gateway), the function needs the arg object
+        fn = jellykit.call(name)
+        if fn is None:
+            return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
+        arg = args if isinstance(args, dict) else (val or {})
+        try:
+            return str(fn(arg if isinstance(arg, dict) else {}))
+        except Exception as e:  # the function already returns error text for known bad input; this is the last resort
+            return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
+    return await spec["fn"](str(val or ""))
+
+
+# ------------------------------------------------------------------ structured results, through the gateway
+# The research manager needs the data behind four registered read tools, not their rendered text. These are those
+# same tools (same providers, reader, breakers and cache), run by tool_registry.call_data inside the gateway: the
+# registry's role and tier checks and the tool contract (schema, per-run limit, timeout, retry, output verification,
+# usage log) apply to every call. Each returns (data, text); the text is what the contract verifies and logs.
+async def _data_web_search(q: str, mode: str):
+    _gate("web_search")
+    res, src, err = await search_results(q)
+    data = {"results": res, "source": src, "error": err}
+    if err:
+        return data, (err if err.startswith("خطأ") else f"خطأ: {err}")
+    if not res:
+        keyed = os.environ.get("TAVILY_API_KEY") or os.environ.get("BRAVE_API_KEY")
+        return data, "لا نتائج." + ("" if keyed else " (محرك البحث المجاني يرفض الطلبات مؤقتًا؛ لا تكرر البحث نفسه. افتح رابطًا معروفًا بـ fetch_url إن كان متاحًا لك، أو استخدم world_bank للبيانات السكانية والاقتصادية.)")
+    return data, _clip("\n".join([f"المصدر: {src}"] + [_result_line(i, r, " + " in src) for i, r in enumerate(res, 1)]))
+
+
+async def _data_research_sources(spec: str, mode: str):
+    _gate("research_sources")
+    kind, _, q = str(spec or "").partition(":")
+    kind, q = kind.strip().lower(), re.sub(r"\s+", " ", q).strip()[:200]
+    if mode == "open_access":  # legal open copies of one DOI (Unpaywall), for an academic result
+        urls = await specialized.open_access(q) if kind == "academic" and q else []
+        return urls, ("\n".join(urls) if urls else "لا نسخ مفتوحة معروفة.")
+    if kind not in specialized.KINDS or not q:
+        return None, "خطأ: المدخل «النوع: الاستعلام»، والأنواع: academic أو code."
+    names = specialized.available(kind)
+    got = await registry.fan_out(names, q) if names else {}
+    data = {"names": names, "got": got}
+    ok = [n for n, r in got.items() if r]
+    if not ok:
+        return data, "لا نتائج."
+    merged = registry.merge([got[n] for n in ok])[:10]
+    return data, _clip("\n".join([f"المصدر: {' + '.join(ok)}"] + [_result_line(i, r, True) for i, r in enumerate(merged, 1)]), 6000)
+
+
+async def _data_world_bank(spec: str, mode: str):
+    _gate("world_bank")
+    txt = await world_bank(spec)
+    return txt, txt
+
+
+async def _data_fetch_url(url: str, mode: str):
+    _gate("fetch_url")
+    url = str(url or "").strip()
+    if mode == "raw":  # robots.txt and other policy reads: the raw response, no page parsing
+        raw = await fetch_raw(url, timeout=8.0)
+        if not raw.get("ok"):
+            return raw, f"خطأ: تعذّرت قراءة {url} ({raw.get('error') or raw.get('failure') or 'network_error'})"
+        return raw, f"HTTP {raw.get('status')} — {raw.get('url') or url} ({len(raw.get('body') or b'')} bytes)"
+    rd = await read_url(url)
+    if rd.get("failure"):
+        return rd, f"خطأ: تعذّرت قراءة {url} ({rd['failure']})"
+    return rd, f"HTTP {rd.get('status') or 200} — {rd.get('url') or url}\n{(rd.get('text') or '')[:MAX_OUT]}"
+
+
+DATA = {"web_search": _data_web_search, "research_sources": _data_research_sources,
+        "world_bank": _data_world_bank, "fetch_url": _data_fetch_url}
