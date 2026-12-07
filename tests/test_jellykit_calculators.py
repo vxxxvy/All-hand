@@ -584,7 +584,7 @@ def test_only_the_calculator_role_has_the_tools_and_it_has_exactly_these():
 @pytest.mark.parametrize('role_id', [r for r in agents.ROLES if r != 'calculator'])
 def test_every_other_role_is_refused_every_tool(role_id):
     allowed = set(agents.ROLES[role_id].tools)
-    for name in sorted(jellykit.JK_TOOLS):
+    for name in sorted(jellykit.JK_TOOLS & set(VALID)):  # batch-1 tools; later batches test their own tools
         out = gateway(name, VALID[name], allowed)
         assert out.startswith(ERR) and 'غير متاحة لهذا الوكيل' in out, (role_id, name, out)
 
@@ -723,7 +723,7 @@ def test_registered_everywhere_with_compute_auto_policy_and_a_contract():
 def test_the_audit_identity_invariant_still_holds_with_the_jellykit_tools():
     b = reg.builtins()
     assert set(b) == set(tools.TOOLS) == set(reg.BUILTIN_POLICY) == set(tool_contract.BUILTIN)
-    assert len(jellykit.JK_TOOLS) == 91 and jellykit.JK_TOOLS <= set(b)
+    assert len(jellykit.JK_TOOLS) == 200 and jellykit.JK_TOOLS <= set(b)  # 59 + 32 + 109 (batch 3)
 
 
 def test_a_call_through_the_gateway_is_logged_in_the_usage_record():
@@ -735,7 +735,7 @@ def test_a_call_through_the_gateway_is_logged_in_the_usage_record():
 
 
 # ------------------------------------------------------------------ no hidden side effects
-ALLOWED_IMPORTS = {'__future__', 'functools', 'math', 'random', 're', 'time', 'datetime', 'decimal', 'fractions', 'base64', 'binascii', 'hashlib', 'json', 'uuid', 'urllib', 'csv', 'unicodedata'}
+ALLOWED_IMPORTS = {'__future__', 'functools', 'math', 'random', 're', 'time', 'datetime', 'decimal', 'fractions', 'base64', 'binascii', 'hashlib', 'json', 'uuid', 'urllib', 'csv', 'unicodedata', 'io'}  # io: in-memory StringIO only, enforced in test_jellykit_batch3
 FORBIDDEN_CALLS = {'open', 'exec', 'eval', 'compile', '__import__', 'input', 'breakpoint'}
 
 

@@ -439,4 +439,342 @@ def html_decode(args):
 
 
 # ------------------------------------------------------------------ typography, Markdown, names
-#@@CONTINUE@@
+@tool('smart_quotes', 'تحويل علامات الاقتباس المستقيمة إلى منحنية والفاصلة العليا إلى فاصلة منحنية. الحقول: text.', req={'text': 20000})
+def smart_quotes(args):
+    s = K.need(args, 'text')
+    openers = '([{<' + chr(0x2014) + chr(0x2013) + '-'
+    out, prev = [], ''
+    for c in s:
+        if c == '"':
+            out.append(chr(0x201C) if prev == '' or prev.isspace() or prev in openers else chr(0x201D))
+        elif c == chr(39):
+            out.append(chr(0x2018) if prev == '' or prev.isspace() or prev in openers + '"' + chr(0x201C) else chr(0x2019))
+        else:
+            out.append(c)
+        prev = c
+    return ''.join(out)
+
+
+_HEAD = re.compile(r'^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$')
+_LINK = re.compile(r'\[([^\]]*)\]\([^)]*\)')
+
+
+@tool('markdown_toc', 'توليد فهرس Markdown من عناوين # (يتجاهل الكتل البرمجية وعناوين Setext) بمراسي بنمط GitHub. الحقول: text, min_level (1-6), max_level (1-6).',
+      req={'text': 20000}, opt={'min_level': 2, 'max_level': 2})
+def markdown_toc(args):
+    lo, hi = K.integer(args, 'min_level', 1, 6, 1), K.integer(args, 'max_level', 1, 6, 6)
+    if lo > hi:
+        raise ValueError('min_level أكبر من max_level.')
+    heads, fenced = [], False
+    for line in _lines(K.need(args, 'text')):
+        if line.lstrip().startswith(('```', '~~~')):
+            fenced = not fenced
+            continue
+        m = None if fenced else _HEAD.match(line)
+        if m and lo <= len(m.group(1)) <= hi:
+            title = _LINK.sub(r'\1', m.group(2)).strip()
+            if title:
+                heads.append((len(m.group(1)), title))
+    if not heads:
+        raise ValueError('لا توجد عناوين ضمن المستوى المطلوب.')
+    base, seen, out = min(h[0] for h in heads), {}, []
+    for level, title in heads:
+        slug = re.sub(r'[^\w\- ]', '', title.lower()).replace(' ', '-')
+        n = seen.get(slug, 0)
+        seen[slug] = n + 1
+        out.append('  ' * (level - base) + '- [' + title + '](#' + slug + ('-' + str(n) if n else '') + ')')
+    return NL.join(out)
+
+
+_GIT_TYPES = ('feat', 'fix', 'chore', 'docs', 'refactor', 'test', 'perf', 'ci', 'build', 'hotfix', 'release', 'style')
+
+
+@tool('git_branch_name', 'توليد اسم فرع Git آمن من وصف (أحرف لاتينية وأرقام فقط، حد 50 حرفًا للوصف). الحقول: text, type (feat|fix|chore|docs|refactor|test|perf|ci|build|hotfix|release|style)، issue (مثل 123 أو ABC-123).',
+      req={'text': 300}, opt={'type': 10, 'issue': 20})
+def git_branch_name(args):
+    t = unicodedata.normalize('NFKD', K.need(args, 'text', limit=300))
+    slug = re.sub(r'[^a-z0-9]+', '-', ''.join(c for c in t if not unicodedata.combining(c)).lower()).strip('-')
+    if not slug:
+        raise ValueError('النص لا يحتوي أحرفًا لاتينية أو أرقامًا صالحة لاسم فرع.')
+    if len(slug) > 50:
+        cut = slug[:51]
+        slug = cut.rsplit('-', 1)[0] if '-' in cut else cut[:50]
+    typ = K.opt(args, 'type', '', 10).strip().lower()
+    if typ and typ not in _GIT_TYPES:
+        raise ValueError('type: القيم المسموحة: ' + ', '.join(_GIT_TYPES) + '.')
+    issue = K.opt(args, 'issue', '', 20).strip().lower()
+    if issue and not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', issue):
+        raise ValueError('issue يجب أن يكون أحرفًا لاتينية أو أرقامًا أو شرطات.')
+    return (typ + '/' if typ else '') + (issue + '-' if issue else '') + slug
+
+
+@tool('hashtag_formatter', 'تحويل عبارات (كل سطر أو مقطع بفاصلة) إلى وسوم CamelCase. الحقول: text.', req={'text': 5000})
+def hashtag_formatter(args):
+    tags = []
+    for item in re.split(r'[,\n\u060c]', K.need(args, 'text', limit=5000)):
+        words = K.WORD.findall(item)
+        if not words:
+            continue
+        tag = '#' + ''.join(w[:1].upper() + w[1:] for w in words)
+        if not any(c.isalpha() for c in tag):
+            raise ValueError('الوسم يحتاج حرفًا واحدًا على الأقل: ' + item.strip()[:40])
+        if tag not in tags:
+            tags.append(tag)
+    if not tags:
+        raise ValueError('لا كلمات صالحة للوسوم.')
+    return ' '.join(tags)
+
+
+@tool('regex_escape', 'تهريب المحارف الخاصة لتعبير نمطي. لا ينفّذ تعبيرًا نمطيًا. الحقول: text, flavor (python|js، الافتراضي python).',
+      req={'text': 5000}, opt={'flavor': 8})
+def regex_escape(args):
+    s = K.need(args, 'text', limit=5000)
+    if K.pick(args, 'flavor', ('python', 'js'), 'python') == 'python':
+        return re.escape(s)
+    return re.sub(r'[.*+?^${}()|[\]\\/]', lambda m: chr(92) + m.group(0), s)
+
+
+# ------------------------------------------------------------------ redaction (heuristic)
+_R_EMAIL = re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)*[.][A-Za-z]{2,}')
+_R_URL = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
+_R_CARD = re.compile(r'(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])')
+_R_IP = re.compile(r'(?<![0-9.])(?:[0-9]{1,3}[.]){3}[0-9]{1,3}(?![0-9])')
+_REDACT_TYPES = ('email', 'phone', 'card', 'ip', 'url')
+
+
+def _luhn_ok(digits):
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        n = int(c)
+        if i % 2:
+            n = n * 2 - 9 if n > 4 else n * 2
+        total += n
+    return total % 10 == 0
+
+
+@tool('text_redactor', 'حجب البيانات الحساسة من النص بالتقدير: بريد ورابط وهاتف وبطاقة (يتطلب نجاح فحص Luhn) وIPv4. قائمة معدّلة فقط: ليست ضمانًا كاملًا، راجع النتيجة قبل النشر. الحقول: text, types (من: email,phone,card,ip,url، الافتراضي الكل).',
+      req={'text': 20000}, opt={'types': 60})
+def text_redactor(args):
+    s = K.need(args, 'text')
+    raw = K.opt(args, 'types', ','.join(_REDACT_TYPES), 60)
+    types = [x.strip().lower() for x in raw.split(',') if x.strip()]
+    bad = [x for x in types if x not in _REDACT_TYPES]
+    if bad or not types:
+        raise ValueError('types: القيم المسموحة: ' + ', '.join(_REDACT_TYPES) + '.')
+    count = [0]
+
+    def hit(token, keep=''):
+        count[0] += 1
+        return token + keep
+
+    if 'email' in types:
+        s = _R_EMAIL.sub(lambda m: hit('[EMAIL]'), s)
+    if 'url' in types:
+        def url(m):
+            core = m.group(0)
+            body = core.rstrip('.,;:!?)]' + chr(39) + chr(34))
+            return hit('[URL]', core[len(body):])
+        s = _R_URL.sub(url, s)
+    if 'card' in types:
+        def card(m):
+            digits = ''.join(c for c in m.group(0) if c.isdigit())
+            return hit('[CARD]') if 13 <= len(digits) <= 19 and _luhn_ok(digits) else m.group(0)
+        s = _R_CARD.sub(card, s)
+    if 'ip' in types:
+        def ip(m):
+            return hit('[IP]') if all(int(p) <= 255 for p in m.group(0).split('.')) else m.group(0)
+        s = _R_IP.sub(ip, s)
+    if 'phone' in types:
+        def phone(m):
+            t = m.group(0).strip()
+            digits = sum(c.isdigit() for c in t)
+            return hit('[PHONE]') if 7 <= digits <= 15 and not _DATEISH.fullmatch(t) else m.group(0)
+        s = _PHONE.sub(phone, s)
+    return f'عدد الحالات المحجوبة: {count[0]}' + NL + NL + s
+
+
+# ------------------------------------------------------------------ Unicode styles
+_SMALL = {chr(97 + i): chr(c) for i, c in enumerate(
+    [0x1D00, 0x299, 0x1D04, 0x1D05, 0x1D07, 0xA730, 0x262, 0x29C, 0x26A, 0x1D0A, 0x1D0B, 0x29F, 0x1D0D, 0x274,
+     0x1D0F, 0x1D18, 0x1EB, 0x280, 0xA731, 0x1D1B, 0x1D1C, 0x1D20, 0x1D21, 0x78, 0x28F, 0x1D22])}
+_UNSMALL = {v: k for k, v in _SMALL.items() if v != k}
+_FLIP = {c: chr(v) for c, v in zip('abcdefghijklmnopqrstuvwxyz', [
+    0x250, 0x71, 0x254, 0x70, 0x1DD, 0x25F, 0x183, 0x265, 0x1D09, 0x27E, 0x29E, 0x6C, 0x26F, 0x75, 0x6F, 0x64,
+    0x62, 0x279, 0x73, 0x287, 0x6E, 0x28C, 0x28D, 0x78, 0x28E, 0x7A])}
+_FLIP.update({'0': '0', '1': chr(0x196), '2': chr(0x1105), '3': chr(0x190), '4': chr(0x3123), '5': chr(0x3DB),
+              '6': '9', '7': chr(0x3125), '8': '8', '9': '6', '.': chr(0x2D9), ',': chr(39), chr(39): ',',
+              '?': chr(0xBF), '!': chr(0xA1), '(': ')', ')': '(', '[': ']', ']': '[', '{': '}', '}': '{',
+              '<': '>', '>': '<', '_': chr(0x203E), '&': chr(0x214B)})
+_STYLES = {'bold': (0x1D400, 0x1D41A, 0x1D7CE), 'italic': (0x1D434, 0x1D44E, None),
+           'bold_italic': (0x1D468, 0x1D482, None), 'sans': (0x1D5A0, 0x1D5BA, 0x1D7E2),
+           'sans_bold': (0x1D5D4, 0x1D5EE, 0x1D7EC), 'monospace': (0x1D670, 0x1D68A, 0x1D7F6)}
+_MARKS = {'strikethrough': chr(0x336), 'underline': chr(0x332)}
+_DECOR = {c: None for c in (0x332, 0x333, 0x335, 0x336, 0x337, 0x338)}
+
+
+@tool('small_caps_text', 'تحويل الحروف اللاتينية إلى حروف صغيرة من يونيكود (مثل ᴀ ʙ ᴄ). الحقول: text.', req={'text': 20000})
+def small_caps_text(args):
+    return ''.join(_SMALL.get(c.lower(), c) if c.isascii() else c for c in K.need(args, 'text'))
+
+
+@tool('upside_down_text', 'قلب النص اللاتيني رأسًا على عقب بأحرف وأرقام مقلوبة من يونيكود (الأحرف الكبيرة تُقلب كصغيرة، وغير اللاتيني يبقى كما هو). الحقول: text.',
+      req={'text': 20000})
+def upside_down_text(args):
+    return ''.join(_FLIP.get(c.lower(), c) if c.isascii() else c for c in reversed(K.need(args, 'text')))
+
+
+def _style_char(c, up, lo, dg):
+    if 'A' <= c <= 'Z':
+        return chr(up + ord(c) - 65)
+    if 'a' <= c <= 'z':
+        return chr(0x210E) if (up == 0x1D434 and c == 'h') else chr(lo + ord(c) - 97)
+    if '0' <= c <= '9' and dg:
+        return chr(dg + ord(c) - 48)
+    return c
+
+
+@tool('fancy_text_generator', 'نص بخطوط يونيكود زخرفية للأحرف اللاتينية والأرقام (تظهر بشكل مختلف حسب الخط وقد لا تقرأها قارئات الشاشة). الحقول: text, style (bold|italic|bold_italic|sans|sans_bold|monospace|strikethrough|underline).',
+      req={'text': 5000, 'style': 20})
+def fancy_text_generator(args):
+    s = K.need(args, 'text', limit=5000)
+    style = K.pick(args, 'style', tuple(_STYLES) + tuple(_MARKS), 'bold')
+    if style in _MARKS:
+        return ''.join(c if c.isspace() else c + _MARKS[style] for c in s)
+    up, lo, dg = _STYLES[style]
+    return ''.join(_style_char(c, up, lo, dg) for c in s)
+
+
+@tool('fancy_to_plain_text', 'تحويل النص الزخرفي (خطوط رياضية وعريضة العرض ومحارف دائرية وشطب وخط تحتي والحروف الصغيرة اللاتينية) إلى نص عادي بتطبيع NFKC. الحقول: text.', req={'text': 20000})
+def fancy_to_plain_text(args):
+    s = unicodedata.normalize('NFKC', K.need(args, 'text')).translate(_DECOR)
+    return ''.join(_UNSMALL.get(c, c) for c in s)
+
+
+# ------------------------------------------------------------------ Unicode inspection and conversion
+@tool('unicode_inspector', 'فحص كل حرف في النص (حتى 200 حرف): رقمه في يونيكود واسمه وفئته وبايتات UTF-8. الحقول: text.', req={'text': 200})
+def unicode_inspector(args):
+    rows = []
+    for c in K.need(args, 'text', limit=200):
+        name = unicodedata.name(c, '(بلا اسم)')
+        rows.append(f'U+{ord(c):04X} | {name} | {unicodedata.category(c)} | UTF-8: ' + c.encode('utf-8').hex(' ').upper())
+    return NL.join(rows)
+
+
+@tool('code_point_converter', 'تحويل نص إلى نقاط الترميز U+XXXX أو العكس. الحقول: text, mode (to|from، الافتراضي to).',
+      req={'text': 5000}, opt={'mode': 6})
+def code_point_converter(args):
+    s = K.need(args, 'text', limit=5000)
+    if K.pick(args, 'mode', ('to', 'from'), 'to') == 'to':
+        return ' '.join(f'U+{ord(c):04X}' for c in s)
+    out = []
+    for tok in re.split(r'[\s,]+', s.strip()):
+        h = tok[2:] if tok[:2].lower() in ('u+', '0x') else tok
+        if not re.fullmatch(r'[0-9A-Fa-f]{1,6}', h):
+            raise ValueError('رمز غير صالح: ' + tok[:20])
+        cp = int(h, 16)
+        if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+            raise ValueError('نقطة ترميز خارج النطاق: ' + tok[:20])
+        out.append(chr(cp))
+    return ''.join(out)
+
+
+_ASCII_BASES = {'dec': (10, r'[0-9]{1,3}'), 'hex': (16, r'[0-9A-Fa-f]{1,2}'), 'bin': (2, r'[01]{1,8}'), 'oct': (8, r'[0-7]{1,3}')}
+
+
+@tool('ascii_converter', 'تحويل نص ASCII إلى أكواد (عشرية أو سداسية أو ثنائية أو ثمانية) أو العكس. الحقول: text, mode (encode|decode), base (dec|hex|bin|oct).',
+      req={'text': 5000}, opt={'mode': 8, 'base': 4})
+def ascii_converter(args):
+    s = K.need(args, 'text', limit=5000)
+    base, pat = _ASCII_BASES[K.pick(args, 'base', tuple(_ASCII_BASES), 'dec')]
+    if K.pick(args, 'mode', ('encode', 'decode'), 'encode') == 'encode':
+        out = []
+        for c in s:
+            o = ord(c)
+            if o > 127:
+                raise ValueError(f'حرف غير ASCII: U+{o:04X}')
+            out.append({10: str(o), 16: f'{o:02X}', 2: f'{o:08b}', 8: f'{o:03o}'}[base])
+        return ' '.join(out)
+    out = []
+    for tok in s.split():
+        if not re.fullmatch(pat, tok) or int(tok, base) > 127:
+            raise ValueError('كود غير صالح: ' + tok[:20])
+        out.append(chr(int(tok, base)))
+    return ''.join(out)
+
+
+_VIS = {' ': chr(0xB7), TAB: chr(0x2192), chr(13): chr(0x240D), chr(0xA0): chr(0x237D), chr(0x200B): '[ZWSP]',
+        chr(0x200C): '[ZWNJ]', chr(0x200D): '[ZWJ]', chr(0xFEFF): '[BOM]', chr(0x2009): '[THIN]',
+        chr(0x3000): '[IDEOGRAPHIC SPACE]'}
+
+
+@tool('whitespace_visualizer', 'إظهار المسافات والمحارف الخفية: مسافة · تاب → سطر جديد ↵ ومسافة غير منقسمة ⍽ ومسافات عديمة العرض [ZWSP]. الحقول: text.', req={'text': 20000})
+def whitespace_visualizer(args):
+    return ''.join(chr(0x21B5) + NL if c == NL else _VIS.get(c, c) for c in K.need(args, 'text'))
+
+
+# ------------------------------------------------------------------ generation and analysis
+_LOREM = ('lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et '
+          'dolore magna aliqua enim ad minim veniam quis nostrud exercitation ullamco laboris nisi aliquip ex ea '
+          'commodo consequat duis aute irure in reprehenderit voluptate velit esse cillum fugiat nulla pariatur '
+          'excepteur sint occaecat cupidatat non proident sunt culpa qui officia deserunt mollit anim id est '
+          'laborum').split()
+
+
+@tool('lorem_ipsum', 'توليد نص Lorem Ipsum قابل للتكرار (نفس seed يعطي نفس النص). الحقول: paragraphs (1-20، الافتراضي 3), sentences (1-12، الافتراضي 5), seed, classic_start (yes|no).',
+      opt={'paragraphs': 3, 'sentences': 3, 'seed': 60, 'classic_start': 5})
+def lorem_ipsum(args):
+    n_par, n_sen = K.integer(args, 'paragraphs', 1, 20, 3), K.integer(args, 'sentences', 1, 12, 5)
+    rnd = random.Random(K.opt(args, 'seed', 'lorem', 60))
+    classic = K.flag(args, 'classic_start', True)
+    paras = []
+    for p in range(n_par):
+        sents = []
+        for i in range(n_sen):
+            if classic and p == 0 and i == 0:
+                sents.append('Lorem ipsum dolor sit amet, consectetur adipiscing elit.')
+                continue
+            n = rnd.randint(6, 14)
+            ws = [rnd.choice(_LOREM) for _ in range(n)]
+            ws[0] = ws[0].capitalize()
+            if n > 9:
+                ws[n // 2] += ','
+            sents.append(' '.join(ws) + '.')
+        paras.append(' '.join(sents))
+    return (NL + NL).join(paras)
+
+
+@tool('text_analyzer', 'تحليل نص: كلمات وكلمات فريدة ومتوسط الطول وأطول كلمة وجمل وفقرات وأكثر الكلمات تكرارًا (من 3 أحرف فأكثر). الحقول: text.', req={'text': 20000})
+def text_analyzer(args):
+    s = K.need(args, 'text')
+    words = [w.casefold() for w in K.WORD.findall(s)]
+    if not words:
+        raise ValueError('لا توجد كلمات في النص.')
+    counts, first = {}, {}
+    for i, w in enumerate(words):
+        counts[w] = counts.get(w, 0) + 1
+        first.setdefault(w, i)
+    top = sorted((w for w in counts if len(w) >= 3), key=lambda w: (-counts[w], first[w]))[:5]
+    avg = Decimal(sum(len(w) for w in words)) / Decimal(len(words))
+    sentences = len([p for p in _SENT_END.split(s) if p.strip()])
+    paragraphs = len([p for p in re.split(r'\n\s*\n', _norm(s)) if p.strip()])
+    return NL.join([
+        f'الكلمات: {len(words)}', f'كلمات فريدة: {len(counts)}', f'متوسط طول الكلمة: {K.fmt(avg, 1)}',
+        f'أطول كلمة: {max(words, key=len)}', f'الجمل: {sentences}', f'الفقرات: {paragraphs}', f'الأحرف: {len(s)}',
+        'أكثر الكلمات تكرارًا: ' + (', '.join(f'{w} ({counts[w]})' for w in top) if top else 'لا شيء')])
+
+
+_ZW = {0x200B: None, 0x2060: None, 0xFEFF: None}
+_KEEP = NL + chr(13) + TAB
+
+
+@tool('text_cleaner', 'تنظيف نص منسوخ: تطبيع NFC، حذف المحارف الخفية ومحارف التحكم، تحويل المسافات الغريبة إلى مسافة، دمج المسافات والأسطر الفارغة المتتالية. يبقي ZWNJ وZWJ لأنهما لهما معنى في الفارسية وغيرها. الحقول: text.',
+      req={'text': 20000})
+def text_cleaner(args):
+    s = unicodedata.normalize('NFC', K.need(args, 'text')).translate(_ZW)
+    s = ''.join(' ' if unicodedata.category(c) == 'Zs' else c for c in s if c in _KEEP or unicodedata.category(c) != 'Cc')
+    lines = [re.sub(r' {2,}', ' ', x).strip() for x in _norm(s).split(NL)]
+    return re.sub(r'\n{3,}', '\n\n', NL.join(lines)).strip()
+
+
+FUNCS, S = _T.register(globals())
+_IMPL = _T.impl

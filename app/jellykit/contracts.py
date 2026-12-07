@@ -12,8 +12,11 @@ from __future__ import annotations
 
 from .schemata import S as _S_calc
 from .textutils_schemata import S as _S_text
+from .devtext import S as _S_devtext
+from .devdata import S as _S_devdata
+from .finstats import S as _S_finstats
 
-S = {**_S_calc, **_S_text}
+S = {**_S_calc, **_S_text, **_S_devtext, **_S_devdata, **_S_finstats}
 
 def contract(name: str):
     from app.tool_contract import Contract, Limits, Retry
