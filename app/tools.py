@@ -1205,6 +1205,43 @@ _jellykit_tools = {
     "weighted_average": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weighted_average")},
     "working_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("working_days")},
 }
+# ------------------------------------------------------------------ jellykit text & data utilities (pure-compute)
+# Same gateway as the calculators: registry tier/roles, contract schema/limits/usage log.
+_textutils_tools = {
+    "slugify": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("slugify")},
+    "word_count": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("word_count")},
+    "reverse_string": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("reverse_string")},
+    "palindrome_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("palindrome_check")},
+    "anagram_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("anagram_check")},
+    "base64_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("base64_encode")},
+    "base64_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("base64_decode")},
+    "hex_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("hex_encode")},
+    "hex_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("hex_decode")},
+    "url_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("url_encode")},
+    "url_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("url_decode")},
+    "json_validate": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("json_validate")},
+    "json_pretty": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("json_pretty")},
+    "csv_to_table": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("csv_to_table")},
+    "md5_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("md5_hash")},
+    "sha1_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("sha1_hash")},
+    "sha256_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("sha256_hash")},
+    "uuid_generate": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("uuid_generate")},
+    "luhn_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("luhn_check")},
+    "isbn_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("isbn_check")},
+    "password_strength": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("password_strength")},
+    "case_convert": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("case_convert")},
+    "truncate_text": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("truncate_text")},
+    "extract_urls": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("extract_urls")},
+    "extract_emails": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("extract_emails")},
+    "levenshtein": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("levenshtein")},
+    "rot13": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rot13")},
+    "caesar_cipher": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("caesar_cipher")},
+    "morse_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("morse_encode")},
+    "morse_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("morse_decode")},
+    "binary_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("binary_encode")},
+    "binary_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("binary_decode")},
+}
+TOOLS.update(_textutils_tools)
 TOOLS.update(_jellykit_tools)
 
 
