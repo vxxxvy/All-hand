@@ -1,0 +1,72 @@
+"""JSON schemata for the jellykit calculator tools.
+
+One schema per registered name; each field is a short string (validated by the
+contract before anything runs). Schema = input contract; the functions keep
+independent numeric guards (bounds, divide-by-zero) as defense in depth.
+"""
+from __future__ import annotations
+
+_S = lambda lo, hi: {"type": "string", "minLength": lo, "maxLength": hi}
+_OPT = lambda lo, hi: {"type": "string", "minLength": lo, "maxLength": hi}
+
+S: dict[str, dict] = {
+    "add": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
+    "subtract": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
+    "multiply": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
+    "divide": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
+    "percentage_calculator": {"type": "object", "required": ["value", "percent"], "properties": {"value": _S(1, 40), "percent": _S(1, 20)}},
+    "percentage_change": {"type": "object", "required": ["from", "to"], "properties": {"from": _S(1, 40), "to": _S(1, 40)}},
+    "discount_calculator": {"type": "object", "required": ["price", "percent"], "properties": {"price": _S(1, 40), "percent": _S(1, 20)}},
+    "tip_calculator": {"type": "object", "required": ["bill", "percent"], "properties": {"bill": _S(1, 40), "percent": _S(1, 20)}},
+    "split_bill": {"type": "object", "required": ["bill", "percent", "people"], "properties": {"bill": _S(1, 40), "percent": _S(1, 20), "people": _S(1, 8)}},
+    "average_calculator": {"type": "object", "required": ["numbers"], "properties": {"numbers": _S(1, 2000)}},
+    "weighted_average": {"type": "object", "required": ["values", "weights"], "properties": {"values": _S(1, 2000), "weights": _S(1, 2000)}},
+    "simple_interest": {"type": "object", "required": ["principal", "rate", "years"], "properties": {"principal": _S(1, 40), "rate": _S(1, 20), "years": _S(1, 20)}},
+    "compound_interest": {"type": "object", "required": ["principal", "rate", "times", "years"], "properties": {"principal": _S(1, 40), "rate": _S(1, 20), "times": _S(1, 8), "years": _S(1, 20)}},
+    "cagr_calculator": {"type": "object", "required": ["begin", "end", "years"], "properties": {"begin": _S(1, 40), "end": _S(1, 40), "years": _S(1, 20)}},
+    "rule_of_72": {"type": "object", "required": ["rate"], "properties": {"rate": _S(1, 20)}},
+    "vat_calculator": {"type": "object", "required": ["amount", "rate"], "properties": {"amount": _S(1, 40), "rate": _S(1, 20)}},
+    "profit_margin": {"type": "object", "required": ["cost", "price"], "properties": {"cost": _S(1, 40), "price": _S(1, 40)}},
+    "markup_calculator": {"type": "object", "required": ["cost", "percent"], "properties": {"cost": _S(1, 40), "percent": _S(1, 20)}},
+    "break_even_calculator": {"type": "object", "required": ["fixed", "price", "variable"], "properties": {"fixed": _S(1, 40), "price": _S(1, 40), "variable": _S(1, 40)}},
+    "roi_calculator": {"type": "object", "required": ["gain", "cost"], "properties": {"gain": _S(1, 40), "cost": _S(1, 40)}},
+    "unit_price": {"type": "object", "required": ["price", "quantity"], "properties": {"price": _S(1, 40), "quantity": _S(1, 20)}},
+    "salary_calculator": {"type": "object", "required": ["monthly", "days", "hours"], "properties": {"monthly": _S(1, 40), "days": _S(1, 8), "hours": _S(1, 8)}},
+    "electricity_cost_calculator": {"type": "object", "required": ["watts", "hours", "rate"], "properties": {"watts": _S(1, 40), "hours": _S(1, 40), "rate": _S(1, 20)}},
+    "fuel_cost_calculator": {"type": "object", "required": ["distance", "efficiency", "price"], "properties": {"distance": _S(1, 40), "efficiency": _S(1, 40), "price": _S(1, 40)}},
+    "factorial_calculator": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 8)}},
+    "prime_checker": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 12)}},
+    "gcd_lcm": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 12), "b": _S(1, 12)}},
+    "exponent_calculator": {"type": "object", "required": ["base", "exponent"], "properties": {"base": _S(1, 12), "exponent": _S(1, 12)}},
+    "logarithm_calculator": {"type": "object", "required": ["x", "base"], "properties": {"x": _S(1, 20), "base": _S(1, 20)}},
+    "quadratic_solver": {"type": "object", "required": ["a", "b", "c"], "properties": {"a": _S(1, 20), "b": _S(1, 20), "c": _S(1, 20)}},
+    "fibonacci": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 8)}},
+    "number_base_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 200), "from": _S(1, 4), "to": _S(1, 4)}},
+    "roman_numerals": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 8)}},
+    "temperature_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 3), "to": _S(1, 3)}},
+    "length_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 8), "to": _S(1, 8)}},
+    "weight_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 8), "to": _S(1, 8)}},
+    "bytes_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 5), "to": _S(1, 5)}},
+    "speed_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 5), "to": _S(1, 5)}},
+    "area_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 6), "to": _S(1, 6)}},
+    "volume_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 5), "to": _S(1, 5)}},
+    "unit_converter": {"type": "object", "required": ["kind", "value", "from", "to"], "properties": {"kind": _S(1, 12), "value": _S(1, 20), "from": _S(1, 8), "to": _S(1, 8)}},
+    "date_difference": {"type": "object", "required": ["from", "to"], "properties": {"from": _S(10, 10), "to": _S(10, 10)}},
+    "add_days": {"type": "object", "required": ["date", "days"], "properties": {"date": _S(10, 10), "days": _S(1, 8)}},
+    "working_days": {"type": "object", "required": ["from", "to"], "properties": {"from": _S(10, 10), "to": _S(10, 10)}},
+    "week_number": {"type": "object", "required": ["date"], "properties": {"date": _S(10, 10)}},
+    "timestamp_converter": {"type": "object", "required": ["timestamp"], "properties": {"timestamp": _S(1, 20)}},
+    "unix_timestamp": {"type": "object", "required": ["date"], "properties": {"date": _S(1, 60)}},
+    "duration_calculator": {"type": "object", "required": ["hours", "minutes", "seconds"], "properties": {"hours": _S(1, 8), "minutes": _S(1, 8), "seconds": _S(1, 8)}},
+    "time_calculator": {"type": "object", "required": ["hours", "minutes", "seconds"], "properties": {"hours": _S(1, 8), "minutes": _S(1, 8), "seconds": _S(1, 8)}},
+    "random_number": {"type": "object", "required": ["min", "max"], "properties": {"min": _S(1, 12), "max": _S(1, 12)}},
+    "dice_roller": {"type": "object", "required": ["dice", "sides"], "properties": {"dice": _S(1, 8), "sides": _S(1, 8)}},
+    "random_picker": {"type": "object", "required": ["items"], "properties": {"items": _S(1, 2000)}},
+    "random_name": {"type": "object", "required": [], "properties": {}},
+    "bmi_calculator": {"type": "object", "required": ["weight", "height"], "properties": {"weight": _S(1, 20), "height": _S(1, 20)}},
+    "golden_ratio": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 20), "b": _S(1, 20)}},
+    "modulo_calculator": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 20), "b": _S(1, 20)}},
+    "ratio_calculator": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 12), "b": _S(1, 12)}},
+    "proportion_calculator": {"type": "object", "required": ["a", "b", "c"], "properties": {"a": _S(1, 20), "b": _S(1, 20), "c": _S(1, 20)}},
+    "fraction_calculator": {"type": "object", "required": ["n1", "d1", "n2", "d2"], "properties": {"n1": _S(1, 12), "d1": _S(1, 12), "n2": _S(1, 12), "d2": _S(1, 12)}},
+}

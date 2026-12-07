@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,7 @@ TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
 TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
 SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
 SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
+from . import jellykit  # noqa: E402  (pure-compute tools, object input)
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
 GEN_PREFIX = "gen:"
@@ -104,6 +106,65 @@ BUILTIN_POLICY = {
     # drafts and tests a tool in isolation, then files a tool.promote request (native approval: promotion is the
     # owner's decision, app/toolsmith.py)
     "toolsmith": ("compute", "approval"),
+    "add": ("compute", "auto"),
+    "add_days": ("compute", "auto"),
+    "area_converter": ("compute", "auto"),
+    "average_calculator": ("compute", "auto"),
+    "bmi_calculator": ("compute", "auto"),
+    "break_even_calculator": ("compute", "auto"),
+    "bytes_converter": ("compute", "auto"),
+    "cagr_calculator": ("compute", "auto"),
+    "compound_interest": ("compute", "auto"),
+    "date_difference": ("compute", "auto"),
+    "dice_roller": ("compute", "auto"),
+    "discount_calculator": ("compute", "auto"),
+    "divide": ("compute", "auto"),
+    "duration_calculator": ("compute", "auto"),
+    "electricity_cost_calculator": ("compute", "auto"),
+    "exponent_calculator": ("compute", "auto"),
+    "factorial_calculator": ("compute", "auto"),
+    "fibonacci": ("compute", "auto"),
+    "fraction_calculator": ("compute", "auto"),
+    "fuel_cost_calculator": ("compute", "auto"),
+    "gcd_lcm": ("compute", "auto"),
+    "golden_ratio": ("compute", "auto"),
+    "length_converter": ("compute", "auto"),
+    "logarithm_calculator": ("compute", "auto"),
+    "markup_calculator": ("compute", "auto"),
+    "modulo_calculator": ("compute", "auto"),
+    "multiply": ("compute", "auto"),
+    "number_base_converter": ("compute", "auto"),
+    "percentage_calculator": ("compute", "auto"),
+    "percentage_change": ("compute", "auto"),
+    "prime_checker": ("compute", "auto"),
+    "profit_margin": ("compute", "auto"),
+    "proportion_calculator": ("compute", "auto"),
+    "quadratic_solver": ("compute", "auto"),
+    "random_name": ("compute", "auto"),
+    "random_number": ("compute", "auto"),
+    "random_picker": ("compute", "auto"),
+    "ratio_calculator": ("compute", "auto"),
+    "roi_calculator": ("compute", "auto"),
+    "roman_numerals": ("compute", "auto"),
+    "rule_of_72": ("compute", "auto"),
+    "salary_calculator": ("compute", "auto"),
+    "simple_interest": ("compute", "auto"),
+    "speed_converter": ("compute", "auto"),
+    "split_bill": ("compute", "auto"),
+    "subtract": ("compute", "auto"),
+    "temperature_converter": ("compute", "auto"),
+    "time_calculator": ("compute", "auto"),
+    "timestamp_converter": ("compute", "auto"),
+    "tip_calculator": ("compute", "auto"),
+    "unit_converter": ("compute", "auto"),
+    "unit_price": ("compute", "auto"),
+    "unix_timestamp": ("compute", "auto"),
+    "vat_calculator": ("compute", "auto"),
+    "volume_converter": ("compute", "auto"),
+    "week_number": ("compute", "auto"),
+    "weight_converter": ("compute", "auto"),
+    "weighted_average": ("compute", "auto"),
+    "working_days": ("compute", "auto"),
     # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
     # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
     "owner_mail_self_test": ("message", "approval"),
@@ -121,7 +182,8 @@ UNLEDGERED_EFFECTS: dict[str, dict] = {}  # empty since roadmap 1.7: monitor ale
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
                    "approved_mail_send", "monitor_alert_mail")
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
-                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail")
+                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+    "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:
@@ -460,7 +522,11 @@ async def call(name: str, args, allowed) -> str:
             return file_request(s, a)
     else:
         runner = execute
-    return await tool_contract.run(eff, args, runner)
+    etok = tool_contract.ENTRY.set(eff.name)  # the registry admits this call: name, role and tier are decided above
+    try:
+        return await tool_contract.run(eff, args, runner)
+    finally:
+        tool_contract.ENTRY.reset(etok)
 
 
 def _as_args(spec: ToolSpec, args) -> dict:
@@ -494,7 +560,14 @@ def file_request(spec: ToolSpec, args) -> str:
 
 
 async def execute(spec: ToolSpec, args) -> str:
-    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`)."""
+    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`, the owner's admin
+    actions), and only as the runner of tool_contract.run: called any other way (the review of 39d62974: a public
+    function that opened the gateway) it refuses and runs nothing, for builtin, generated and MCP tools alike."""
+    from . import tool_contract
+    if tool_contract.RUN.get() != spec.name:
+        audit("refused_direct_execute", spec.name, "agent", "", None)
+        return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{spec.name}' خارج سجل الأدوات وعقدها مرفوض؛ "
+                "لم يُنفَّذ شيء.")
     if spec.is_generated:
         from . import toolsmith
         out = await toolsmith.execute(spec, _as_args(spec, args))
@@ -515,6 +588,56 @@ async def execute(spec: ToolSpec, args) -> str:
         return await tools.call_builtin(spec.name, args)
     finally:
         tool_contract.GATEWAY.reset(tok)
+
+
+# The owner's own admin actions (app/admin.py): builtins no role has, run by the owner's authenticated request through the
+# contract and the effects ledger. The only tools run_owner_action accepts, and only for app/admin.py.
+OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail"})
+
+
+async def _refuse_text(msg: str) -> str:
+    return msg
+
+
+def run_owner_action(eff: ToolSpec, args):
+    """Runs one of OWNER_ACTION_TOOLS through tool_contract.run for app/admin.py. Returns the coroutine to await.
+
+    The caller is checked here, at call time (a coroutine body would see the event loop as its caller): the module
+    globals must be app/admin.py's. Anyone else, or any other tool, is refused and nothing runs.
+
+    There is no module-level helper that opens ENTRY for this path: the coroutine that does is defined below, after the
+    checks, and takes no parameter. It captures only the tool NAME, and it decides again from the registry, inside the
+    code that opens ENTRY, that the name is one of OWNER_ACTION_TOOLS, that the tool is registered and that it is not
+    forbidden. The tier is read again from the registry, never taken from the caller's spec. The owner's authenticated
+    admin request is the approval for these three tools (their default tier is `approval`, and the admin request is
+    that approval); no other tool ever reaches this path, whatever its tier."""
+    from . import tool_contract
+    admin = sys.modules.get("app.admin")
+    name = getattr(eff, "name", "")
+    if (admin is None or sys._getframe(1).f_globals is not getattr(admin, "__dict__", None)  # noqa: SLF001
+            or not isinstance(name, str) or name not in OWNER_ACTION_TOOLS or get(name) is None):
+        audit("refused_owner_action", str(name)[:200], "agent", "", None)
+        return _refuse_text(f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض؛ "
+                            "إجراءات المالك تُشغَّل من لوحة الإدارة فقط. لم يُنفَّذ شيء.")
+
+    async def _owner_entry() -> str:
+        # the admission is opened only here, and only after this code has decided for itself (not the wrapper, not the
+        # caller) that this is an owner tool, registered, and not forbidden
+        spec = get(name)
+        if name not in OWNER_ACTION_TOOLS or spec is None:
+            audit("refused_owner_action", name[:200], "agent", "", None)
+            return f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض. لم يُنفَّذ شيء."
+        cur = effective(spec)
+        if cur.tier == "forbidden":
+            audit("refused_forbidden", cur.name, "owner", "", None)
+            return f"{tool_contract.ERROR_MARK}: الأداة '{cur.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
+        etok = tool_contract.ENTRY.set(cur.name)
+        try:
+            return await tool_contract.run(cur, args, execute)
+        finally:
+            tool_contract.ENTRY.reset(etok)
+
+    return _owner_entry()
 
 
 # The registered read tools an orchestrator component (the research manager) runs for its own research. A fixed
@@ -559,9 +682,11 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
         return text
 
     ctok = tool_contract.CALLER.set(caller)
+    etok = tool_contract.ENTRY.set(eff.name)  # name, role and the `auto` tier are decided above
     try:
         text = await tool_contract.run(eff, args, runner)
     finally:
+        tool_contract.ENTRY.reset(etok)
         tool_contract.CALLER.reset(ctok)
     return text, box.get("data"), tool_contract.LAST_STATUS.get()
 
@@ -590,10 +715,12 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
             tool_contract.LAST_STATUS.set(""))
+    etok = tool_contract.ENTRY.set(eff.name)  # the owner approved this exact call; the tier was re-checked above
     try:
         out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
         status = tool_contract.LAST_STATUS.get()
     finally:
+        tool_contract.ENTRY.reset(etok)
         for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
                            tool_contract.LAST_STATUS), toks):
             var.reset(t)

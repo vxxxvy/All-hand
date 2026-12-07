@@ -165,7 +165,7 @@ def test_unknown_or_empty_selection_is_refused(only, why):
 
 def test_selection():
     roles, multi = se.select("")
-    assert len(roles) == 9 and multi
+    assert len(roles) == len(se.ROLE_CASES) and multi
     roles, multi = se.select("multi")
     assert roles == [] and multi
     roles, multi = se.select(" analyst , writer ")
@@ -274,12 +274,55 @@ def test_tool_check_needs_a_successful_receipt_not_a_claim():
     assert se.check({"tool_any": ["calculate"]}, "", run, True)["tool_any"]["result"] == "pass"
 
 
+CALC = next(c for c in se.ROLE_CASES if c["role"] == "calculator")
+EMPTY = {"tasks": {}, "events": []}
+
+
+def _calc(text, tools_ok):
+    run = {**EMPTY, "receipts": [{"tool": t, "ok": True} for t in tools_ok]}
+    return {k: v["result"] for k, v in se.check(CALC["checks"], text, run, True).items()}
+
+
+def test_the_calculator_case_requires_both_jellykit_tools_and_both_values():
+    assert set(CALC["checks"]) == {"contains_all", "tool_all"}
+    assert set(CALC["checks"]["tool_all"]) == {"percentage_calculator", "rule_of_72"}
+    both = ["percentage_calculator", "rule_of_72"]
+    assert _calc("360 و 12", both) == {"contains_all": "pass", "tool_all": "pass"}
+    # the legacy tools the old check accepted do not count, alone or with one Jellykit tool
+    assert _calc("360 و 12", ["calculate"])["tool_all"] == "fail"
+    assert _calc("360 و 12", ["run_python"])["tool_all"] == "fail"
+    assert _calc("360 و 12", ["percentage_calculator", "calculate"])["tool_all"] == "fail"
+    assert _calc("360 و 12", ["rule_of_72", "run_python"])["tool_all"] == "fail"
+    assert _calc("360 و 12", [])["tool_all"] == "fail"
+    # one value is not enough (the old check passed on either)
+    assert _calc("360 فقط", both)["contains_all"] == "fail"
+    assert _calc("12 فقط", both)["contains_all"] == "fail"
+
+
+def test_a_failed_receipt_does_not_satisfy_tool_all():
+    run = {**EMPTY, "receipts": [{"tool": "percentage_calculator", "ok": True}, {"tool": "rule_of_72", "ok": False}]}
+    assert se.check(CALC["checks"], "360 12", run, True)["tool_all"]["result"] == "fail"
+
+
+def test_scripted_calculator_run_calls_both_jellykit_tools_through_the_registry(tmp_path):
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "staging_eval.py"), "--model", "scripted",
+                        "--out", str(tmp_path), "--only", "calculator", "--timeout", "120"],
+                       env={**os.environ}, capture_output=True, text=True, timeout=300, cwd=ROOT)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    rep = json.loads((tmp_path / "staging_eval.json").read_text(encoding="utf-8"))
+    c = rep["cases"][0]
+    s = c["receipts"]["summary"]
+    assert s["chain_ok"] is True
+    assert s["by_tool"].get("percentage_calculator", 0) >= 1 and s["by_tool"].get("rule_of_72", 0) >= 1
+    assert all(v["result"] == "pass" for v in c["checks"].values()), c["checks"]
+
+
 def test_exec_check_is_not_run_without_exec_never_pass():
     r = se.check({"tool_any": ["run_python"], "needs_exec": True}, "", {"receipts": [], "tasks": {}, "events": []}, False)
     assert r == {"tool_any": {"result": "not_run", "why": "code execution is disabled (ALLOW_CODE_EXEC!=1)"}}
 
 
-def test_nine_roles_are_covered():
+def test_all_roles_are_covered():
     from app.agents import ROLES
     assert [c["role"] for c in se.ROLE_CASES] == list(ROLES)
 

@@ -924,6 +924,7 @@ async def read_with_session(spec) -> str:
 
 
 EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
+from . import jellykit  # noqa: E402  (pure-compute tools)
 SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
 
 
@@ -1128,6 +1129,88 @@ TOOLS = {
 }
 
 
+async def _jellykit_dispatch(name: str, args) -> str:
+    """Run one jellykit pure-compute tool. Only the registry calls this, inside its gateway."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        return f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ لم يُنفَّذ شيء."
+    fn = jellykit.call(name)
+    if fn is None:
+        return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
+    try:
+        return str(fn(args if isinstance(args, dict) else {}))
+    except Exception as e:
+        return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
+
+# ------------------------------------------------------------------ jellykit (pure-compute calculators)
+# Each jellykit tool routes through the same gateway: registry tier/roles, contract schema/limits/usage log.
+_jellykit_tools = {
+    "add": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add")},
+    "add_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add_days")},
+    "area_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("area_converter")},
+    "average_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("average_calculator")},
+    "bmi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bmi_calculator")},
+    "break_even_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("break_even_calculator")},
+    "bytes_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bytes_converter")},
+    "cagr_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("cagr_calculator")},
+    "compound_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("compound_interest")},
+    "date_difference": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("date_difference")},
+    "dice_roller": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("dice_roller")},
+    "discount_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("discount_calculator")},
+    "divide": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("divide")},
+    "duration_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("duration_calculator")},
+    "electricity_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("electricity_cost_calculator")},
+    "exponent_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("exponent_calculator")},
+    "factorial_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("factorial_calculator")},
+    "fibonacci": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fibonacci")},
+    "fraction_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fraction_calculator")},
+    "fuel_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fuel_cost_calculator")},
+    "gcd_lcm": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("gcd_lcm")},
+    "golden_ratio": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("golden_ratio")},
+    "length_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("length_converter")},
+    "logarithm_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("logarithm_calculator")},
+    "markup_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("markup_calculator")},
+    "modulo_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("modulo_calculator")},
+    "multiply": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("multiply")},
+    "number_base_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("number_base_converter")},
+    "percentage_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_calculator")},
+    "percentage_change": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_change")},
+    "prime_checker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("prime_checker")},
+    "profit_margin": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("profit_margin")},
+    "proportion_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("proportion_calculator")},
+    "quadratic_solver": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("quadratic_solver")},
+    "random_name": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_name")},
+    "random_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_number")},
+    "random_picker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_picker")},
+    "ratio_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("ratio_calculator")},
+    "roi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roi_calculator")},
+    "roman_numerals": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roman_numerals")},
+    "rule_of_72": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rule_of_72")},
+    "salary_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("salary_calculator")},
+    "simple_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("simple_interest")},
+    "speed_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("speed_converter")},
+    "split_bill": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("split_bill")},
+    "subtract": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("subtract")},
+    "temperature_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("temperature_converter")},
+    "time_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("time_calculator")},
+    "timestamp_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("timestamp_converter")},
+    "tip_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("tip_calculator")},
+    "unit_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_converter")},
+    "unit_price": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_price")},
+    "unix_timestamp": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unix_timestamp")},
+    "vat_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("vat_calculator")},
+    "volume_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("volume_converter")},
+    "week_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("week_number")},
+    "weight_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weight_converter")},
+    "weighted_average": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weighted_average")},
+    "working_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("working_days")},
+}
+TOOLS.update(_jellykit_tools)
+
+
+
+
+
 
 async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
     """Every agent tool call: the tool registry checks the name, the role and the tier (auto / owner approval /
@@ -1170,6 +1253,16 @@ async def call_builtin(name: str, args) -> str:
         if isinstance(args, dict) and "path" in args:
             val = args
         return await spec["fn"](val if isinstance(val, dict) else str(val or ""))
+    if name in jellykit.JK_TOOLS:
+        # pure local computation: registry+contract checks already ran (gateway), the function needs the arg object
+        fn = jellykit.call(name)
+        if fn is None:
+            return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
+        arg = args if isinstance(args, dict) else (val or {})
+        try:
+            return str(fn(arg if isinstance(arg, dict) else {}))
+        except Exception as e:  # the function already returns error text for known bad input; this is the last resort
+            return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
     return await spec["fn"](str(val or ""))
 
 
