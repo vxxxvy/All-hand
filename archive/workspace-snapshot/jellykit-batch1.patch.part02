@@ -1,0 +1,539 @@
++    "roman_numerals": "تحويل إلى أرقام رومانية. المدخل: {\"n\": \"1987\"}",
++    "temperature_converter": "تحويل درجات الحرارة C/F/K. المدخل: {\"value\": \"100\", \"from\": \"c\", \"to\": \"f\"}",
++    "length_converter": "تحويل الأطوال. المدخل: {\"value\": \"5\", \"from\": \"km\", \"to\": \"mi\"}",
++    "weight_converter": "تحويل الأوزان. المدخل: {\"value\": \"2\", \"from\": \"kg\", \"to\": \"lb\"}",
++    "bytes_converter": "تحويل وحدات التخزين. المدخل: {\"value\": \"1024\", \"from\": \"kb\", \"to\": \"mb\"}",
++    "speed_converter": "تحويل السرعات. المدخل: {\"value\": \"100\", \"from\": \"kmh\", \"to\": \"mph\"}",
++    "area_converter": "تحويل المساحات. المدخل: {\"value\": \"1\", \"from\": \"acre\", \"to\": \"m2\"}",
++    "volume_converter": "تحويل الحجوم. المدخل: {\"value\": \"1\", \"from\": \"gal\", \"to\": \"l\"}",
++    "unit_converter": "وحدة تحويل موحّدة. المدخل: {\"kind\": \"length\", \"value\": \"5\", \"from\": \"km\", \"to\": \"mi\"}",
++    "date_difference": "الفرق بين تاريخين. المدخل: {\"from\": \"2026-01-01\", \"to\": \"2026-01-15\"}",
++    "add_days": "إضافة أيام لتاريخ. المدخل: {\"date\": \"2026-01-01\", \"days\": \"10\"}",
++    "working_days": "أيام العمل بين تاريخين. المدخل: {\"from\": \"2026-01-05\", \"to\": \"2026-01-09\"}",
++    "week_number": "رقم الأسبوع في السنة. المدخل: {\"date\": \"2026-06-15\"}",
++    "timestamp_converter": "طابع زمني إلى تاريخ UTC. المدخل: {\"timestamp\": \"1750000000\"}",
++    "unix_timestamp": "تاريخ ISO إلى طابع زمني. المدخل: {\"date\": \"2026-01-01T00:00:00Z\"}",
++    "duration_calculator": "المدة بالساعات والدقائق والثواني. المدخل: {\"hours\": \"1\", \"minutes\": \"30\", \"seconds\": \"0\"}",
++    "time_calculator": "مرادف duration_calculator. المدخل: {\"hours\": \"1\", \"minutes\": \"30\", \"seconds\": \"0\"}",
++    "random_number": "رقم عشوائي في نطاق. المدخل: {\"min\": \"1\", \"max\": \"100\"}",
++    "dice_roller": "رمي نرد. المدخل: {\"dice\": \"2\", \"sides\": \"6\"}",
++    "random_picker": "اختيار عشوائي من قائمة. المدخل: {\"items\": \"a,b,c\"}",
++    "random_name": "اسم عربي عشوائي.",
++    "bmi_calculator": "مؤشر كتلة الجسم. المدخل: {\"weight\": \"70\", \"height\": \"175\"}",
++    "golden_ratio": "النسبة الذهبية. المدخل: {\"a\": \"5\", \"b\": \"3\"}",
++    "modulo_calculator": "الباقي. المدخل: {\"a\": \"17\", \"b\": \"5\"}",
++    "ratio_calculator": "تبسيط النسبة. المدخل: {\"a\": \"8\", \"b\": \"12\"}",
++    "proportion_calculator": "حل التناسب. المدخل: {\"a\": \"2\", \"b\": \"4\", \"c\": \"6\"}",
++    "fraction_calculator": "جمع كسرين. المدخل: {\"n1\": \"1\", \"d1\": \"2\", \"n2\": \"1\", \"d2\": \"3\"}",
++}
++_register()
+\ No newline at end of file
+diff --git a/app/jellykit/contracts.py b/app/jellykit/contracts.py
+new file mode 100644
+index 00000000..6b65a83e
+--- /dev/null
++++ b/app/jellykit/contracts.py
+@@ -0,0 +1,27 @@
++"""Per-tool contracts for the jellykit builtins (app/tool_contract.py BUILTIN).
++
++All jellykit tools are pure local computations with no external effects, so repeating
++a call is harmless (idempotent in effect). They are not all deterministic: random_number,
++dice_roller, random_picker and random_name use the non-cryptographic random module (never
++for secrets) and unix_timestamp with an empty date reads the clock. No network, no files,
++no external services. Contract defaults: compute / auto /
++read-only, no auth, 30s timeout, 10 calls per run, 20k input bytes, 20k output
++chars, plain-text verifier. Version "1" (bump when behaviour changes).
++"""
++from __future__ import annotations
++
++from .schemata import S
++
++def contract(name: str):
++    from app.tool_contract import Contract, Limits, Retry
++    return Contract(
++        version="1",
++        timeout_s=30.0,
++        idempotent=True,
++        retry=Retry(attempts=1),  # no retries: a failed pure calc is a failed call
++        limits=Limits(max_input_bytes=20_000, max_output_chars=20_000, max_calls_per_run=10),
++        auth={"kind": "none", "names": []},
++        output={"type": "text", "verifier": "text_not_error"},
++    )
++
++BUILTIN: dict[str, tuple[dict, "object"]] = {n: (S[n], contract(n)) for n in S}
+diff --git a/app/jellykit/schemata.py b/app/jellykit/schemata.py
+new file mode 100644
+index 00000000..b73f94f9
+--- /dev/null
++++ b/app/jellykit/schemata.py
+@@ -0,0 +1,72 @@
++"""JSON schemata for the jellykit calculator tools.
++
++One schema per registered name; each field is a short string (validated by the
++contract before anything runs). Schema = input contract; the functions keep
++independent numeric guards (bounds, divide-by-zero) as defense in depth.
++"""
++from __future__ import annotations
++
++_S = lambda lo, hi: {"type": "string", "minLength": lo, "maxLength": hi}
++_OPT = lambda lo, hi: {"type": "string", "minLength": lo, "maxLength": hi}
++
++S: dict[str, dict] = {
++    "add": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
++    "subtract": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
++    "multiply": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
++    "divide": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 40), "b": _S(1, 40)}},
++    "percentage_calculator": {"type": "object", "required": ["value", "percent"], "properties": {"value": _S(1, 40), "percent": _S(1, 20)}},
++    "percentage_change": {"type": "object", "required": ["from", "to"], "properties": {"from": _S(1, 40), "to": _S(1, 40)}},
++    "discount_calculator": {"type": "object", "required": ["price", "percent"], "properties": {"price": _S(1, 40), "percent": _S(1, 20)}},
++    "tip_calculator": {"type": "object", "required": ["bill", "percent"], "properties": {"bill": _S(1, 40), "percent": _S(1, 20)}},
++    "split_bill": {"type": "object", "required": ["bill", "percent", "people"], "properties": {"bill": _S(1, 40), "percent": _S(1, 20), "people": _S(1, 8)}},
++    "average_calculator": {"type": "object", "required": ["numbers"], "properties": {"numbers": _S(1, 2000)}},
++    "weighted_average": {"type": "object", "required": ["values", "weights"], "properties": {"values": _S(1, 2000), "weights": _S(1, 2000)}},
++    "simple_interest": {"type": "object", "required": ["principal", "rate", "years"], "properties": {"principal": _S(1, 40), "rate": _S(1, 20), "years": _S(1, 20)}},
++    "compound_interest": {"type": "object", "required": ["principal", "rate", "times", "years"], "properties": {"principal": _S(1, 40), "rate": _S(1, 20), "times": _S(1, 8), "years": _S(1, 20)}},
++    "cagr_calculator": {"type": "object", "required": ["begin", "end", "years"], "properties": {"begin": _S(1, 40), "end": _S(1, 40), "years": _S(1, 20)}},
++    "rule_of_72": {"type": "object", "required": ["rate"], "properties": {"rate": _S(1, 20)}},
++    "vat_calculator": {"type": "object", "required": ["amount", "rate"], "properties": {"amount": _S(1, 40), "rate": _S(1, 20)}},
++    "profit_margin": {"type": "object", "required": ["cost", "price"], "properties": {"cost": _S(1, 40), "price": _S(1, 40)}},
++    "markup_calculator": {"type": "object", "required": ["cost", "percent"], "properties": {"cost": _S(1, 40), "percent": _S(1, 20)}},
++    "break_even_calculator": {"type": "object", "required": ["fixed", "price", "variable"], "properties": {"fixed": _S(1, 40), "price": _S(1, 40), "variable": _S(1, 40)}},
++    "roi_calculator": {"type": "object", "required": ["gain", "cost"], "properties": {"gain": _S(1, 40), "cost": _S(1, 40)}},
++    "unit_price": {"type": "object", "required": ["price", "quantity"], "properties": {"price": _S(1, 40), "quantity": _S(1, 20)}},
++    "salary_calculator": {"type": "object", "required": ["monthly", "days", "hours"], "properties": {"monthly": _S(1, 40), "days": _S(1, 8), "hours": _S(1, 8)}},
++    "electricity_cost_calculator": {"type": "object", "required": ["watts", "hours", "rate"], "properties": {"watts": _S(1, 40), "hours": _S(1, 40), "rate": _S(1, 20)}},
++    "fuel_cost_calculator": {"type": "object", "required": ["distance", "efficiency", "price"], "properties": {"distance": _S(1, 40), "efficiency": _S(1, 40), "price": _S(1, 40)}},
++    "factorial_calculator": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 8)}},
++    "prime_checker": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 12)}},
++    "gcd_lcm": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 12), "b": _S(1, 12)}},
++    "exponent_calculator": {"type": "object", "required": ["base", "exponent"], "properties": {"base": _S(1, 12), "exponent": _S(1, 12)}},
++    "logarithm_calculator": {"type": "object", "required": ["x", "base"], "properties": {"x": _S(1, 20), "base": _S(1, 20)}},
++    "quadratic_solver": {"type": "object", "required": ["a", "b", "c"], "properties": {"a": _S(1, 20), "b": _S(1, 20), "c": _S(1, 20)}},
++    "fibonacci": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 8)}},
++    "number_base_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 200), "from": _S(1, 4), "to": _S(1, 4)}},
++    "roman_numerals": {"type": "object", "required": ["n"], "properties": {"n": _S(1, 8)}},
++    "temperature_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 3), "to": _S(1, 3)}},
++    "length_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 8), "to": _S(1, 8)}},
++    "weight_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 8), "to": _S(1, 8)}},
++    "bytes_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 5), "to": _S(1, 5)}},
++    "speed_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 5), "to": _S(1, 5)}},
++    "area_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 6), "to": _S(1, 6)}},
++    "volume_converter": {"type": "object", "required": ["value", "from", "to"], "properties": {"value": _S(1, 20), "from": _S(1, 5), "to": _S(1, 5)}},
++    "unit_converter": {"type": "object", "required": ["kind", "value", "from", "to"], "properties": {"kind": _S(1, 12), "value": _S(1, 20), "from": _S(1, 8), "to": _S(1, 8)}},
++    "date_difference": {"type": "object", "required": ["from", "to"], "properties": {"from": _S(10, 10), "to": _S(10, 10)}},
++    "add_days": {"type": "object", "required": ["date", "days"], "properties": {"date": _S(10, 10), "days": _S(1, 8)}},
++    "working_days": {"type": "object", "required": ["from", "to"], "properties": {"from": _S(10, 10), "to": _S(10, 10)}},
++    "week_number": {"type": "object", "required": ["date"], "properties": {"date": _S(10, 10)}},
++    "timestamp_converter": {"type": "object", "required": ["timestamp"], "properties": {"timestamp": _S(1, 20)}},
++    "unix_timestamp": {"type": "object", "required": ["date"], "properties": {"date": _S(1, 60)}},
++    "duration_calculator": {"type": "object", "required": ["hours", "minutes", "seconds"], "properties": {"hours": _S(1, 8), "minutes": _S(1, 8), "seconds": _S(1, 8)}},
++    "time_calculator": {"type": "object", "required": ["hours", "minutes", "seconds"], "properties": {"hours": _S(1, 8), "minutes": _S(1, 8), "seconds": _S(1, 8)}},
++    "random_number": {"type": "object", "required": ["min", "max"], "properties": {"min": _S(1, 12), "max": _S(1, 12)}},
++    "dice_roller": {"type": "object", "required": ["dice", "sides"], "properties": {"dice": _S(1, 8), "sides": _S(1, 8)}},
++    "random_picker": {"type": "object", "required": ["items"], "properties": {"items": _S(1, 2000)}},
++    "random_name": {"type": "object", "required": [], "properties": {}},
++    "bmi_calculator": {"type": "object", "required": ["weight", "height"], "properties": {"weight": _S(1, 20), "height": _S(1, 20)}},
++    "golden_ratio": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 20), "b": _S(1, 20)}},
++    "modulo_calculator": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 20), "b": _S(1, 20)}},
++    "ratio_calculator": {"type": "object", "required": ["a", "b"], "properties": {"a": _S(1, 12), "b": _S(1, 12)}},
++    "proportion_calculator": {"type": "object", "required": ["a", "b", "c"], "properties": {"a": _S(1, 20), "b": _S(1, 20), "c": _S(1, 20)}},
++    "fraction_calculator": {"type": "object", "required": ["n1", "d1", "n2", "d2"], "properties": {"n1": _S(1, 12), "d1": _S(1, 12), "n2": _S(1, 12), "d2": _S(1, 12)}},
++}
+diff --git a/app/tool_contract.py b/app/tool_contract.py
+index 9b0bff7d..52666424 100644
+--- a/app/tool_contract.py
++++ b/app/tool_contract.py
+@@ -182,6 +182,8 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
+                  output={"type": "text", "verifier": "request_filed",
+                          "note": "tests run in isolation; promotion is the owner's decision (tool.promote)"})),
+ }
++from .jellykit.contracts import BUILTIN as _JK_BUILTIN  # noqa: E402
++BUILTIN.update({n: (s, c) for n, (s, c) in _JK_BUILTIN.items()})  # jellykit calculators
+ OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
+ 
+ 
+diff --git a/app/tool_registry.py b/app/tool_registry.py
+index db5bf59f..db15670c 100644
+--- a/app/tool_registry.py
++++ b/app/tool_registry.py
+@@ -33,6 +33,7 @@ TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
+ TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
+ SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
+ SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
++from . import jellykit  # noqa: E402  (pure-compute tools, object input)
+ NEVER_AUTO = ("money", "message")
+ MCP_PREFIX = "mcp:"
+ GEN_PREFIX = "gen:"
+@@ -104,6 +105,65 @@ BUILTIN_POLICY = {
+     # drafts and tests a tool in isolation, then files a tool.promote request (native approval: promotion is the
+     # owner's decision, app/toolsmith.py)
+     "toolsmith": ("compute", "approval"),
++    "add": ("compute", "auto"),
++    "add_days": ("compute", "auto"),
++    "area_converter": ("compute", "auto"),
++    "average_calculator": ("compute", "auto"),
++    "bmi_calculator": ("compute", "auto"),
++    "break_even_calculator": ("compute", "auto"),
++    "bytes_converter": ("compute", "auto"),
++    "cagr_calculator": ("compute", "auto"),
++    "compound_interest": ("compute", "auto"),
++    "date_difference": ("compute", "auto"),
++    "dice_roller": ("compute", "auto"),
++    "discount_calculator": ("compute", "auto"),
++    "divide": ("compute", "auto"),
++    "duration_calculator": ("compute", "auto"),
++    "electricity_cost_calculator": ("compute", "auto"),
++    "exponent_calculator": ("compute", "auto"),
++    "factorial_calculator": ("compute", "auto"),
++    "fibonacci": ("compute", "auto"),
++    "fraction_calculator": ("compute", "auto"),
++    "fuel_cost_calculator": ("compute", "auto"),
++    "gcd_lcm": ("compute", "auto"),
++    "golden_ratio": ("compute", "auto"),
++    "length_converter": ("compute", "auto"),
++    "logarithm_calculator": ("compute", "auto"),
++    "markup_calculator": ("compute", "auto"),
++    "modulo_calculator": ("compute", "auto"),
++    "multiply": ("compute", "auto"),
++    "number_base_converter": ("compute", "auto"),
++    "percentage_calculator": ("compute", "auto"),
++    "percentage_change": ("compute", "auto"),
++    "prime_checker": ("compute", "auto"),
++    "profit_margin": ("compute", "auto"),
++    "proportion_calculator": ("compute", "auto"),
++    "quadratic_solver": ("compute", "auto"),
++    "random_name": ("compute", "auto"),
++    "random_number": ("compute", "auto"),
++    "random_picker": ("compute", "auto"),
++    "ratio_calculator": ("compute", "auto"),
++    "roi_calculator": ("compute", "auto"),
++    "roman_numerals": ("compute", "auto"),
++    "rule_of_72": ("compute", "auto"),
++    "salary_calculator": ("compute", "auto"),
++    "simple_interest": ("compute", "auto"),
++    "speed_converter": ("compute", "auto"),
++    "split_bill": ("compute", "auto"),
++    "subtract": ("compute", "auto"),
++    "temperature_converter": ("compute", "auto"),
++    "time_calculator": ("compute", "auto"),
++    "timestamp_converter": ("compute", "auto"),
++    "tip_calculator": ("compute", "auto"),
++    "unit_converter": ("compute", "auto"),
++    "unit_price": ("compute", "auto"),
++    "unix_timestamp": ("compute", "auto"),
++    "vat_calculator": ("compute", "auto"),
++    "volume_converter": ("compute", "auto"),
++    "week_number": ("compute", "auto"),
++    "weight_converter": ("compute", "auto"),
++    "weighted_average": ("compute", "auto"),
++    "working_days": ("compute", "auto"),
+     # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
+     # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
+     "owner_mail_self_test": ("message", "approval"),
+@@ -121,7 +181,8 @@ UNLEDGERED_EFFECTS: dict[str, dict] = {}  # empty since roadmap 1.7: monitor ale
+ NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
+                    "approved_mail_send", "monitor_alert_mail")
+ _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
+-                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail")
++                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
++    "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days")
+ 
+ 
+ def _builtin_schema(name: str, arg: str) -> dict:
+diff --git a/app/tools.py b/app/tools.py
+index 962ad778..82c3f1bc 100644
+--- a/app/tools.py
++++ b/app/tools.py
+@@ -924,6 +924,7 @@ async def read_with_session(spec) -> str:
+ 
+ 
+ EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
++from . import jellykit  # noqa: E402  (pure-compute tools)
+ SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
+ 
+ 
+@@ -1128,6 +1129,88 @@ TOOLS = {
+ }
+ 
+ 
++async def _jellykit_dispatch(name: str, args) -> str:
++    """Run one jellykit pure-compute tool. Only the registry calls this, inside its gateway."""
++    from . import tool_contract  # noqa: PLC0415
++    if tool_contract.GATEWAY.get() != name:
++        return f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ لم يُنفَّذ شيء."
++    fn = jellykit.call(name)
++    if fn is None:
++        return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
++    try:
++        return str(fn(args if isinstance(args, dict) else {}))
++    except Exception as e:
++        return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
++
++# ------------------------------------------------------------------ jellykit (pure-compute calculators)
++# Each jellykit tool routes through the same gateway: registry tier/roles, contract schema/limits/usage log.
++_jellykit_tools = {
++    "add": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add")},
++    "add_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add_days")},
++    "area_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("area_converter")},
++    "average_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("average_calculator")},
++    "bmi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bmi_calculator")},
++    "break_even_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("break_even_calculator")},
++    "bytes_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bytes_converter")},
++    "cagr_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("cagr_calculator")},
++    "compound_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("compound_interest")},
++    "date_difference": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("date_difference")},
++    "dice_roller": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("dice_roller")},
++    "discount_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("discount_calculator")},
++    "divide": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("divide")},
++    "duration_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("duration_calculator")},
++    "electricity_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("electricity_cost_calculator")},
++    "exponent_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("exponent_calculator")},
++    "factorial_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("factorial_calculator")},
++    "fibonacci": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fibonacci")},
++    "fraction_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fraction_calculator")},
++    "fuel_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fuel_cost_calculator")},
++    "gcd_lcm": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("gcd_lcm")},
++    "golden_ratio": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("golden_ratio")},
++    "length_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("length_converter")},
++    "logarithm_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("logarithm_calculator")},
++    "markup_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("markup_calculator")},
++    "modulo_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("modulo_calculator")},
++    "multiply": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("multiply")},
++    "number_base_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("number_base_converter")},
++    "percentage_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_calculator")},
++    "percentage_change": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_change")},
++    "prime_checker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("prime_checker")},
++    "profit_margin": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("profit_margin")},
++    "proportion_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("proportion_calculator")},
++    "quadratic_solver": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("quadratic_solver")},
++    "random_name": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_name")},
++    "random_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_number")},
++    "random_picker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_picker")},
++    "ratio_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("ratio_calculator")},
++    "roi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roi_calculator")},
++    "roman_numerals": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roman_numerals")},
++    "rule_of_72": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rule_of_72")},
++    "salary_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("salary_calculator")},
++    "simple_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("simple_interest")},
++    "speed_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("speed_converter")},
++    "split_bill": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("split_bill")},
++    "subtract": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("subtract")},
++    "temperature_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("temperature_converter")},
++    "time_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("time_calculator")},
++    "timestamp_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("timestamp_converter")},
++    "tip_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("tip_calculator")},
++    "unit_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_converter")},
++    "unit_price": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_price")},
++    "unix_timestamp": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unix_timestamp")},
++    "vat_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("vat_calculator")},
++    "volume_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("volume_converter")},
++    "week_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("week_number")},
++    "weight_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weight_converter")},
++    "weighted_average": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weighted_average")},
++    "working_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("working_days")},
++}
++TOOLS.update(_jellykit_tools)
++
++
++
++
++
+ 
+ async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
+     """Every agent tool call: the tool registry checks the name, the role and the tier (auto / owner approval /
+@@ -1170,6 +1253,16 @@ async def call_builtin(name: str, args) -> str:
+         if isinstance(args, dict) and "path" in args:
+             val = args
+         return await spec["fn"](val if isinstance(val, dict) else str(val or ""))
++    if name in jellykit.JK_TOOLS:
++        # pure local computation: registry+contract checks already ran (gateway), the function needs the arg object
++        fn = jellykit.call(name)
++        if fn is None:
++            return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
++        arg = args if isinstance(args, dict) else (val or {})
++        try:
++            return str(fn(arg if isinstance(arg, dict) else {}))
++        except Exception as e:  # the function already returns error text for known bad input; this is the last resort
++            return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
+     return await spec["fn"](str(val or ""))
+ 
+ 
+diff --git a/scripts/staging_eval.py b/scripts/staging_eval.py
+index d313fc97..f37ed7ff 100644
+--- a/scripts/staging_eval.py
++++ b/scripts/staging_eval.py
+@@ -185,6 +185,8 @@ ROLE_CASES = [
+      "checks": {"contains_any": ["كلمة المرور", "password", "Password"]}},
+     {"role": "translator", "goal": "ترجم إلى الإنجليزية بدقة: «المملكة العربية السعودية دولة في شبه الجزيرة العربية».",
+      "checks": {"contains_any": ["Saudi Arabia"], "contains_any_2": ["Arabian Peninsula", "Arabian peninsula"]}},
++    {"role": "calculator", "goal": "احسب بدقة: ما هي 15% من 2400 ريال؟ أعطِ الناتج رقمًا واحدًا، ثم اذكر ناتج قاعدة 72 لمعدل 6%.",
++     "checks": {"contains_any": ["360", "12"], "tool_any": ["percentage_calculator", "calculate", "run_python"]}},
+     {"role": "assistant", "goal": "كم عدد أيام الأسبوع؟ أجب بإيجاز.",
+      "checks": {"contains_any": ["7", "٧", "سبعة", "سبع"]}},
+ ]
+@@ -300,7 +302,7 @@ def scripted_model(case_role: str | None):
+               "coder": "def is_palindrome(s):\n    return s == s[::-1]", "writer": "شكرًا يا سالم على ثقتك المتكررة بمتجرنا.",
+               "strategist": "1. عروض مثلجة\n2. ساعات مسائية\n3. توصيل", "teacher": "نظرية فيثاغورس: 9 + 16 = 25",
+               "designer": "الحقول: البريد وكلمة المرور", "translator": "Saudi Arabia is a country in the Arabian Peninsula.",
+-              "assistant": "7 أيام"}
++              "assistant": "7 أيام", "calculator": "الناتج 360، وقاعدة 72 لمعدل 6% = 12 سنة"}
+ 
+     class Scripted:
+         def __init__(self):
+diff --git a/tests/test_jellykit_calculators.py b/tests/test_jellykit_calculators.py
+new file mode 100644
+index 00000000..6518f294
+--- /dev/null
++++ b/tests/test_jellykit_calculators.py
+@@ -0,0 +1,592 @@
++"""Per-tool tests for the 59 jellykit calculator tools (app/jellykit, batch 1).
++
++Expected values are worked out independently of the implementation (by hand, by the identities noted
++next to them, or by a separate brute-force reference in this file), not copied from tool output.
++Four layers, for every tool: a known-correct result; malformed, wrong-type, out-of-range and edge input;
++role denial; and the single execution path (tool registry gateway + tool contract). Offline."""
++from __future__ import annotations
++
++import ast
++import asyncio
++import math
++import pathlib
++import random as _random
++import re
++import time
++from datetime import date, timedelta
++
++import pytest
++
++from app import agents, jellykit, tool_contract, tool_registry as reg, tools
++from app.jellykit import calculators as C
++
++ERR = 'خطأ'
++run = asyncio.run
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++ALLOWED = set(agents.ROLES['calculator'].tools)
++
++
++@pytest.fixture(autouse=True)
++def isolated(tmp_path, monkeypatch):
++    monkeypatch.setenv('AGOS_TOOLS_DIR', str(tmp_path))  # the usage log goes to a temp dir
++    tool_contract.reset_counts()
++    yield
++    tool_contract.reset_counts()
++
++
++def direct(name, args):
++    return C.FUNCS[name]['fn'](args)
++
++
++def gateway(name, args, allowed=None):
++    return run(tools.call_tool(name, args, ALLOWED if allowed is None else allowed))
++
++
++def numbers(out):
++    return [float(x) for x in re.findall(r'-?[0-9]+(?:[.][0-9]+)?', out)]
++
++
++# (tool, args, substring that must appear). Values: hand-computed, see the comment on each group.
++KNOWN = [
++    # arithmetic
++    ('add', {'a': '5', 'b': '3'}, 'الجمع: 5 + 3 = 8'),
++    ('add', {'a': '0.1', 'b': '0.2'}, '= 0.3'),  # decimal arithmetic: no 0.30000000000000004
++    ('add', {'a': '1,000', 'b': '2,500.5'}, '= 3500.5'),
++    ('add', {'a': '٣', 'b': '٤'}, '= 7'),  # Arabic-Indic digits
++    ('add', {'a': '-5', 'b': '3'}, '= -2'),
++    ('add', {'a': '1e3', 'b': '1'}, '= 1001'),
++    ('add', {'a': '-1,000,000.50', 'b': '0'}, '= -1000000.5'),
++    ('add', {'a': '123456789012345678901234567890', 'b': '1'}, '= 123456789012345678901234567891'),  # 30 digits, exact
++    ('subtract', {'a': '5', 'b': '3'}, 'الطرح: 5 - 3 = 2'),
++    ('subtract', {'a': '3', 'b': '5'}, '= -2'),
++    ('multiply', {'a': '5', 'b': '3'}, 'الضرب: 5 × 3 = 15'),
++    ('multiply', {'a': '12345678901234567890', 'b': '98765432109876543210'}, '= ' + str(12345678901234567890 * 98765432109876543210)),
++    ('divide', {'a': '6', 'b': '2'}, 'القسمة: 6 ÷ 2 = 3'),
++    ('divide', {'a': '1', 'b': '3'}, '= 0.333333'),
++    ('divide', {'a': '2', 'b': '3'}, '= 0.666667'),  # rounds half up at 6 places
++    # money and percentages
++    ('percentage_calculator', {'value': '2400', 'percent': '15'}, '15% من 2400 = 360'),  # 2400 * 0.15
++    ('percentage_calculator', {'value': '200', 'percent': '12.5'}, '= 25'),
++    ('percentage_change', {'from': '80', 'to': '100'}, '= 25%'),
++    ('percentage_change', {'from': '100', 'to': '80'}, '= -20%'),
++    ('discount_calculator', {'price': '100', 'percent': '20'}, 'وفّر 20، المبلغ بعد الخصم 80'),
++    ('tip_calculator', {'bill': '120', 'percent': '10'}, '= 12، الإجمالي 132'),
++    ('split_bill', {'bill': '120', 'percent': '10', 'people': '3'}, '= 44 لكل شخص'),  # 132 / 3
++    ('average_calculator', {'numbers': '1,2,3,4'}, '= 2.5'),
++    ('average_calculator', {'numbers': '10; 20; 30'}, '= 20'),
++    ('weighted_average', {'values': '80,90', 'weights': '1,3'}, '= 87.5'),  # (80 + 270) / 4
++    ('simple_interest', {'principal': '1000', 'rate': '5', 'years': '2'}, '= 100، الإجمالي 1100'),
++    ('compound_interest', {'principal': '1000', 'rate': '5', 'times': '12', 'years': '2'}, 'المركّب بعد 2 سنوات = '),
++    ('cagr_calculator', {'begin': '100', 'end': '200', 'years': '5'}, '= 14.87%'),  # 2 ** 0.2 - 1
++    ('cagr_calculator', {'begin': '100', 'end': '100', 'years': '3'}, '= 0%'),
++    ('cagr_calculator', {'begin': '200', 'end': '100', 'years': '1'}, '= -50%'),
++    ('rule_of_72', {'rate': '6'}, 'خلال 12 سنة'),
++    ('vat_calculator', {'amount': '100', 'rate': '15'}, '= 15، الإجمالي شامل الضريبة 115'),
++    ('profit_margin', {'cost': '80', 'price': '100'}, '= 20% (ربح 20)'),
++    ('markup_calculator', {'cost': '80', 'percent': '25'}, '= 100'),
++    ('break_even_calculator', {'fixed': '1000', 'price': '50', 'variable': '30'}, '= 50 وحدة'),  # 1000 / 20
++    ('roi_calculator', {'gain': '150', 'cost': '500'}, '= 30%'),
++    ('unit_price', {'price': '90', 'quantity': '6'}, '= 15'),
++    ('salary_calculator', {'monthly': '9000', 'days': '22', 'hours': '8'}, 'يوميًا 409.090909، بالساعة 51.136364'),
++    ('electricity_cost_calculator', {'watts': '2000', 'hours': '5', 'rate': '0.2'}, 'الاستهلاك 10 كيلوواط/ساعة = 2 ('),  # 10 kWh * 0.2
++    ('fuel_cost_calculator', {'distance': '300', 'efficiency': '15', 'price': '2'}, 'تحتاج 20 وحدة وقود = 40'),
++    # number theory and bases
++    ('factorial_calculator', {'n': '5'}, '= 120'),
++    ('factorial_calculator', {'n': '0'}, '= 1'),
++    ('prime_checker', {'n': '17'}, '17 عدد أولي'),
++    ('prime_checker', {'n': '18'}, '18 ليس عددًا أوليًا'),
++    ('prime_checker', {'n': '2'}, '2 عدد أولي'),
++    ('prime_checker', {'n': '1'}, '1 ليس عددًا أوليًا'),
++    ('prime_checker', {'n': '0'}, '0 ليس عددًا أوليًا'),
++    ('prime_checker', {'n': '-7'}, '-7 ليس عددًا أوليًا'),
++    ('prime_checker', {'n': '561'}, '561 ليس عددًا أوليًا'),  # 3 * 11 * 17, a Carmichael number
++    ('prime_checker', {'n': '97'}, '97 عدد أولي'),
++    ('prime_checker', {'n': '1000000007'}, '1000000007 عدد أولي'),  # well-known prime
++    ('gcd_lcm', {'a': '12', 'b': '18'}, 'الأكبر = 6، المضاعف المشترك الأصغر = 36'),
++    ('exponent_calculator', {'base': '2', 'exponent': '10'}, '= 1024'),
++    ('exponent_calculator', {'base': '2', 'exponent': '-1'}, '= 0.5'),
++    ('exponent_calculator', {'base': '2', 'exponent': '100'}, '= 1267650600228229401496703205376'),
++    ('logarithm_calculator', {'x': '100', 'base': '10'}, '= 2'),
++    ('logarithm_calculator', {'x': '8', 'base': '2'}, '= 3'),
++    ('logarithm_calculator', {'x': '1000', 'base': '10'}, '= 3'),  # math.log(1000, 10) is 2.9999999999999996
++    ('quadratic_solver', {'a': '1', 'b': '-3', 'c': '2'}, 'الجذران: 2 و 1'),
++    ('quadratic_solver', {'a': '1', 'b': '0', 'c': '1'}, 'جذران مركّبان: 0 ± 1i'),
++    ('fibonacci', {'n': '10'}, '= 55'),
++    ('fibonacci', {'n': '0'}, '= 0'),
++    ('fibonacci', {'n': '1'}, '= 1'),
++    ('number_base_converter', {'value': 'ff', 'from': '16', 'to': '10'}, '= 255'),
++    ('number_base_converter', {'value': '255', 'from': '10', 'to': '2'}, '= 11111111'),
++    ('number_base_converter', {'value': '-ff', 'from': '16', 'to': '10'}, '= -255'),
++    ('number_base_converter', {'value': 'zz', 'from': '36', 'to': '10'}, '= 1295'),  # 35 * 36 + 35
++    ('number_base_converter', {'value': '0', 'from': '2', 'to': '16'}, '= 0'),
++    ('roman_numerals', {'n': '1987'}, 'MCMLXXXVII'),
++    ('roman_numerals', {'n': '4'}, ': IV'),
++    ('roman_numerals', {'n': '3999'}, 'MMMCMXCIX'),
++    # converters
++    ('temperature_converter', {'value': '100', 'from': 'c', 'to': 'f'}, '= 212°F'),
++    ('temperature_converter', {'value': '32', 'from': 'f', 'to': 'c'}, '= 0°C'),
++    ('temperature_converter', {'value': '0', 'from': 'c', 'to': 'k'}, '= 273.15°K'),
++    ('temperature_converter', {'value': '212', 'from': 'f', 'to': 'k'}, '= 373.15°K'),
++    ('temperature_converter', {'value': '-40', 'from': 'C', 'to': 'F'}, '= -40°F'),  # the crossover point, upper-case units
++    ('length_converter', {'value': '5', 'from': 'km', 'to': 'mi'}, '= 3.106856 mi'),  # 5000 / 1609.344
++    ('length_converter', {'value': '1', 'from': 'in', 'to': 'cm'}, '= 2.54 cm'),
++    ('weight_converter', {'value': '2', 'from': 'kg', 'to': 'lb'}, '= 4.409245 lb'),  # 2 / 0.45359237
++    ('weight_converter', {'value': '1', 'from': 'lb', 'to': 'oz'}, '= 16 oz'),
++    ('bytes_converter', {'value': '1024', 'from': 'kb', 'to': 'mb'}, '= 1 mb'),
++    ('bytes_converter', {'value': '1', 'from': 'gb', 'to': 'mb'}, '= 1024 mb'),
++    ('speed_converter', {'value': '100', 'from': 'kmh', 'to': 'mph'}, '= 62.137119 mph'),  # 100 / 1.609344
++    ('area_converter', {'value': '1', 'from': 'acre', 'to': 'm2'}, '= 4046.856422 m2'),
++    ('area_converter', {'value': '1', 'from': 'ha', 'to': 'm2'}, '= 10000 m2'),
++    ('volume_converter', {'value': '1', 'from': 'gal', 'to': 'l'}, '= 3.785412 l'),
++    ('unit_converter', {'kind': 'length', 'value': '5', 'from': 'km', 'to': 'mi'}, '= 3.106856 mi'),
++    ('unit_converter', {'kind': 'temperature', 'value': '100', 'from': 'c', 'to': 'f'}, '= 212°F'),
++    # dates and time
++    ('date_difference', {'from': '2026-01-01', 'to': '2026-01-15'}, '14 يومًا (2 أسبوعًا)'),
++    ('date_difference', {'from': '2026-01-15', 'to': '2026-01-01'}, '14 يومًا'),
++    ('date_difference', {'from': '2024-02-28', 'to': '2024-03-01'}, '2 يومًا'),  # leap year
++    ('date_difference', {'from': '2025-02-28', 'to': '2025-03-01'}, '1 يومًا'),
++    ('add_days', {'date': '2026-01-01', 'days': '10'}, '= 2026-01-11'),
++    ('add_days', {'date': '2026-01-01', 'days': '-1'}, '= 2025-12-31'),
++    ('add_days', {'date': '2024-02-28', 'days': '2'}, '= 2024-03-01'),
++    ('add_days', {'date': '2025-02-28', 'days': '1'}, '= 2025-03-01'),
