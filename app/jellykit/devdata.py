@@ -434,4 +434,621 @@ def _unflatten(paths):
                 continue
             if c == chr(92):
                 if i + 1 >= n:
-#@@CONTINUE@@
+                    raise ValueError('مسار ينتهي بعلامة escape: ' + p[:60])
+                out.append(p[i + 1])
+                i += 2
+                continue
+            if c == '.':
+                i += 1
+                continue
+            j = i
+            while j < n and p[j] not in '[.' + chr(92):
+                j += 1
+            out.append(p[i:j])
+            i = j
+        if not out:
+            raise ValueError('مسار فارغ.')
+        return out
+
+    def build(segs, v):
+        seg = segs[0]
+        if len(segs) == 1:
+            if isinstance(seg, tuple):
+                lst = [None] * (seg[1] + 1)
+                lst[seg[1]] = v
+                return lst
+            return {seg: v}
+        rest = segs[1:]
+        if isinstance(seg, tuple):
+            lst = [None] * (seg[1] + 1)
+            lst[seg[1]] = build(rest, v)
+            return lst
+        return {seg: build(rest, v)}
+
+    def merge(a, b):
+        if isinstance(b, dict):
+            if a is None:
+                return b
+            if not isinstance(a, dict):
+                raise ValueError('مسار متعارض مع قيمة موجودة.')
+            for k, v in b.items():
+                if k not in a:
+                    a[k] = v
+                elif isinstance(v, (dict, list)):
+                    a[k] = merge(a[k], v)
+                elif a[k] != v:
+                    raise ValueError('مفتاح مكرر بقيمتين: ' + str(k)[:60])
+            return a
+        if isinstance(b, list):
+            if a is None:
+                return b
+            if not isinstance(a, list):
+                raise ValueError('مسار متعارض مع قيمة موجودة.')
+            for i, v in enumerate(b):
+                if v is None:
+                    continue
+                if i < len(a):
+                    a[i] = merge(a[i], v)
+                else:
+                    a.extend([None] * (i - len(a)))
+                    a.append(v)
+            return a
+        return b
+
+    for p, v in paths:
+        root = merge(root, build(parse_path(p), v))
+    return root
+
+def _deep_get(node, parts):
+    cur = node
+    for p in parts:
+        if isinstance(cur, dict) and isinstance(p, str) and p in cur:
+            cur = cur[p]
+        elif isinstance(cur, list) and isinstance(p, int) and 0 <= p < len(cur):
+            cur = cur[p]
+        else:
+            raise ValueError('المسار غير موجود.')
+    return cur
+
+
+def _json_path_tokens(path):
+    toks = []
+    i, n = 0, len(path)
+    while i < n:
+        c = path[i]
+        if c == '.' and toks and i + 1 < n and path[i + 1] not in '[]':
+            i += 1
+            continue
+        if c == '[':
+            j = path.find(']', i)
+            if j < 0:
+                raise ValueError('قوس غير مغلق في المسار.')
+            inner = path[i + 1:j].strip()
+            if re.fullmatch(r'[0-9]+', inner):
+                toks.append(int(inner))
+            elif re.fullmatch(r'["\'][^"\']*["\']', inner):
+                toks.append(inner[1:-1])
+            else:
+                raise ValueError('فهرس غير صالح: ' + inner[:20])
+            i = j + 1
+        else:
+            j = i
+            while j < n and path[j] not in '[.':
+                j += 1
+            seg = path[i:j]
+            if not seg:
+                raise ValueError('مسار غير صالح.')
+            toks.append(seg)
+            i = j
+    return toks
+
+
+@tool('json_path', 'قراءة قيمة من JSON عبر مسار يشبه jq: a.b.c أو a[0]["x"] (الفهرس داخل القوس فقط؛ بلا نجوم). الحقول: json, path.',
+      req={'json': 20000, 'path': 2000})
+def json_path(args):
+    doc = K.strict_loads(K.need(args, 'json'))
+    path = K.need(args, 'path', limit=2000).strip()
+    try:
+        v = _deep_get(doc, _json_path_tokens(path))
+    except (ValueError, KeyError, IndexError) as e:
+        raise ValueError(str(e)[:80])
+    return json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+
+
+@tool('json_flatten', 'تسطيح JSON إلى مفاتيح منقطة (النقاط في الأسماء تُهرب بـ[نقطة] مهربة والمصفوفات بفهرس [n]). الحقول: json, separator (الافتراضي .).',
+      req={'json': 20000}, opt={'separator': 8})
+def json_flatten(args):
+    doc = K.strict_loads(K.need(args, 'json'))
+    sep = K.opt(args, 'separator', '.', 8)
+    if sep in ('', '\\', '['):
+        raise ValueError('separator غير صالح.')
+    out = {}
+
+    def walk(node, prefix):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kk = str(k).replace(sep, chr(92) + sep).replace('[', chr(92) + '[')
+                walk(v, prefix + sep + kk if prefix else kk)
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, prefix + '[' + str(i) + ']')
+        else:
+            out[prefix] = node
+    walk(doc, '')
+    return NL.join(prefix + ': ' + json.dumps(v, ensure_ascii=False) for prefix, v in out.items())
+
+
+@tool('json_unflatten', 'إعادة بناء JSON من مفاتيح منقطة (كل سطر key: value). الحقول: text.', req={'text': 20000})
+def json_unflatten(args):
+    paths = []
+    for line in K.need(args, 'text').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if ': ' not in line:
+            raise ValueError('كل سطر يجب أن يكون key: value: ' + line[:60])
+        k, v = line.split(': ', 1)
+        paths.append((k.strip(), K.strict_loads(v)))
+    if not paths:
+        raise ValueError('لا توجد أسطر.')
+    return json.dumps(_unflatten(paths), ensure_ascii=False, indent=2)
+
+
+@tool('json_diff', 'مقارنة كائنين JSON وإظهار التغييرات كقائمة مسارات. الحقول: a, b.', req={'a': 20000, 'b': 20000})
+def json_diff(args):
+    a = K.strict_loads(K.need(args, 'a'))
+    b = K.strict_loads(K.need(args, 'b'))
+    out = []
+
+    def diff(x, y, path):
+        if type(x) is not type(y):
+            out.append('غير النوع: ' + path + ' من ' + type(x).__name__ + ' إلى ' + type(y).__name__)
+        elif isinstance(x, dict):
+            for k in sorted(set(x) | set(y)):
+                p = path + '.' + str(k) if path else str(k)
+                if k not in x:
+                    out.append('أضيف: ' + p + ' = ' + json.dumps(y[k], ensure_ascii=False))
+                elif k not in y:
+                    out.append('حذف: ' + p + ' = ' + json.dumps(x[k], ensure_ascii=False))
+                else:
+                    diff(x[k], y[k], p)
+        elif isinstance(x, list):
+            for i in range(max(len(x), len(y))):
+                p = path + '[' + str(i) + ']'
+                if i >= len(x):
+                    out.append('أضيف: ' + p + ' = ' + json.dumps(y[i], ensure_ascii=False))
+                elif i >= len(y):
+                    out.append('حذف: ' + p + ' = ' + json.dumps(x[i], ensure_ascii=False))
+                else:
+                    diff(x[i], y[i], p)
+        elif x != y:
+            out.append('غيّر: ' + path + ' من ' + json.dumps(x, ensure_ascii=False) + ' إلى ' + json.dumps(y, ensure_ascii=False))
+    diff(a, b, '')
+    return NL.join(out) if out else 'البيانات متطابقة.'
+
+
+@tool('json_sort_keys', 'ترتيب مفاتيح JSON داخل كل كائن (المصفوفات تبقى بترتيبها). الحقول: text, indent (0-8، الافتراضي 2).',
+      req={'text': 20000}, opt={'indent': 2})
+def json_sort_keys(args):
+    doc = K.strict_loads(K.need(args, 'text'))
+    indent = K.integer(args, 'indent', 0, 8, 2)
+    return json.dumps(doc, ensure_ascii=False, indent=indent or None, sort_keys=True, separators=None if indent else (',', ':'))
+
+
+@tool('json_minifier', 'تصغير JSON (بدون مسافات). يرفض NaN وInfinity. الحقول: text.', req={'text': 20000})
+def json_minifier(args):
+    return json.dumps(K.strict_loads(K.need(args, 'text')), separators=(',', ':'), ensure_ascii=False)
+
+
+@tool('json_formatter', 'تنسيق JSON بمسافات. يرفض NaN وInfinity. الحقول: text, indent (0-8، الافتراضي 2).', req={'text': 20000}, opt={'indent': 2})
+def json_formatter(args):
+    doc = K.strict_loads(K.need(args, 'text'))
+    indent = K.integer(args, 'indent', 0, 8, 2)
+    return json.dumps(doc, ensure_ascii=False, indent=indent or None, separators=None if indent else (',', ':'))
+
+
+@tool('json_to_csv', 'تحويل JSON (مصفوفة كائنات أو كائن) إلى CSV: المفاتيح صفوف العناوين بأول ظهور، والخلايا نصية، والخلايا المتداخلة JSON مضغوط. الحقول: json, delimiter (افتراضي فاصلة), minify (yes|no).',
+      req={'json': 20000}, opt={'delimiter': 8, 'minify': 5})
+def json_to_csv(args):
+    doc = K.strict_loads(K.need(args, 'json'))
+    delim = K.opt(args, 'delimiter', ',', 8)
+    if delim in ('', '"', NL):
+        raise ValueError('delimiter غير صالح.')
+    minify = K.flag(args, 'minify', True)
+    rows = doc if isinstance(doc, list) else [doc]
+    if not rows:
+        raise ValueError('لا صفوف.')
+    cols = []
+    for r in rows:
+        if not isinstance(r, dict):
+            raise ValueError('كل صف يجب أن يكون كائنًا.')
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=delim, lineterminator=NL)
+    w.writerow(cols)
+    for r in rows:
+        cells = []
+        for c in cols:
+            v = r.get(c)
+            cells.append(json.dumps(v, separators=(',', ':'), ensure_ascii=False) if isinstance(v, (dict, list)) else ('' if v is None else str(v)))
+        w.writerow(cells)
+    return out.getvalue()
+
+
+@tool('csv_to_json', 'تحويل CSV إلى JSON (صفوف كائنات؛ الأرقام العددية تُكشف). الحقول: text, delimiter (افتراضي فاصلة), header (yes|no).',
+      req={'text': 20000}, opt={'delimiter': 8, 'header': 5})
+def csv_to_json(args):
+    text = K.need(args, 'text')
+    delim = K.opt(args, 'delimiter', ',', 8)
+    if delim in ('', '"', NL):
+        raise ValueError('delimiter غير صالح.')
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    except csv.Error as e:
+        raise ValueError('CSV غير صالح: ' + str(e)[:80])
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not rows:
+        raise ValueError('لا صفوف.')
+    has_header = K.flag(args, 'header', True)
+    cols = rows[0] if has_header else ['c' + str(i + 1) for i in range(len(rows[0]))]
+    body = rows[1:] if has_header else rows
+    out = []
+    for r in body:
+        if len(r) > len(cols):
+            raise ValueError('صف أطول من رأس الأعمدة.')
+        obj = {}
+        for i, c in enumerate(cols):
+            v = r[i].strip() if i < len(r) else ''
+            obj[c] = v
+        out.append(obj)
+    return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+@tool('json_to_tsv', 'تحويل JSON إلى TSV: المفاتيح أعمدة بأول ظهور والخلايا نصية والمتداخلة JSON مضغوط. الحقول: json, minify (yes|no).',
+      req={'json': 20000}, opt={'minify': 5})
+def json_to_tsv(args):
+    doc = K.strict_loads(K.need(args, 'json'))
+    minify = K.flag(args, 'minify', True)
+    rows = doc if isinstance(doc, list) else [doc]
+    if not rows:
+        raise ValueError('لا صفوف.')
+    cols = []
+    for r in rows:
+        if not isinstance(r, dict):
+            raise ValueError('كل صف يجب أن يكون كائنًا.')
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    out = []
+    for r in rows:
+        cells = []
+        for c in cols:
+            v = r.get(c)
+            cells.append(json.dumps(v, separators=(',', ':'), ensure_ascii=False) if isinstance(v, (dict, list)) else ('' if v is None else str(v).replace(TAB, ' ')))
+        out.append(TAB.join(cells))
+    return NL.join(out)
+
+
+# ------------------------------------------------------------------ CSV/TSV utilities
+@tool('csv_formatter', 'تنسيق CSV بصفوف متساوية العرض مع محاذاة حسب عرض الحروف الفعلي. الحقول: text, delimiter (افتراضي فاصلة), output_delimiter (افتراضي الفاصل نفسه), pad (من 0 إلى 8، الافتراضي 1).',
+      req={'text': 20000}, opt={'delimiter': 8, 'output_delimiter': 8, 'pad': 2})
+def csv_formatter(args):
+    text = K.need(args, 'text')
+    delim = K.opt(args, 'delimiter', ',', 8)
+    out_delim = K.opt(args, 'output_delimiter', delim, 8)
+    pad = K.integer(args, 'pad', 0, 8, 1)
+    for d in (delim, out_delim):
+        if d in ('', '"', NL):
+            raise ValueError('delimiter غير صالح.')
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    except csv.Error as e:
+        raise ValueError('CSV غير صالح: ' + str(e)[:80])
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not rows:
+        raise ValueError('لا صفوف.')
+
+    def width(s):
+        return sum(1 if unicodedata.east_asian_width(c) in ('W', 'F') else 0.5 for c in s)
+    widths = [max(width(c) for r in rows for c in [r[i] if i < len(r) else '']) for i in range(max(len(r) for r in rows))]
+    return _fmt_csv(rows, widths, out_delim, pad)
+
+
+def _fmt_csv(rows, widths, delim, pad):
+    out = []
+    for r in rows:
+        cells = []
+        for i, c in enumerate(r + [''] * (len(widths) - len(r))):
+            if delim in c or '"' in c or NL in c:
+                cells.append('"' + c.replace('"', '""') + '"')
+            else:
+                cells.append(c.ljust(int(widths[i] + pad)))
+        out.append(delim.join(cells))
+    return NL.join(out)
+
+
+@tool('csv_delimiter_converter', 'تحويل فاصل CSV إلى فاصل آخر مع الاحترام للاقتباس. الحقول: text, from (افتراضي فاصلة), to (افتراضي تبويب).',
+      req={'text': 20000}, opt={'from': 8, 'to': 8})
+def csv_delimiter_converter(args):
+    f, t = K.opt(args, 'from', ',', 8), K.opt(args, 'to', TAB, 8)
+    if f == t:
+        raise ValueError('from و to متساويان.')
+    for d in (f, t):
+        if d in ('', '"', NL):
+            raise ValueError('from/to غير صالح.')
+    try:
+        rows = list(csv.reader(io.StringIO(K.need(args, 'text')), delimiter=f))
+    except csv.Error as e:
+        raise ValueError('CSV غير صالح: ' + str(e)[:80])
+    return NL.join(t.join(r) for r in rows)
+
+
+@tool('tsv_to_csv', 'تحويل TSV إلى CSV مع الاقتباس عند الحاجة. الحقول: text, delimiter (افتراضي فاصلة).', req={'text': 20000}, opt={'delimiter': 8})
+def tsv_to_csv(args):
+    text = K.need(args, 'text')
+    delim = K.opt(args, 'delimiter', ',', 8)
+    if delim in ('', '"', NL):
+        raise ValueError('delimiter غير صالح.')
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=delim, lineterminator=NL)
+    for row in csv.reader(io.StringIO(text), delimiter=TAB):
+        w.writerow(row)
+    return out.getvalue()
+
+
+@tool('csv_to_tsv', 'تحويل CSV إلى TSV مع الاحترام للاقتباس. الحقول: text.', req={'text': 20000})
+def csv_to_tsv(args):
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=TAB, lineterminator=NL)
+    for row in csv.reader(io.StringIO(K.need(args, 'text'))):
+        w.writerow(row)
+    return out.getvalue()
+
+
+@tool('csv_split_column', 'تقسيم عمود CSV إلى عمودين بفاصل (تحذف الفرع الأصلي). الحقول: text, column (رقم يبدأ من 1), separator (افتراضي فاصلة), csv_delimiter (افتراضي فاصلة).',
+      req={'text': 20000, 'column': 4}, opt={'separator': 8, 'csv_delimiter': 8})
+def csv_split_column(args):
+    text = K.need(args, 'text')
+    delim = K.opt(args, 'csv_delimiter', ',', 8)
+    col = K.integer(args, 'column', 1, 500)
+    sep_raw = args.get('separator')
+    sep = '' if sep_raw is not None and not str(sep_raw).strip() else (',' if sep_raw is None else K.txt(sep_raw, 'separator', 8).strip())
+    if delim in ('', '"', NL):
+        raise ValueError('csv_delimiter غير صالح.')
+    try:
+        rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    except csv.Error as e:
+        raise ValueError('CSV غير صالح: ' + str(e)[:80])
+    out = []
+    for i, r in enumerate(rows, 1):
+        if col > len(r):
+            raise ValueError(f'السطر {i}: العمود {col} غير موجود (لديه {len(r)} أعمدة).')
+        parts = list(r[col - 1]) if sep == '' else r[col - 1].split(sep)
+        if len(parts) == 1:
+            raise ValueError(f'السطر {i}: الفاصل غير موجود في العمود {col}.')
+        out.append(r[:col - 1] + parts + r[col:])
+    return NL.join(delim.join(r) for r in out)
+
+
+# ------------------------------------------------------------------ YAML <-> JSON (subset parser, no PyYAML dependency)
+_Y_SCALAR = {'null': None, '~': None, 'true': True, 'True': True, 'TRUE': True, 'false': False, 'False': False, 'FALSE': False}
+
+
+def _y_scalar(s):
+    t = s.strip()
+    if t in _Y_SCALAR:
+        return _Y_SCALAR[t]
+    if t.startswith(chr(39)) and t.endswith(chr(39)) and len(t) > 1:
+        return t[1:-1].replace(chr(39) + chr(39), chr(39))
+    if t.startswith('"') and t.endswith('"') and len(t) > 1:
+        return json.loads(t)
+    m = re.fullmatch(r'([+-]?[0-9]+)', t)
+    if m:
+        return int(m.group(1))
+    m = re.fullmatch(r'([+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)', t)
+    if m:
+        return float(m.group(1))
+    if t in ('[', '{'):
+        raise ValueError('قيم مضمّنة غير مدعومة.')
+    return t
+
+
+def _yaml_parse(text):
+    lines = [x.rstrip() for x in text.replace('\r\n', '\n').split('\n')]
+    lines = [x for x in lines if x.strip() and not x.lstrip().startswith('#')]
+    stack, root = [], None
+    for no, line in enumerate(lines, 1):
+        if ':' not in line:
+            raise ValueError(f'السطر {no}: توقع key: value.')
+        indent = len(line) - len(line.lstrip(' '))
+        if line[indent:].startswith('- '):
+            raise ValueError(f'السطر {no}: قوائم YAML غير مدعومة في هذا المحول.')
+        key, _, val = line[indent:].partition(':')
+        key = key.strip().strip('"').strip(chr(39))
+        if not key:
+            raise ValueError(f'السطر {no}: مفتاح فارغ.')
+        val = val.strip()
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1] if stack else None
+        if parent is None:
+            if root is None:
+                root = {}
+            cur = root
+        else:
+            if not isinstance(parent, dict):
+                raise ValueError(f'السطر {no}: مفتاح فرعي داخل قيمة.')
+            if indent == 0:
+                raise ValueError(f'السطر {no}: مسافة بادئة غير متسقة.')
+            cur = parent
+        if val:
+            if key in cur:
+                raise ValueError(f'السطر {no}: مفتاح مكرر: {key}.')
+            cur[key] = _y_scalar(val)
+        else:
+            existing = cur.get(key)
+            if existing is not None and not isinstance(existing, dict):
+                raise ValueError(f'السطر {no}: مفتاح له قيمة وفرع معًا: {key}.')
+            d = existing if isinstance(existing, dict) else {}
+            cur[key] = d
+            stack.append((indent, d))
+    if root is None:
+        raise ValueError('YAML فارغ.')
+    return root
+
+@tool('yaml_to_json', 'تحويل YAML إلى JSON (محول فرعي يدعم كائنات متداخلة وقيم: نص، عدد، صحيح، منطقي، null؛ لا قوائم ولا قيم مضمّنة ولا مراسي). الحقول: text, indent (0-8، الافتراضي 2).',
+      req={'text': 20000}, opt={'indent': 2})
+def yaml_to_json(args):
+    indent = K.integer(args, 'indent', 0, 8, 2)
+    doc = _yaml_parse(K.need(args, 'text'))
+    return json.dumps(doc, ensure_ascii=False, indent=indent or None, separators=None if indent else (',', ':'))
+
+
+@tool('json_to_yaml', 'تحويل JSON إلى YAML بسيط (كائنات وقيم مسطحة ومتداخلة؛ المصفوفات بشرطات). الحقول: json, indent (1-4، الافتراضي 2).',
+      req={'json': 20000}, opt={'indent': 2})
+def json_to_yaml(args):
+    doc = K.strict_loads(K.need(args, 'json'))
+    ind = K.integer(args, 'indent', 1, 4, 2)
+    pad = ' ' * ind
+    out = []
+
+    def scalar(v):
+        if v is None:
+            return 'null'
+        if v is True:
+            return 'true'
+        if v is False:
+            return 'false'
+        if isinstance(v, (int, float)):
+            return str(v)
+        return chr(39) + str(v).replace(chr(39), chr(39) + chr(39)) + chr(39)
+
+    def emit(node, pre):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                key = str(k)
+                if isinstance(v, dict):
+                    if v:
+                        out.append(pre + key + ':')
+                        emit(v, pre + pad)
+                    else:
+                        out.append(pre + key + ': {}')
+                elif isinstance(v, list):
+                    if v:
+                        out.append(pre + key + ':')
+                        for item in v:
+                            out.append(pre + pad + '- ' + (scalar(item) if not isinstance(item, (dict, list)) else ''))
+                            if isinstance(item, dict):
+                                emit(item, pre + pad + pad)
+                    else:
+                        out.append(pre + key + ': []')
+                else:
+                    out.append(pre + key + ': ' + scalar(v))
+        elif isinstance(node, list):
+            for item in node:
+                out.append(pre + '- ' + (scalar(item) if not isinstance(item, (dict, list)) else ''))
+                if isinstance(item, dict):
+                    emit(item, pre + pad)
+    emit(doc, '')
+    return NL.join(out)
+
+
+# ------------------------------------------------------------------ misc data helpers
+@tool('cidr_splitter', 'تقسيم CIDR إلى شبكات فرعية بحجم معين. الحقول: cidr (مثل 10.0.0.0/24), size (من 1 إلى 32).',
+      req={'cidr': 40}, opt={'size': 3})
+def cidr_splitter(args):
+    cidr = K.need(args, 'cidr', limit=40).strip()
+    m = re.fullmatch(r'([0-9]{1,3}(?:[.][0-9]{1,3}){3})/([0-9]{1,2})', cidr)
+    if not m:
+        raise ValueError('CIDR غير صالح.')
+    ip, prefix = m.group(1), int(m.group(2))
+    if prefix > 32 or any(int(o) > 255 for o in ip.split('.')):
+        raise ValueError('CIDR غير صالح.')
+    size = K.integer(args, 'size', 1, 32)
+    if size < prefix:
+        raise ValueError('size أصغر من بادئة الشبكة الأصلية.')
+    def to_int(s):
+        return sum(int(o) << (8 * (3 - i)) for i, o in enumerate(s.split('.')))
+    base = to_int(ip)
+    base &= ~((1 << (32 - prefix)) - 1)
+    step = 1 << (32 - size)
+    count = 1 << (size - prefix)
+    if count > 256:
+        raise ValueError('عدد الشبكات الفرعية كبير جدًا (الحد 256).')
+    out = []
+    for i in range(count):
+        n = base + i * step
+        out.append('.'.join(str((n >> (8 * (3 - k))) & 255) for k in range(4)) + '/' + str(size))
+    return NL.join(out)
+
+
+@tool('ip_range_to_cidr', 'تحويل نطاق عناوين IPv4 (من-إلى) إلى أصغر شبكات CIDR مغطية. الحقول: start, end.',
+      req={'start': 20, 'end': 20})
+def ip_range_to_cidr(args):
+    def parse(s):
+        m = re.fullmatch(r'([0-9]{1,3}(?:[.][0-9]{1,3}){3})', s.strip())
+        if not m or any(int(o) > 255 for o in s.split('.')):
+            raise ValueError('عنوان IPv4 غير صالح: ' + s[:40])
+        return sum(int(o) << (8 * (3 - i)) for i, o in enumerate(s.split('.')))
+    lo, hi = parse(K.need(args, 'start', limit=20)), parse(K.need(args, 'end', limit=20))
+    if lo > hi:
+        raise ValueError('start أكبر من end.')
+    out = []
+    while lo <= hi:
+        n = 0
+        while n < 32:
+            size = 1 << (32 - n)
+            if lo % size == 0 and lo + size - 1 <= hi:
+                break
+            n += 1
+        out.append('.'.join(str((lo >> (8 * (3 - k))) & 255) for k in range(4)) + '/' + str(n))
+        lo += 1 << (32 - n)
+    return NL.join(out)
+
+
+@tool('semver_compare', 'مقارنة إصدارين وفق Semantic Versioning: أكبر أو أصغر أو متساوٍ، مع تجاهل بيانات التعريف. الحقول: a, b.',
+      req={'a': 60, 'b': 60})
+def semver_compare(args):
+    def parts(s):
+        s = s.strip()
+        if s[:1].lower() == 'v':
+            s = s[1:]
+        core, _, pre = s.partition('-')
+        nums = core.split('.')
+        if not 1 <= len(nums) <= 3 or not all(re.fullmatch(r'[0-9]+', n) for n in nums):
+            raise ValueError('إصدار غير صالح: ' + s[:40])
+        return ([int(n) for n in nums] + [0] * (3 - len(nums)), pre.split('.') if pre else [])
+    def key(p):
+        core, pre = p
+        if not pre:
+            return (core, (1,))
+        ids = []
+        for x in pre:
+            if re.fullmatch(r'[0-9]+', x):
+                ids.append((0, int(x)))
+            else:
+                ids.append((1, x))
+        return (core, (0,) + tuple(ids))
+    a, b = parts(K.need(args, 'a', limit=60)), parts(K.need(args, 'b', limit=60))
+    ka, kb = key(a), key(b)
+    if ka == kb:
+        return 'متساويان'
+    return 'أكبر' if ka > kb else 'أصغر'
+
+
+@tool('conventional_commit', 'تنسيق رسالة commit تقليدية: type(scope): summary + body اختياري. الحقول: type (feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)، summary, scope, body.',
+      req={'type': 10, 'summary': 200}, opt={'scope': 100, 'body': 5000})
+def conventional_commit(args):
+    typ = K.pick(args, 'type', ('feat', 'fix', 'chore', 'docs', 'refactor', 'test', 'perf', 'ci', 'build', 'style', 'revert'), 'feat')
+    summary = K.need(args, 'summary', limit=200).strip()
+    if len(summary) > 100:
+        raise ValueError('الملخص أطول من 100 حرف.')
+    scope = K.opt(args, 'scope', '', 100).strip()
+    body = K.opt(args, 'body', '', 5000).strip()
+    head = typ + ('(' + scope + ')' if scope else '') + ': ' + summary
+    return head + (NL + NL + body if body else '')
+
+FUNCS, S = _T.register(globals())
+_IMPL = _T.impl
