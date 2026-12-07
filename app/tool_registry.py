@@ -165,6 +165,38 @@ BUILTIN_POLICY = {
     "weight_converter": ("compute", "auto"),
     "weighted_average": ("compute", "auto"),
     "working_days": ("compute", "auto"),
+    "slugify": ("compute", "auto"),
+    "word_count": ("compute", "auto"),
+    "reverse_string": ("compute", "auto"),
+    "palindrome_check": ("compute", "auto"),
+    "anagram_check": ("compute", "auto"),
+    "base64_encode": ("compute", "auto"),
+    "base64_decode": ("compute", "auto"),
+    "hex_encode": ("compute", "auto"),
+    "hex_decode": ("compute", "auto"),
+    "url_encode": ("compute", "auto"),
+    "url_decode": ("compute", "auto"),
+    "json_validate": ("compute", "auto"),
+    "json_pretty": ("compute", "auto"),
+    "csv_to_table": ("compute", "auto"),
+    "md5_hash": ("compute", "auto"),
+    "sha1_hash": ("compute", "auto"),
+    "sha256_hash": ("compute", "auto"),
+    "uuid_generate": ("compute", "auto"),
+    "luhn_check": ("compute", "auto"),
+    "isbn_check": ("compute", "auto"),
+    "password_strength": ("compute", "auto"),
+    "case_convert": ("compute", "auto"),
+    "truncate_text": ("compute", "auto"),
+    "extract_urls": ("compute", "auto"),
+    "extract_emails": ("compute", "auto"),
+    "levenshtein": ("compute", "auto"),
+    "rot13": ("compute", "auto"),
+    "caesar_cipher": ("compute", "auto"),
+    "morse_encode": ("compute", "auto"),
+    "morse_decode": ("compute", "auto"),
+    "binary_encode": ("compute", "auto"),
+    "binary_decode": ("compute", "auto"),
     # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
     # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
     "owner_mail_self_test": ("message", "approval"),
@@ -183,7 +215,8 @@ NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "to
                    "approved_mail_send", "monitor_alert_mail")
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
                 "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
-    "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days")
+    "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days",
+    "slugify", "word_count", "reverse_string", "palindrome_check", "anagram_check", "base64_encode", "base64_decode", "hex_encode", "hex_decode", "url_encode", "url_decode", "json_validate", "json_pretty", "csv_to_table", "md5_hash", "sha1_hash", "sha256_hash", "uuid_generate", "luhn_check", "isbn_check", "password_strength", "case_convert", "truncate_text", "extract_urls", "extract_emails", "levenshtein", "rot13", "caesar_cipher", "morse_encode", "morse_decode", "binary_encode", "binary_decode")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:

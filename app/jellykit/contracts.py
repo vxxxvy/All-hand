@@ -10,7 +10,10 @@ chars, plain-text verifier. Version "1" (bump when behaviour changes).
 """
 from __future__ import annotations
 
-from .schemata import S
+from .schemata import S as _S_calc
+from .textutils_schemata import S as _S_text
+
+S = {**_S_calc, **_S_text}
 
 def contract(name: str):
     from app.tool_contract import Contract, Limits, Retry

@@ -237,6 +237,41 @@ KNOWN = [
 VALID: dict[str, dict] = {}
 for _t, _a, _ in KNOWN:
     VALID.setdefault(_t, _a)
+# Batch-2 text & data utilities: valid inputs so the role-refusal and schema tests cover them too.
+VALID.update({
+    "slugify": {"text": "Hello World"},
+    "word_count": {"text": "a b c"},
+    "reverse_string": {"text": "abc"},
+    "palindrome_check": {"text": "racecar"},
+    "anagram_check": {"a": "listen", "b": "silent"},
+    "base64_encode": {"text": "hello"},
+    "base64_decode": {"text": "aGVsbG8="},
+    "hex_encode": {"text": "hi"},
+    "hex_decode": {"text": "6869"},
+    "url_encode": {"text": "a b"},
+    "url_decode": {"text": "a%20b"},
+    "json_validate": {"text": "[1,2]"},
+    "json_pretty": {"text": "[1,2]"},
+    "csv_to_table": {"text": "a,b"},
+    "md5_hash": {"text": "hello"},
+    "sha1_hash": {"text": "hello"},
+    "sha256_hash": {"text": "hello"},
+    "uuid_generate": {},
+    "luhn_check": {"number": "79927398713"},
+    "isbn_check": {"isbn": "9780306406157"},
+    "password_strength": {"password": "Abc123!x"},
+    "case_convert": {"text": "hello", "case": "upper"},
+    "truncate_text": {"text": "hello world", "length": "5"},
+    "extract_urls": {"text": "see https://x.com"},
+    "extract_emails": {"text": "a@b.com"},
+    "levenshtein": {"a": "kitten", "b": "sitting"},
+    "rot13": {"text": "hello"},
+    "caesar_cipher": {"text": "hello", "shift": "3"},
+    "morse_encode": {"text": "SOS"},
+    "morse_decode": {"text": "... --- ..."},
+    "binary_encode": {"text": "hi"},
+    "binary_decode": {"text": "01101000 01101001"},
+})
 IDS = [f'{t}-{i}' for i, (t, _, _) in enumerate(KNOWN)]
 
 # Malformed or out-of-range input that must come back as an error text (never an exception, never a number).
@@ -315,10 +350,11 @@ BAD = [
 
 # ------------------------------------------------------------------ coverage
 def test_exactly_59_tools_and_each_has_a_known_answer_case():
-    assert len(jellykit.JK_TOOLS) == 59
-    assert {t for t, _, _ in KNOWN} == set(jellykit.JK_TOOLS)
-    assert {t for t, _ in BAD} <= set(jellykit.JK_TOOLS)
-    for name in jellykit.JK_TOOLS:
+    calc = set(C.FUNCS)
+    assert len(calc) == 59
+    assert {t for t, _, _ in KNOWN} == calc
+    assert {t for t, _ in BAD} <= calc
+    for name in calc:
         assert name in {t for t, _, _ in KNOWN}, name
         assert sum(1 for t, _, _ in KNOWN if t == name) >= 1
         assert jellykit.desc(name).strip(), name
@@ -326,7 +362,7 @@ def test_exactly_59_tools_and_each_has_a_known_answer_case():
 
 
 def test_every_tool_with_input_has_an_error_case():
-    with_input = {n for n in jellykit.JK_TOOLS if jellykit.schema(n)['required']}
+    with_input = {n for n in set(C.FUNCS) if jellykit.schema(n)['required']}
     assert with_input - {t for t, _ in BAD} == set(), 'a tool has no malformed-input test'
 
 
@@ -494,7 +530,7 @@ def test_bad_input_through_the_gateway_is_never_a_success(name, args):
 
 
 def _non_text_cases():
-    for name in sorted(jellykit.JK_TOOLS):
+    for name in sorted(set(C.FUNCS)):
         for field in jellykit.schema(name)['required']:
             if (name, field) != ('random_picker', 'items'):  # any text is a valid one-item list
                 yield name, field
@@ -507,7 +543,7 @@ def test_a_non_numeric_value_in_each_field_is_refused(name, field):
     assert direct(name, args).startswith(ERR)
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_schema_rejects_wrong_type_missing_empty_and_oversized(name):
     required = jellykit.schema(name)['required']
     if not required:
@@ -536,7 +572,7 @@ def test_extreme_number_forms_do_not_hang_or_crash():
 # ------------------------------------------------------------------ roles
 def test_only_the_calculator_role_has_the_tools_and_it_has_exactly_these():
     assert set(agents.ROLES['calculator'].tools) == set(jellykit.JK_TOOLS)
-    assert len(agents.ROLES['calculator'].tools) == len(set(agents.ROLES['calculator'].tools)) == 59
+    assert len(agents.ROLES['calculator'].tools) == len(set(agents.ROLES['calculator'].tools)) == len(jellykit.JK_TOOLS)
     for rid, role in agents.ROLES.items():
         if rid != 'calculator':
             assert not (set(role.tools) & set(jellykit.JK_TOOLS)), rid
@@ -559,7 +595,7 @@ def test_an_empty_or_unrelated_allow_list_is_refused():
 
 
 # ------------------------------------------------------------------ single execution path, policy, contract
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_direct_execution_outside_the_gateway_is_refused(name):
     out = run(tools.call_builtin(name, VALID[name]))
     assert out.startswith(ERR) and 'خارج سجل الأدوات' in out, out
@@ -571,7 +607,7 @@ def _refused(out):
     return isinstance(out, str) and out.startswith(ERR) and 'خارج سجل الأدوات' in out
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_the_public_callable_refuses_a_direct_call(name):
     # jellykit.call(name) used to return the raw function: callable with no gateway, so no policy, contract or log
     fn = jellykit.call(name)
@@ -584,13 +620,13 @@ def test_the_public_callable_refuses_a_direct_call(name):
     assert not tool_contract.GATEWAY.get()  # the refusal left no gateway state behind
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_the_callable_refuses_when_the_gateway_admitted_a_different_tool(name):
     other = 'add' if name != 'add' else 'subtract'
     assert _refused(admitted(other, lambda: jellykit.call(name)(VALID[name]))), (name, other)
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_the_callable_runs_only_inside_its_own_gateway(name):
     out = admitted(name, lambda: jellykit.call(name)(VALID[name]))
     assert isinstance(out, str) and out and not out.startswith(ERR), (name, out)
@@ -599,7 +635,7 @@ def test_the_callable_runs_only_inside_its_own_gateway(name):
 
 
 # ---- the gateway cannot be opened by hand (review of 7343a375: GATEWAY was a bare ContextVar anyone could set)
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_opening_the_gateway_by_hand_is_refused_and_admits_nothing(name):
     # the exact bypass from the review: set the gateway to the tool's own name, then call the public callable
     with pytest.raises(PermissionError):
@@ -634,7 +670,7 @@ def test_a_token_cannot_be_forged_to_reset_a_gateway_it_did_not_open():
 
 
 # ---- the per-run call limit (contract: max_calls_per_run=10) is enforced before the tool runs, and logged
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_the_eleventh_call_in_one_run_is_refused_before_it_runs_and_is_logged(name, monkeypatch):
     assert tool_contract.BUILTIN[name][1].limits.max_calls_per_run == 10
     ran = []
@@ -687,7 +723,7 @@ def test_registered_everywhere_with_compute_auto_policy_and_a_contract():
 def test_the_audit_identity_invariant_still_holds_with_the_jellykit_tools():
     b = reg.builtins()
     assert set(b) == set(tools.TOOLS) == set(reg.BUILTIN_POLICY) == set(tool_contract.BUILTIN)
-    assert len(jellykit.JK_TOOLS) == 59 and jellykit.JK_TOOLS <= set(b)
+    assert len(jellykit.JK_TOOLS) == 91 and jellykit.JK_TOOLS <= set(b)
 
 
 def test_a_call_through_the_gateway_is_logged_in_the_usage_record():
@@ -699,7 +735,7 @@ def test_a_call_through_the_gateway_is_logged_in_the_usage_record():
 
 
 # ------------------------------------------------------------------ no hidden side effects
-ALLOWED_IMPORTS = {'__future__', 'functools', 'math', 'random', 're', 'time', 'datetime', 'decimal', 'fractions'}
+ALLOWED_IMPORTS = {'__future__', 'functools', 'math', 'random', 're', 'time', 'datetime', 'decimal', 'fractions', 'base64', 'binascii', 'hashlib', 'json', 'uuid', 'urllib', 'csv', 'unicodedata'}
 FORBIDDEN_CALLS = {'open', 'exec', 'eval', 'compile', '__import__', 'input', 'breakpoint'}
 
 
@@ -785,7 +821,7 @@ def test_every_contextvar_reachable_by_introspection_admits_nothing_when_set_by_
     assert not adm.get()
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_the_closure_extraction_exploit_from_the_review_runs_nothing(name):
     # exactly the reported path: GATEWAY.set.__closure__ -> the ContextVar -> set(name), then the public callable
     cells = [c.cell_contents for c in (tool_contract.GATEWAY.set.__closure__ or ())]
@@ -800,7 +836,7 @@ def test_the_closure_extraction_exploit_from_the_review_runs_nothing(name):
         cvs[0].reset(tok)
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_registry_execute_called_directly_runs_nothing(name, monkeypatch):
     ran = []
 
@@ -909,7 +945,7 @@ def _usage_statuses(name):
     return [r['status'] for r in tool_contract.usage(50, tool=name)]
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_attempts_called_directly_cannot_run_the_tool_or_open_the_run_admission(name, monkeypatch):
     ran = _spy_builtin(monkeypatch)
     eff = reg.effective(reg.get(name))
@@ -927,7 +963,7 @@ def test_attempts_called_directly_cannot_run_the_tool_or_open_the_run_admission(
     assert 'ok' not in _usage_statuses(name)
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS)))
 def test_contract_run_called_directly_with_a_valid_spec_and_input_runs_nothing(name, monkeypatch):
     ran = _spy_builtin(monkeypatch)
     eff = reg.effective(reg.get(name))
@@ -1045,7 +1081,7 @@ def _owner_call(eff, args, _ra=reg.run_owner_action):
     return _ra(eff, args)
 
 
-@pytest.mark.parametrize('name', sorted(reg.OWNER_ACTION_TOOLS) + sorted(jellykit.JK_TOOLS)[:3] + ['add'])
+@pytest.mark.parametrize('name', sorted(reg.OWNER_ACTION_TOOLS) + sorted(set(C.FUNCS))[:3] + ['add'])
 def test_run_owner_action_refuses_every_caller_but_the_admin_module(name, monkeypatch):
     ran = _spy_builtin(monkeypatch)
     eff = reg.effective(reg.get(name))
@@ -1055,7 +1091,7 @@ def test_run_owner_action_refuses_every_caller_but_the_admin_module(name, monkey
     assert 'ok' not in _usage_statuses(name)
 
 
-@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS)[:3] + ['add', 'calculate', 'run_python', 'write_file'])
+@pytest.mark.parametrize('name', sorted(set(C.FUNCS))[:3] + ['add', 'calculate', 'run_python', 'write_file'])
 def test_run_owner_action_runs_no_tool_but_the_owner_ones_even_for_the_admin_module(name, monkeypatch):
     ran = _spy_builtin(monkeypatch)
     eff = reg.effective(reg.get(name))

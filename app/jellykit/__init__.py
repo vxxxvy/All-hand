@@ -12,18 +12,21 @@ policy, schemas and contracts from the same names.
 from __future__ import annotations
 
 from . import calculators as _calculators
-from .schemata import S as _S
+from . import textutils as _textutils
+from .schemata import S as _S_calc
+from .textutils_schemata import S as _S_text
 
 # Every registered jellykit builtin name. Kept here so app/tools.py,
 # app/tool_registry.py and app/tool_contract.py stay in step (a test checks it).
-JK_TOOLS: frozenset[str] = frozenset(_calculators.FUNCS)
+JK_TOOLS: frozenset[str] = frozenset(_calculators.FUNCS) | frozenset(_textutils.FUNCS)
+_SCHEMAS: dict[str, dict] = {**_S_calc, **_S_text}
 
 
 def schema(name: str) -> dict:
     """The input JSON schema of one registered jellykit tool."""
     if name not in JK_TOOLS:
         raise KeyError(name)
-    return _S[name]
+    return _SCHEMAS[name]
 
 
 __all__ = ["JK_TOOLS", "schema"]
@@ -31,12 +34,12 @@ __all__ = ["JK_TOOLS", "schema"]
 
 def call(name: str):
     """Return the callable for one jellykit tool, or None if unregistered."""
-    e = _calculators.FUNCS.get(name)
+    e = _calculators.FUNCS.get(name) or _textutils.FUNCS.get(name)
     return e["fn"] if e else None
 
 
 
 def desc(name: str) -> str:
     """The tool's description (the registry shows it to the model)."""
-    e = _calculators.FUNCS.get(name)
+    e = _calculators.FUNCS.get(name) or _textutils.FUNCS.get(name)
     return e["desc"] if e else ""
