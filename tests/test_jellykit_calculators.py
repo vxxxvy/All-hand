@@ -34,17 +34,32 @@ def isolated(tmp_path, monkeypatch):
     tool_contract.reset_counts()
 
 
+_REAL_EXECUTE = reg.execute
+
+
 def contract_run(name, runner, args=None):
-    """One attempt of `name` inside tool_contract, the only place that opens the contract-run admission (what
-    tool_contract.run does around its runner, without the schema step, so a test needs no valid input)."""
-    eff = reg.effective(reg.get(name))
-    return run(tool_contract._attempts(eff, tool_contract.contract_of(eff), args or {}, runner, {}, 1))
+    """One contract run of `name` the only legitimate way: through the registry's own gate (reg.call: name, role, tier,
+    then the entry admission, then tool_contract.run). `runner` is what reg.call hands the contract in place of
+    reg.execute. Returns (text, status, None). A test cannot open the entry, the contract run or the gateway by hand."""
+    async def wrapper(spec, a):
+        return await runner(spec, a)
+
+    async def go():
+        tok = approvals.RUN_ID.set('t-' + str(time.monotonic_ns()))  # a run per call: the per-run limit does not pile up
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(reg, 'execute', wrapper)
+                text = await reg.call(name, VALID.get(name, {}) if args is None else args, {name})
+            return text, tool_contract.LAST_STATUS.get(), None
+        finally:
+            approvals.RUN_ID.reset(tok)
+    return run(go())
 
 
 def admitted(name, fn):
-    """Run `fn()` inside a gateway the tool registry itself opened for exactly `name`: the contract admits the run,
-    reg.execute opens the gateway and calls tools.call_builtin, which is replaced by the probe. A test cannot open
-    the gateway or the contract run by hand any more: that is the point."""
+    """Run `fn()` inside a gateway the tool registry itself opened for exactly `name`: reg.call admits the call, the
+    contract admits the run, reg.execute opens the gateway and calls tools.call_builtin, which is replaced by the
+    probe. A test cannot open any of these by hand: that is the point."""
     box = {}
 
     async def probe(_name, _args):
@@ -55,9 +70,10 @@ def admitted(name, fn):
         return 'ok'
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(tools, 'call_builtin', probe)
-        contract_run(name, reg.execute)
+        text, status, _ = contract_run(name, _REAL_EXECUTE)
     if 'e' in box:
         raise box['e']
+    assert 'r' in box, ('the probe never ran inside the gateway', name, text, status)
     return box['r']
 
 
@@ -754,7 +770,7 @@ def _contextvars_reachable(obj, depth=6):
     return found
 
 
-@pytest.mark.parametrize('adm_name', ['GATEWAY', 'RUN'])
+@pytest.mark.parametrize('adm_name', ['GATEWAY', 'RUN', 'ENTRY'])
 def test_every_contextvar_reachable_by_introspection_admits_nothing_when_set_by_hand(adm_name):
     adm = getattr(tool_contract, adm_name)
     cvs = _contextvars_reachable(adm)
@@ -833,7 +849,7 @@ def test_the_contract_run_admits_only_the_tool_it_runs():
     ran = []
 
     async def runner(spec, args):
-        out = await reg.execute(reg.get('subtract'), {})
+        out = await _REAL_EXECUTE(reg.get('subtract'), {})
         ran.append(out)
         return out
     text, status, _ = contract_run('add', runner)
@@ -870,3 +886,196 @@ def test_the_approved_and_registry_paths_still_reach_the_tool():
     out = gateway('add', VALID['add'])
     assert isinstance(out, str) and not out.startswith(ERR), out
     assert not tool_contract.GATEWAY.get() and not tool_contract.RUN.get()
+
+
+# ---- review of 27bc329f: tool_contract._attempts() and run() opened the contract-run admission for any caller, so
+# `run(eff, args, reg.execute)` ran a tool without the role / tier decision. The contract run now opens only under an
+# entry admission that the registry's own gates open (reg.call, reg.call_data, reg.execute_approved, run_owner_action).
+def _spy_builtin(monkeypatch):
+    ran = []
+
+    async def spy(n, a):
+        ran.append(n)
+        return 'ran'
+    monkeypatch.setattr(tools, 'call_builtin', spy)
+    return ran
+
+
+def _closed():
+    return not (tool_contract.GATEWAY.get() or tool_contract.RUN.get() or tool_contract.ENTRY.get())
+
+
+def _usage_statuses(name):
+    return [r['status'] for r in tool_contract.usage(50, tool=name)]
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_attempts_called_directly_cannot_run_the_tool_or_open_the_run_admission(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get(name))
+    seen = []
+
+    async def watching(spec, args):  # a custom runner sees that no admission was opened for it
+        seen.append((tool_contract.RUN.get(), tool_contract.GATEWAY.get(), tool_contract.ENTRY.get()))
+        return await _REAL_EXECUTE(spec, args)
+    for runner in (reg.execute, watching):  # the exact path of the review, and one that watches
+        text, status, _ = run(tool_contract._attempts(eff, tool_contract.contract_of(eff), VALID[name], runner, {}, 1))
+        assert _refused(text) and status == 'error', (name, text, status)
+    assert seen == [('', '', '')]  # the contract opened nothing for a call the registry did not admit
+    assert not ran  # nothing reached the builtin dispatcher
+    assert _closed()
+    assert 'ok' not in _usage_statuses(name)
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_contract_run_called_directly_with_a_valid_spec_and_input_runs_nothing(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get(name))
+    out = run(tool_contract.run(eff, VALID[name], reg.execute))
+    assert _refused(out), (name, out)
+    assert not ran
+    assert _closed()
+    assert 'ok' not in _usage_statuses(name)  # the refusal is logged; a success never is
+    out = run(tool_contract.run(eff, VALID[name], _REAL_EXECUTE))
+    assert _refused(out) and not ran
+
+
+@pytest.mark.parametrize('name', ['add', 'calculate', 'run_python', 'read_file', 'write_file', 'web_search', 'fetch_url'])
+def test_contract_run_called_directly_refuses_other_builtins_too(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get(name))
+    # run() stops an input the schema does not accept before the registry is even asked; with a valid one (the
+    # jellykit tests above) the registry's refusal is what stops it. Either way an error comes back and nothing runs.
+    out = run(tool_contract.run(eff, VALID.get(name, {}), reg.execute))
+    assert out.startswith(ERR), (name, out)
+    text, _, _ = run(tool_contract._attempts(eff, tool_contract.contract_of(eff), {}, reg.execute, {}, 1))
+    assert _refused(text), name
+    assert not ran and _closed()
+
+
+def test_contract_run_called_directly_refuses_generated_and_mcp_tools(monkeypatch):
+    import dataclasses
+    from app import mcp_client, toolsmith
+    ran = []
+
+    async def spy(*a, **k):
+        ran.append(1)
+        return 'ran'
+    monkeypatch.setattr(toolsmith, 'execute', spy)
+    monkeypatch.setattr(mcp_client, 'call_tool', spy)
+    base = reg.get('add')
+    for src in ('generated', reg.MCP_PREFIX + 'srv'):
+        spec = dataclasses.replace(base, source=src, server='srv', remote_name='x')
+        out = run(tool_contract.run(spec, VALID['add'], reg.execute))  # a generated / MCP contract has its own input schema
+        assert out.startswith(ERR), (src, out)
+        text, _, _ = run(tool_contract._attempts(spec, tool_contract.contract_of(spec), {}, reg.execute, {}, 1))
+        assert _refused(text), src
+    assert not ran and _closed()
+
+
+def test_the_entry_admission_cannot_be_opened_by_hand():
+    with pytest.raises(PermissionError):
+        tool_contract.ENTRY.set('add')
+    ns = {'__name__': 'app.tool_registry', 'g': tool_contract.ENTRY}  # a lookalike module name is not the registry
+    exec('def f(n):\n    return g.set(n)', ns)  # noqa: S102  test of the guard itself
+    with pytest.raises(PermissionError):
+        ns['f']('add')
+    assert not tool_contract.ENTRY.get()
+    # even a variable extracted from the closure and set by hand opens nothing: only a genuine grant counts
+    for cv in _contextvars_reachable(tool_contract.ENTRY):
+        tok = cv.set('add')
+        try:
+            text, _, _ = run(tool_contract._attempts(reg.effective(reg.get('add')),
+                                                     tool_contract.contract_of(reg.get('add')), VALID['add'],
+                                                     reg.execute, {}, 1))
+            assert _refused(text)
+        finally:
+            cv.reset(tok)
+
+
+def test_the_registry_gates_open_the_entry_for_their_tool_only_and_close_it():
+    seen = []
+
+    async def runner(spec, args):
+        seen.append((tool_contract.ENTRY.get(), tool_contract.RUN.get()))
+        return 'ok'
+    text, status, _ = contract_run('add', runner)
+    assert seen == [('add', 'add')], seen
+    assert _closed()
+    # the entry names one tool: inside it, another tool's contract run is not admitted
+    other = reg.effective(reg.get('subtract'))
+    inner = []
+
+    async def sneaky(spec, args):
+        t, _s, _f = await tool_contract._attempts(other, tool_contract.contract_of(other), VALID['subtract'],
+                                                  _REAL_EXECUTE, {}, 1)
+        inner.append(t)
+        return 'ok'
+    contract_run('add', sneaky)
+    assert _refused(inner[0]), inner
+
+
+def test_call_data_still_reaches_its_tool_through_the_entry_and_the_contract(monkeypatch):
+    seen = []
+
+    async def fake(args, mode):  # a structured form of `add`, run by call_data's own runner inside the gateway
+        seen.append((tool_contract.ENTRY.get(), tool_contract.RUN.get(), tool_contract.GATEWAY.get()))
+        return {'sum': 8}, 'sum: 8'
+    monkeypatch.setitem(tools.DATA, 'add', fake)
+    text, data, status = run(reg.call_data('add', VALID['add'], {'add'}))
+    assert status == 'ok' and data == {'sum': 8} and not text.startswith(ERR), (text, status)
+    assert seen == [('add', 'add', 'add')], seen
+    assert _closed()
+
+
+from app import admin as _admin_module  # noqa: E402,F401  loaded, so the caller check (not 'admin not imported') decides
+
+OWNER_REFUSAL = 'لوحة الإدارة'  # the phrase of run_owner_action's own refusal, so a test cannot pass on some other error
+
+
+def _as_admin(fn):
+    """`fn` re-bound to app/admin.py's globals: how the tests stand in for the admin module's own call site (a function
+    defined here would be refused as it should). Test double of the caller, not a way the product opens anything."""
+    import types
+    from app import admin
+    return types.FunctionType(fn.__code__, admin.__dict__, fn.__name__, fn.__defaults__)
+
+
+def _owner_call(eff, args, _ra=reg.run_owner_action):
+    return _ra(eff, args)
+
+
+@pytest.mark.parametrize('name', sorted(reg.OWNER_ACTION_TOOLS) + sorted(jellykit.JK_TOOLS)[:3] + ['add'])
+def test_run_owner_action_refuses_every_caller_but_the_admin_module(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get(name))
+    out = run(reg.run_owner_action(eff, VALID.get(name, {})))  # called from this test module
+    assert out.startswith(ERR) and OWNER_REFUSAL in out, (name, out)
+    assert not ran and _closed()
+    assert 'ok' not in _usage_statuses(name)
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS)[:3] + ['add', 'calculate', 'run_python', 'write_file'])
+def test_run_owner_action_runs_no_tool_but_the_owner_ones_even_for_the_admin_module(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get(name))
+    out = run(_as_admin(_owner_call)(eff, VALID.get(name, {})))
+    assert out.startswith(ERR) and OWNER_REFUSAL in out, (name, out)
+    assert not ran and _closed()
+
+
+def test_run_owner_action_accepts_the_admin_module_for_an_owner_tool(monkeypatch):
+    # the positive control: from the admin module's globals the same call passes the caller check (it then goes through
+    # the contract like any call: this input is refused by the tool's schema, so nothing runs and no mail is sent)
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get('owner_mail_self_test'))
+    out = run(_as_admin(_owner_call)(eff, {}))
+    assert OWNER_REFUSAL not in out, out
+    assert not ran and _closed()
+
+
+def test_run_owner_action_refuses_a_lookalike_admin_module():
+    ns = {'__name__': 'app.admin', 'reg': reg, 'eff': reg.effective(reg.get('owner_mail_self_test'))}
+    exec('def f():\n    return reg.run_owner_action(eff, {})', ns)  # noqa: S102  globals are not app.admin's
+    out = run(ns['f']())
+    assert out.startswith(ERR) and OWNER_REFUSAL in out, out

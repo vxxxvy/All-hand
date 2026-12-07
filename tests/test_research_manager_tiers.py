@@ -178,7 +178,7 @@ def test_structured_forms_refuse_inside_another_tools_gateway(on, monkeypatch, n
     spec = tool_registry.get("calculate")
     eff = tool_registry.effective(spec)
     # the contract run admits the tool (reg.execute refuses to run outside one), then reg.execute opens the gateway
-    text, _, _ = run(tool_contract._attempts(eff, tool_contract.contract_of(eff), {}, tool_registry.execute, {}, 1))
+    text = run(tool_registry.call("calculate", {"program": "1+1"}, {"calculate"}))
     assert text == "refused"
     assert not seen
 

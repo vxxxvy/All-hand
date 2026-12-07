@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -521,7 +522,11 @@ async def call(name: str, args, allowed) -> str:
             return file_request(s, a)
     else:
         runner = execute
-    return await tool_contract.run(eff, args, runner)
+    etok = tool_contract.ENTRY.set(eff.name)  # the registry admits this call: name, role and tier are decided above
+    try:
+        return await tool_contract.run(eff, args, runner)
+    finally:
+        tool_contract.ENTRY.reset(etok)
 
 
 def _as_args(spec: ToolSpec, args) -> dict:
@@ -585,6 +590,45 @@ async def execute(spec: ToolSpec, args) -> str:
         tool_contract.GATEWAY.reset(tok)
 
 
+# The owner's own admin actions (app/admin.py): builtins no role has, run by the owner's authenticated request through the
+# contract and the effects ledger. The only tools run_owner_action accepts, and only for app/admin.py.
+OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail"})
+
+
+async def _refuse_text(msg: str) -> str:
+    return msg
+
+
+def run_owner_action(eff: ToolSpec, args):
+    """Runs one of OWNER_ACTION_TOOLS through tool_contract.run for app/admin.py. Returns the coroutine to await.
+
+    The caller is checked here, at call time (a coroutine body would see the event loop as its caller): the module
+    globals must be app/admin.py's. Anyone else, or any other tool, is refused and nothing runs. The tier is read
+    again from the registry (a forbidden tool never runs), never taken from the caller's spec."""
+    from . import tool_contract
+    admin = sys.modules.get("app.admin")
+    name = getattr(eff, "name", "")
+    spec = get(name) if isinstance(name, str) else None
+    if (admin is None or sys._getframe(1).f_globals is not getattr(admin, "__dict__", None)  # noqa: SLF001
+            or name not in OWNER_ACTION_TOOLS or spec is None):
+        audit("refused_owner_action", str(name)[:200], "agent", "", None)
+        return _refuse_text(f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض؛ "
+                            "إجراءات المالك تُشغَّل من لوحة الإدارة فقط. لم يُنفَّذ شيء.")
+    return _run_owner_action(effective(spec), args)
+
+
+async def _run_owner_action(eff: ToolSpec, args) -> str:
+    from . import tool_contract
+    if eff.tier == "forbidden":
+        audit("refused_forbidden", eff.name, "owner", "", None)
+        return f"{tool_contract.ERROR_MARK}: الأداة '{eff.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
+    etok = tool_contract.ENTRY.set(eff.name)
+    try:
+        return await tool_contract.run(eff, args, execute)
+    finally:
+        tool_contract.ENTRY.reset(etok)
+
+
 # The registered read tools an orchestrator component (the research manager) runs for its own research. A fixed
 # set: the manager has no other tools, and these run only while their effective tier is `auto`.
 MANAGER = "research_manager"
@@ -627,9 +671,11 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
         return text
 
     ctok = tool_contract.CALLER.set(caller)
+    etok = tool_contract.ENTRY.set(eff.name)  # name, role and the `auto` tier are decided above
     try:
         text = await tool_contract.run(eff, args, runner)
     finally:
+        tool_contract.ENTRY.reset(etok)
         tool_contract.CALLER.reset(ctok)
     return text, box.get("data"), tool_contract.LAST_STATUS.get()
 
@@ -658,10 +704,12 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
             tool_contract.LAST_STATUS.set(""))
+    etok = tool_contract.ENTRY.set(eff.name)  # the owner approved this exact call; the tier was re-checked above
     try:
         out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
         status = tool_contract.LAST_STATUS.get()
     finally:
+        tool_contract.ENTRY.reset(etok)
         for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
                            tool_contract.LAST_STATUS), toks):
             var.reset(t)

@@ -108,6 +108,12 @@ GATEWAY = _make_admission("tool_gateway", _from_registry)
 # The contract run: opened only by tool_contract._attempts around the runner it calls. tool_registry.execute refuses to
 # run unless this admits its tool, so execute cannot be called around tool_contract.run (schema, limits, log).
 RUN = _make_admission("contract_run", _from_here)
+# The entry admission (the review of 27bc329f: _attempts() and run() could be called around the registry's checks and
+# still opened RUN). Opened only by the tool registry's own entries (call, call_data, execute_approved and the owner's
+# admin actions via run_owner_action), each after its own role / tier / policy decision. _attempts opens RUN only while
+# ENTRY admits this very tool, so calling run() or _attempts() directly, with tool_registry.execute as the runner or
+# any other, can never run a registered tool: execute() finds no RUN and refuses.
+ENTRY = _make_admission("contract_entry", _from_registry)
 PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
@@ -702,7 +708,9 @@ async def _attempts(spec, c, args, runner, entry, attempts):
     text, status, facts = "", "error", {}
     for k in range(1, attempts + 1):
         entry["attempts"] = k
-        run_tok = RUN.set(spec.name)  # the runner may now execute this tool: it is inside the contract
+        # the runner may execute this registered tool only if the registry admitted the call (ENTRY) and we are inside
+        # the contract; a direct call of run() / _attempts() has no ENTRY, so RUN stays closed and execute() refuses
+        run_tok = RUN.set(spec.name) if ENTRY.get() == spec.name else None
         try:
             raw = await asyncio.wait_for(runner(spec, args), timeout=c.timeout_s)
         except asyncio.TimeoutError:
@@ -715,7 +723,8 @@ async def _attempts(spec, c, args, runner, entry, attempts):
         else:
             text, status, facts = verify_output(spec, c, raw)
         finally:
-            RUN.reset(run_tok)
+            if run_tok is not None:
+                RUN.reset(run_tok)
         retryable = status == "timeout" or (status == "error" and bool(TRANSIENT.search(text[:500])))
         if status in ("ok", "pending") or not retryable or k == attempts:
             break

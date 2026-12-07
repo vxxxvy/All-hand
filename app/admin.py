@@ -693,7 +693,7 @@ async def mail_test(request: Request, x_admin_code: str | None = Header(None),
             # key (a retry beyond it would be refused instead of replayed); the ledger slot is keyed by the chain
             approvals.RUN_ID.set("owner-mail-test:" + pysecrets.token_hex(8)), tool_contract.LAST_STATUS.set(""))
     try:
-        out = await tool_contract.run(eff, {"to": acct["email"], "idempotency_key": key}, tool_registry.execute)
+        out = await tool_registry.run_owner_action(eff, {"to": acct["email"], "idempotency_key": key})
         status = tool_contract.LAST_STATUS.get()
     finally:
         for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS),
@@ -824,8 +824,8 @@ async def send_monitor_alert(alert_id: str, subject: str, body: str) -> dict:
     toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(MONITOR_ALERT_TASK),
             approvals.RUN_ID.set(chain + ":" + pysecrets.token_hex(8)), tool_contract.LAST_STATUS.set(""))
     try:
-        text = await tool_contract.run(eff, {"alert_id": alert_id, "subject": subject[:300], "body": body[:4000]},
-                                       tool_registry.execute)
+        text = await tool_registry.run_owner_action(eff, {"alert_id": alert_id, "subject": subject[:300],
+                                                          "body": body[:4000]})
         status = tool_contract.LAST_STATUS.get()
     except Exception as e:  # noqa: BLE001 - anything unrecorded after the slot opened: the send may have happened
         text, status = type(e).__name__, "exception"
@@ -1182,7 +1182,7 @@ async def _execute_mail_request(r: dict) -> dict:
             approvals.RUN_ID.set(chain), tool_contract.LAST_STATUS.set(""), MAIL_OUTCOME.set(outcome))
     try:
         text = await asyncio.wait_for(
-            tool_contract.run(eff, {"request_id": req_id, "payload_sha": mail_payload_sha(p)}, tool_registry.execute),
+            tool_registry.run_owner_action(eff, {"request_id": req_id, "payload_sha": mail_payload_sha(p)}),
             MAIL_EXEC_TIMEOUT)
         status = tool_contract.LAST_STATUS.get()
     except Exception as e:  # noqa: BLE001 - a timeout or anything unrecorded: the send may have happened
