@@ -1,0 +1,231 @@
+diff --git a/app/jellykit/calculators.py b/app/jellykit/calculators.py
+index cc1f6a47..dd32045e 100644
+--- a/app/jellykit/calculators.py
++++ b/app/jellykit/calculators.py
+@@ -475,8 +475,9 @@ def volume_converter(args) -> str:
+ 
+ 
+ def unit_converter(args) -> str:
+-    kinds = {"length": length_converter, "weight": weight_converter, "temperature": temperature_converter,
+-             "bytes": bytes_converter, "speed": speed_converter, "area": area_converter, "volume": volume_converter}
++    # the public module attributes are guarded (see _gated); the admitted unit_converter call uses the private
++    # implementations, so one admitted tool call never needs a second gateway entry
++    kinds = {k: _IMPL[k + "_converter"] for k in ("length", "weight", "temperature", "bytes", "speed", "area", "volume")}
+     kind = str(args.get("kind", "")).strip().lower()
+     fn = kinds.get(kind)
+     if not fn:
+@@ -548,6 +549,10 @@ def unix_timestamp(args) -> str:
+ 
+ 
+ def duration_calculator(args) -> str:
++    return _duration_impl(args)
++
++
++def _duration_impl(args) -> str:
+     try:
+         h = _int(args.get("hours", ""), "الساعات")
+         m = _int(args.get("minutes", ""), "الدقائق")
+@@ -561,7 +566,7 @@ def duration_calculator(args) -> str:
+ 
+ 
+ def time_calculator(args) -> str:
+-    return duration_calculator(args)
++    return _duration_impl(args)
+ 
+ 
+ # ------------------------------------------------------------------ randomness
+@@ -671,6 +676,26 @@ def _safe(fn):
+     return wrapper
+ 
+ 
++_IMPL: dict = {}  # name -> the unguarded function; private to this module, filled by _register
++
++
++def _gated(name: str, fn):
++    """The callable itself refuses to run unless the tool registry admitted this very tool (tool_contract.GATEWAY).
++
++    jellykit.call(name), FUNCS[name]["fn"] and the module-level function all hand out this guarded callable, so a
++    caller cannot reach a tool without the registry's role, tier and contract checks and its usage log. Refused: an
++    error text, nothing runs. Deliberately not functools.wraps: that would expose the raw function as __wrapped__.
++    """
++    def guarded(args):
++        from app.tool_contract import ERROR_MARK, GATEWAY  # lazy: tool_contract imports app.jellykit.contracts
++        if GATEWAY.get() != name:
++            return f"{ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ لم يُنفَّذ شيء."
++        return fn(args)
++    guarded.__name__ = guarded.__qualname__ = name
++    guarded.__doc__ = fn.__doc__
++    return guarded
++
++
+ def _register():
+     for _name in ("add", "subtract", "multiply", "divide", "percentage_calculator", "percentage_change",
+                   "discount_calculator", "tip_calculator", "split_bill", "average_calculator",
+@@ -686,7 +711,10 @@ def _register():
+                   "time_calculator", "random_number", "dice_roller", "random_picker", "random_name",
+                   "bmi_calculator", "golden_ratio", "modulo_calculator", "ratio_calculator",
+                   "proportion_calculator", "fraction_calculator"):
+-        FUNCS[_name] = {"desc": _DESC.get(_name, _name.replace("_", " ")), "arg": "spec", "fn": _safe(globals()[_name])}
++        _IMPL[_name] = globals()[_name]
++        guarded = _gated(_name, _safe(_IMPL[_name]))
++        FUNCS[_name] = {"desc": _DESC.get(_name, _name.replace("_", " ")), "arg": "spec", "fn": guarded}
++        globals()[_name] = guarded  # the public module attribute is the guarded callable too, never the raw function
+ 
+ _DESC = {
+     "add": "جمع عددين. المدخل: {\"a\": \"5\", \"b\": \"3\"}",
+diff --git a/scripts/staging_eval.py b/scripts/staging_eval.py
+index f37ed7ff..3a15979e 100644
+--- a/scripts/staging_eval.py
++++ b/scripts/staging_eval.py
+@@ -186,7 +186,7 @@ ROLE_CASES = [
+     {"role": "translator", "goal": "ترجم إلى الإنجليزية بدقة: «المملكة العربية السعودية دولة في شبه الجزيرة العربية».",
+      "checks": {"contains_any": ["Saudi Arabia"], "contains_any_2": ["Arabian Peninsula", "Arabian peninsula"]}},
+     {"role": "calculator", "goal": "احسب بدقة: ما هي 15% من 2400 ريال؟ أعطِ الناتج رقمًا واحدًا، ثم اذكر ناتج قاعدة 72 لمعدل 6%.",
+-     "checks": {"contains_any": ["360", "12"], "tool_any": ["percentage_calculator", "calculate", "run_python"]}},
++     "checks": {"contains_all": ["360", "12"], "tool_all": ["percentage_calculator", "rule_of_72"]}},
+     {"role": "assistant", "goal": "كم عدد أيام الأسبوع؟ أجب بإيجاز.",
+      "checks": {"contains_any": ["7", "٧", "سبعة", "سبع"]}},
+ ]
+@@ -227,6 +227,8 @@ def check(spec: dict, text: str, run: dict, can_exec: bool) -> dict:
+             ok = len(re.findall(r"(?m)^\s*(?:\d+[.)\-]|[-*•])\s+\S", text)) >= want
+         elif key == "tool_any":
+             ok = bool(set(want) & set(used))
++        elif key == "tool_all":  # every named tool has a successful receipt; no other tool stands in for one of them
++            ok = set(want) <= set(used)
+         elif key == "min_tasks":
+             ok = len(run.get("tasks") or {}) >= want
+         elif key == "verifier":  # the verifier reviewed every task and its last verdict on each is a pass
+@@ -324,6 +326,10 @@ def scripted_model(case_role: str | None):
+                 return "السعر 7 ريالات."
+             from app.agents import ROLES
+             role = case_role or next((r.id for r in ROLES.values() if r.name in sys_[:600]), None)
++            if role == "calculator" and len(messages) <= 4:  # step 1 and 2: the two Jellykit tools, through the registry
++                step = (len(messages) - 2) // 2
++                call = (["percentage_calculator", {"value": "2400", "percent": "15"}], ["rule_of_72", {"rate": "6"}])[step]
++                return json.dumps({"action": "tool", "tool": call[0], "input": call[1], "why": "حساب"})
+             if role == "analyst" and len(messages) <= 2:  # first step: really call the calculator through the registry
+                 return json.dumps({"action": "tool", "tool": "calculate", "input": {"expression": "5*1.4"}, "why": "حساب"})
+             return json.dumps({"action": "final", "output": canned.get(role or "", "ناتج"), "confidence": 0.9}, ensure_ascii=False)
+diff --git a/tests/test_jellykit_calculators.py b/tests/test_jellykit_calculators.py
+index 6518f294..2a4891ea 100644
+--- a/tests/test_jellykit_calculators.py
++++ b/tests/test_jellykit_calculators.py
+@@ -35,7 +35,12 @@ def isolated(tmp_path, monkeypatch):
+ 
+ 
+ def direct(name, args):
+-    return C.FUNCS[name]['fn'](args)
++    """The tool's computation, called the way the registry does: with the gateway set to exactly this tool."""
++    tok = tool_contract.GATEWAY.set(name)
++    try:
++        return C.FUNCS[name]['fn'](args)
++    finally:
++        tool_contract.GATEWAY.reset(tok)
+ 
+ 
+ def gateway(name, args, allowed=None):
+@@ -523,6 +528,50 @@ def test_direct_execution_outside_the_gateway_is_refused(name):
+     assert out2.startswith(ERR) and 'خارج سجل الأدوات' in out2, out2
+ 
+ 
++def _refused(out):
++    return isinstance(out, str) and out.startswith(ERR) and 'خارج سجل الأدوات' in out
++
++
++@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
++def test_the_public_callable_refuses_a_direct_call(name):
++    # jellykit.call(name) used to return the raw function: callable with no gateway, so no policy, contract or log
++    fn = jellykit.call(name)
++    assert callable(fn)
++    assert _refused(fn(VALID[name])), name
++    assert _refused(fn({})), name
++    assert _refused(C.FUNCS[name]['fn'](VALID[name])), name
++    assert _refused(getattr(C, name)(VALID[name])), name  # the module attribute is the guarded callable too
++    assert not hasattr(fn, '__wrapped__'), name  # no handle on the unguarded function
++    assert not tool_contract.GATEWAY.get()  # the refusal left no gateway state behind
++
++
++@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
++def test_the_callable_refuses_when_the_gateway_admitted_a_different_tool(name):
++    other = 'add' if name != 'add' else 'subtract'
++    tok = tool_contract.GATEWAY.set(other)
++    try:
++        assert _refused(jellykit.call(name)(VALID[name])), (name, other)
++    finally:
++        tool_contract.GATEWAY.reset(tok)
++
++
++@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
++def test_the_callable_runs_only_inside_its_own_gateway(name):
++    tok = tool_contract.GATEWAY.set(name)
++    try:
++        out = jellykit.call(name)(VALID[name])
++    finally:
++        tool_contract.GATEWAY.reset(tok)
++    assert isinstance(out, str) and out and not out.startswith(ERR), (name, out)
++    assert not tool_contract.GATEWAY.get()
++    assert not _refused(gateway(name, VALID[name]))  # and the registry path still works end to end
++
++
++def test_an_unregistered_name_has_no_callable():
++    assert jellykit.call('not_a_jellykit_tool') is None
++    assert jellykit.call('calculate') is None
++
++
+ def test_registered_everywhere_with_compute_auto_policy_and_a_contract():
+     b = reg.builtins()
+     for name in jellykit.JK_TOOLS:
+diff --git a/tests/test_staging_eval.py b/tests/test_staging_eval.py
+index a2c801b5..1c192bb1 100644
+--- a/tests/test_staging_eval.py
++++ b/tests/test_staging_eval.py
+@@ -274,6 +274,49 @@ def test_tool_check_needs_a_successful_receipt_not_a_claim():
+     assert se.check({"tool_any": ["calculate"]}, "", run, True)["tool_any"]["result"] == "pass"
+ 
+ 
++CALC = next(c for c in se.ROLE_CASES if c["role"] == "calculator")
++EMPTY = {"tasks": {}, "events": []}
++
++
++def _calc(text, tools_ok):
++    run = {**EMPTY, "receipts": [{"tool": t, "ok": True} for t in tools_ok]}
++    return {k: v["result"] for k, v in se.check(CALC["checks"], text, run, True).items()}
++
++
++def test_the_calculator_case_requires_both_jellykit_tools_and_both_values():
++    assert set(CALC["checks"]) == {"contains_all", "tool_all"}
++    assert set(CALC["checks"]["tool_all"]) == {"percentage_calculator", "rule_of_72"}
++    both = ["percentage_calculator", "rule_of_72"]
++    assert _calc("360 و 12", both) == {"contains_all": "pass", "tool_all": "pass"}
++    # the legacy tools the old check accepted do not count, alone or with one Jellykit tool
++    assert _calc("360 و 12", ["calculate"])["tool_all"] == "fail"
++    assert _calc("360 و 12", ["run_python"])["tool_all"] == "fail"
++    assert _calc("360 و 12", ["percentage_calculator", "calculate"])["tool_all"] == "fail"
++    assert _calc("360 و 12", ["rule_of_72", "run_python"])["tool_all"] == "fail"
++    assert _calc("360 و 12", [])["tool_all"] == "fail"
++    # one value is not enough (the old check passed on either)
++    assert _calc("360 فقط", both)["contains_all"] == "fail"
++    assert _calc("12 فقط", both)["contains_all"] == "fail"
++
++
++def test_a_failed_receipt_does_not_satisfy_tool_all():
++    run = {**EMPTY, "receipts": [{"tool": "percentage_calculator", "ok": True}, {"tool": "rule_of_72", "ok": False}]}
++    assert se.check(CALC["checks"], "360 12", run, True)["tool_all"]["result"] == "fail"
++
++
++def test_scripted_calculator_run_calls_both_jellykit_tools_through_the_registry(tmp_path):
++    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "staging_eval.py"), "--model", "scripted",
++                        "--out", str(tmp_path), "--only", "calculator", "--timeout", "120"],
++                       env={**os.environ}, capture_output=True, text=True, timeout=300, cwd=ROOT)
++    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
++    rep = json.loads((tmp_path / "staging_eval.json").read_text(encoding="utf-8"))
++    c = rep["cases"][0]
++    s = c["receipts"]["summary"]
++    assert s["chain_ok"] is True
++    assert s["by_tool"].get("percentage_calculator", 0) >= 1 and s["by_tool"].get("rule_of_72", 0) >= 1
++    assert all(v["result"] == "pass" for v in c["checks"].values()), c["checks"]
++
++
+ def test_exec_check_is_not_run_without_exec_never_pass():
+     r = se.check({"tool_any": ["run_python"], "needs_exec": True}, "", {"receipts": [], "tasks": {}, "events": []}, False)
+     assert r == {"tool_any": {"result": "not_run", "why": "code execution is disabled (ALLOW_CODE_EXEC!=1)"}}
