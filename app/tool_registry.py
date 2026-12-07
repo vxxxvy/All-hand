@@ -555,7 +555,14 @@ def file_request(spec: ToolSpec, args) -> str:
 
 
 async def execute(spec: ToolSpec, args) -> str:
-    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`)."""
+    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`, the owner's admin
+    actions), and only as the runner of tool_contract.run: called any other way (the review of 39d62974: a public
+    function that opened the gateway) it refuses and runs nothing, for builtin, generated and MCP tools alike."""
+    from . import tool_contract
+    if tool_contract.RUN.get() != spec.name:
+        audit("refused_direct_execute", spec.name, "agent", "", None)
+        return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{spec.name}' خارج سجل الأدوات وعقدها مرفوض؛ "
+                "لم يُنفَّذ شيء.")
     if spec.is_generated:
         from . import toolsmith
         out = await toolsmith.execute(spec, _as_args(spec, args))

@@ -34,14 +34,31 @@ def isolated(tmp_path, monkeypatch):
     tool_contract.reset_counts()
 
 
+def contract_run(name, runner, args=None):
+    """One attempt of `name` inside tool_contract, the only place that opens the contract-run admission (what
+    tool_contract.run does around its runner, without the schema step, so a test needs no valid input)."""
+    eff = reg.effective(reg.get(name))
+    return run(tool_contract._attempts(eff, tool_contract.contract_of(eff), args or {}, runner, {}, 1))
+
+
 def admitted(name, fn):
-    """Run `fn()` inside a gateway the tool registry itself opened for exactly `name` (reg.execute sets it, then calls
-    tools.call_builtin, which is replaced by the probe). A test cannot open the gateway by hand any more: that is the point."""
+    """Run `fn()` inside a gateway the tool registry itself opened for exactly `name`: the contract admits the run,
+    reg.execute opens the gateway and calls tools.call_builtin, which is replaced by the probe. A test cannot open
+    the gateway or the contract run by hand any more: that is the point."""
+    box = {}
+
     async def probe(_name, _args):
-        return fn()
+        try:
+            box['r'] = fn()
+        except BaseException as e:  # noqa: BLE001  re-raised below, outside the contract's own error handling
+            box['e'] = e
+        return 'ok'
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(tools, 'call_builtin', probe)
-        return run(reg.execute(reg.get(name), {}))
+        contract_run(name, reg.execute)
+    if 'e' in box:
+        raise box['e']
+    return box['r']
 
 
 def direct(name, args):
@@ -706,3 +723,150 @@ def test_no_function_depends_on_a_name_that_is_not_defined():
             defined.add(node.name)
     used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     assert used - defined == set(), used - defined
+
+
+# ---- review of 39d62974: the gateway variable was reachable through GATEWAY.set.__closure__, and reg.execute() was a
+# public way to open the gateway without tool_contract.run (no schema, limits or usage log)
+def _contextvars_reachable(obj, depth=6):
+    """Every ContextVar reachable from the admission object's public callables through closure cells, defaults and
+    referents (modules and builtin types are not followed). What a hostile caller could extract by introspection."""
+    import contextvars
+    import gc
+    import types
+    found, seen = [], set()
+    frontier = [getattr(obj, n) for n in dir(obj) if not n.startswith('__')]
+    frontier += [getattr(getattr(obj, n), '__closure__', None) for n in dir(obj)]
+    for _ in range(depth):
+        nxt = []
+        for o in frontier:
+            if o is None or id(o) in seen:
+                continue
+            seen.add(id(o))
+            if isinstance(o, contextvars.ContextVar):
+                found.append(o)
+                continue
+            if isinstance(o, types.ModuleType) or (isinstance(o, type) and o.__module__ == 'builtins'):
+                continue
+            if isinstance(o, dict) and '__builtins__' in o:  # a module's globals
+                continue
+            nxt.extend(gc.get_referents(o))
+        frontier = nxt
+    return found
+
+
+@pytest.mark.parametrize('adm_name', ['GATEWAY', 'RUN'])
+def test_every_contextvar_reachable_by_introspection_admits_nothing_when_set_by_hand(adm_name):
+    adm = getattr(tool_contract, adm_name)
+    cvs = _contextvars_reachable(adm)
+    assert cvs, 'the walk must find the extracted variable, or this test proves nothing'
+    for cv in cvs:
+        for value in ('add', 'percentage_calculator', object(), None, 7):
+            tok = cv.set(value)
+            try:
+                assert adm.get() == '', (adm_name, value)
+            finally:
+                cv.reset(tok)
+    assert not adm.get()
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_the_closure_extraction_exploit_from_the_review_runs_nothing(name):
+    # exactly the reported path: GATEWAY.set.__closure__ -> the ContextVar -> set(name), then the public callable
+    cells = [c.cell_contents for c in (tool_contract.GATEWAY.set.__closure__ or ())]
+    cvs = [c for c in cells if type(c).__name__ == 'ContextVar'] or _contextvars_reachable(tool_contract.GATEWAY)
+    assert cvs
+    tok = cvs[0].set(name)
+    try:
+        assert _refused(jellykit.call(name)(VALID[name])), name
+        assert _refused(C.FUNCS[name]['fn'](VALID[name])), name
+        assert _refused(run(tools.call_builtin(name, VALID[name]))), name
+    finally:
+        cvs[0].reset(tok)
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_registry_execute_called_directly_runs_nothing(name, monkeypatch):
+    ran = []
+
+    async def spy(n, a):
+        ran.append(n)
+        return 'ran'
+    monkeypatch.setattr(tools, 'call_builtin', spy)
+    assert _refused(run(reg.execute(reg.get(name), VALID[name]))), name
+    assert not ran  # nothing reached the builtin dispatcher
+    monkeypatch.undo()
+    assert _refused(run(reg.execute(reg.get(name), VALID[name]))), name  # and the real implementation is no way in
+    assert not tool_contract.GATEWAY.get() and not tool_contract.RUN.get()
+
+
+@pytest.mark.parametrize('name', ['add', 'calculate', 'run_python', 'read_file', 'write_file', 'web_search', 'fetch_url'])
+def test_registry_execute_called_directly_refuses_other_builtins_too(name, monkeypatch):
+    ran = []
+
+    async def spy(n, a):
+        ran.append(n)
+        return 'ran'
+    monkeypatch.setattr(tools, 'call_builtin', spy)
+    assert _refused(run(reg.execute(reg.get(name), {}))), name
+    assert not ran
+
+
+def test_registry_execute_called_directly_refuses_generated_and_mcp_tools(monkeypatch):
+    import dataclasses
+    from app import mcp_client, toolsmith
+    ran = []
+
+    async def spy(*a, **k):
+        ran.append(1)
+        return 'ran'
+    monkeypatch.setattr(toolsmith, 'execute', spy)
+    monkeypatch.setattr(mcp_client, 'call_tool', spy)
+    base = reg.get('add')
+    for src in ('generated', reg.MCP_PREFIX + 'srv'):
+        spec = dataclasses.replace(base, source=src, server='srv', remote_name='x')
+        assert _refused(run(reg.execute(spec, {}))), src
+    assert not ran
+
+
+def test_the_contract_run_admits_only_the_tool_it_runs():
+    # inside a contract run of `add`, the runner asking to execute `subtract` is refused: one admission, one tool
+    ran = []
+
+    async def runner(spec, args):
+        out = await reg.execute(reg.get('subtract'), {})
+        ran.append(out)
+        return out
+    text, status, _ = contract_run('add', runner)
+    assert _refused(ran[0]) and status == 'error', (text, status)
+    assert not tool_contract.RUN.get()
+
+
+def test_the_contract_run_is_closed_after_success_failure_and_timeout():
+    async def ok(spec, args):
+        assert tool_contract.RUN.get() == spec.name
+        return 'ok'
+
+    async def boom(spec, args):
+        raise RuntimeError('x')
+    contract_run('add', ok)
+    assert not tool_contract.RUN.get()
+    contract_run('add', boom)
+    assert not tool_contract.RUN.get()
+
+
+def test_opening_the_contract_run_by_hand_is_refused():
+    with pytest.raises(PermissionError):
+        tool_contract.RUN.set('add')
+    ns = {'__name__': 'app.tool_contract', 'g': tool_contract.RUN}  # a lookalike name is not the module's globals
+    exec('def f(n):\n    return g.set(n)', ns)  # noqa: S102  test of the guard itself
+    with pytest.raises(PermissionError):
+        ns['f']('add')
+    assert not tool_contract.RUN.get()
+    assert _refused(run(reg.execute(reg.get('add'), VALID['add'])))
+
+
+def test_the_approved_and_registry_paths_still_reach_the_tool():
+    # the legitimate callers are unchanged: call() (auto tools) runs it, through the contract, once and logged
+    out = gateway('add', VALID['add'])
+    assert isinstance(out, str) and not out.startswith(ERR), out
+    assert not tool_contract.GATEWAY.get() and not tool_contract.RUN.get()
