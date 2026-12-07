@@ -110,10 +110,26 @@ def url_decode(args) -> str:
         return "خطأ: نص URL غير صالح."
 
 
+def _reject_constant(name):
+    raise ValueError("non-standard JSON constant")
+
+
+def _finite_float(text):
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError("number out of range")
+    return value
+
+
+def _strict_loads(s):
+    """RFC 8259 parsing: NaN, Infinity, -Infinity and numbers that overflow to infinity are rejected."""
+    return json.loads(s, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
 def json_validate(args) -> str:
     s = _txt(args.get("text", ""), "النص")
     try:
-        json.loads(s)
+        _strict_loads(s)
         return "JSON صالح."
     except (ValueError, TypeError):
         return "خطأ: JSON غير صالح."
@@ -122,7 +138,7 @@ def json_validate(args) -> str:
 def json_pretty(args) -> str:
     s = _txt(args.get("text", ""), "النص")
     try:
-        return json.dumps(json.loads(s), ensure_ascii=False, indent=2)
+        return json.dumps(_strict_loads(s), ensure_ascii=False, indent=2, allow_nan=False)
     except (ValueError, TypeError):
         return "خطأ: JSON غير صالح."
 
