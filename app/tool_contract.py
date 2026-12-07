@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -47,7 +48,44 @@ LAST_STATUS: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_las
 CALLER: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_caller", default="agent")
 # Set only by the registry while it runs a tool it has admitted (tool_registry.execute / call_data). The builtin
 # implementations refuse to run without it: there is no path to a tool that skips the registry and this contract.
-GATEWAY: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_gateway", default="")
+
+
+def _make_gateway():
+    """The gateway admission: readable by anyone, openable only by the tool registry.
+
+    It used to be a bare ContextVar, so any caller could `GATEWAY.set(name)` and walk past the registry's role, tier and
+    contract checks and its usage log. Now `set` refuses unless its caller is code running in the tool registry's own
+    module namespace (identity of the module's globals, not a name that can be copied). The variable itself lives in
+    this closure, not on the object. In-process limit: code that already runs with the registry's globals (exec into
+    tool_registry.__dict__) can still open it; this is a guard against calling around the registry, not a sandbox.
+    """
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_gateway", default="")
+
+    def from_registry(frame) -> bool:
+        mod = sys.modules.get("app.tool_registry")
+        return mod is not None and frame.f_globals is getattr(mod, "__dict__", None)
+
+    class Gateway:
+        __slots__ = ()
+
+        @staticmethod
+        def get() -> str:
+            return var.get()
+
+        @staticmethod
+        def set(name: str):
+            if not from_registry(sys._getframe(1)):  # noqa: SLF001
+                raise PermissionError("the tool gateway can only be opened by the tool registry")
+            return var.set(name)
+
+        @staticmethod
+        def reset(token) -> None:
+            var.reset(token)
+
+    return Gateway()
+
+
+GATEWAY = _make_gateway()
 PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)

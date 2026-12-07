@@ -17,7 +17,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from app import agents, jellykit, tool_contract, tool_registry as reg, tools
+from app import agents, approvals, jellykit, tool_contract, tool_registry as reg, tools
 from app.jellykit import calculators as C
 
 ERR = 'خطأ'
@@ -34,13 +34,19 @@ def isolated(tmp_path, monkeypatch):
     tool_contract.reset_counts()
 
 
+def admitted(name, fn):
+    """Run `fn()` inside a gateway the tool registry itself opened for exactly `name` (reg.execute sets it, then calls
+    tools.call_builtin, which is replaced by the probe). A test cannot open the gateway by hand any more: that is the point."""
+    async def probe(_name, _args):
+        return fn()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tools, 'call_builtin', probe)
+        return run(reg.execute(reg.get(name), {}))
+
+
 def direct(name, args):
-    """The tool's computation, called the way the registry does: with the gateway set to exactly this tool."""
-    tok = tool_contract.GATEWAY.set(name)
-    try:
-        return C.FUNCS[name]['fn'](args)
-    finally:
-        tool_contract.GATEWAY.reset(tok)
+    """The tool's computation, called the way the registry does: inside the gateway the registry opened for this tool."""
+    return admitted(name, lambda: C.FUNCS[name]['fn'](args))
 
 
 def gateway(name, args, allowed=None):
@@ -548,23 +554,84 @@ def test_the_public_callable_refuses_a_direct_call(name):
 @pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
 def test_the_callable_refuses_when_the_gateway_admitted_a_different_tool(name):
     other = 'add' if name != 'add' else 'subtract'
-    tok = tool_contract.GATEWAY.set(other)
-    try:
-        assert _refused(jellykit.call(name)(VALID[name])), (name, other)
-    finally:
-        tool_contract.GATEWAY.reset(tok)
+    assert _refused(admitted(other, lambda: jellykit.call(name)(VALID[name]))), (name, other)
 
 
 @pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
 def test_the_callable_runs_only_inside_its_own_gateway(name):
-    tok = tool_contract.GATEWAY.set(name)
-    try:
-        out = jellykit.call(name)(VALID[name])
-    finally:
-        tool_contract.GATEWAY.reset(tok)
+    out = admitted(name, lambda: jellykit.call(name)(VALID[name]))
     assert isinstance(out, str) and out and not out.startswith(ERR), (name, out)
     assert not tool_contract.GATEWAY.get()
     assert not _refused(gateway(name, VALID[name]))  # and the registry path still works end to end
+
+
+# ---- the gateway cannot be opened by hand (review of 7343a375: GATEWAY was a bare ContextVar anyone could set)
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_opening_the_gateway_by_hand_is_refused_and_admits_nothing(name):
+    # the exact bypass from the review: set the gateway to the tool's own name, then call the public callable
+    with pytest.raises(PermissionError):
+        tool_contract.GATEWAY.set(name)
+    assert not tool_contract.GATEWAY.get()
+    assert _refused(jellykit.call(name)(VALID[name])), name
+    assert _refused(C.FUNCS[name]['fn'](VALID[name])), name
+    assert _refused(run(tools.call_builtin(name, VALID[name]))), name
+
+
+def test_the_gateway_has_no_handle_to_its_variable_and_a_new_instance_is_no_way_in():
+    g = tool_contract.GATEWAY
+    assert not hasattr(g, '_var') and not hasattr(g, '__dict__')
+    assert not any(isinstance(getattr(g, n, None), __import__('contextvars').ContextVar) for n in dir(g))
+    with pytest.raises(PermissionError):
+        type(g)().set('add')
+    assert not g.get()
+
+
+def test_a_lookalike_module_name_does_not_open_the_gateway():
+    # the check is the identity of the registry module's globals, not the string "app.tool_registry"
+    ns = {'__name__': 'app.tool_registry', 'g': tool_contract.GATEWAY}
+    exec('def f(n):\n    return g.set(n)', ns)  # noqa: S102  test of the guard itself
+    with pytest.raises(PermissionError):
+        ns['f']('add')
+    assert not tool_contract.GATEWAY.get()
+
+
+def test_a_token_cannot_be_forged_to_reset_a_gateway_it_did_not_open():
+    with pytest.raises((TypeError, ValueError)):
+        tool_contract.GATEWAY.reset(object())
+
+
+# ---- the per-run call limit (contract: max_calls_per_run=10) is enforced before the tool runs, and logged
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_the_eleventh_call_in_one_run_is_refused_before_it_runs_and_is_logged(name, monkeypatch):
+    assert tool_contract.BUILTIN[name][1].limits.max_calls_per_run == 10
+    ran = []
+    orig_call = jellykit.call
+
+    def counting_call(n):  # the registry reaches the tool through jellykit.call: count what actually executes
+        fn = orig_call(n)
+
+        def counted(args):
+            if n == name:
+                ran.append(n)
+            return fn(args)
+        return counted
+    monkeypatch.setattr(jellykit, 'call', counting_call)
+    other = 'add' if name != 'add' else 'subtract'
+    approvals.RUN_ID.set('run-limit-' + name)
+    try:
+        outs = [gateway(name, VALID[name]) for _ in range(11)]
+        assert not any(o.startswith(ERR) for o in outs[:10]), outs[:10]
+        assert outs[10].startswith(ERR) and 'حدها في هذه المهمة' in outs[10] and '(10 ' in outs[10], outs[10]
+        assert len(ran) == 10  # the 11th never reached the tool
+        rows = tool_contract.usage(12, tool=name)
+        assert [r['status'] for r in rows[:11]] == ['limit'] + ['ok'] * 10, [r['status'] for r in rows]
+        assert rows[0].get('error') == 'per-run limit' and rows[0]['out_chars'] > 0
+        assert not gateway(other, VALID[other]).startswith(ERR)  # counted per tool: another tool still runs
+        approvals.RUN_ID.set('run-limit-other-' + name)
+        assert not gateway(name, VALID[name]).startswith(ERR)  # and per run: a new run starts again
+        assert len(ran) == 11
+    finally:
+        approvals.RUN_ID.set('')
 
 
 def test_an_unregistered_name_has_no_callable():
