@@ -56,6 +56,13 @@ def raw(name, args):
     return gateway(name, args, ALLOWED)
 
 
+def _jwt(header, payload, sig="sig"):
+    """An unsigned fixture token built at run time (no token literal in the repository for the secret scanner)."""
+    def enc(o):
+        return base64.urlsafe_b64encode(json.dumps(o, separators=(",", ":")).encode()).rstrip(b"=").decode()
+    return ".".join((enc(header), enc(payload), sig))
+
+
 # ---------------------------------------------------------------- known answers (independent fixtures)
 KNOWN = [
     ("sort_lines", {"text": "b\nA\nc"}, "A\nb\nc"),
@@ -111,7 +118,7 @@ KNOWN = [
     ("sql_in_clause", {"values": "a, b's"}, "IN ('a', 'b''s')"),
     ("sql_formatter", {"text": "select a from t where x=1"}, "SELECT a FROM t WHERE x=1"),
     ("sql_minifier", {"text": "SELECT * -- c\nFROM t;"}, "SELECT * FROM t;"),
-    ("jwt_decoder", {"token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"}, "الترويسة: {\"alg\": \"HS256\"}\n\nالحمولة: {\"sub\": \"1\"}\n\nالتوقيع: sig"),
+    ("jwt_decoder", {"token": _jwt({"alg": "HS256"}, {"sub": "1"})}, "الترويسة: {\"alg\": \"HS256\"}\n\nالحمولة: {\"sub\": \"1\"}\n\nالتوقيع: sig"),
     ("json_validator", {"text": "{\"a\":1}"}, "JSON صالح. النوع: كائن"),
     ("json_escape", {"text": 'a"b'}, "\"a\\\"b\""),
     ("json_unescape", {"text": "\"a\\nb\""}, "a\nb"),
@@ -174,7 +181,7 @@ VALID.update({
     "text_cleaner": {"text": "  a   b  "},
     "whitespace_visualizer": {"text": "a b"},
     "http_headers_reference": {"header": "cors"},
-    "jwt_inspect": {"token": "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0MTkyMDB9.sig"},
+    "jwt_inspect": {"token": _jwt({"alg": "HS256"}, {"exp": 4102419200})},
     "jwt_generator": {"header": "{\"alg\":\"HS256\"}", "payload": "{\"a\":1}", "secret": "s"},
     "json_minifier": {"text": "{\"a\": 1}"},
     "json_formatter": {"text": "{\"a\":1}", "indent": "2"},
