@@ -475,8 +475,9 @@ def volume_converter(args) -> str:
 
 
 def unit_converter(args) -> str:
-    kinds = {"length": length_converter, "weight": weight_converter, "temperature": temperature_converter,
-             "bytes": bytes_converter, "speed": speed_converter, "area": area_converter, "volume": volume_converter}
+    # the public module attributes are guarded (see _gated); the admitted unit_converter call uses the private
+    # implementations, so one admitted tool call never needs a second gateway entry
+    kinds = {k: _IMPL[k + "_converter"] for k in ("length", "weight", "temperature", "bytes", "speed", "area", "volume")}
     kind = str(args.get("kind", "")).strip().lower()
     fn = kinds.get(kind)
     if not fn:
@@ -548,6 +549,10 @@ def unix_timestamp(args) -> str:
 
 
 def duration_calculator(args) -> str:
+    return _duration_impl(args)
+
+
+def _duration_impl(args) -> str:
     try:
         h = _int(args.get("hours", ""), "الساعات")
         m = _int(args.get("minutes", ""), "الدقائق")
@@ -561,7 +566,7 @@ def duration_calculator(args) -> str:
 
 
 def time_calculator(args) -> str:
-    return duration_calculator(args)
+    return _duration_impl(args)
 
 
 # ------------------------------------------------------------------ randomness
@@ -671,6 +676,26 @@ def _safe(fn):
     return wrapper
 
 
+_IMPL: dict = {}  # name -> the unguarded function; private to this module, filled by _register
+
+
+def _gated(name: str, fn):
+    """The callable itself refuses to run unless the tool registry admitted this very tool (tool_contract.GATEWAY).
+
+    jellykit.call(name), FUNCS[name]["fn"] and the module-level function all hand out this guarded callable, so a
+    caller cannot reach a tool without the registry's role, tier and contract checks and its usage log. Refused: an
+    error text, nothing runs. Deliberately not functools.wraps: that would expose the raw function as __wrapped__.
+    """
+    def guarded(args):
+        from app.tool_contract import ERROR_MARK, GATEWAY  # lazy: tool_contract imports app.jellykit.contracts
+        if GATEWAY.get() != name:
+            return f"{ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ لم يُنفَّذ شيء."
+        return fn(args)
+    guarded.__name__ = guarded.__qualname__ = name
+    guarded.__doc__ = fn.__doc__
+    return guarded
+
+
 def _register():
     for _name in ("add", "subtract", "multiply", "divide", "percentage_calculator", "percentage_change",
                   "discount_calculator", "tip_calculator", "split_bill", "average_calculator",
@@ -686,7 +711,10 @@ def _register():
                   "time_calculator", "random_number", "dice_roller", "random_picker", "random_name",
                   "bmi_calculator", "golden_ratio", "modulo_calculator", "ratio_calculator",
                   "proportion_calculator", "fraction_calculator"):
-        FUNCS[_name] = {"desc": _DESC.get(_name, _name.replace("_", " ")), "arg": "spec", "fn": _safe(globals()[_name])}
+        _IMPL[_name] = globals()[_name]
+        guarded = _gated(_name, _safe(_IMPL[_name]))
+        FUNCS[_name] = {"desc": _DESC.get(_name, _name.replace("_", " ")), "arg": "spec", "fn": guarded}
+        globals()[_name] = guarded  # the public module attribute is the guarded callable too, never the raw function
 
 _DESC = {
     "add": "جمع عددين. المدخل: {\"a\": \"5\", \"b\": \"3\"}",

@@ -186,7 +186,7 @@ ROLE_CASES = [
     {"role": "translator", "goal": "ترجم إلى الإنجليزية بدقة: «المملكة العربية السعودية دولة في شبه الجزيرة العربية».",
      "checks": {"contains_any": ["Saudi Arabia"], "contains_any_2": ["Arabian Peninsula", "Arabian peninsula"]}},
     {"role": "calculator", "goal": "احسب بدقة: ما هي 15% من 2400 ريال؟ أعطِ الناتج رقمًا واحدًا، ثم اذكر ناتج قاعدة 72 لمعدل 6%.",
-     "checks": {"contains_any": ["360", "12"], "tool_any": ["percentage_calculator", "calculate", "run_python"]}},
+     "checks": {"contains_all": ["360", "12"], "tool_all": ["percentage_calculator", "rule_of_72"]}},
     {"role": "assistant", "goal": "كم عدد أيام الأسبوع؟ أجب بإيجاز.",
      "checks": {"contains_any": ["7", "٧", "سبعة", "سبع"]}},
 ]
@@ -227,6 +227,8 @@ def check(spec: dict, text: str, run: dict, can_exec: bool) -> dict:
             ok = len(re.findall(r"(?m)^\s*(?:\d+[.)\-]|[-*•])\s+\S", text)) >= want
         elif key == "tool_any":
             ok = bool(set(want) & set(used))
+        elif key == "tool_all":  # every named tool has a successful receipt; no other tool stands in for one of them
+            ok = set(want) <= set(used)
         elif key == "min_tasks":
             ok = len(run.get("tasks") or {}) >= want
         elif key == "verifier":  # the verifier reviewed every task and its last verdict on each is a pass
@@ -324,6 +326,10 @@ def scripted_model(case_role: str | None):
                 return "السعر 7 ريالات."
             from app.agents import ROLES
             role = case_role or next((r.id for r in ROLES.values() if r.name in sys_[:600]), None)
+            if role == "calculator" and len(messages) <= 4:  # step 1 and 2: the two Jellykit tools, through the registry
+                step = (len(messages) - 2) // 2
+                call = (["percentage_calculator", {"value": "2400", "percent": "15"}], ["rule_of_72", {"rate": "6"}])[step]
+                return json.dumps({"action": "tool", "tool": call[0], "input": call[1], "why": "حساب"})
             if role == "analyst" and len(messages) <= 2:  # first step: really call the calculator through the registry
                 return json.dumps({"action": "tool", "tool": "calculate", "input": {"expression": "5*1.4"}, "why": "حساب"})
             return json.dumps({"action": "final", "output": canned.get(role or "", "ناتج"), "confidence": 0.9}, ensure_ascii=False)

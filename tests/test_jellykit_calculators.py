@@ -35,7 +35,12 @@ def isolated(tmp_path, monkeypatch):
 
 
 def direct(name, args):
-    return C.FUNCS[name]['fn'](args)
+    """The tool's computation, called the way the registry does: with the gateway set to exactly this tool."""
+    tok = tool_contract.GATEWAY.set(name)
+    try:
+        return C.FUNCS[name]['fn'](args)
+    finally:
+        tool_contract.GATEWAY.reset(tok)
 
 
 def gateway(name, args, allowed=None):
@@ -521,6 +526,50 @@ def test_direct_execution_outside_the_gateway_is_refused(name):
     assert out.startswith(ERR) and 'خارج سجل الأدوات' in out, out
     out2 = run(tools._jellykit_dispatch(name, VALID[name]))
     assert out2.startswith(ERR) and 'خارج سجل الأدوات' in out2, out2
+
+
+def _refused(out):
+    return isinstance(out, str) and out.startswith(ERR) and 'خارج سجل الأدوات' in out
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_the_public_callable_refuses_a_direct_call(name):
+    # jellykit.call(name) used to return the raw function: callable with no gateway, so no policy, contract or log
+    fn = jellykit.call(name)
+    assert callable(fn)
+    assert _refused(fn(VALID[name])), name
+    assert _refused(fn({})), name
+    assert _refused(C.FUNCS[name]['fn'](VALID[name])), name
+    assert _refused(getattr(C, name)(VALID[name])), name  # the module attribute is the guarded callable too
+    assert not hasattr(fn, '__wrapped__'), name  # no handle on the unguarded function
+    assert not tool_contract.GATEWAY.get()  # the refusal left no gateway state behind
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_the_callable_refuses_when_the_gateway_admitted_a_different_tool(name):
+    other = 'add' if name != 'add' else 'subtract'
+    tok = tool_contract.GATEWAY.set(other)
+    try:
+        assert _refused(jellykit.call(name)(VALID[name])), (name, other)
+    finally:
+        tool_contract.GATEWAY.reset(tok)
+
+
+@pytest.mark.parametrize('name', sorted(jellykit.JK_TOOLS))
+def test_the_callable_runs_only_inside_its_own_gateway(name):
+    tok = tool_contract.GATEWAY.set(name)
+    try:
+        out = jellykit.call(name)(VALID[name])
+    finally:
+        tool_contract.GATEWAY.reset(tok)
+    assert isinstance(out, str) and out and not out.startswith(ERR), (name, out)
+    assert not tool_contract.GATEWAY.get()
+    assert not _refused(gateway(name, VALID[name]))  # and the registry path still works end to end
+
+
+def test_an_unregistered_name_has_no_callable():
+    assert jellykit.call('not_a_jellykit_tool') is None
+    assert jellykit.call('calculate') is None
 
 
 def test_registered_everywhere_with_compute_auto_policy_and_a_contract():
