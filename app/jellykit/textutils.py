@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
 import functools
 import hashlib
 import json
 import re
+import unicodedata
 import uuid
 from urllib.parse import quote, unquote
 
@@ -125,19 +127,42 @@ def json_pretty(args) -> str:
         return "خطأ: JSON غير صالح."
 
 
+def _cell_width(text: str) -> int:
+    """Display width: combining/format marks take no column, East-Asian wide characters take two."""
+    w = 0
+    for ch in text:
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+    return w
+
+
 def csv_to_table(args) -> str:
-    s = _txt(args.get("text", ""), "النص")
-    rows = [r.split(",") for r in s.splitlines() if r.strip()]
+    s = _txt(args.get('text', ''), 'النص').lstrip(chr(0xFEFF))
+    try:
+        parsed = list(csv.reader(s.splitlines(True), strict=True))
+    except csv.Error as e:
+        raise ValueError('CSV غير صالح: علامة اقتباس غير صحيحة أو غير مغلقة.') from e
+    rows = []
+    for r in parsed:
+        if not any(c.strip() for c in r):
+            continue  # blank line
+        # a quoted cell may hold line breaks or tabs: show them as single spaces so one record stays one table row
+        rows.append([' '.join(c.splitlines()).replace(chr(9), ' ').strip() for c in r])
     if not rows:
-        return "خطأ: لا توجد صفوف."
-    widths = [max(len(c.strip()) for c in col) for col in zip(*rows)]
+        raise ValueError('لا توجد صفوف.')
+    ncols = max(len(r) for r in rows)
+    rows = [r + [''] * (ncols - len(r)) for r in rows]  # ragged rows are padded, never dropped or crashed on
+    widths = [max(_cell_width(r[j]) for r in rows) for j in range(ncols)]
     out = []
     for i, row in enumerate(rows):
-        cells = [c.strip().ljust(widths[j]) for j, c in enumerate(row)]
-        out.append(" | ".join(cells))
+        cells = [c + ' ' * (widths[j] - _cell_width(c)) for j, c in enumerate(row)]
+        out.append(' | '.join(cells))
         if i == 0:
-            out.append("-" * (sum(widths) + 3 * (len(widths) - 1)))
-    return "\n".join(out)
+            out.append('-' * (sum(widths) + 3 * (ncols - 1)))
+    return chr(10).join(out)
+
+
 
 
 def md5_hash(args) -> str:
@@ -160,10 +185,13 @@ def uuid_generate(args) -> str:
 
 
 def luhn_check(args) -> str:
-    s = _txt(args.get("number", ""), "الرقم")
-    digits = re.sub(r"\D", "", s)
+    s = _txt(args.get('number', ''), 'الرقم').strip()
+    # ASCII digits only; a single space or hyphen may separate digit groups. Letters and other symbols are rejected, never ignored.
+    if re.fullmatch('[0-9]+(?:[ -][0-9]+)*', s) is None:
+        raise ValueError('يجب أن يتكون الرقم من الأرقام 0-9 فقط، ويُسمح بمسافة أو شرطة واحدة بين المجموعات.')
+    digits = s.replace(' ', '').replace('-', '')
     if len(digits) < 2:
-        return "خطأ: الرقم قصير جدًا."
+        raise ValueError('الرقم قصير جدًا.')
     total = 0
     for i, ch in enumerate(reversed(digits)):
         d = int(ch)
@@ -172,38 +200,111 @@ def luhn_check(args) -> str:
             if d > 9:
                 d -= 9
         total += d
-    return "الرقم صالح وفق خوارزمية Luhn." if total % 10 == 0 else "الرقم غير صالح وفق خوارزمية Luhn."
+    return 'الرقم صالح وفق خوارزمية Luhn.' if total % 10 == 0 else 'الرقم غير صالح وفق خوارزمية Luhn.'
 
 
 def isbn_check(args) -> str:
-    s = _txt(args.get("isbn", ""), "الرقم")
-    digits = re.sub(r"[^0-9Xx]", "", s)
-    if len(digits) == 10:
-        total = sum((10 - i) * (10 if c in "Xx" else int(c)) for i, c in enumerate(digits))
-        return "ISBN-10 صالح." if total % 11 == 0 else "ISBN-10 غير صالح."
-    if len(digits) == 13:
-        total = sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(digits))
-        return "ISBN-13 صالح." if total % 10 == 0 else "ISBN-13 غير صالح."
-    return "خطأ: يجب أن يكون ISBN بطول 10 أو 13 رقمًا."
+    s = _txt(args.get('isbn', ''), 'الرقم').strip()
+    if s.lower().startswith('isbn'):
+        s = s[4:].lstrip(': ')
+    if re.fullmatch('[0-9Xx]+(?:[ -][0-9Xx]+)*', s) is None:
+        raise ValueError('يجب أن يتكون ISBN من أرقام (والحرف X في آخر ISBN-10 فقط)، ويُسمح بمسافة أو شرطة واحدة بين المجموعات.')
+    code = s.replace(' ', '').replace('-', '').upper()
+    if len(code) == 10:
+        if re.fullmatch('[0-9]{9}[0-9X]', code) is None:
+            raise ValueError('الحرف X يُسمح به في الخانة الأخيرة فقط من ISBN-10.')
+        total = sum((10 - i) * (10 if c == 'X' else int(c)) for i, c in enumerate(code))
+        return 'ISBN-10 صالح.' if total % 11 == 0 else 'ISBN-10 غير صالح.'
+    if len(code) == 13:
+        if not code.isdigit():
+            raise ValueError('ISBN-13 يتكون من أرقام فقط (لا يُسمح بالحرف X).')
+        total = sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(code))
+        if code[:3] not in ('978', '979'):
+            return 'ISBN-13 غير صالح (البادئة يجب أن تكون 978 أو 979).'
+        return 'ISBN-13 صالح.' if total % 10 == 0 else 'ISBN-13 غير صالح.'
+    raise ValueError('يجب أن يكون ISBN بطول 10 أو 13 رقمًا.')
+
+
+_LEET = str.maketrans({'0': 'o', '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's'})
+_COMMON_PASSWORDS = frozenset({
+    'password', 'passw0rd', 'pass', 'admin', 'administrator', 'root', 'login', 'welcome', 'letmein', 'qwerty',
+    'qwertyuiop', 'azerty', 'abc', 'abcdef', 'iloveyou', 'monkey', 'dragon', 'master', 'sunshine', 'princess',
+    'football', 'baseball', 'shadow', 'trustno', 'trustno1', 'superman', 'batman', 'changeme', 'secret',
+    '123456', '1234567', '12345678', '123456789', '1234567890', '111111', '000000', '123123', '654321',
+    '1q2w3e4r', '1qaz2wsx', 'zaq12wsx',
+})
+_KEYBOARD_ROWS = ('qwertyuiop', 'asdfghjkl', 'zxcvbnm')
+
+
+def _letters(t: str) -> str:
+    return ''.join(c for c in t if c.isalpha())
+
+
+def _has_sequence(t: str) -> bool:
+    """Three or more consecutive code points going up or down (abc, 321, xyz) among letters/digits."""
+    run, prev = 1, 0
+    for a, b in zip(t, t[1:]):
+        step = ord(b) - ord(a)
+        if a.isalnum() and b.isalnum() and step in (1, -1):
+            run = run + 1 if step == prev else 2
+            prev = step
+        else:
+            run, prev = 1, 0
+        if run >= 3:
+            return True
+    return False
+
+
+def _has_keyboard_run(t: str) -> bool:
+    for row in _KEYBOARD_ROWS:
+        for r in (row, row[::-1]):
+            if any(r[i:i + 4] in t for i in range(len(r) - 3)):
+                return True
+    return False
+
+
+def _has_repeat(t: str) -> bool:
+    return any(a == b == c for a, b, c in zip(t, t[1:], t[2:]))
 
 
 def password_strength(args) -> str:
-    s = _txt(args.get("password", ""), "كلمة المرور")
-    score = 0
-    if len(s) >= 8:
-        score += 1
-    if len(s) >= 12:
-        score += 1
-    if re.search(r"[a-z]", s):
-        score += 1
-    if re.search(r"[A-Z]", s):
-        score += 1
-    if re.search(r"\d", s):
-        score += 1
-    if re.search(r"[^A-Za-z0-9]", s):
-        score += 1
-    label = ["ضعيفة جدًا", "ضعيفة", "متوسطة", "جيدة", "قوية", "قوية جدًا"][min(score, 5)]
-    return f"القوة: {label} (نقاط {score}/6)."
+    s = _txt(args.get('password', ''), 'كلمة المرور')
+    score = sum([
+        len(s) >= 8,
+        len(s) >= 12,
+        any(c.isalpha() and not c.isupper() for c in s),  # lowercase or caseless scripts (Arabic)
+        any(c.isupper() for c in s),
+        any(c.isdigit() for c in s),
+        any(not c.isalnum() for c in s),
+    ])
+    folded = s.casefold()
+    notes = []
+    penalties = 0
+    if _has_sequence(folded):
+        penalties += 1
+        notes.append('تسلسل متوقع')
+    if _has_keyboard_run(folded):
+        penalties += 1
+        notes.append('نمط لوحة المفاتيح')
+    if _has_repeat(folded):
+        penalties += 1
+        notes.append('تكرار الحرف نفسه')
+    if len(set(folded)) * 3 <= len(folded):
+        penalties += 1
+        notes.append('تنوع أحرف منخفض')
+    score = max(0, score - penalties)
+    leet = folded.translate(_LEET)
+    if {folded, leet, _letters(folded), _letters(leet)} & _COMMON_PASSWORDS:
+        score = min(score, 1)
+        notes.append('كلمة مرور شائعة')
+    distinct = len(set(folded))  # a few distinct characters cannot be strong however long or mixed-case they look
+    if distinct <= 3:
+        score = min(score, 1)
+    elif distinct <= 5:
+        score = min(score, 2)
+    label = ['ضعيفة جدًا', 'ضعيفة', 'متوسطة', 'جيدة', 'قوية', 'قوية جدًا'][min(score, 5)]
+    tail = (' ملاحظات: ' + '، '.join(notes) + '.') if notes else ''
+    return f'القوة: {label} (نقاط {score}/6).' + tail
 
 
 def case_convert(args) -> str:

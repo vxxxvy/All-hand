@@ -62,7 +62,7 @@ KNOWN = [
     ("uuid_generate", {}, ""),
     ("luhn_check", {"number": "79927398713"}, "الرقم صالح وفق خوارزمية Luhn"),
     ("isbn_check", {"isbn": "9780306406157"}, "ISBN-13 صالح"),
-    ("password_strength", {"password": "Abc123!@#xyz"}, "قوية جدًا (نقاط 6/6)"),
+    ("password_strength", {"password": "Tr9#kXm2$vQb"}, "قوية جدًا (نقاط 6/6)"),
     ("case_convert", {"text": "hello world", "case": "upper"}, "HELLO WORLD"),
     ("truncate_text", {"text": "abcdef", "length": "3"}, "abc..."),
     ("extract_urls", {"text": "See https://example.com/a and http://x.test"}, "https://example.com/a\nhttp://x.test"),
@@ -236,7 +236,7 @@ def test_a_valid_gateway_call_writes_a_usage_record():
 
 def test_textutils_modules_import_only_local_pure_compute_dependencies():
     allowed_imports = {
-        "__future__", "base64", "binascii", "functools", "hashlib", "json", "re", "uuid", "urllib", "app",
+        "__future__", "base64", "binascii", "csv", "functools", "hashlib", "json", "re", "unicodedata", "uuid", "urllib", "app",
     }
     forbidden_calls = {"open", "exec", "eval", "compile", "__import__", "input", "breakpoint"}
     for path in (ROOT / "app" / "jellykit").glob("textutils*.py"):
