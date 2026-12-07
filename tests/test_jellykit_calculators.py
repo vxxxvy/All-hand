@@ -1079,3 +1079,112 @@ def test_run_owner_action_refuses_a_lookalike_admin_module():
     exec('def f():\n    return reg.run_owner_action(eff, {})', ns)  # noqa: S102  globals are not app.admin's
     out = run(ns['f']())
     assert out.startswith(ERR) and OWNER_REFUSAL in out, out
+
+
+# ---- review 6: nothing callable directly may open ENTRY for the owner-action path ----
+
+def _funcs_naming(obj_names, mod):
+    import types
+
+    def names_in(code):
+        out = set(code.co_names)
+        for c in code.co_consts:
+            if isinstance(c, types.CodeType):
+                out |= names_in(c)
+        return out
+    return sorted(n for n, f in vars(mod).items()
+                  if isinstance(f, types.FunctionType) and f.__module__ == mod.__name__
+                  and obj_names <= names_in(f.__code__))
+
+
+def test_the_owner_action_helper_that_opened_entry_is_gone():
+    assert not hasattr(reg, '_run_owner_action')
+    assert not hasattr(reg, 'run_owner_action_unchecked')
+
+
+def test_only_the_registry_gates_open_entry_and_none_is_a_bare_helper():
+    # every module-level function of the registry that opens ENTRY: the four gates that decide first, nothing else
+    opening = _funcs_naming({'ENTRY'}, reg)
+    assert opening == ['call', 'call_data', 'execute_approved', 'run_owner_action'], opening
+    assert '_run_owner_action' not in opening
+    # and none of them can be handed a ready-made ToolSpec to run: the helper shape (eff, args) is only run_owner_action,
+    # which checks its caller and its tool name before anything runs
+    import inspect
+    for n in opening:
+        fn = getattr(reg, n)
+        if list(inspect.signature(fn).parameters)[:2] == ['eff', 'args']:
+            assert n == 'run_owner_action', n
+
+
+@pytest.mark.parametrize('name', sorted(reg.OWNER_ACTION_TOOLS))
+def test_owner_action_forbidden_tool_never_reaches_the_runner(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    monkeypatch.setattr(reg, 'overrides', lambda: {name: {'tier': 'forbidden'}})
+    eff = reg.effective(reg.get(name))
+    assert eff.tier == 'forbidden'
+    out = run(_as_admin(_owner_call)(eff, {}))
+    assert out.startswith(ERR), out
+    assert not ran and _closed()
+    assert 'ok' not in _usage_statuses(name)
+
+
+@pytest.mark.parametrize('name', ['request_email', 'toolsmith', 'read_with_session', 'account_register', 'add', 'calculate'])
+def test_owner_action_refuses_an_approval_or_auto_tool_that_is_not_an_owner_tool(name, monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    spec = reg.get(name)
+    if spec is None:
+        pytest.skip('tool not registered in this build')
+    out = run(_as_admin(_owner_call)(reg.effective(spec), VALID.get(name, {})))
+    assert out.startswith(ERR) and OWNER_REFUSAL in out, (name, out)
+    assert not ran and _closed()
+
+
+def test_owner_action_forged_spec_cannot_change_what_runs(monkeypatch):
+    # a caller-built spec named like an owner tool but with another tier / roles / side effect: the registry's own
+    # record decides, and nothing reaches the runner (the schema refuses the empty input)
+    from dataclasses import replace
+    ran = _spy_builtin(monkeypatch)
+    real = reg.effective(reg.get('owner_mail_self_test'))
+    forged = replace(real, tier='auto', roles=frozenset({'calculator'}))
+    out = run(_as_admin(_owner_call)(forged, {}))
+    assert not ran and _closed()
+    assert 'ok' not in _usage_statuses('owner_mail_self_test')
+    assert out.startswith(ERR), out  # refused by the schema (empty input), never run
+
+
+def test_owner_action_coroutine_decides_again_inside_the_entry_code(monkeypatch):
+    # the wrapper's checks are not enough: the coroutine that opens ENTRY checks the name against the registry again.
+    # Take the coroutine from the admin call site, then narrow the owner set before awaiting it: it must refuse.
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get('owner_mail_self_test'))
+    coro = _as_admin(_owner_call)(eff, {'to': 'x@example.com', 'idempotency_key': 'k'})
+    monkeypatch.setattr(reg, 'OWNER_ACTION_TOOLS', frozenset())
+    out = run(coro)
+    assert out.startswith(ERR), out
+    assert not ran and _closed()
+    assert 'ok' not in _usage_statuses('owner_mail_self_test')
+
+
+def test_owner_action_coroutine_refuses_when_the_tool_was_unregistered(monkeypatch):
+    ran = _spy_builtin(monkeypatch)
+    eff = reg.effective(reg.get('owner_mail_self_test'))
+    coro = _as_admin(_owner_call)(eff, {'to': 'x@example.com', 'idempotency_key': 'k'})
+    monkeypatch.setattr(reg, 'get', lambda n: None)
+    out = run(coro)
+    assert out.startswith(ERR), out
+    assert not ran and _closed()
+
+
+@pytest.mark.parametrize('name', sorted(reg.OWNER_ACTION_TOOLS))
+def test_owner_action_forbidden_tool_is_stopped_before_the_contract_is_even_entered(name, monkeypatch):
+    # decided by the code that opens ENTRY itself, not left to a later layer: the contract is never called, ENTRY never set
+    entered = []
+
+    async def spy_run(eff, args, runner):
+        entered.append(eff.name)
+        return 'contract-ran'
+    monkeypatch.setattr(tool_contract, 'run', spy_run)
+    monkeypatch.setattr(reg, 'overrides', lambda: {name: {'tier': 'forbidden'}})
+    out = run(_as_admin(_owner_call)(reg.effective(reg.get(name)), {}))
+    assert out.startswith(ERR) and 'contract-ran' not in out, out
+    assert not entered and _closed()

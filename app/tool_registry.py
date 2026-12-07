@@ -603,30 +603,41 @@ def run_owner_action(eff: ToolSpec, args):
     """Runs one of OWNER_ACTION_TOOLS through tool_contract.run for app/admin.py. Returns the coroutine to await.
 
     The caller is checked here, at call time (a coroutine body would see the event loop as its caller): the module
-    globals must be app/admin.py's. Anyone else, or any other tool, is refused and nothing runs. The tier is read
-    again from the registry (a forbidden tool never runs), never taken from the caller's spec."""
+    globals must be app/admin.py's. Anyone else, or any other tool, is refused and nothing runs.
+
+    There is no module-level helper that opens ENTRY for this path: the coroutine that does is defined below, after the
+    checks, and takes no parameter. It captures only the tool NAME, and it decides again from the registry, inside the
+    code that opens ENTRY, that the name is one of OWNER_ACTION_TOOLS, that the tool is registered and that it is not
+    forbidden. The tier is read again from the registry, never taken from the caller's spec. The owner's authenticated
+    admin request is the approval for these three tools (their default tier is `approval`, and the admin request is
+    that approval); no other tool ever reaches this path, whatever its tier."""
     from . import tool_contract
     admin = sys.modules.get("app.admin")
     name = getattr(eff, "name", "")
-    spec = get(name) if isinstance(name, str) else None
     if (admin is None or sys._getframe(1).f_globals is not getattr(admin, "__dict__", None)  # noqa: SLF001
-            or name not in OWNER_ACTION_TOOLS or spec is None):
+            or not isinstance(name, str) or name not in OWNER_ACTION_TOOLS or get(name) is None):
         audit("refused_owner_action", str(name)[:200], "agent", "", None)
         return _refuse_text(f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض؛ "
                             "إجراءات المالك تُشغَّل من لوحة الإدارة فقط. لم يُنفَّذ شيء.")
-    return _run_owner_action(effective(spec), args)
 
+    async def _owner_entry() -> str:
+        # the admission is opened only here, and only after this code has decided for itself (not the wrapper, not the
+        # caller) that this is an owner tool, registered, and not forbidden
+        spec = get(name)
+        if name not in OWNER_ACTION_TOOLS or spec is None:
+            audit("refused_owner_action", name[:200], "agent", "", None)
+            return f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض. لم يُنفَّذ شيء."
+        cur = effective(spec)
+        if cur.tier == "forbidden":
+            audit("refused_forbidden", cur.name, "owner", "", None)
+            return f"{tool_contract.ERROR_MARK}: الأداة '{cur.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
+        etok = tool_contract.ENTRY.set(cur.name)
+        try:
+            return await tool_contract.run(cur, args, execute)
+        finally:
+            tool_contract.ENTRY.reset(etok)
 
-async def _run_owner_action(eff: ToolSpec, args) -> str:
-    from . import tool_contract
-    if eff.tier == "forbidden":
-        audit("refused_forbidden", eff.name, "owner", "", None)
-        return f"{tool_contract.ERROR_MARK}: الأداة '{eff.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
-    etok = tool_contract.ENTRY.set(eff.name)
-    try:
-        return await tool_contract.run(eff, args, execute)
-    finally:
-        tool_contract.ENTRY.reset(etok)
+    return _owner_entry()
 
 
 # The registered read tools an orchestrator component (the research manager) runs for its own research. A fixed
