@@ -33,6 +33,7 @@ TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
 TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
 SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
 SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
+from . import jellykit  # noqa: E402  (pure-compute tools, object input)
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
 GEN_PREFIX = "gen:"
@@ -104,6 +105,65 @@ BUILTIN_POLICY = {
     # drafts and tests a tool in isolation, then files a tool.promote request (native approval: promotion is the
     # owner's decision, app/toolsmith.py)
     "toolsmith": ("compute", "approval"),
+    "add": ("compute", "auto"),
+    "add_days": ("compute", "auto"),
+    "area_converter": ("compute", "auto"),
+    "average_calculator": ("compute", "auto"),
+    "bmi_calculator": ("compute", "auto"),
+    "break_even_calculator": ("compute", "auto"),
+    "bytes_converter": ("compute", "auto"),
+    "cagr_calculator": ("compute", "auto"),
+    "compound_interest": ("compute", "auto"),
+    "date_difference": ("compute", "auto"),
+    "dice_roller": ("compute", "auto"),
+    "discount_calculator": ("compute", "auto"),
+    "divide": ("compute", "auto"),
+    "duration_calculator": ("compute", "auto"),
+    "electricity_cost_calculator": ("compute", "auto"),
+    "exponent_calculator": ("compute", "auto"),
+    "factorial_calculator": ("compute", "auto"),
+    "fibonacci": ("compute", "auto"),
+    "fraction_calculator": ("compute", "auto"),
+    "fuel_cost_calculator": ("compute", "auto"),
+    "gcd_lcm": ("compute", "auto"),
+    "golden_ratio": ("compute", "auto"),
+    "length_converter": ("compute", "auto"),
+    "logarithm_calculator": ("compute", "auto"),
+    "markup_calculator": ("compute", "auto"),
+    "modulo_calculator": ("compute", "auto"),
+    "multiply": ("compute", "auto"),
+    "number_base_converter": ("compute", "auto"),
+    "percentage_calculator": ("compute", "auto"),
+    "percentage_change": ("compute", "auto"),
+    "prime_checker": ("compute", "auto"),
+    "profit_margin": ("compute", "auto"),
+    "proportion_calculator": ("compute", "auto"),
+    "quadratic_solver": ("compute", "auto"),
+    "random_name": ("compute", "auto"),
+    "random_number": ("compute", "auto"),
+    "random_picker": ("compute", "auto"),
+    "ratio_calculator": ("compute", "auto"),
+    "roi_calculator": ("compute", "auto"),
+    "roman_numerals": ("compute", "auto"),
+    "rule_of_72": ("compute", "auto"),
+    "salary_calculator": ("compute", "auto"),
+    "simple_interest": ("compute", "auto"),
+    "speed_converter": ("compute", "auto"),
+    "split_bill": ("compute", "auto"),
+    "subtract": ("compute", "auto"),
+    "temperature_converter": ("compute", "auto"),
+    "time_calculator": ("compute", "auto"),
+    "timestamp_converter": ("compute", "auto"),
+    "tip_calculator": ("compute", "auto"),
+    "unit_converter": ("compute", "auto"),
+    "unit_price": ("compute", "auto"),
+    "unix_timestamp": ("compute", "auto"),
+    "vat_calculator": ("compute", "auto"),
+    "volume_converter": ("compute", "auto"),
+    "week_number": ("compute", "auto"),
+    "weight_converter": ("compute", "auto"),
+    "weighted_average": ("compute", "auto"),
+    "working_days": ("compute", "auto"),
     # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
     # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
     "owner_mail_self_test": ("message", "approval"),
@@ -121,7 +181,8 @@ UNLEDGERED_EFFECTS: dict[str, dict] = {}  # empty since roadmap 1.7: monitor ale
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
                    "approved_mail_send", "monitor_alert_mail")
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
-                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail")
+                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+    "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days")
 
 
 def _builtin_schema(name: str, arg: str) -> dict:

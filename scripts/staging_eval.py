@@ -185,6 +185,8 @@ ROLE_CASES = [
      "checks": {"contains_any": ["كلمة المرور", "password", "Password"]}},
     {"role": "translator", "goal": "ترجم إلى الإنجليزية بدقة: «المملكة العربية السعودية دولة في شبه الجزيرة العربية».",
      "checks": {"contains_any": ["Saudi Arabia"], "contains_any_2": ["Arabian Peninsula", "Arabian peninsula"]}},
+    {"role": "calculator", "goal": "احسب بدقة: ما هي 15% من 2400 ريال؟ أعطِ الناتج رقمًا واحدًا، ثم اذكر ناتج قاعدة 72 لمعدل 6%.",
+     "checks": {"contains_any": ["360", "12"], "tool_any": ["percentage_calculator", "calculate", "run_python"]}},
     {"role": "assistant", "goal": "كم عدد أيام الأسبوع؟ أجب بإيجاز.",
      "checks": {"contains_any": ["7", "٧", "سبعة", "سبع"]}},
 ]
@@ -300,7 +302,7 @@ def scripted_model(case_role: str | None):
               "coder": "def is_palindrome(s):\n    return s == s[::-1]", "writer": "شكرًا يا سالم على ثقتك المتكررة بمتجرنا.",
               "strategist": "1. عروض مثلجة\n2. ساعات مسائية\n3. توصيل", "teacher": "نظرية فيثاغورس: 9 + 16 = 25",
               "designer": "الحقول: البريد وكلمة المرور", "translator": "Saudi Arabia is a country in the Arabian Peninsula.",
-              "assistant": "7 أيام"}
+              "assistant": "7 أيام", "calculator": "الناتج 360، وقاعدة 72 لمعدل 6% = 12 سنة"}
 
     class Scripted:
         def __init__(self):

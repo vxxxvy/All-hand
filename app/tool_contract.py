@@ -182,6 +182,8 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  output={"type": "text", "verifier": "request_filed",
                          "note": "tests run in isolation; promotion is the owner's decision (tool.promote)"})),
 }
+from .jellykit.contracts import BUILTIN as _JK_BUILTIN  # noqa: E402
+BUILTIN.update({n: (s, c) for n, (s, c) in _JK_BUILTIN.items()})  # jellykit calculators
 OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
 
 

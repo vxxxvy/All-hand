@@ -165,7 +165,7 @@ def test_unknown_or_empty_selection_is_refused(only, why):
 
 def test_selection():
     roles, multi = se.select("")
-    assert len(roles) == 9 and multi
+    assert len(roles) == len(se.ROLE_CASES) and multi
     roles, multi = se.select("multi")
     assert roles == [] and multi
     roles, multi = se.select(" analyst , writer ")
@@ -279,7 +279,7 @@ def test_exec_check_is_not_run_without_exec_never_pass():
     assert r == {"tool_any": {"result": "not_run", "why": "code execution is disabled (ALLOW_CODE_EXEC!=1)"}}
 
 
-def test_nine_roles_are_covered():
+def test_all_roles_are_covered():
     from app.agents import ROLES
     assert [c["role"] for c in se.ROLE_CASES] == list(ROLES)
 

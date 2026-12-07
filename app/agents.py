@@ -43,6 +43,8 @@ ROLES: dict[str, Role] = {r.id: r for r in [
     # (web_search), and asks the owner when a term is ambiguous (ask_owner).
     Role("translator", "مترجم", "يترجم بدقة مع الحفاظ على المعنى والمصطلحات. إن أُعطي رابطًا يقرأ نصه الفعلي قبل ترجمته، ويتحقق من المصطلح المعتمد عند الشك.",
          ("fetch_url", "web_search", "ask_owner"), research_first=False),
+    Role("calculator", "حاسب آلي", "يحسب بدقة: نسب، فوائد، تحويلات، أرقام عشوائية، وتواريخ. أدواته كلها حساب محلي صافٍ بلا شبكة ولا ملفات ولا آثار جانبية خارجية (compute/auto).",
+         ("add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days")),
     Role("assistant", "مساعد عام", "يجيب مباشرة وبإيجاز على الأسئلة والمحادثات البسيطة.", ("web_search",)),
 ]}
 
