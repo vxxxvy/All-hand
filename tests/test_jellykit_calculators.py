@@ -735,7 +735,7 @@ def test_a_call_through_the_gateway_is_logged_in_the_usage_record():
 
 
 # ------------------------------------------------------------------ no hidden side effects
-ALLOWED_IMPORTS = {'__future__', 'functools', 'math', 'random', 're', 'time', 'datetime', 'decimal', 'fractions', 'base64', 'binascii', 'hashlib', 'json', 'uuid', 'urllib', 'csv', 'unicodedata', 'io'}  # io: in-memory StringIO only, enforced in test_jellykit_batch3
+ALLOWED_IMPORTS = {'__future__', 'functools', 'math', 'random', 're', 'time', 'datetime', 'decimal', 'fractions', 'base64', 'binascii', 'hashlib', 'hmac', 'json', 'uuid', 'urllib', 'csv', 'unicodedata', 'io'}  # io: in-memory StringIO only, enforced in test_jellykit_batch3
 FORBIDDEN_CALLS = {'open', 'exec', 'eval', 'compile', '__import__', 'input', 'breakpoint'}
 
 

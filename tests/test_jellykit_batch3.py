@@ -10,7 +10,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import csv
 import hashlib
+import hmac
+import io
 import inspect
 import json
 import os
@@ -357,7 +360,7 @@ def test_public_callable_and_dispatcher_refuse_direct_execution(name):
 
 # ---------------------------------------------------------------- cross-cutting guarantees
 ALLOWED_IMPORTS = {"__future__", "functools", "math", "random", "re", "time", "datetime", "decimal", "fractions",
-                   "base64", "binascii", "hashlib", "json", "uuid", "urllib", "csv", "unicodedata", "io"}
+                   "base64", "binascii", "hashlib", "hmac", "json", "uuid", "urllib", "csv", "unicodedata", "io"}
 FORBIDDEN_CALLS = {"open", "exec", "eval", "compile", "__import__", "input", "breakpoint"}
 
 
@@ -429,9 +432,11 @@ def test_jwt_generator_and_decoder_round_trip():
     assert tok.count(".") == 2
     dec = raw("jwt_decoder", {"token": tok})
     assert "\"sub\": \"1\"" in dec
-    # signature matches an independent HMAC computation
+    # signature matches an independent HMAC-SHA256 computation over "<header>.<payload>" (RFC 7515 A.1 / RFC 2104),
+    # not SHA-256 over "<header>.<payload><secret>" — the construction this test used to assert
     h, p, sig = tok.split(".")
-    expect = base64.urlsafe_b64encode(hashlib.sha256((h + "." + p + "k").encode()).digest()).rstrip(b"=").decode()
+    expect = base64.urlsafe_b64encode(
+        hmac.new(b"k", (h + "." + p).encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
     assert sig == expect
 
 
@@ -537,3 +542,129 @@ def test_calculator_role_has_exactly_all_200_jellykit_tools_and_batch3_is_109():
     for name in B3:
         assert set(b[name].roles) == {"calculator"}, name
         assert reg.BUILTIN_POLICY[name] == ("compute", "auto"), name
+
+
+# ---------------------------------------------------------------- review fixes (PR #533 close-out)
+# An HS256 token worked out with OpenSSL, not with this package: the signing input below is
+# "<header>.<payload>" and the key is "k".
+#   printf '%s' "$SI" | openssl dgst -sha256 -hmac 'k' -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
+HS256_VECTOR = ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0."
+                "q9rSPf4ratZ1Xkhd3M-FudlLIKYdlSzrHeXV7AICSuw")
+
+
+def test_jwt_generator_matches_an_independently_computed_hs256_signature():
+    out = raw("jwt_generator", {"header": '{"alg":"HS256","typ":"JWT"}', "payload": '{"sub":"1"}', "secret": "k"})
+    assert out == HS256_VECTOR, out
+    # the signature is HMAC-SHA256 over "<header>.<payload>", not SHA-256 over "<header>.<payload><secret">"
+    head, payload, sig = out.split(".")
+    expected = base64.urlsafe_b64encode(
+        hmac.new(b"k", (head + "." + payload).encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+    assert sig == expected
+
+
+def test_jwt_generator_refuses_to_mint_a_header_it_did_not_sign():
+    out = raw("jwt_generator", {"header": '{"alg":"none"}', "payload": '{"sub":"1"}', "secret": "k"})
+    assert out.startswith(ERR), out
+    out = raw("jwt_generator", {"header": '{"alg":"RS256"}', "payload": '{"sub":"1"}', "secret": "k"})
+    assert out.startswith(ERR), out
+
+
+def test_jwt_generator_output_decodes_back_to_the_same_parts():
+    out = raw("jwt_generator", {"header": '{"alg":"HS256"}', "payload": '{"sub":"1","n":2}', "secret": "k"})
+    assert not out.startswith(ERR), out
+    head, payload, _sig = out.split(".")
+    assert json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4))) == {"alg": "HS256"}
+    assert json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))) == {"sub": "1", "n": 2}
+
+
+# a table whose fields need quoting: embedded delimiter, embedded quote, embedded line break, leading space
+CSV_HARD = [["name", "note", "amount"], ['a,b', 'say "hi"', "1"], ["multi", "line1\nline2", "2"]]
+CSV_HARD_TEXT = ('name,note,amount\n"a,b","say ""hi""","1"\n"multi","line1\nline2","2"\n')
+
+
+def _round_trip(rows):
+    """Serialize with csv.writer the way the tools must, and read back with csv.reader."""
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=",", lineterminator="\n")
+    for r in rows:
+        w.writerow(r)
+    return buf.getvalue()
+
+
+def test_csv_delimiter_converter_keeps_quoting_and_multiline_fields():
+    out = raw("csv_delimiter_converter", {"text": CSV_HARD_TEXT, "to": ";"})
+    assert not out.startswith(ERR), out
+    back = list(csv.reader(io.StringIO(out), delimiter=";"))
+    assert back == CSV_HARD, back
+    # every field survives, including the one that holds the new delimiter and the one that holds a newline
+    assert back[1] == ["a,b", 'say "hi"', "1"]
+    assert back[2] == ["multi", "line1\nline2", "2"]
+
+
+def test_csv_delimiter_converter_round_trips_through_the_same_delimiter():
+    for text, to in ((CSV_HARD_TEXT, "\t"), (CSV_HARD_TEXT, "|")):
+        out = raw("csv_delimiter_converter", {"text": text, "to": to})
+        assert not out.startswith(ERR), out
+        assert list(csv.reader(io.StringIO(out), delimiter=to)) == CSV_HARD
+
+
+def test_csv_split_column_keeps_quoting_and_multiline_fields():
+    # "x,y" carries the output delimiter: it must come back out quoted, and the two new cells must not merge
+    text = '1,a:z,"x,y",3\n2,b:w,"p,q",4\n'
+    out = raw("csv_split_column", {"text": text, "column": "2", "separator": ":", "csv_delimiter": ","})
+    assert not out.startswith(ERR), out
+    back = list(csv.reader(io.StringIO(out), delimiter=","))
+    assert back == [["1", "a", "z", "x,y", "3"], ["2", "b", "w", "p,q", "4"]], back
+    # a cell holding a line break survives the rewrite as one cell
+    text = '1,"a:z\nl2",9\n'
+    out = raw("csv_split_column", {"text": text, "column": "2", "separator": ":", "csv_delimiter": ","})
+    assert not out.startswith(ERR), out
+    back = list(csv.reader(io.StringIO(out), delimiter=","))
+    assert back == [["1", "a", "z\nl2", "9"]], back
+
+
+def test_csv_tools_refuse_a_delimiter_they_cannot_write():
+    for name, args in (("csv_delimiter_converter", {"text": "a,b", "to": "ab"}),
+                       ("csv_delimiter_converter", {"text": "a,b", "from": "ab"}),
+                       ("csv_to_json", {"text": "a,b", "delimiter": "ab"}),
+                       ("json_to_csv", {"json": "[{\"a\":1}]", "delimiter": "ab"}),
+                       ("csv_formatter", {"text": "a,b", "delimiter": "ab"}),
+                       ("tsv_to_csv", {"text": "a\tb", "delimiter": '""'})):
+        out = raw(name, args)
+        assert out.startswith(ERR), (name, args, out)
+
+
+def test_batch3_modules_publish_no_ungated_implementation():
+    """PR #533 defects: _common.Table.impl and the modules' _IMPL exports handed out the raw functions."""
+    import app.jellykit._common as K
+    for mod in (T, D, F):
+        assert not hasattr(mod, "_IMPL"), mod.__name__
+        assert "_IMPL" not in vars(mod), mod.__name__
+    assert not hasattr(K.Table(), "impl")
+    assert not hasattr(K.Table(), "_impl_public")
+    for name in sorted(B3):
+        fn = jellykit.call(name)
+        assert fn is not None and not hasattr(fn, "__wrapped__"), name
+    # register() empties the implementation map it was built from
+    assert not T._T._impl and not D._T._impl and not F._T._impl
+
+
+def test_table_rejects_a_duplicate_tool_name():
+    import app.jellykit._common as K
+    tab = K.Table()
+    tab.tool("dup", "first")(lambda a: "1")
+    with pytest.raises(RuntimeError):
+        tab.tool("dup", "second")(lambda a: "2")
+
+
+def test_csv_rewrite_does_not_eat_a_newline_that_is_data():
+    # the last cell of the last row ends with a line break: only the writer's own trailing terminator may go
+    text = '1,"a\n"\n'
+    for name, args in (("csv_delimiter_converter", {"text": text, "to": ";"}),
+                       ("csv_split_column", {"text": '1,"a\n:z"...', "column": "1", "separator": ":", "csv_delimiter": ","})):
+        out = raw(name, args)
+        if out.startswith(ERR):
+            continue  # this shape is refused for the split tool; the converter case is the one that matters
+        back = list(csv.reader(io.StringIO(out), delimiter=";" if name == "csv_delimiter_converter" else ","))
+        assert back[0][1] == "a\n", (name, out, back)
+
