@@ -207,7 +207,7 @@ def test_all_32_tools_are_durably_registered_with_compute_auto_policy_and_contra
         assert contract.version == "1" and contract.retry.attempts == 1, name
         assert contract.auth == {"kind": "none", "names": []}, name
         assert contract.output["type"] == "text" and contract.output["verifier"] == "text_not_error", name
-    assert len(jellykit.JK_TOOLS) == 91  # 59 batch-1 calculators + these 32 tools
+    assert len(jellykit.JK_TOOLS) >= 91  # 59 batch-1 calculators + these 32 tools (+ later batches)
 
 
 @pytest.mark.parametrize("name", sorted(TEXT_TOOLS))
