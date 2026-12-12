@@ -777,4 +777,3 @@ def text_cleaner(args):
 
 
 FUNCS, S = _T.register(globals())
-_IMPL = _T.impl

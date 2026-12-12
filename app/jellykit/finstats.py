@@ -16,18 +16,6 @@ tool = _T.tool
 NL = chr(10)
 
 
-def _numbers(text, what='الأرقام', limit=20000):
-    s = K.need(args if False else text, what, limit)
-    vals = []
-    for tok in re.split(r'[,\s;\u060c]+', s.strip()):
-        if not tok:
-            continue
-        vals.append(K.parse_decimal(tok, what))
-    if not vals:
-        raise ValueError('لا توجد أرقام صالحة.')
-    return vals
-
-
 def _number_list(args, key='numbers'):
     raw = args.get(key)
     if raw is None:
@@ -399,4 +387,3 @@ def px_to_rem(args):
 
 
 FUNCS, S = _T.register(globals())
-_IMPL = _T.impl

@@ -9,6 +9,7 @@ import base64
 import binascii
 import csv
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -74,17 +75,21 @@ def url_decoder(args):
     return unquote(K.need(args, 'text'))
 
 
+def _clean_url(raw, keep):
+    """Shared by url_cleaner and utm_cleaner: a plain helper, so one tool never calls another through the registry."""
+    p = urlparse(raw)
+    if not p.scheme or not p.netloc:
+        raise ValueError('URL غير صالح (يحتاج بروتوكولًا ومضيفًا).')
+    pairs = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+             if keep or k.lower() not in _UTM_KEYS]
+    pairs.sort(key=lambda kv: kv[0].lower())
+    return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(pairs), p.fragment))
+
+
 @tool('url_cleaner', 'تنظيف URL: إزالة وسوم UTM وفرز المفاتيح مع الحفاظ على البروتوكول والأحرف الكبيرة للمضيف. الحقول: url, keep_utm (yes|no).',
       req={'url': 2000}, opt={'keep_utm': 5})
 def url_cleaner(args):
-    p = urlparse(K.need(args, 'url', limit=2000))
-    if not p.scheme or not p.netloc:
-        raise ValueError('URL غير صالح (يحتاج بروتوكولًا ومضيفًا).')
-    keep = K.flag(args, 'keep_utm')
-    pairs = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
-             if keep or k.lower() not in ('utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id')]
-    pairs.sort(key=lambda kv: kv[0].lower())
-    return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(pairs), p.fragment))
+    return _clean_url(K.need(args, 'url', limit=2000), K.flag(args, 'keep_utm'))
 
 
 _UTM_KEYS = ('utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id')
@@ -110,7 +115,7 @@ def utm_builder(args):
 
 @tool('utm_cleaner', 'إزالة كل وسوم UTM من URL وفرز بقية المفاتيح. الحقول: url.', req={'url': 2000})
 def utm_cleaner(args):
-    return _T.impl['url_cleaner']({'url': K.need(args, 'url', limit=2000), 'keep_utm': 'no'})
+    return _clean_url(K.need(args, 'url', limit=2000), False)
 
 
 @tool('github_url_parser', 'تحليل رابط GitHub أو GitLab: المضيف والمستخدم والريبو (واستخراج .git عند الحاجة). لا يتصل بالشبكة. الحقول: url.',
@@ -380,11 +385,14 @@ def jwt_generator(args):
     body = K.strict_loads(K.need(args, 'payload', limit=20000))
     if not isinstance(head, dict) or not isinstance(body, dict):
         raise ValueError('الترويسة والحمولة يجب أن تكونا كائنات JSON.')
+    if head.get('alg') not in (None, 'HS256'):
+        raise ValueError('jwt_generator يولّد HS256 فقط: اجعل alg في الترويسة HS256.')
     secret = K.txt(args.get('secret'), 'secret', 2000)
     def enc(x):
         return base64.urlsafe_b64encode(json.dumps(x, separators=(',', ':')).encode('utf-8')).rstrip(b'=').decode('ascii')
     h, p = enc(head), enc(body)
-    sig = base64.urlsafe_b64encode(hashlib.sha256((h + '.' + p + secret).encode('utf-8')).digest()).rstrip(b'=').decode('ascii')
+    signing_input = (h + '.' + p).encode('ascii')
+    sig = base64.urlsafe_b64encode(hmac.new(secret.encode('utf-8'), signing_input, hashlib.sha256).digest()).rstrip(b'=').decode('ascii')
     return h + '.' + p + '.' + sig
 
 
@@ -651,9 +659,7 @@ def json_formatter(args):
       req={'json': 20000}, opt={'delimiter': 8, 'minify': 5})
 def json_to_csv(args):
     doc = K.strict_loads(K.need(args, 'json'))
-    delim = K.opt(args, 'delimiter', ',', 8)
-    if delim in ('', '"', NL):
-        raise ValueError('delimiter غير صالح.')
+    delim = _delim(args, 'delimiter', ',')
     minify = K.flag(args, 'minify', True)
     rows = doc if isinstance(doc, list) else [doc]
     if not rows:
@@ -681,9 +687,7 @@ def json_to_csv(args):
       req={'text': 20000}, opt={'delimiter': 8, 'header': 5})
 def csv_to_json(args):
     text = K.need(args, 'text')
-    delim = K.opt(args, 'delimiter', ',', 8)
-    if delim in ('', '"', NL):
-        raise ValueError('delimiter غير صالح.')
+    delim = _delim(args, 'delimiter', ',')
     try:
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     except csv.Error as e:
@@ -732,16 +736,27 @@ def json_to_tsv(args):
 
 
 # ------------------------------------------------------------------ CSV/TSV utilities
+def _no_final_nl(text):
+    """One trailing line terminator is dropped (the documented results have none); a newline inside a quoted
+    field is data and stays."""
+    return text[:-1] if text.endswith(NL) else text
+
+
+def _delim(args, key, default):
+    """A csv delimiter from user input: exactly one character, never the quote or a line break."""
+    d = K.opt(args, key, default, 8)
+    if len(d) != 1 or d in ('"', NL, '\r'):
+        raise ValueError(key + ': يجب أن يكون محرفًا واحدًا غير علامة الاقتباس أو سطر جديد.')
+    return d
+
+
 @tool('csv_formatter', 'تنسيق CSV بصفوف متساوية العرض مع محاذاة حسب عرض الحروف الفعلي. الحقول: text, delimiter (افتراضي فاصلة), output_delimiter (افتراضي الفاصل نفسه), pad (من 0 إلى 8، الافتراضي 1).',
       req={'text': 20000}, opt={'delimiter': 8, 'output_delimiter': 8, 'pad': 2})
 def csv_formatter(args):
     text = K.need(args, 'text')
-    delim = K.opt(args, 'delimiter', ',', 8)
-    out_delim = K.opt(args, 'output_delimiter', delim, 8)
+    delim = _delim(args, 'delimiter', ',')
+    out_delim = _delim(args, 'output_delimiter', delim)
     pad = K.integer(args, 'pad', 0, 8, 1)
-    for d in (delim, out_delim):
-        if d in ('', '"', NL):
-            raise ValueError('delimiter غير صالح.')
     try:
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     except csv.Error as e:
@@ -772,25 +787,24 @@ def _fmt_csv(rows, widths, delim, pad):
 @tool('csv_delimiter_converter', 'تحويل فاصل CSV إلى فاصل آخر مع الاحترام للاقتباس. الحقول: text, from (افتراضي فاصلة), to (افتراضي تبويب).',
       req={'text': 20000}, opt={'from': 8, 'to': 8})
 def csv_delimiter_converter(args):
-    f, t = K.opt(args, 'from', ',', 8), K.opt(args, 'to', TAB, 8)
+    f, t = _delim(args, 'from', ','), _delim(args, 'to', TAB)
     if f == t:
         raise ValueError('from و to متساويان.')
-    for d in (f, t):
-        if d in ('', '"', NL):
-            raise ValueError('from/to غير صالح.')
     try:
         rows = list(csv.reader(io.StringIO(K.need(args, 'text')), delimiter=f))
     except csv.Error as e:
         raise ValueError('CSV غير صالح: ' + str(e)[:80])
-    return NL.join(t.join(r) for r in rows)
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=t, lineterminator=NL)
+    for r in rows:
+        w.writerow(r)
+    return _no_final_nl(out.getvalue())
 
 
 @tool('tsv_to_csv', 'تحويل TSV إلى CSV مع الاقتباس عند الحاجة. الحقول: text, delimiter (افتراضي فاصلة).', req={'text': 20000}, opt={'delimiter': 8})
 def tsv_to_csv(args):
     text = K.need(args, 'text')
-    delim = K.opt(args, 'delimiter', ',', 8)
-    if delim in ('', '"', NL):
-        raise ValueError('delimiter غير صالح.')
+    delim = _delim(args, 'delimiter', ',')
     out = io.StringIO()
     w = csv.writer(out, delimiter=delim, lineterminator=NL)
     for row in csv.reader(io.StringIO(text), delimiter=TAB):
@@ -811,12 +825,10 @@ def csv_to_tsv(args):
       req={'text': 20000, 'column': 4}, opt={'separator': 8, 'csv_delimiter': 8})
 def csv_split_column(args):
     text = K.need(args, 'text')
-    delim = K.opt(args, 'csv_delimiter', ',', 8)
+    delim = _delim(args, 'csv_delimiter', ',')
     col = K.integer(args, 'column', 1, 500)
     sep_raw = args.get('separator')
     sep = '' if sep_raw is not None and not str(sep_raw).strip() else (',' if sep_raw is None else K.txt(sep_raw, 'separator', 8).strip())
-    if delim in ('', '"', NL):
-        raise ValueError('csv_delimiter غير صالح.')
     try:
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     except csv.Error as e:
@@ -829,7 +841,11 @@ def csv_split_column(args):
         if len(parts) == 1:
             raise ValueError(f'السطر {i}: الفاصل غير موجود في العمود {col}.')
         out.append(r[:col - 1] + parts + r[col:])
-    return NL.join(delim.join(r) for r in out)
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=delim, lineterminator=NL)
+    for r in out:
+        w.writerow(r)
+    return _no_final_nl(buf.getvalue())
 
 
 # ------------------------------------------------------------------ YAML <-> JSON (subset parser, no PyYAML dependency)
@@ -1051,4 +1067,3 @@ def conventional_commit(args):
     return head + (NL + NL + body if body else '')
 
 FUNCS, S = _T.register(globals())
-_IMPL = _T.impl

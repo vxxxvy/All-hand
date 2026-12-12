@@ -6,7 +6,6 @@ processes). Each public callable is gated: it runs only when the tool registry a
 '''
 from __future__ import annotations
 
-import functools
 import json
 import math
 import re
@@ -121,8 +120,9 @@ def strict_loads(s):
 
 
 def _safe(fn):
-    '''Bad input is a returned error text, never an exception: the contract verifier treats it as a failed call.'''
-    @functools.wraps(fn)
+    '''Bad input is a returned error text, never an exception: the contract verifier treats it as a failed call.
+
+    No functools.wraps on purpose: it would attach __wrapped__, handing the ungated function back out.'''
     def wrapper(args):
         if not isinstance(args, dict):
             return 'خطأ: المدخل يجب أن يكون كائنًا.'
@@ -135,6 +135,9 @@ def _safe(fn):
         if not r.strip():
             return 'لا توجد نتيجة.'
         return r if len(r) <= OUT_MAX else r[:OUT_MAX] + '...'
+    wrapper.__name__ = getattr(fn, '__name__', 'tool')
+    wrapper.__qualname__ = wrapper.__name__
+    wrapper.__doc__ = getattr(fn, '__doc__', None)
     return wrapper
 
 
@@ -153,10 +156,17 @@ def _gated(name: str, fn):
 
 
 class Table:
-    '''Collects (implementation, description, schema) per tool name; register() publishes the gated callables.'''
+    '''Collects (implementation, description, schema) per tool name; register() publishes the gated callables.
+
+    The undecorated functions live only in the private ``_impl`` map and register() empties it, so after
+    publication no class- or module-level handle to an ungated implementation survives (a caller cannot reach
+    a tool's body without going through tool_contract.GATEWAY).
+    '''
+
+    __slots__ = ('_impl', 'desc', 'schema')
 
     def __init__(self):
-        self.impl = {}
+        self._impl = {}
         self.desc = {}
         self.schema = {}
 
@@ -167,9 +177,9 @@ class Table:
                 props[k] = {'type': 'string', 'minLength': 1, 'maxLength': hi}
             for k, hi in (opt or {}).items():
                 props[k] = {'type': 'string', 'minLength': 0, 'maxLength': hi}
-            if name in self.impl:
+            if name in self._impl:
                 raise RuntimeError('duplicate tool ' + name)
-            self.impl[name] = fn
+            self._impl[name] = fn
             self.desc[name] = desc
             self.schema[name] = {'type': 'object', 'required': list(req or {}), 'properties': props}
             return fn
@@ -177,8 +187,12 @@ class Table:
 
     def register(self, namespace):
         funcs = {}
-        for name, fn in self.impl.items():
-            guarded = _gated(name, _safe(fn))
-            funcs[name] = {'desc': self.desc[name], 'arg': 'spec', 'fn': guarded}
-            namespace[name] = guarded  # the public module attribute is the guarded callable, never the raw function
+        impl = self._impl
+        try:
+            for name, fn in impl.items():
+                guarded = _gated(name, _safe(fn))
+                funcs[name] = {'desc': self.desc[name], 'arg': 'spec', 'fn': guarded}
+                namespace[name] = guarded  # the public module attribute is the guarded callable, never the raw function
+        finally:
+            impl.clear()  # no surviving map of ungated implementations
         return funcs, dict(self.schema)
