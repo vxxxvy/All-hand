@@ -542,9 +542,9 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None) -> dic
         _git(["config", f"submodule.{entry['path']}.url", str(local)], target, policy=policy)
         _git(["config", f"submodule.{entry['path']}.active", "true"], target, policy=policy)
 
-    storage = root / "lfs"
-    if storage.is_dir():
-        _git(["config", "lfs.storage", str(storage.resolve())], target, policy=policy)
+    # Put the LFS media where git-lfs looks for it inside THIS clone rather than relying on lfs.storage, whose
+    # read semantics differ between git-lfs releases: the restored clone must not depend on the bundle staying put.
+    _install_lfs_objects(root / "lfs" / "objects", target / ".git" / "lfs" / "objects")
 
     # the tree has to exist before a submodule can be initialised into it
     _git(["checkout", "--force", evidence["commit"]["head"]], target, policy=policy, allow_fail=True, env=offline)
@@ -621,6 +621,24 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
         "submodule_update_exit": sub.returncode,
         "network_allowed": False,
     }
+
+
+def _install_lfs_objects(src: Path, dst: Path) -> None:
+    """Hardlink (or copy) the bundle's LFS media into a clone's own store, so checkout can smudge offline."""
+    if not src.is_dir():
+        return
+    for base, _dirs, files in os.walk(src):
+        rel = os.path.relpath(base, src)
+        out = dst / rel if rel != "." else dst
+        out.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            s_obj, d_obj = Path(base) / name, out / name
+            if d_obj.exists():
+                continue
+            try:
+                os.link(s_obj, d_obj)
+            except OSError:
+                shutil.copy2(s_obj, d_obj)
 
 
 def _lfs_object_path(target: Path, oid: str) -> Path | None:
