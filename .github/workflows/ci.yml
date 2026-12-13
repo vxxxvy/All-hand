@@ -58,6 +58,10 @@ jobs:
           drift="$(git status --porcelain --untracked-files=all web/v4)"
           if [ -n "$drift" ]; then echo "$drift"; echo "web/v4 differs from a fresh build of ui/: rebuild and commit it"; exit 1; fi
       - run: python -m playwright install --with-deps chromium
+      # docs/ecosystem/OSS_INTEGRATION_POLICY.md §5/§6: a manifest may not declare an integration level its
+      # evidence does not cover (deterministic, offline, no model).
+      - name: the OSS manifests obey the policy contract
+        run: python -m app.oss_manifest check manifests/*.yaml
       - name: install PostgREST (pinned version, checksum verified)
         run: |
           set -euo pipefail
