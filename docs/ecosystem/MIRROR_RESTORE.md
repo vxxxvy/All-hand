@@ -24,8 +24,12 @@
 ```bash
 python -m app.oss_mirror mirror <source> <dest> [--expected-sha <40hex>] [--allow-file]
 python -m app.oss_mirror verify <dest>
-python -m app.oss_mirror restore <dest> <work>
+python -m app.oss_mirror restore <dest> <work> [--ref <branch|tag|sha>]
 ```
+
+`restore --ref` يستعيد فرعًا أو وسمًا من المرآة لا رأس المصدر فقط. ومقاليد الـsubmodules تُختار بـ(المسار،
+gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى مستودعين مختلفين على فرعين، والقاموس باسم واحد كان يخدم
+الفرعين بسجل واحد.
 
 - المصدر الافتراضي المسموح: `https` فقط. المصادر المحلية أو `file://` تحتاج `--allow-file` صراحةً (الاختبارات).
 - `ssh` غير مسموح افتراضيًا.
@@ -43,6 +47,8 @@ python -m app.oss_mirror restore <dest> <work>
 | Submodules | gitlinks في كل مرجع، و`.gitmodules` **لكل مرجع على حدة**، ومرآة كل مستودع، ووجود الـcommit المثبّت | `submodule_commit_missing` |
 | سلامة مرآة submodule | `shallow` مرفوض، `fsck --strict`، وعدد المراجع والـcommits مسجّل في السجل | `submodule_shallow` / `submodule_fsck_failed` |
 | تحديث مرآة قائمة | فشل `fetch` يوقف العملية ولا يُنتج سجلًا يوحي بالنجاح | استثناء، والسجل السابق يبقى كما هو |
+| ذرّية التحديث | البناء يجري في مجلد staging ثم يُستبدل بعد نجاح كل الفحوص | فشل متأخر (بعد نجاح `fetch`) لا يغيّر الحزمة السابقة |
+| تحديث مرايا submodules | كل مرآة قائمة تُحدَّث من مصدرها، ثم تُفحص كالأصل | commit جديد غير موجود ⇒ لا يُسجّل مرآة قديمة كأنها محدثة |
 
 `lfs.verified` لا يعني «الأداة قالت نعم»: يعني أن كل oid له ملف بحجمه المعلن **وأن `sha256` للملف يساوي الـoid** —
 والـoid هو تجزئة المحتوى، فقلب بايت واحد يكسر الدليل حتى لو بقي الحجم مطابقًا. و`lfs.hashed` يعلن كم ملفًا جرى
@@ -64,6 +70,8 @@ python -m app.oss_mirror restore <dest> <work>
 4. الإعداد يُكتب بمفتاح **الاسم** (`submodule.<name>.url`) لا بالمسار: git يفتح الإعداد بالاسم، والمسار قد يختلف عنه.
 5. `submodule update --init` بلا `--recursive`، فلا يُتبع `.gitmodules` متداخل لم تُرآه الحزمة.
 6. بعد التهيئة يُفحص `remote.origin.url` لكل submodule ويجب أن يكون **داخل الحزمة**؛ أي مصدر آخر يُفشل الاستعادة.
+7. السجل المستخدم للاستعادة يُختار بـ(المسار، gitlink commit، الاسم): استعادة `--ref alt` تختار سجل الفرع
+   `alt` حتى لو حمل الاسم نفسه عنوانًا مختلفًا هناك.
 
 ثم يُعاد التحقق من:
 
@@ -86,7 +94,12 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **موضع ملفات LFS**: تبقى في الحزمة (هي الأرشيف). شجرة الاستعادة كاملة، لكن الحزمة تبقى مصدر الوسائط؛
   `verify` يثبت أنها ما زالت فيها.
 - **لا تشغيل لكود المشروع**: لا checkout وقت المرآة، لا hooks، لا build.
-- **الوجهة الشبكية**: أي عنوان (`https` أو عنوان من `.gitmodules`) يُحلَّل ويُرفض إن كان loopback أو خاصًا أو
+- **ذرّية التحديث**: الحزمة الجديدة تُبنى وتُفحص في `<dest>` مؤقت شقيق ثم تُستبدل بـ`os.replace`. فشل في أي
+  مرحلة — بما فيها فشل بعد `fetch` ناجح — يترك الحزمة السابقة كاملة، ولا يترك مجلدات staging خلفه.
+- **`verify` يعيد فحص تاريخ submodules**: لا يكتفي بوجود الـcommit المثبّت، بل يعيد `shallow` و`fsck` وعدد
+  المراجع والـcommits ويقارنها بما سُجّل (`submodule_history_drift`).`
+- **الوجهة الشبكية والأداة ليست جاهزة للاستيراد الحقيقي**: سجل الإثبات يسجّل `egress_guard: "dns-check-only"`.
+  أي عنوان (`https` أو عنوان من `.gitmodules`) يُحلَّل ويُرفض إن كان loopback أو خاصًا أو
   link-local أو محجوزًا (`169.254.169.254` مثلًا) قبل أي اتصال. هذا حدّ يفرضه البرنامج على نفسه؛ إعادة توجيه
   بعد الفحص أو تغيّر DNS بين التحليل والاتصال لا يمنعه فحص داخل العملية، والطبقة التالية له وكيل egress أو
   netns — مسجّلة هنا كحدّ لا كضمان.
@@ -143,4 +156,8 @@ $ python -m app.oss_mirror restore bundle restored
 | سلامة مرآة submodule | `test_a_shallow_submodule_repository_is_recorded_as_a_gap`، `test_a_submodule_mirror_records_its_own_refs_commits_and_fsck` |
 | فشل التحديث | `test_a_failed_refresh_aborts_instead_of_reporting_the_old_bundle_as_fresh` |
 | وجهة داخلية | `test_a_destination_that_is_not_public_is_refused_before_any_connection`، `test_a_submodule_pointing_at_an_internal_address_is_refused` |
+| استعادة فرع بعنوان مختلف | `test_each_branch_is_restored_with_its_own_submodule_record`، `test_restoring_a_ref_the_mirror_does_not_have_is_refused` |
+| تحديث submodule بين تشغيلين | `test_a_second_mirror_run_picks_up_a_new_submodule_commit` |
+| تلف تاريخ submodule | `test_verify_catches_a_submodule_mirror_that_lost_history`، `test_verify_catches_a_submodule_mirror_marked_shallow` |
+| فشل متأخر في التحديث | `test_a_late_failure_leaves_the_previous_bundle_untouched` |
 | Evidence | `test_verify_rederives_the_record_from_the_bundle_alone`، `test_a_deleted_lfs_object_is_reported_by_verify` |

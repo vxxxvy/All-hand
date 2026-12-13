@@ -34,6 +34,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -418,7 +419,13 @@ def _gitmodules(repo: Path, ref: str, policy: Policy) -> dict[str, dict]:
 
 # ------------------------------------------------------------------ mirror
 def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expected_sha: str | None = None) -> dict:
-    """Create or refresh a mirror bundle of `source` under `dest`; return its evidence."""
+    """Create or refresh a mirror bundle of `source` under `dest`; return its evidence.
+
+    The refresh is staged: the new bundle is built and checked in a sibling directory and only swapped in when
+    every check has passed. A failure at any point — a fetch that worked and a submodule that did not, an
+    expected SHA that does not match — leaves the previous bundle exactly as it was, because nothing ever wrote
+    into it.
+    """
     policy = policy or Policy()
     _check_scheme(source, policy)
     if expected_sha and not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
@@ -426,22 +433,76 @@ def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expecte
     root = confine(dest, workroot)
     if root.exists() and any(root.iterdir()) and not (root / MARKER).is_file():
         raise MirrorError(f"المجلد {root.name} غير فارغ وليس مرآة أنشأتها هذه الأداة؛ لن أدهسه.")
-    root.mkdir(parents=True, exist_ok=True)
+    root.parent.mkdir(parents=True, exist_ok=True)
 
+    staging = root.parent / f".{root.name}.staging-{os.getpid()}-{time.monotonic_ns()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    try:
+        evidence = _build_bundle(staging, root if root.exists() else None, source, policy, expected_sha)
+        _swap_in(staging, root)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return evidence
+
+
+def _swap_in(staging: Path, root: Path) -> None:
+    """Replace the bundle with the staged one. The old directory is only removed once the new one is in place."""
+    if not root.exists():
+        os.replace(staging, root)
+        return
+    trash = root.parent / f".{root.name}.old-{os.getpid()}-{time.monotonic_ns()}"
+    os.replace(root, trash)
+    try:
+        os.replace(staging, root)
+    except BaseException:
+        os.replace(trash, root)  # put the previous bundle back: it is still complete
+        raise
+    shutil.rmtree(trash, ignore_errors=True)
+
+
+def _seed(previous: Path, staging: Path) -> Path | None:
+    """Carry the previous bundle into the staging directory (cheap hardlinks), so a refresh fetches, not re-copies."""
+    repo = staging / "repo.git"
+    prev_repo = previous / "repo.git" if previous else None
+    if prev_repo and prev_repo.is_dir():
+        _git(["clone", "--mirror", "--no-local", str(prev_repo), str(repo)], policy=Policy(allow_file=True))
+    for name in ("submodules", "lfs"):
+        src = previous / name if previous else None
+        if src and src.is_dir():
+            shutil.copytree(src, staging / name, copy_function=_link_or_copy, dirs_exist_ok=True)
+    return prev_repo
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
+
+
+def _build_bundle(root: Path, previous: Path | None, source: str, policy: Policy,
+                  expected_sha: str | None) -> dict:
+    """Build the whole bundle inside `root` (a staging directory) and return its evidence. Nothing outside it is touched."""
     gaps: list[str] = []
     repo = root / "repo.git"
+    prev_repo = _seed(previous, root) if previous else None
     if not repo.exists():
         _git(["clone", "--mirror", "--no-local", source, str(repo)], policy=policy)
     else:
         _git(["remote", "set-url", "origin", source], repo, policy=policy)
-        # No allow_fail here on purpose: a refresh that silently failed would leave the previous evidence looking
-        # fresh. The exception aborts the run and the previous bundle is left exactly as it was.
+        # No allow_fail on purpose: a refresh that silently failed would leave the previous evidence looking fresh.
         _git(["fetch", "--prune", "--tags", "--force", "origin", "+refs/*:refs/*"], repo, policy=policy)
 
     if _is_shallow(repo):
         raise MirrorError("المرآة shallow — سياق git التاريخي غير محفوظ؛ ارفض وقارن مع المصدر.")
     _fsck(repo, policy)
     head = _head_sha(repo, policy)
+    if expected_sha and head != expected_sha:
+        raise MirrorError(f"الـSHA المثبت {expected_sha} لا يطابق رأس المصدر {head}.")
 
     lfs_dir = root / "lfs"
     lfs_dir.mkdir(exist_ok=True)
@@ -456,7 +517,8 @@ def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expecte
         "tool": TOOL,
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "upstream": {"url": redact(source), "scheme": _scheme(source)},
-        "policy": {"schemes": list(policy.schemes()), "max_submodule_depth": policy.max_submodule_depth},
+        "policy": {"schemes": list(policy.schemes()), "max_submodule_depth": policy.max_submodule_depth,
+                   "egress_guard": "dns-check-only"},
         "commit": {"head": head, "expected": expected_sha,
                    "match": None if not expected_sha else head == expected_sha},
         "history": {"shallow": False, "commits": int(_out(_git(["rev-list", "--all", "--count"], repo,
@@ -467,8 +529,6 @@ def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expecte
         "submodules": subs,
         "gaps": gaps,
     }
-    if expected_sha and head != expected_sha:
-        raise MirrorError(f"الـSHA المثبت {expected_sha} لا يطابق رأس المصدر {head}.")
     evidence["digest"] = canonical_digest(evidence)
     (root / MARKER).write_text(json.dumps(evidence, ensure_ascii=False, indent=1), encoding="utf-8")
     return evidence
@@ -542,6 +602,12 @@ def _mirror_submodules(root: Path, repo: Path, source: str, policy: Policy, gaps
             if slug not in mirrored:
                 if not target.exists():
                     _git(["clone", "--mirror", "--no-local", resolved, str(target)], policy=policy)
+                else:
+                    # an existing submodule mirror must be refreshed too, or a project that moved to a newer
+                    # submodule commit would keep a mirror that cannot serve it
+                    _git(["remote", "set-url", "origin", resolved], target, policy=policy)
+                    _git(["fetch", "--prune", "--tags", "--force", "origin", "+refs/*:refs/*"], target,
+                         policy=policy)
                 info = _audit_mirror(target, policy)
                 mirrored[slug] = info
                 if info["shallow"]:
@@ -611,7 +677,19 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
                                                            target, policy=policy, allow_fail=True).returncode == 0)
         if not present:
             gaps.append(f"submodule_commit_missing:{entry['path']}:{entry['commit']}")
-        now["submodules"].append({"path": entry["path"], "commit": entry["commit"], "present": present})
+        # The pinned commit being present says nothing about the rest of that repository: re-audit it and compare
+        # with what the mirror recorded, so a shallow or truncated submodule mirror cannot pass a verify().
+        audit = _audit_mirror(target, policy) if (target and target.is_dir()) else {}
+        drift = []
+        for key in ("mirror_refs", "mirror_commits", "mirror_fsck", "mirror_shallow"):
+            if key in entry and audit.get(key.replace("mirror_", "")) != entry[key]:
+                drift.append(key)
+        if drift:
+            gaps.append(f"submodule_history_drift:{entry['path']}:{','.join(drift)}")
+        now["submodules"].append({"path": entry["path"], "commit": entry["commit"], "present": present,
+                                  "mirror_refs": audit.get("refs"), "mirror_commits": audit.get("commits"),
+                                  "mirror_fsck": audit.get("fsck"), "mirror_shallow": audit.get("shallow"),
+                                  "drift": drift})
     now["digest"] = canonical_digest(now)
     now["stored_digest"] = stored.get("digest")
     now["matches"] = now["digest"] == stored.get("digest")
@@ -622,7 +700,7 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
 
 
 # ------------------------------------------------------------------ restore (offline)
-def restore(bundle, work, *, workroot=None, policy: Policy | None = None) -> dict:
+def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: str | None = None) -> dict:
     """Rebuild a working tree from the bundle alone, with the network forbidden, and verify it.
 
     The upstream is never consulted: `GIT_ALLOW_PROTOCOL=file` is the only protocol left open, and every
@@ -640,19 +718,51 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None) -> dic
     _git(["clone", "--no-checkout", str(root / "repo.git"), str(target)],
          policy=Policy(**{**policy.__dict__, "allow_file": True}), env=offline)
 
-    # the tree has to exist before a submodule can be initialised into it
-    _git(["checkout", "--force", evidence["commit"]["head"]], target, policy=policy, allow_fail=True, env=offline)
+    # which commit this restore is for: HEAD unless the caller asked for a branch or tag of the mirror
+    commit = evidence["commit"]["head"]
+    if ref:
+        cp = _git(["rev-parse", "--verify", f"{ref}^{{commit}}"], root / "repo.git", policy=policy, allow_fail=True)
+        if cp.returncode != 0:
+            raise MirrorError(f"المرجع {ref} غير موجود في المرآة.")
+        commit = _out(cp)
+    _git(["checkout", "--force", commit], target, policy=policy, allow_fail=True, env=offline)
 
     # Trust boundary: the .gitmodules in the restored tree is upstream content. Every submodule it names must be
     # one this bundle mirrored, and its url must be the one recorded — otherwise a project could add a submodule
     # pointing anywhere (a file:// path outside the bundle included) and `git submodule update` would follow it.
+    #
+    # The record is selected by PATH + GITLINK COMMIT + NAME, never by name alone: the same submodule can be
+    # re-pointed between branches, so one name can hold several records and the restored commit decides which.
     tree_mods = _worktree_gitmodules(target, policy)
-    by_name = {(e.get("name") or e.get("path")): e for e in evidence.get("submodules", [])}
-    # A tree submodule is trusted only if the bundle holds its mirror: an entry the mirror recorded as a gap is
-    # exactly the case where git would otherwise fall back to the url in .gitmodules.
-    unknown = sorted(n for n in tree_mods if n not in by_name or not by_name[n].get("mirror"))
-    mismatched = sorted(n for n, v in tree_mods.items()
-                        if n in by_name and redact(v.get("url", "")) != by_name[n]["url"])
+    links = dict(_gitlinks(root / "repo.git", commit, policy))
+    by_path: dict[str, list[dict]] = {}
+    for e in evidence.get("submodules", []):
+        by_path.setdefault(e["path"], []).append(e)
+    configured: dict[str, dict] = {}
+    unknown: list[str] = []
+    mismatched: list[str] = []
+    for path, link in sorted(links.items()):
+        name = next((n for n, v in tree_mods.items() if v.get("path") == path), None)
+        if name is None:
+            unknown.append(path)
+            continue
+        candidates = [e for e in by_path.get(path, []) if e["commit"] == link]
+        exact = [e for e in candidates if (e.get("name") or e["path"]) == name]
+        pick = (exact or candidates or [None])[0]
+        # Trusted only if the bundle holds a mirror for THIS commit: an entry the mirror recorded as a gap is
+        # exactly the case where git would otherwise fall back to the url in .gitmodules.
+        if pick is None or not pick.get("mirror"):
+            unknown.append(f"{path}@{commit[:12]}")
+            continue
+        if redact(tree_mods[name].get("url", "")) != pick["url"]:
+            mismatched.append(f"{path} ({redact(tree_mods[name].get('url', ''))} ≠ {pick['url']})")
+            continue
+        local = (root / pick["mirror"]).resolve()
+        # keyed by the submodule NAME git uses, not by its path: they are allowed to differ
+        _git(["config", f"submodule.{name}.url", str(local)], target, policy=policy)
+        _git(["config", f"submodule.{name}.active", "true"], target, policy=policy)
+        _git(["config", f"submodule.{name}.update", "checkout"], target, policy=policy)
+        configured[name] = pick
     if unknown or mismatched:
         raise MirrorError(
             "الاستعادة رفضت .gitmodules في الشجرة: "
@@ -660,28 +770,18 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None) -> dic
             + ("عناوين لا تطابق السجل: " + ", ".join(mismatched) + "." if mismatched else "")
             + " لا تُتبع عناوين المصدر الأصلي.")
 
-    configured: dict[str, dict] = {}
-    for name, entry in by_name.items():
-        if not entry.get("mirror"):
-            continue
-        local = (root / entry["mirror"]).resolve()
-        # keyed by the submodule NAME git uses, not by its path: they are allowed to differ
-        _git(["config", f"submodule.{name}.url", str(local)], target, policy=policy)
-        _git(["config", f"submodule.{name}.active", "true"], target, policy=policy)
-        _git(["config", f"submodule.{name}.update", "checkout"], target, policy=policy)
-        configured[name] = entry
-
     # --init only: a recursive walk would descend into nested .gitmodules that this bundle never mirrored
     sub = _git(["submodule", "update", "--init"], target, policy=policy, allow_fail=True, env=offline)
 
     lfs = _materialise_lfs(target, root / "lfs" / "objects")
-    return _verify_restore(target, evidence, sub, policy, lfs, root)
+    return _verify_restore(target, evidence, sub, policy, lfs, root,
+                           sorted(configured.values(), key=lambda e: e["path"]), commit)
 
 
 def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProcess, policy: Policy,
-                    lfs: dict, bundle_root: Path) -> dict:
+                    lfs: dict, bundle_root: Path, used: list[dict], commit: str) -> dict:
     head = _out(_git(["rev-parse", "HEAD"], target, policy=policy, allow_fail=True))
-    want = evidence["commit"]["head"]
+    want = commit
     out_refs: dict[str, str] = {}
     for line in _out(_git(["for-each-ref", "--format=%(refname) %(objectname)"], target, policy=policy,
                           allow_fail=True)).splitlines():
@@ -715,9 +815,7 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
 
     subs = []
     bundle_abs = Path(bundle_root).resolve()
-    for entry in evidence.get("submodules", []):
-        if not entry.get("mirror"):
-            continue
+    for entry in used:
         cp = _git(["submodule", "status", entry["path"]], target, policy=policy, allow_fail=True)
         line = (cp.stdout or "").rstrip("\n")  # the leading flag IS the answer: never strip it
         flag = line[:1]
@@ -839,6 +937,7 @@ def main(argv=None) -> int:
     r.add_argument("bundle")
     r.add_argument("work")
     r.add_argument("--workroot", default=None)
+    r.add_argument("--ref", default=None, help="فرع أو وسم أو SHA داخل المرآة (الافتراضي رأس المصدر)")
     a = ap.parse_args(argv)
 
     policy = Policy(allow_file=bool(getattr(a, "allow_file", False)))
@@ -853,7 +952,7 @@ def main(argv=None) -> int:
             res = verify(a.bundle, workroot=a.workroot, policy=policy)
             print(json.dumps(res, ensure_ascii=False))
             return 0 if res["matches"] and not res["gaps"] else 1
-        res = restore(a.bundle, a.work, workroot=a.workroot, policy=policy)
+        res = restore(a.bundle, a.work, workroot=a.workroot, policy=policy, ref=a.ref)
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res["ok"] else 1
     except MirrorError as e:

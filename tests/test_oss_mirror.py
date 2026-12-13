@@ -602,3 +602,123 @@ def test_a_submodule_pointing_at_an_internal_address_is_refused(tmp_path):
     assert any(g.startswith("submodule_scheme:") or "وجهة غير عامة" in g for g in ev["gaps"]), ev["gaps"]
     assert ev["submodules"] == [] or ev["submodules"][0]["present"] is False
 
+
+# ================================================================ second review round (PR #536)
+def _two_branch_world(tmp_path):
+    """The same submodule NAME and PATH, pointing at a different repository on each branch."""
+    root = tmp_path / "twobranch"
+    root.mkdir()
+    one = _init(root / "lib-one")
+    _commit(one, "one", {"which.txt": "one\n"})
+    two = _init(root / "lib-two")
+    _commit(two, "two", {"which.txt": "two\n"})
+    up = _init(root / "up")
+    _commit(up, "base", {"README.md": "up\n"})
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "../lib-one", "vendor/lib", cwd=up)
+    _git("commit", "-q", "-m", "lib -> one", cwd=up)
+    main_head = _git("rev-parse", "HEAD", cwd=up).stdout.strip()
+    _git("branch", "alt", cwd=up)
+    _git("checkout", "-q", "alt", cwd=up)
+    _git("rm", "-q", "-f", "vendor/lib", cwd=up)
+    shutil.rmtree(up / "vendor", ignore_errors=True)
+    shutil.rmtree(up / ".git" / "modules", ignore_errors=True)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "../lib-two", "vendor/lib", cwd=up)
+    _git("commit", "-q", "-m", "lib -> two", cwd=up)
+    alt_head = _git("rev-parse", "HEAD", cwd=up).stdout.strip()
+    _git("checkout", "-q", "main", cwd=up)
+    return {"root": root, "up": up, "one": one, "two": two, "main": main_head, "alt": alt_head}
+
+
+def test_each_branch_is_restored_with_its_own_submodule_record(tmp_path):
+    """[HIGH] 1 (round 2): records were collapsed into a dict keyed by name, so one branch's record served both."""
+    w = _two_branch_world(tmp_path)
+    ev = M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    assert ev["gaps"] == [], ev["gaps"]
+    # two records for one name, one per gitlink commit
+    assert len([e for e in ev["submodules"] if e["path"] == "vendor/lib"]) == 2
+
+    for gone in ("up", "one", "two"):
+        shutil.move(str(w[gone]), str(w["root"] / (gone + "-gone")))
+
+    b_main = M.restore(tmp_path / "bundle", tmp_path / "w-main", workroot=tmp_path, policy=_policy(), ref="main")
+    b_alt = M.restore(tmp_path / "bundle", tmp_path / "w-alt", workroot=tmp_path, policy=_policy(), ref="alt")
+    assert b_main["ok"] is True and b_alt["ok"] is True, (b_main, b_alt)
+    assert b_main["head"] == w["main"] and b_alt["head"] == w["alt"]
+    assert (tmp_path / "w-main" / "vendor" / "lib" / "which.txt").read_text(encoding="utf-8") == "one\n"
+    assert (tmp_path / "w-alt" / "vendor" / "lib" / "which.txt").read_text(encoding="utf-8") == "two\n"
+    assert b_main["submodules"][0]["origin_in_bundle"] is True
+    assert b_alt["submodules"][0]["origin_in_bundle"] is True
+    # and they came from two different mirrors, not one
+    assert b_main["submodules"][0]["origin"] != b_alt["submodules"][0]["origin"]
+
+
+def test_restoring_a_ref_the_mirror_does_not_have_is_refused(tmp_path):
+    w = _two_branch_world(tmp_path)
+    M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(tmp_path / "bundle", tmp_path / "w", workroot=tmp_path, policy=_policy(), ref="nope")
+    assert "غير موجود" in str(e.value)
+
+
+def test_a_second_mirror_run_picks_up_a_new_submodule_commit(world, tmp_path):
+    """[HIGH] 2 (round 2): an existing submodule mirror was never refreshed, so a moved submodule became a gap."""
+    first = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    sub_mirror = tmp_path / "bundle" / first["submodules"][0]["mirror"]
+
+    new_lib = _commit(world["sub"], "lib v3", {"lib.py": "VERSION = 3\n"})
+    _git("-C", str(world["up"] / "vendor" / "sub"), "fetch", "-q", "origin", cwd=world["up"])
+    _git("checkout", "-q", new_lib, cwd=world["up"] / "vendor" / "sub")
+    _git("add", "vendor/sub", cwd=world["up"])
+    _git("commit", "-q", "-m", "bump the submodule", cwd=world["up"])
+
+    second = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    commits = {e["commit"] for e in second["submodules"]}
+    assert new_lib in commits, second["submodules"]  # the branch still pins the old commit, so both are recorded
+    assert second["gaps"] == [], second["gaps"]
+    assert _git("cat-file", "-e", new_lib + "^{commit}", cwd=sub_mirror, check=False).returncode == 0
+
+    shutil.move(str(world["up"]), str(world["root"] / "up-gone"))
+    shutil.move(str(world["sub"]), str(world["root"] / "sub-gone"))
+    res = M.restore(tmp_path / "bundle", tmp_path / "restored", workroot=tmp_path, policy=_policy())
+    assert res["ok"] is True, res
+    assert (tmp_path / "restored" / "vendor" / "sub" / "lib.py").read_text(encoding="utf-8") == "VERSION = 3\n"
+
+
+def test_verify_catches_a_submodule_mirror_that_lost_history(world, tmp_path):
+    """[HIGH] 3 (round 2): verify() only checked the pinned commit exists, so lost history passed."""
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    sub = tmp_path / "bundle" / ev["submodules"][0]["mirror"]
+    _git("update-ref", "-d", "refs/tags/lib-1.0", cwd=sub)  # the pinned commit is still there
+    assert _git("cat-file", "-e", ev["submodules"][0]["commit"] + "^{commit}", cwd=sub, check=False).returncode == 0
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("submodule_history_drift") for g in res["gaps"]), res["gaps"]
+
+
+def test_verify_catches_a_submodule_mirror_marked_shallow(world, tmp_path):
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    sub = tmp_path / "bundle" / ev["submodules"][0]["mirror"]
+    (sub / "shallow").write_text("0" * 40 + "\n", encoding="utf-8")
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any("submodule_history_drift" in g and "shallow" in g for g in res["gaps"]), res["gaps"]
+
+
+def test_a_late_failure_leaves_the_previous_bundle_untouched(world, tmp_path):
+    """[HIGH] 4 (round 2): a fetch that succeeded before a later failure left repo.git changed under old evidence."""
+    first = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    marker_before = (tmp_path / "bundle" / M.MARKER).read_text(encoding="utf-8")
+    repo_head_before = _git("rev-parse", "HEAD", cwd=tmp_path / "bundle" / "repo.git").stdout.strip()
+
+    _commit(world["up"], "upstream moved", {"late.txt": "late\n"})
+    # the fetch inside the run will now succeed; the expected_sha check fails afterwards
+    with pytest.raises(M.MirrorError):
+        M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy(), expected_sha=first["commit"]["head"])
+
+    assert (tmp_path / "bundle" / M.MARKER).read_text(encoding="utf-8") == marker_before
+    assert _git("rev-parse", "HEAD", cwd=tmp_path / "bundle" / "repo.git").stdout.strip() == repo_head_before
+    assert M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())["matches"] is True
+    # no staging or trash directories left behind
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".bundle.")]
+    assert leftovers == [], leftovers
+
