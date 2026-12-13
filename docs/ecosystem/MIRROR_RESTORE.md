@@ -25,6 +25,7 @@
 python -m app.oss_mirror mirror <source> <dest> [--expected-sha <40hex>] [--allow-file]
 python -m app.oss_mirror verify <dest>
 python -m app.oss_mirror restore <dest> <work> [--ref <branch|tag|sha>]
+python -m app.oss_mirror recover <dest>          # بعد انقطاع أثناء الاستبدال
 ```
 
 `restore --ref` يستعيد فرعًا أو وسمًا من المرآة لا رأس المصدر فقط. ومقاليد الـsubmodules تُختار بـ(المسار،
@@ -48,6 +49,8 @@ gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى 
 | سلامة مرآة submodule | `shallow` مرفوض، `fsck --strict`، وعدد المراجع والـcommits مسجّل في السجل | `submodule_shallow` / `submodule_fsck_failed` |
 | تحديث مرآة قائمة | فشل `fetch` يوقف العملية ولا يُنتج سجلًا يوحي بالنجاح | استثناء، والسجل السابق يبقى كما هو |
 | ذرّية التحديث | البناء يجري في مجلد staging ثم يُستبدل بعد نجاح كل الفحوص | فشل متأخر (بعد نجاح `fetch`) لا يغيّر الحزمة السابقة |
+| هوية سجل submodule | (المسار، gitlink commit، الاسم، العنوان) — والتباس ⇒ رفض | سجلان لنفس gitlink من مصدرين يبقيان منفصلين |
+| الانقطاع أثناء الاستبدال | `recover` يعيد نسخة سليمة، ويرفض غير السليمة | `.<name>.old-*` لا يُعتمد إلا بعد فحص |
 | تحديث مرايا submodules | كل مرآة قائمة تُحدَّث من مصدرها، ثم تُفحص كالأصل | commit جديد غير موجود ⇒ لا يُسجّل مرآة قديمة كأنها محدثة |
 
 `lfs.verified` لا يعني «الأداة قالت نعم»: يعني أن كل oid له ملف بحجمه المعلن **وأن `sha256` للملف يساوي الـoid** —
@@ -70,8 +73,10 @@ gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى 
 4. الإعداد يُكتب بمفتاح **الاسم** (`submodule.<name>.url`) لا بالمسار: git يفتح الإعداد بالاسم، والمسار قد يختلف عنه.
 5. `submodule update --init` بلا `--recursive`، فلا يُتبع `.gitmodules` متداخل لم تُرآه الحزمة.
 6. بعد التهيئة يُفحص `remote.origin.url` لكل submodule ويجب أن يكون **داخل الحزمة**؛ أي مصدر آخر يُفشل الاستعادة.
-7. السجل المستخدم للاستعادة يُختار بـ(المسار، gitlink commit، الاسم): استعادة `--ref alt` تختار سجل الفرع
-   `alt` حتى لو حمل الاسم نفسه عنوانًا مختلفًا هناك.
+7. السجل المستخدم للاستعادة يُختار بأربعة أجزاء معًا: (المسار، gitlink commit، الاسم، العنوان). الاسم نفسه قد
+   يشير إلى مستودعين مختلفين على فرعين، والـgitlink قد يتطابق أيضًا — فاختيار جزء ناقص يختار مرآة الخصم.
+   لا يوجد اختيار «الأقرب»: إن لم يوجد سجل واحد مطابق تمامًا تُرفض الاستعادة، والتباس سجلين متطابقين يُرفض قبل
+   أي clone (`_assert_evidence_consistent`).
 
 ثم يُعاد التحقق من:
 
@@ -94,8 +99,11 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **موضع ملفات LFS**: تبقى في الحزمة (هي الأرشيف). شجرة الاستعادة كاملة، لكن الحزمة تبقى مصدر الوسائط؛
   `verify` يثبت أنها ما زالت فيها.
 - **لا تشغيل لكود المشروع**: لا checkout وقت المرآة، لا hooks، لا build.
-- **ذرّية التحديث**: الحزمة الجديدة تُبنى وتُفحص في `<dest>` مؤقت شقيق ثم تُستبدل بـ`os.replace`. فشل في أي
-  مرحلة — بما فيها فشل بعد `fetch` ناجح — يترك الحزمة السابقة كاملة، ولا يترك مجلدات staging خلفه.
+- **ذرّية التحديث — قابلة للاستعادة، لا ذرّية**: الحزمة الجديدة تُبنى وتُفحص في مجلد شقيق ثم تُستبدل برنيمتين.
+  بين الرنيمتين **المسار غير موجود**، وانقطاع هناك يترك الحزمة السابقة في `.<name>.old-*`. عند التشغيل التالي
+  (أو بأمر `recover`) يُعاد النسخ **بعد** فحص: السجل يطابق بصمته، ورأس المستودع يطابق المسجّل، و`fsck` سليم،
+  والمستودع غير shallow. نسخة غير سليمة لا تُعتمد. هذا ما يستطيعه الكود، والتوثيق لا يسمّي الاستبدال atomic.
+  فشل أثناء البناء نفسه لا يمسّ الحزمة الحالية إطلاقًا.
 - **`verify` يعيد فحص تاريخ submodules**: لا يكتفي بوجود الـcommit المثبّت، بل يعيد `shallow` و`fsck` وعدد
   المراجع والـcommits ويقارنها بما سُجّل (`submodule_history_drift`).`
 - **الوجهة الشبكية والأداة ليست جاهزة للاستيراد الحقيقي**: سجل الإثبات يسجّل `egress_guard: "dns-check-only"`.
@@ -160,4 +168,9 @@ $ python -m app.oss_mirror restore bundle restored
 | تحديث submodule بين تشغيلين | `test_a_second_mirror_run_picks_up_a_new_submodule_commit` |
 | تلف تاريخ submodule | `test_verify_catches_a_submodule_mirror_that_lost_history`، `test_verify_catches_a_submodule_mirror_marked_shallow` |
 | فشل متأخر في التحديث | `test_a_late_failure_leaves_the_previous_bundle_untouched` |
+| gitlink واحد ومصدران | `test_one_gitlink_two_sources_keeps_two_records_and_restores_each_branch` |
+| التباس السجلات | `test_an_ambiguous_record_set_refuses_the_restore_without_touching_any_source`، `test_a_record_with_a_changed_url_still_refuses` |
+| الانقطاع بين الرنيمتين | `test_recovery_after_a_crash_between_the_two_renames`، `test_a_leftover_bundle_is_restored_by_the_next_mirror_run` |
+| رفض النسخة غير السليمة | `test_recovery_refuses_an_unsound_leftover`، `test_recovery_refuses_a_leftover_whose_record_does_not_match_its_content` |
+| فشل رنيمة staging | `test_a_failed_second_rename_puts_the_previous_bundle_back`، `test_a_successful_refresh_leaves_no_staging_or_trash_directories` |
 | Evidence | `test_verify_rederives_the_record_from_the_bundle_alone`، `test_a_deleted_lfs_object_is_reported_by_verify` |

@@ -722,3 +722,175 @@ def test_a_late_failure_leaves_the_previous_bundle_untouched(world, tmp_path):
     leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".bundle.")]
     assert leftovers == [], leftovers
 
+
+# ================================================================ third review round (PR #536)
+def _same_gitlink_two_sources(tmp_path):
+    """Same submodule name, path AND gitlink commit, but two different source repositories.
+
+    lib-b is a clone of lib-a, so both keep the identical commit sha — which is exactly the collision the
+    (path, commit) key could not tell apart.
+    """
+    root = tmp_path / "collide"
+    root.mkdir()
+    a = _init(root / "lib-a")
+    _commit(a, "lib", {"which.txt": "same content\n"})
+    b = root / "lib-b"
+    _git("clone", "-q", str(a), str(b))
+    _git("config", "user.name", "T", cwd=b)
+    _git("config", "user.email", "t@example.com", cwd=b)
+    assert _git("rev-parse", "HEAD", cwd=a).stdout == _git("rev-parse", "HEAD", cwd=b).stdout
+
+    up = _init(root / "up")
+    _commit(up, "base", {"README.md": "up\n"})
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "../lib-a", "vendor/lib", cwd=up)
+    _git("commit", "-q", "-m", "lib <- a", cwd=up)
+    main_head = _git("rev-parse", "HEAD", cwd=up).stdout.strip()
+
+    _git("branch", "alt", cwd=up)
+    _git("checkout", "-q", "alt", cwd=up)
+    # same path, same name, same gitlink sha — only the recorded url changes
+    _git("config", "-f", ".gitmodules", "submodule.vendor/lib.url", "../lib-b", cwd=up)
+    _git("add", ".gitmodules", cwd=up)
+    _git("commit", "-q", "-m", "lib <- b (same commit)", cwd=up)
+    alt_head = _git("rev-parse", "HEAD", cwd=up).stdout.strip()
+    _git("checkout", "-q", "main", cwd=up)
+    assert _git("ls-tree", "HEAD", "vendor/lib", cwd=up).stdout.split()[2] == \
+           _git("ls-tree", alt_head, "vendor/lib", cwd=up).stdout.split()[2]
+    return {"root": root, "up": up, "a": a, "b": b, "main": main_head, "alt": alt_head}
+
+
+def test_one_gitlink_two_sources_keeps_two_records_and_restores_each_branch(tmp_path):
+    """[HIGH] 1 (round 3): (path, commit) merged two different sources into one record."""
+    w = _same_gitlink_two_sources(tmp_path)
+    ev = M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    assert ev["gaps"] == [], ev["gaps"]
+    records = [e for e in ev["submodules"] if e["path"] == "vendor/lib"]
+    assert len(records) == 2, records
+    assert {e["url"] for e in records} == {"../lib-a", "../lib-b"}
+    assert len({e["mirror"] for e in records}) == 2
+    assert len({e["commit"] for e in records}) == 1  # same gitlink, deliberately
+
+    for gone in ("up", "a", "b"):
+        shutil.move(str(w[gone]), str(w["root"] / (gone + "-gone")))
+
+    r_main = M.restore(tmp_path / "bundle", tmp_path / "w-main", workroot=tmp_path, policy=_policy(), ref="main")
+    r_alt = M.restore(tmp_path / "bundle", tmp_path / "w-alt", workroot=tmp_path, policy=_policy(), ref="alt")
+    assert r_main["ok"] is True and r_alt["ok"] is True, (r_main, r_alt)
+    origin_main = r_main["submodules"][0]["origin"]
+    origin_alt = r_alt["submodules"][0]["origin"]
+    assert origin_main != origin_alt  # each branch used its own mirror
+    assert r_main["submodules"][0]["origin_in_bundle"] is True
+    assert r_alt["submodules"][0]["origin_in_bundle"] is True
+    # and each mirror is the one recorded for that branch's url
+    by_url = {e["url"]: e["mirror"] for e in records}
+    assert origin_main.endswith(by_url["../lib-a"])
+    assert origin_alt.endswith(by_url["../lib-b"])
+
+
+def test_an_ambiguous_record_set_refuses_the_restore_without_touching_any_source(tmp_path):
+    """[HIGH] 1 (round 3): no heuristic pick — two equally good records must stop the restore."""
+    w = _same_gitlink_two_sources(tmp_path)
+    M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    marker = tmp_path / "bundle" / M.MARKER
+    evidence = json.loads(marker.read_text(encoding="utf-8"))
+    twin = json.loads(json.dumps([e for e in evidence["submodules"] if e["url"] == "../lib-a"][0]))
+    evidence["submodules"].append(twin)  # a second, identical record: nothing can tell them apart
+    marker.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(tmp_path / "bundle", tmp_path / "w", workroot=tmp_path, policy=_policy(), ref="main")
+    assert "التباس" in str(e.value)
+    assert not (tmp_path / "w").exists() or not any((tmp_path / "w").iterdir())
+
+
+def test_a_record_with_a_changed_url_still_refuses(tmp_path):
+    """The near-miss case stays a refusal, as it was in round 2."""
+    w = _same_gitlink_two_sources(tmp_path)
+    M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    marker = tmp_path / "bundle" / M.MARKER
+    evidence = json.loads(marker.read_text(encoding="utf-8"))
+    for e in evidence["submodules"]:
+        if e["url"] == "../lib-a":
+            e["url"] = "../somewhere-else"  # only one record moves: the set stays consistent, the tree matches none
+    marker.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(tmp_path / "bundle", tmp_path / "w", workroot=tmp_path, policy=_policy(), ref="main")
+    assert "عناوين لا تطابق السجل" in str(e.value)
+
+
+def test_recovery_after_a_crash_between_the_two_renames(world, tmp_path):
+    """[MEDIUM] 2 (round 3): the swap is recoverable, not atomic — and recovery puts the old bundle back."""
+    first = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    trash = tmp_path / ".bundle.old-crash"
+    os.replace(bundle, trash)  # exactly the state a crash between the two renames leaves
+
+    out = M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert out["action"] == "restored"
+    assert out["digest"] == first["digest"]
+    assert M.verify(bundle, workroot=tmp_path, policy=_policy())["matches"] is True
+    assert not trash.exists()
+
+
+def test_a_leftover_bundle_is_restored_by_the_next_mirror_run(world, tmp_path):
+    first = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    os.replace(bundle, tmp_path / ".bundle.old-crash")
+    second = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    assert second["digest"] == first["digest"]
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".bundle.")] == []
+
+
+def test_recovery_refuses_an_unsound_leftover(world, tmp_path):
+    """An incomplete copy is never adopted, even if it is the only thing left."""
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    broken = tmp_path / ".bundle.old-broken"
+    os.replace(bundle, broken)
+    (broken / M.MARKER).unlink()  # no record: cannot be trusted
+    with pytest.raises(M.MirrorError) as e:
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert "نسخة سليمة" in str(e.value)
+    assert not bundle.exists()
+
+
+def test_recovery_refuses_a_leftover_whose_record_does_not_match_its_content(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    broken = tmp_path / ".bundle.old-tampered"
+    os.replace(bundle, broken)
+    evidence = json.loads((broken / M.MARKER).read_text(encoding="utf-8"))
+    evidence["commit"]["head"] = "0" * 40  # the record no longer hashes to its own digest
+    (broken / M.MARKER).write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(M.MirrorError):
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert not bundle.exists()
+
+
+def test_a_failed_second_rename_puts_the_previous_bundle_back(world, tmp_path, monkeypatch):
+    """[MEDIUM] 2 (round 3): the failure mode the old code left behind: no path, old bundle only in trash."""
+    first = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    real = M.os.replace
+
+    def fake(src, dst):
+        if str(dst) == str(bundle) and ".staging-" in str(src):
+            raise OSError("simulated crash while moving the staged bundle in")
+        return real(src, dst)
+
+    monkeypatch.setattr(M.os, "replace", fake)
+    with pytest.raises(OSError):
+        M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    monkeypatch.undo()
+
+    assert bundle.is_dir()
+    assert json.loads((bundle / M.MARKER).read_text(encoding="utf-8"))["digest"] == first["digest"]
+    assert M.verify(bundle, workroot=tmp_path, policy=_policy())["matches"] is True
+
+
+def test_a_successful_refresh_leaves_no_staging_or_trash_directories(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    _commit(world["up"], "moved", {"m.txt": "m\n"})
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".bundle.")] == []
+

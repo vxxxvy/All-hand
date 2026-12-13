@@ -434,6 +434,12 @@ def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expecte
     if root.exists() and any(root.iterdir()) and not (root / MARKER).is_file():
         raise MirrorError(f"المجلد {root.name} غير فارغ وليس مرآة أنشأتها هذه الأداة؛ لن أدهسه.")
     root.parent.mkdir(parents=True, exist_ok=True)
+    if _stale_dirs(root):
+        # a previous run may have died between the two renames of _swap_in (or left a staging directory behind)
+        try:
+            recover(root, workroot=root.parent, policy=policy)
+        except MirrorError as e:
+            raise MirrorError(f"تعذّر استعادة الحزمة السابقة: {e}") from None
 
     staging = root.parent / f".{root.name}.staging-{os.getpid()}-{time.monotonic_ns()}"
     if staging.exists():
@@ -449,7 +455,13 @@ def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expecte
 
 
 def _swap_in(staging: Path, root: Path) -> None:
-    """Replace the bundle with the staged one. The old directory is only removed once the new one is in place."""
+    """Replace the bundle with the staged one, in two renames.
+
+    Recoverable, not atomic: between the two renames the path does not exist, and a crash there leaves the
+    previous bundle in a `.<name>.old-*` directory. The next run calls _recover_bundle() and puts a sound copy
+    back; an unsound one is never adopted. That is the guarantee this code can make, and the docs say exactly
+    that instead of calling the swap atomic.
+    """
     if not root.exists():
         os.replace(staging, root)
         return
@@ -458,9 +470,58 @@ def _swap_in(staging: Path, root: Path) -> None:
     try:
         os.replace(staging, root)
     except BaseException:
-        os.replace(trash, root)  # put the previous bundle back: it is still complete
+        if not root.exists() and trash.exists():
+            os.replace(trash, root)  # put the previous bundle back: it is still complete
         raise
     shutil.rmtree(trash, ignore_errors=True)
+
+
+def _bundle_is_sound(path: Path, policy: Policy) -> bool:
+    """A copy worth recovering: a record that hashes to its own digest, and a repository that is not shallow or broken."""
+    try:
+        evidence = json.loads((path / MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if evidence.get("schema") != SCHEMA:
+        return False
+    if evidence.get("digest") != canonical_digest(evidence):
+        return False
+    repo = path / "repo.git"
+    if not repo.is_dir() or _is_shallow(repo):
+        return False
+    try:
+        _fsck(repo, policy)
+        head = _head_sha(repo, policy)
+    except MirrorError:
+        return False
+    return head == (evidence.get("commit") or {}).get("head")
+
+
+def _stale_dirs(root: Path) -> list[Path]:
+    found = list(root.parent.glob(f".{root.name}.old-*")) + list(root.parent.glob(f".{root.name}.staging-*"))
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def recover(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
+    """Repair a bundle left behind by an interrupted swap; returns what was done, and never adopts an unsound copy."""
+    policy = policy or Policy(allow_file=True)
+    root = confine(bundle, workroot) if workroot else Path(bundle).resolve()
+    if root.exists() and (root / MARKER).is_file():
+        for d in _stale_dirs(root):
+            shutil.rmtree(d, ignore_errors=True)
+        return {"action": "none", "reason": "الحزمة موجودة وسليمة"}
+    if root.exists():
+        return {"action": "none", "reason": "المسار موجود بلا سجل إثبات؛ لن ألمسه"}
+    for cand in _stale_dirs(root):
+        if _bundle_is_sound(cand, policy):
+            os.replace(cand, root)
+            for d in _stale_dirs(root):
+                shutil.rmtree(d, ignore_errors=True)
+            return {"action": "restored", "from": cand.name, "digest": load_evidence(root).get("digest")}
+    stale = _stale_dirs(root)
+    if stale:
+        raise MirrorError("الحزمة مفقودة، ولا نسخة سليمة بين المتبقيات: " + ", ".join(p.name for p in stale))
+    raise MirrorError("لا حزمة في المسار ولا شيء لاستعادته.")
 
 
 def _seed(previous: Path, staging: Path) -> Path | None:
@@ -575,17 +636,19 @@ def _mirror_submodules(root: Path, repo: Path, source: str, policy: Policy, gaps
             if not url:
                 gaps.append(f"submodule_url_unknown:{path}@{ref}")
                 continue
-            key = (path, commit)
+            # Identity is (path, gitlink commit, name, url), never (path, commit) alone: the same gitlink can
+            # legitimately point at two different repositories under the same name and path, and merging those
+            # records would let a restore pick the other branch's source.
+            key = (path, commit, name or path, redact(url))
             if key in seen:
-                if seen[key]["name"] != name:
-                    # the same gitlink reached under two names: refuse to guess which one the restore should use
-                    gaps.append(f"submodule_name_ambiguous:{path}:{seen[key]['name']}|{name}")
                 seen[key].setdefault("refs", []).append(ref)
                 continue
             record = {"path": path, "name": name, "url": redact(url), "commit": commit,
                       "refs": [ref], "mirror": None, "present": False}
             seen[key] = record
             out.append(record)
+            # A different url for the same (path, commit, name) is legitimate upstream content — two branches,
+            # two sources — so both records are kept and the restored tree decides between them.
             if policy.max_submodule_depth < 1:
                 gaps.append(f"submodule_not_mirrored:{path}")
                 continue
@@ -709,6 +772,7 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
     policy = policy or Policy(allow_file=True)
     root = confine(bundle, workroot) if workroot else Path(bundle).resolve()
     evidence = load_evidence(root)
+    _assert_evidence_consistent(evidence)  # refuse a contradictory record before any work is done
     target = confine(work, workroot) if workroot else Path(work).resolve()
     if target.exists() and any(target.iterdir()):
         raise MirrorError(f"مجلد الاستعادة {target.name} غير فارغ.")
@@ -741,21 +805,30 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
     configured: dict[str, dict] = {}
     unknown: list[str] = []
     mismatched: list[str] = []
+    ambiguous: list[str] = []
     for path, link in sorted(links.items()):
         name = next((n for n, v in tree_mods.items() if v.get("path") == path), None)
         if name is None:
             unknown.append(path)
             continue
-        candidates = [e for e in by_path.get(path, []) if e["commit"] == link]
-        exact = [e for e in candidates if (e.get("name") or e["path"]) == name]
-        pick = (exact or candidates or [None])[0]
-        # Trusted only if the bundle holds a mirror for THIS commit: an entry the mirror recorded as a gap is
-        # exactly the case where git would otherwise fall back to the url in .gitmodules.
-        if pick is None or not pick.get("mirror"):
-            unknown.append(f"{path}@{commit[:12]}")
+        # Exactly one record must match all four parts. A near miss is never followed by a guess: an ambiguous
+        # or unmatched submodule refuses the restore instead of picking the other branch's source.
+        tree_url = redact(tree_mods[name].get("url", ""))
+        exact = [e for e in by_path.get(path, [])
+                 if e["commit"] == link and (e.get("name") or e["path"]) == name and e["url"] == tree_url]
+        if len(exact) != 1:
+            if len(exact) > 1:
+                ambiguous.append(f"{path}@{commit[:12]}")
+            elif any(e["commit"] == link for e in by_path.get(path, [])):
+                mismatched.append(f"{path} ({tree_url})")
+            else:
+                unknown.append(f"{path}@{commit[:12]}")
             continue
-        if redact(tree_mods[name].get("url", "")) != pick["url"]:
-            mismatched.append(f"{path} ({redact(tree_mods[name].get('url', ''))} ≠ {pick['url']})")
+        pick = exact[0]
+        # Trusted only if the bundle holds a mirror for THIS commit and url: an entry the mirror recorded as a
+        # gap is exactly the case where git would otherwise fall back to the url in .gitmodules.
+        if not pick.get("mirror"):
+            unknown.append(f"{path}@{commit[:12]}")
             continue
         local = (root / pick["mirror"]).resolve()
         # keyed by the submodule NAME git uses, not by its path: they are allowed to differ
@@ -763,12 +836,13 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
         _git(["config", f"submodule.{name}.active", "true"], target, policy=policy)
         _git(["config", f"submodule.{name}.update", "checkout"], target, policy=policy)
         configured[name] = pick
-    if unknown or mismatched:
+    if unknown or mismatched or ambiguous:
         raise MirrorError(
             "الاستعادة رفضت .gitmodules في الشجرة: "
             + ("submodules غير موجودة في الحزمة: " + ", ".join(unknown) + ". " if unknown else "")
-            + ("عناوين لا تطابق السجل: " + ", ".join(mismatched) + "." if mismatched else "")
-            + " لا تُتبع عناوين المصدر الأصلي.")
+            + ("عناوين لا تطابق السجل: " + ", ".join(mismatched) + ". " if mismatched else "")
+            + ("التباس في السجلات: " + ", ".join(ambiguous) + ". " if ambiguous else "")
+            + "لا تُتبع عناوين المصدر الأصلي، ولا يُخمَّن سجل عند التباس.")
 
     # --init only: a recursive walk would descend into nested .gitmodules that this bundle never mirrored
     sub = _git(["submodule", "update", "--init"], target, policy=policy, allow_fail=True, env=offline)
@@ -846,6 +920,17 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
         "submodule_update_exit": sub.returncode,
         "network_allowed": False,
     }
+
+
+def _assert_evidence_consistent(evidence: dict) -> None:
+    """A record set that describes two different things as the same is refused before anything is cloned."""
+    seen: dict[tuple, int] = {}
+    for i, e in enumerate(evidence.get("submodules", [])):
+        key = (e.get("path"), e.get("commit"), e.get("name") or e.get("path"), e.get("url"))
+        if key in seen:
+            raise MirrorError(
+                f"التباس في السجلات: {e.get('path')}@{str(e.get('commit'))[:12]} مسجّل مرتين بلا ما يميّزه.")
+        seen[key] = i
 
 
 def _worktree_gitmodules(target: Path, policy: Policy) -> dict[str, dict]:
@@ -933,6 +1018,9 @@ def main(argv=None) -> int:
     v = sub.add_parser("verify")
     v.add_argument("bundle")
     v.add_argument("--workroot", default=None)
+    rc = sub.add_parser("recover")
+    rc.add_argument("bundle")
+    rc.add_argument("--workroot", default=None)
     r = sub.add_parser("restore")
     r.add_argument("bundle")
     r.add_argument("work")
@@ -948,6 +1036,9 @@ def main(argv=None) -> int:
                               len(ev["history"]["refs"]), "lfs": len(ev["lfs"]["objects"]),
                               "submodules": len(ev["submodules"]), "gaps": ev["gaps"]}, ensure_ascii=False))
             return 1 if ev["gaps"] else 0
+        if a.cmd == "recover":
+            print(json.dumps(recover(a.bundle, workroot=a.workroot, policy=policy), ensure_ascii=False))
+            return 0
         if a.cmd == "verify":
             res = verify(a.bundle, workroot=a.workroot, policy=policy)
             print(json.dumps(res, ensure_ascii=False))
