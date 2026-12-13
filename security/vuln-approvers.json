@@ -1,0 +1,4 @@
+{
+  "_doc": "Humans who may approve a vulnerability exception (docs/security/VULN_POLICY.md section 4). Changing this list requires the owner's review (CODEOWNERS).",
+  "approvers": ["reeveero-tech"]
+}

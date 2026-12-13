@@ -125,3 +125,81 @@ jobs:
         run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
       - run: docker build -t agos-sandbox sandbox_worker
+
+  # Supply chain (docs/security/VULN_POLICY.md): CycloneDX SBOM + deterministic Critical/High gate, no model.
+  # Separate job so the existing required check `test` is unchanged until the owner adds this one to the rules.
+  # Only the REDACTED summary leaves this job (job summary). Detailed SBOMs and scanner reports are never uploaded
+  # from this public repository: the private evidence repository regenerates and archives them per commit SHA.
+  supply-chain:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # pinned scanners: one version, one SHA-256 each (<tool>_<version>_linux_amd64.tar.gz in the release's
+      # <tool>_<version>_checksums.txt from github.com/anchore/<tool>/releases)
+      SYFT_VERSION: "1.57.2"
+      SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+      GRYPE_VERSION: "0.122.1"
+      GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install syft and grype (pinned version, checksum verified)
+        run: |
+          set -euo pipefail
+          for t in syft grype; do
+            up=$(echo "$t" | tr a-z A-Z); v="${up}_VERSION"; s="${up}_SHA256"
+            mkdir -p "$RUNNER_TEMP/$t" && cd "$RUNNER_TEMP/$t"
+            curl -fsSL -o "$t.tar.gz" "https://github.com/anchore/$t/releases/download/v${!v}/${t}_${!v}_linux_amd64.tar.gz"
+            echo "${!s}  $t.tar.gz" | sha256sum -c -
+            tar -xzf "$t.tar.gz" "$t"
+            ./"$t" version | grep -E "^Version:\s+${!v}$"
+            echo "$RUNNER_TEMP/$t" >> "$GITHUB_PATH"
+          done
+      - name: SBOM of the source dependencies (CycloneDX JSON)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sc"
+          syft scan dir:. -q --exclude './.git/**' --exclude './ui/node_modules/**' \
+            -o cyclonedx-json="$RUNNER_TEMP/sc/source.cdx.json"
+      - name: scan the source SBOM and the digest-pinned images
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc"
+          grype db update -q
+          grype db status -o json > db-status.json || true
+          grype "sbom:source.cdx.json" -q -o json > source.grype.json
+          python - <<'PY' "$GITHUB_WORKSPACE/security/scan-targets.json" > images.txt
+          import json, sys
+          print("\n".join(json.load(open(sys.argv[1]))["registry_images"]))
+          PY
+          i=0; : > targets.txt
+          while read -r img; do
+            i=$((i+1))
+            grype "registry:${img}" --platform linux/amd64 -q -o json > "img${i}.grype.json"
+            echo "--target ${img}=image=$RUNNER_TEMP/sc/img${i}.grype.json" >> targets.txt
+          done < images.txt
+      - name: scan the images this repository builds (bound to the local image id)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc"
+          docker build -q --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand "$GITHUB_WORKSPACE" >/dev/null
+          docker build -q -t agos-sandbox "$GITHUB_WORKSPACE/sandbox_worker" >/dev/null
+          for b in all-hand agos-sandbox; do
+            id=$(docker image inspect --format '{{.Id}}' "$b")
+            grype "docker:$b" -q -o json > "$b.grype.json"
+            echo "--target ${b}@${id}=image=$RUNNER_TEMP/sc/$b.grype.json" >> targets.txt
+          done
+      - name: deterministic Critical/High gate (python -m app.vuln_gate)
+        run: |
+          set -euo pipefail
+          python -m app.vuln_gate --commit "${{ github.sha }}" \
+            --target "source@${{ github.sha }}=source=$RUNNER_TEMP/sc/source.grype.json" \
+            $(cat "$RUNNER_TEMP/sc/targets.txt") \
+            --summary-json "$RUNNER_TEMP/sc/summary.json" --summary-md "$RUNNER_TEMP/sc/summary.md" \
+            && rc=0 || rc=$?
+          cat "$RUNNER_TEMP/sc/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          echo "sbom sha256: $(sha256sum "$RUNNER_TEMP/sc/source.cdx.json" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc

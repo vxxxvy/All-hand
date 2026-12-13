@@ -1,0 +1,80 @@
+# Vulnerability and SBOM policy (supply chain gate)
+
+Status: **in force in CI as job `supply-chain`** (not yet a required check: adding it to the branch rules is an owner
+decision, see section 7). Implementation: `app/vuln_gate.py`, tests: `tests/test_vuln_gate.py`.
+
+## 1. What is produced, for which bytes
+
+| Artefact | Tool (pinned) | Bound to |
+|---|---|---|
+| SBOM of the source dependencies (`requirements*.txt`, `ui/package-lock.json`, workflow actions), CycloneDX JSON | Syft 1.57.2, SHA-256 checked | `commit` = `github.sha` |
+| Vulnerability report of that SBOM | Grype 0.122.1, SHA-256 checked | same commit, SBOM SHA-256 |
+| Vulnerability report of every digest-pinned registry image (`security/scan-targets.json`) | Grype | the image `@sha256:` digest |
+| Vulnerability report of the images built here (`all-hand`, `agos-sandbox`) | Grype `docker:` | commit + local image id (`docker image inspect .Id`) |
+| Redacted summary (counts, blocking ids, exceptions used) | `python -m app.vuln_gate` | commit, report SHA-256, scanner version, DB build date |
+
+The scanners are downloaded from their GitHub releases and verified against a SHA-256 written in `ci.yml`
+(the same pattern as gitleaks). No GitHub Action from a third party runs in this job. The vulnerability database is
+fetched at scan time; its build date is recorded in the summary (it cannot be pinned without losing new advisories).
+
+## 2. Deterministic rejection rule
+
+| Severity | `source` target (our own dependencies) | `image` target (OCI images) |
+|---|---|---|
+| Critical | **blocks** (fixed or not) | **blocks** (fixed or not) |
+| High | **blocks** (fixed or not) | **blocks when a fix exists** (`fix.state == fixed`); reported otherwise |
+| Medium / Low / Negligible / Unknown | reported | reported |
+
+Reason for the High-without-fix difference: in an upstream distribution image a High with no published fix cannot
+be remediated by this project except by changing the base image; it is counted in every summary and reviewed at each
+base-image bump. In our own dependency list we choose every version, so any High blocks.
+
+The verdict is a pure function of (reports, `security/vuln-exceptions.json`, `security/vuln-approvers.json`, date).
+No language model participates in the decision; an LLM review may add commentary but can never turn FAIL into PASS.
+Malformed input (bad report, bad exceptions file, unknown target kind) exits 2: **fail closed**.
+
+## 3. Scope
+
+`security/scan-targets.json` lists every registry image. A test fails if any `@sha256:`-pinned image referenced by
+the repository is missing from it, so a new image cannot escape the scan.
+
+## 4. Exceptions (time-bound, human-approved)
+
+An entry in `security/vuln-exceptions.json` waives one finding only if **all** hold:
+
+- `id` and `package` match (and `version` / `target` if given);
+- `reason` is non-empty (why it is not exploitable here, or why no fix can be taken yet, and the mitigation);
+- `approved_by` is a login listed in `security/vuln-approvers.json` (today: the owner `reeveero-tech` only;
+  an automation account must never be listed);
+- `approval_ref` names the reviewed PR that added the entry;
+- `created <= today <= expires` and `expires - created <= 90` days.
+
+Anything else is reported as inactive (`not-approved`, `expired`, `longer-than-90-days`, ...) and the finding blocks.
+An expired exception is not renewed silently: a new entry with a new approval is required.
+
+## 5. Where the reports live
+
+- Public repository (`reeveero-tech/All-hand`): **only** the redacted Markdown summary in the job summary. No SBOM,
+  scanner JSON or artefact is uploaded from this public repository.
+- Private evidence repository (`reeveero-tech/All-hand-private`): the full SBOM and scanner reports per commit,
+  under `scans/<commit-sha>/`, with retention as stated in that repository's `RETENTION.md`.
+
+## 6. Baseline measured on 2026-12-13 (before this policy)
+
+| Target | Critical | High | Fixable C/H | Verdict |
+|---|---|---|---|---|
+| source, `cryptography==44.0.0` | 0 | 7 | 7 | FAIL, fixed here by `cryptography==51.0.1` |
+| source after the bump | 0 | 0 | 0 | PASS |
+| `python:3.12-slim@5b5fe805...` | 0 | 89 | 31 | FAIL |
+| `alpine:3.22@49340b34...` | 1 | 21 | 22 | FAIL |
+| `pgvector/pgvector:pg17@5b07d56d...` | 1 | 98 | 8 | FAIL |
+
+The image failures are real and are **not** waived: no exception was created, because only the owner can approve
+one. Remediation options (owner decision): move to newer base digests / newer distribution releases, rebuild with
+the distribution's security updates, or approve time-bound exceptions entry by entry.
+
+## 7. Owner decisions
+
+1. Add `supply-chain` to the required status checks of `main` once the image findings are resolved or excepted.
+2. Choose the remediation route for the base-image findings (section 6).
+3. Approve the private evidence workflow that archives the detailed reports.

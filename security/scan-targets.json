@@ -1,0 +1,11 @@
+{
+  "_doc": "OCI images the supply-chain job scans by digest (docs/security/VULN_POLICY.md section 3). tests/test_vuln_gate.py fails if a digest-pinned image used by the repository is missing here, so a new image cannot escape the scan.",
+  "registry_images": [
+    "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+    "mcr.microsoft.com/playwright/python:v1.49.1-noble@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866",
+    "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
+    "hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569"
+  ],
+  "built_images": ["all-hand", "agos-sandbox"]
+}

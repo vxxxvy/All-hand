@@ -1,0 +1,6 @@
+# Security-sensitive paths: changes need the owner's review once "Require review from Code Owners" is enabled on main
+# (docs/security/VULN_POLICY.md section 4).
+/security/                @reeveero-tech
+/app/vuln_gate.py         @reeveero-tech
+/.github/                 @reeveero-tech
+/docs/security/           @reeveero-tech

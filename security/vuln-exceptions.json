@@ -1,0 +1,4 @@
+{
+  "_doc": "Time-bound vulnerability exceptions. Policy: docs/security/VULN_POLICY.md section 4. An entry waives a blocking finding only if approved_by is listed in security/vuln-approvers.json, approval_ref points to the reviewed PR, and created <= today <= expires with at most 90 days between them. Adding an entry here is itself a reviewed change (CODEOWNERS).",
+  "exceptions": []
+}

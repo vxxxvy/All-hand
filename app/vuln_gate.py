@@ -1,0 +1,257 @@
+"""Deterministic vulnerability gate (docs/security/VULN_POLICY.md).
+
+Input: one or more Grype JSON reports (``grype -o json``) and the exceptions file
+``security/vuln-exceptions.json``. Output: a redacted summary (JSON) and an exit code.
+No model is consulted anywhere: the verdict is a pure function of the reports, the
+exceptions file and the evaluation date.
+
+Policy (VULN_POLICY.md section 2):
+  * Critical blocks on every target, fixed or not.
+  * High blocks on ``source`` targets (the project's own dependencies: requirements,
+    package-lock) whether a fix exists or not, and on ``image`` targets when the
+    scanner reports a fix (``fix.state == "fixed"``).
+  * High without a fix in an upstream image, Medium, Low, Negligible and Unknown are
+    reported (counts) and never block.
+  * A blocking finding is waived only by an ACTIVE exception: matching id + package
+    (+ version and target when given), a reason, an approver from
+    ``security/vuln-approvers.json``, an approval reference, created <= today <= expires,
+    and expires - created <= 90 days. Anything else is inactive and the finding blocks.
+
+Exit codes: 0 = pass, 1 = blocking findings, 2 = invalid input (fail closed).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+SEVERITIES = ("Critical", "High", "Medium", "Low", "Negligible", "Unknown")
+MAX_EXCEPTION_DAYS = 90
+TARGET_KINDS = ("source", "image")
+REQUIRED_EXC_FIELDS = ("id", "package", "reason", "created", "expires", "approved_by", "approval_ref")
+
+
+class GateInputError(ValueError):
+    """Malformed report or exceptions file: the gate fails closed (exit 2)."""
+
+
+def _date(value: object, field: str) -> dt.date:
+    if not isinstance(value, str):
+        raise GateInputError(f"exception field {field!r} must be an ISO date string")
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError as exc:
+        raise GateInputError(f"exception field {field!r} is not an ISO date: {value!r}") from exc
+
+
+def load_approvers(path: Path) -> frozenset[str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    approvers = data.get("approvers") if isinstance(data, dict) else None
+    if not isinstance(approvers, list) or not all(isinstance(a, str) and a for a in approvers):
+        raise GateInputError(f"{path}: 'approvers' must be a list of non-empty GitHub logins")
+    return frozenset(approvers)
+
+
+def load_exceptions(path: Path) -> list[dict]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("exceptions"), list):
+        raise GateInputError(f"{path}: expected an object with an 'exceptions' list")
+    out = []
+    for i, exc in enumerate(data["exceptions"]):
+        if not isinstance(exc, dict):
+            raise GateInputError(f"{path}: exception #{i} is not an object")
+        missing = [f for f in REQUIRED_EXC_FIELDS if f not in exc]
+        if missing:
+            raise GateInputError(f"{path}: exception #{i} lacks {missing}")
+        _date(exc["created"], "created")
+        _date(exc["expires"], "expires")
+        if exc.get("target") is not None and exc["target"] not in TARGET_KINDS and not str(exc["target"]).startswith("image:"):
+            raise GateInputError(f"{path}: exception #{i} has an unknown target {exc['target']!r}")
+        out.append(exc)
+    return out
+
+
+def exception_status(exc: dict, approvers: frozenset[str], today: dt.date) -> str:
+    """'active' or the reason it is inactive. Only 'active' waives a finding."""
+    created, expires = _date(exc["created"], "created"), _date(exc["expires"], "expires")
+    if not str(exc.get("reason", "")).strip():
+        return "no-reason"
+    if exc.get("approved_by") not in approvers:
+        return "not-approved"
+    if not str(exc.get("approval_ref", "")).strip():
+        return "no-approval-ref"
+    if expires < created:
+        return "expires-before-created"
+    if (expires - created).days > MAX_EXCEPTION_DAYS:
+        return "longer-than-90-days"
+    if today < created:
+        return "not-yet-valid"
+    if today > expires:
+        return "expired"
+    return "active"
+
+
+def _findings(report: dict) -> list[dict]:
+    matches = report.get("matches")
+    if not isinstance(matches, list):
+        raise GateInputError("a Grype report must have a 'matches' list (use grype -o json)")
+    out = []
+    for m in matches:
+        try:
+            v, a = m["vulnerability"], m["artifact"]
+            sev = v.get("severity") or "Unknown"
+            out.append({
+                "id": v["id"],
+                "severity": sev if sev in SEVERITIES else "Unknown",
+                "package": a["name"],
+                "version": a.get("version", ""),
+                "type": a.get("type", ""),
+                "fix_state": (v.get("fix") or {}).get("state", "unknown"),
+                "fix_versions": list((v.get("fix") or {}).get("versions") or []),
+            })
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise GateInputError(f"malformed Grype match: {exc!r}") from exc
+    return out
+
+
+def blocks(finding: dict, kind: str) -> bool:
+    if finding["severity"] == "Critical":
+        return True
+    if finding["severity"] == "High":
+        return kind == "source" or finding["fix_state"] == "fixed"
+    return False
+
+
+def _matches(exc: dict, f: dict, target_name: str, kind: str) -> bool:
+    if exc["id"] != f["id"] or exc["package"] != f["package"]:
+        return False
+    if exc.get("version") not in (None, "", f["version"]):
+        return False
+    t = exc.get("target")
+    return t in (None, "", kind, target_name)
+
+
+def evaluate(targets: list[tuple[str, str, dict]], exceptions: list[dict], approvers: frozenset[str],
+             today: dt.date) -> dict:
+    """targets: (name, kind, grype_report). Returns the redacted summary; summary['pass'] is the verdict."""
+    statuses = [exception_status(e, approvers, today) for e in exceptions]
+    used: set[int] = set()
+    result_targets = []
+    total_blocking = 0
+    for name, kind, report in targets:
+        if kind not in TARGET_KINDS:
+            raise GateInputError(f"target kind must be one of {TARGET_KINDS}, got {kind!r}")
+        findings = _findings(report)
+        counts = {s: 0 for s in SEVERITIES}
+        blocking, waived = [], []
+        seen: set[tuple[str, str, str]] = set()
+        for f in findings:
+            key = (f["id"], f["package"], f["version"])
+            if key in seen:  # the same vuln reported twice for one package (several locations)
+                continue
+            seen.add(key)
+            counts[f["severity"]] += 1
+            if not blocks(f, kind):
+                continue
+            hit = next((i for i, e in enumerate(exceptions)
+                        if statuses[i] == "active" and _matches(e, f, name, kind)), None)
+            entry = {k: f[k] for k in ("id", "severity", "package", "version", "fix_state", "fix_versions")}
+            if hit is None:
+                blocking.append(entry)
+            else:
+                used.add(hit)
+                waived.append({**entry, "exception": exceptions[hit]["approval_ref"],
+                               "expires": exceptions[hit]["expires"]})
+        blocking.sort(key=lambda e: (SEVERITIES.index(e["severity"]), e["package"], e["id"]))
+        total_blocking += len(blocking)
+        db = ((report.get("descriptor") or {}).get("db") or {})
+        result_targets.append({
+            "name": name, "kind": kind, "counts": counts,
+            "blocking": blocking, "waived": waived,
+            "scanner": {"name": (report.get("descriptor") or {}).get("name", "grype"),
+                        "version": (report.get("descriptor") or {}).get("version", "UNVERIFIED"),
+                        "db_built": (db.get("status") or {}).get("built") or db.get("built") or "UNVERIFIED"},
+        })
+    return {
+        "policy": "docs/security/VULN_POLICY.md",
+        "evaluated_on": today.isoformat(),
+        "pass": total_blocking == 0,
+        "blocking_total": total_blocking,
+        "targets": result_targets,
+        "exceptions": [{"approval_ref": e["approval_ref"], "id": e["id"], "package": e["package"],
+                        "status": statuses[i], "used": i in used} for i, e in enumerate(exceptions)],
+    }
+
+
+def render_markdown(summary: dict) -> str:
+    lines = [f"## Vulnerability gate: {'PASS' if summary['pass'] else 'FAIL'}",
+             f"policy `{summary['policy']}`, evaluated {summary['evaluated_on']}, "
+             f"blocking findings: **{summary['blocking_total']}**", "",
+             "| target | kind | Critical | High | Medium | Low | blocking | waived |",
+             "|---|---|---|---|---|---|---|---|"]
+    for t in summary["targets"]:
+        c = t["counts"]
+        lines.append(f"| `{t['name']}` | {t['kind']} | {c['Critical']} | {c['High']} | {c['Medium']} | {c['Low']} "
+                     f"| {len(t['blocking'])} | {len(t['waived'])} |")
+    for t in summary["targets"]:
+        if t["blocking"]:
+            lines += ["", f"### blocking in `{t['name']}`"]
+            for b in t["blocking"][:50]:
+                fix = ",".join(b["fix_versions"]) or b["fix_state"]
+                lines.append(f"- {b['severity']} {b['id']} {b['package']} {b['version']} (fix: {fix})")
+            if len(t["blocking"]) > 50:
+                lines.append(f"- ... {len(t['blocking']) - 50} more (full report in the private evidence repository)")
+    return "\n".join(lines) + "\n"
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m app.vuln_gate", description=__doc__.splitlines()[0])
+    p.add_argument("--target", action="append", default=[], metavar="NAME=KIND=REPORT.json",
+                   help="a Grype JSON report; KIND is source or image (repeatable)")
+    p.add_argument("--exceptions", type=Path, default=Path("security/vuln-exceptions.json"))
+    p.add_argument("--approvers", type=Path, default=Path("security/vuln-approvers.json"))
+    p.add_argument("--today", help="ISO date to evaluate expiry against (default: today, UTC)")
+    p.add_argument("--summary-json", type=Path)
+    p.add_argument("--summary-md", type=Path)
+    p.add_argument("--commit", default="", help="commit SHA the reports belong to (recorded in the summary)")
+    args = p.parse_args(argv)
+    try:
+        if not args.target:
+            raise GateInputError("at least one --target is required")
+        today = dt.date.fromisoformat(args.today) if args.today else dt.datetime.now(dt.timezone.utc).date()
+        targets = []
+        reports = {}
+        for spec in args.target:
+            parts = spec.split("=", 2)
+            if len(parts) != 3:
+                raise GateInputError(f"--target must be NAME=KIND=PATH, got {spec!r}")
+            name, kind, path = parts
+            rp = Path(path)
+            targets.append((name, kind, json.loads(rp.read_text(encoding="utf-8"))))
+            reports[name] = sha256_file(rp)
+        summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today)
+        summary["commit"] = args.commit or "UNVERIFIED"
+        for t in summary["targets"]:
+            t["report_sha256"] = reports[t["name"]]
+    except (GateInputError, OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"vuln_gate: invalid input, failing closed: {exc}", file=sys.stderr)
+        return 2
+    text = json.dumps(summary, indent=2, sort_keys=True) + "\n"
+    if args.summary_json:
+        args.summary_json.write_text(text, encoding="utf-8")
+    md = render_markdown(summary)
+    if args.summary_md:
+        args.summary_md.write_text(md, encoding="utf-8")
+    print(md)
+    return 0 if summary["pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
