@@ -169,7 +169,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/sc"
           grype db update -q
-          grype db status -o json > db-status.json || true
+          grype db status -o json > db-status.json
           grype "sbom:source.cdx.json" -q -o json > source.grype.json
           python - <<'PY' "$GITHUB_WORKSPACE/security/scan-targets.json" > images.txt
           import json, sys
@@ -200,6 +200,6 @@ jobs:
             $(cat "$RUNNER_TEMP/sc/targets.txt") \
             --summary-json "$RUNNER_TEMP/sc/summary.json" --summary-md "$RUNNER_TEMP/sc/summary.md" \
             && rc=0 || rc=$?
-          cat "$RUNNER_TEMP/sc/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          if [ -f "$RUNNER_TEMP/sc/summary.md" ]; then cat "$RUNNER_TEMP/sc/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
           echo "sbom sha256: $(sha256sum "$RUNNER_TEMP/sc/source.cdx.json" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
