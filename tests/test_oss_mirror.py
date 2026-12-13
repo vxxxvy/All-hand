@@ -1308,3 +1308,32 @@ def test_a_record_without_a_ref_fingerprint_is_unsound_even_when_resealed(world,
     res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
     assert res["matches"] is False
     assert any(g.startswith("submodule_refs_fingerprint_missing") for g in res["gaps"]), res["gaps"]
+
+
+def test_a_record_that_drops_the_ref_fingerprint_with_its_counts_is_unsound(world, tmp_path):
+    """[HIGH] 7: deleting `mirror_refs` too made the presence test vacuous, so the delete-and-reseal hole returned."""
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+
+    def drop(ev):
+        for key in ("mirror_refs", "mirror_refs_fp"):
+            ev["submodules"][0].pop(key, None)
+    _reseed(tmp_path / "bundle", drop)
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("submodule_refs_fingerprint_missing") for g in res["gaps"]), res["gaps"]
+
+
+def test_recover_refuses_a_leftover_that_dropped_the_ref_fingerprint_with_its_counts(world, tmp_path):
+    """[HIGH] 7: the same deletion must not make a leftover admissible through recover()."""
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-nofp"
+    os.replace(bundle, backup)
+
+    def drop(ev):
+        for key in ("mirror_refs", "mirror_refs_fp"):
+            ev["submodules"][0].pop(key, None)
+    _reseed(backup, drop)
+    with pytest.raises(M.MirrorError):
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert not bundle.exists()

@@ -602,6 +602,11 @@ def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]
         if not e.get("mirror"):
             problems.append(f"submodule_unmirrored:{e.get('path')}")
             continue
+        # Required for every record that names a mirror, whatever else the record says: a record can be resealed
+        # with BOTH "mirror_refs" and "mirror_refs_fp" deleted, and then nothing left in it claims a ref identity —
+        # so the absence of the fingerprint is itself the gap, not something inferred from the counts.
+        if not e.get("mirror_refs_fp"):
+            problems.append(f"submodule_refs_fingerprint_missing:{e.get('path')}")
         try:
             target = _confined(path, e["mirror"], f"مرآة {e.get('path')}")
         except MirrorError:
@@ -625,9 +630,6 @@ def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]
                  if k in e and audit.get(k.replace("mirror_", "")) != e[k]]
         if drift:
             problems.append(f"submodule_history_drift:{e.get('path')}:{','.join(drift)}")
-        if e.get("mirror_refs") is not None and not e.get("mirror_refs_fp"):
-            # counts alone cannot tell one mirror from another; without the fingerprint the ref set is unproven
-            problems.append(f"submodule_refs_fingerprint_missing:{e.get('path')}")
     return problems
 
 

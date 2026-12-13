@@ -123,8 +123,9 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **`verify` يعيد فحص تاريخ submodules**: لا يكتفي بوجود الـcommit المثبّت، بل يعيد `shallow` و`fsck` وعدد
   المراجع والـcommits ويقارنها بما سُجّل (`submodule_history_drift`). والعدد ليس هوية: مرآة أخرى قد تحمل العدد نفسه
   والـcommit المثبّت وتجتاز `fsck`، فالسجل يضم أيضًا `mirror_refs_fp` — بصمة sha256 لمجموعة (الاسم، SHA) لكل مرجع —
-  تُشتق من المرآة نفسها عند `verify` و`recover` وتُقارن؛ سجل بلا بصمة مراجع يُرفض
-  (`submodule_refs_fingerprint_missing`)، لأن العدّ وحده لا يثبت أن المجموعة هي نفسها.
+  تُشتق من المرآة نفسها عند `verify` و`recover` وتُقارن. البصمة **مشروطة لكل سجل يسمّي مرآة**، لا استنتاجًا من
+  حقول العدّ: سجل حُذفت منه `mirror_refs` و`mirror_refs_fp` معًا ثم أُعيد ختمه يُرفض
+  (`submodule_refs_fingerprint_missing`)، لأن غياب الإثبات ليس إثباتًا، والعدّ وحده لا يثبت أن المجموعة هي نفسها.
 - **الوجهة الشبكية والأداة ليست جاهزة للاستيراد الحقيقي**: سجل الإثبات يسجّل `egress_guard: "dns-check-only"`.
   أي عنوان (`https` أو عنوان من `.gitmodules`) يُحلَّل ويُرفض إن كان loopback أو خاصًا أو
   link-local أو محجوزًا (`169.254.169.254` مثلًا) قبل أي اتصال. هذا حدّ يفرضه البرنامج على نفسه؛ إعادة توجيه
@@ -188,7 +189,7 @@ $ python -m app.oss_mirror restore bundle restored
 | تلف تاريخ submodule | `test_verify_catches_a_submodule_mirror_that_lost_history`، `test_verify_catches_a_submodule_mirror_marked_shallow` |
 | كائن LFS رابط خارجي | `test_an_lfs_object_that_links_out_of_the_bundle_is_refused`، `test_recover_does_not_adopt_a_leftover_whose_lfs_object_links_outside` |
 | حجم كائن LFS | `test_a_truncated_lfs_object_is_a_size_finding_not_only_a_hash_finding`، `test_the_size_check_uses_the_pointer_not_the_record` |
-| هوية مراجع مرآة submodule | `test_a_submodule_mirror_with_the_same_counts_and_another_ref_set_is_refused`، `test_recover_refuses_a_leftover_with_the_same_counts_and_another_ref_set`، `test_a_record_without_a_ref_fingerprint_is_unsound_even_when_resealed` |
+| هوية مراجع مرآة submodule | `test_a_submodule_mirror_with_the_same_counts_and_another_ref_set_is_refused`، `test_recover_refuses_a_leftover_with_the_same_counts_and_another_ref_set`، `test_a_record_without_a_ref_fingerprint_is_unsound_even_when_resealed`، `test_a_record_that_drops_the_ref_fingerprint_with_its_counts_is_unsound`، `test_recover_refuses_a_leftover_that_dropped_the_ref_fingerprint_with_its_counts` |
 | فشل متأخر في التحديث | `test_a_late_failure_leaves_the_previous_bundle_untouched` |
 | gitlink واحد ومصدران | `test_one_gitlink_two_sources_keeps_two_records_and_restores_each_branch` |
 | التباس السجلات | `test_an_ambiguous_record_set_refuses_the_restore_without_touching_any_source`، `test_a_record_with_a_changed_url_still_refuses` |
