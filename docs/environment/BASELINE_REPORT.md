@@ -66,7 +66,7 @@
 | أداة mirror/verify/restore/recover | `app/oss_mirror.py` (1297 سطرًا) | على `main` منذ دمج #536 | محليًا على `b505b1c3` (Python 3.14، git-lfs): `tests/test_oss_mirror.py` ⇒ `94 passed, 1 warning`، 0 skipped |
 | توثيق المرآة وخريطة القبول | `docs/ecosystem/MIRROR_RESTORE.md` | على `main` منذ دمج #536 | قُرئ |
 | حاجز الشبكة في أداة المرآة | `app/oss_mirror.py` | `egress_guard: "dns-check-only"` — فحص داخل العملية يحلل الاسم ويرفض العناوين الخاصة/المحلية قبل الاتصال، و`GIT_ALLOW_PROTOCOL=file` في restore | **ليس حاجزًا مفروضًا.** لا يمنع DNS rebinding ولا redirects ولا اتصالات build scripts. التوثيق نفسه يعترف بذلك |
-| صندوق تنفيذ الأدوات | `sandbox_worker/` | حاوية بلا شبكة (`network_mode: none` حسب التعليق)، وno-new-privileges، وقدرات مقلّصة. **تعمل كـroot داخل الحاوية** لتبديل uid كل workspace | Dockerfile قُرئ. إعداد compose الفعلي على الخادم: **UNVERIFIED** (غير موجود في المستودع) |
+| صندوق تنفيذ الأدوات | `sandbox_worker/` | حاوية بلا شبكة (`network_mode: none` حسب التعليق)، وno-new-privileges، وقدرات مقلّصة. **تعمل كـroot داخل الحاوية** لتبديل uid كل workspace | Dockerfile قُرئ. إعداد compose موثق في `sandbox_worker/README.md` مع تجارب رفض على خادم الإنتاج بتاريخ 2026-11-30 (لا شبكة، لا قراءة بين workspaces، fork bomb، ذاكرة). الحالة الحالية على الخادم: **UNVERIFIED** |
 | حاوية toolsmith لمرة واحدة | `app/toolsmith.py` | `--network none --read-only --cap-drop ALL no-new-privileges --pids-limit 64 --memory 256m --cpus 1 --user 65534` | السطور 51–53. مخصصة لأدوات صغيرة، لا لبناء مشاريع OSS |
 | عدم تمرير docker.sock للتطبيق | `docs/HANDOVER_2026-11-30.md:61` | قرار موثق | التحقق على الخادم الفعلي: **UNVERIFIED** |
 | سجل أدوات دائم + مستويات صلاحية | `app/tool_registry.py`، `docs/architecture/TOOL_REGISTRY.md` | موجود | الاختبارات `tests/test_tool_registry.py` موجودة (لم تُشغَّل هنا) |
@@ -124,7 +124,7 @@
 
 - وجود الخادم المنزلي ومواصفاته وشبكته — كله.
 - هل الخادم المنزلي هو نفسه الخادم الموثق في `SERVER_ACCESS.md` أم جهاز آخر.
-- إعداد compose الفعلي لـ`sandbox_worker` على الخادم، وعدم تركيب docker.sock فعليًا.
+- أن إعداد compose الحالي على الخادم ما زال مطابقًا لـ`sandbox_worker/README.md` (آخر تحقق موثق 2026-11-30)، وعدم تركيب docker.sock فعليًا.
 - اختبارات Registry/Contract/Receipts/Orchestrator/Memory: موجودة ويشغّلها CI، لكنها لم تُشغَّل يدويًا في هذا الفحص.
   الاعتماد على CI run `49048333574`.
 - منظمة المرايا على GitHub: لم يُبحث عنها ولم تُنشأ.
