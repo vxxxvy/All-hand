@@ -795,6 +795,7 @@ def test_an_ambiguous_record_set_refuses_the_restore_without_touching_any_source
     evidence = json.loads(marker.read_text(encoding="utf-8"))
     twin = json.loads(json.dumps([e for e in evidence["submodules"] if e["url"] == "../lib-a"][0]))
     evidence["submodules"].append(twin)  # a second, identical record: nothing can tell them apart
+    evidence["digest"] = M.canonical_digest(evidence)  # a self-consistent record, so the ambiguity check is reached
     marker.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
 
     with pytest.raises(M.MirrorError) as e:
@@ -811,7 +812,10 @@ def test_a_record_with_a_changed_url_still_refuses(tmp_path):
     evidence = json.loads(marker.read_text(encoding="utf-8"))
     for e in evidence["submodules"]:
         if e["url"] == "../lib-a":
-            e["url"] = "../somewhere-else"  # only one record moves: the set stays consistent, the tree matches none
+            # only one record moves: the set stays consistent, the tree now matches neither record
+            e["url"] = "../somewhere-else"
+            e["url_fp"] = M.url_fingerprint("../somewhere-else")
+    evidence["digest"] = M.canonical_digest(evidence)
     marker.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(M.MirrorError) as e:
         M.restore(tmp_path / "bundle", tmp_path / "w", workroot=tmp_path, policy=_policy(), ref="main")
@@ -893,4 +897,174 @@ def test_a_successful_refresh_leaves_no_staging_or_trash_directories(world, tmp_
     _commit(world["up"], "moved", {"m.txt": "m\n"})
     M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".bundle.")] == []
+
+
+# ================================================================ fourth review round (PR #536)
+def _rewrite(bundle: pathlib.Path, mutate) -> None:
+    """Edit the record the way a tamperer would, and re-seal it so the digest check cannot be what catches it."""
+    marker = bundle / M.MARKER
+    ev = json.loads(marker.read_text(encoding="utf-8"))
+    mutate(ev)
+    ev["digest"] = M.canonical_digest(ev)
+    marker.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+
+
+def test_a_mirror_path_outside_the_bundle_is_refused_before_git_runs(world, tmp_path):
+    """[BLOCKER] 1: the record's mirror path was trusted, so an edited record could point at any local repo."""
+    w = world
+    bundle = tmp_path / "bundle"
+    outside = _init(tmp_path / "outside")
+    _commit(outside, "outside", {"secret.txt": "DO NOT COPY\n"})
+    before = {p.name for p in outside.iterdir()}
+
+    M.mirror(str(w["up"]), bundle, workroot=tmp_path, policy=_policy())
+    _rewrite(bundle, lambda ev: ev["submodules"][0].update(mirror="../../outside"))
+
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(bundle, tmp_path / "w", workroot=tmp_path, policy=_policy())
+    assert ("'..'" in str(e.value)) or ("يخرج من الحزمة" in str(e.value))
+    assert (tmp_path / "w" / "vendor" / "sub" / ".git").exists() is False
+    assert {p.name for p in outside.iterdir()} == before  # nothing was read from it, let alone cloned
+
+
+def test_an_absolute_mirror_path_is_refused(world, tmp_path):
+    bundle = tmp_path / "bundle"
+    outside = _init(tmp_path / "outside")
+    _commit(outside, "outside", {"secret.txt": "x\n"})
+    M.mirror(str(world["up"]), bundle, workroot=tmp_path, policy=_policy())
+    _rewrite(bundle, lambda ev: ev["submodules"][0].update(mirror=str(outside)))
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(bundle, tmp_path / "w", workroot=tmp_path, policy=_policy())
+    assert "مسار مطلق" in str(e.value)
+
+
+def test_a_dotdot_mirror_path_is_refused(world, tmp_path):
+    bundle = tmp_path / "bundle"
+    M.mirror(str(world["up"]), bundle, workroot=tmp_path, policy=_policy())
+    _rewrite(bundle, lambda ev: ev["submodules"][0].update(mirror="submodules/../../escape.git"))
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(bundle, tmp_path / "w", workroot=tmp_path, policy=_policy())
+    assert "'..'" in str(e.value)
+
+
+def test_a_symlinked_mirror_that_escapes_the_bundle_is_refused(world, tmp_path):
+    bundle = tmp_path / "bundle"
+    outside = _init(tmp_path / "outside")
+    _commit(outside, "outside", {"secret.txt": "x\n"})
+    ev = M.mirror(str(world["up"]), bundle, workroot=tmp_path, policy=_policy())
+    mirror_dir = bundle / ev["submodules"][0]["mirror"]
+    shutil.rmtree(mirror_dir)
+    mirror_dir.symlink_to(outside)  # same relative name, different resolved target
+
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(bundle, tmp_path / "w", workroot=tmp_path, policy=_policy())
+    assert "يخرج من الحزمة" in str(e.value)
+
+
+def test_a_record_edited_without_resealing_is_refused(world, tmp_path):
+    """The digest must catch an edit to the mirror path: if it did not, the confinement check would be the only one."""
+    bundle = tmp_path / "bundle"
+    M.mirror(str(world["up"]), bundle, workroot=tmp_path, policy=_policy())
+    marker = bundle / M.MARKER
+    ev = json.loads(marker.read_text(encoding="utf-8"))
+    ev["submodules"][0]["mirror"] = "submodules/elsewhere.git"  # no re-seal
+    assert M.canonical_digest(ev) != ev["digest"]
+    marker.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(bundle, tmp_path / "w", workroot=tmp_path, policy=_policy())
+    assert "لا يطابق بصمته" in str(e.value)
+
+
+def test_a_submodule_url_with_a_query_is_refused_rather_than_half_identified(world, tmp_path):
+    """[HIGH] 3: redaction drops the query, so a url with a query has no faithful identity."""
+    up = _init(tmp_path / "q-up")
+    _commit(up, "base", {"README.md": "up\n"})
+    (up / ".gitmodules").write_text('[submodule "s"]\n\tpath = vendor/s\n'
+                                    '\turl = ../subrepo?ref=main\n', encoding="utf-8")
+    _git("add", ".gitmodules", cwd=up)
+    _git("update-index", "--add", "--cacheinfo", "160000," + "a" * 40 + ",vendor/s", cwd=up)
+    _git("commit", "-q", "-m", "query submodule", cwd=up)
+
+    ev = M.mirror(str(up), "bundle", workroot=tmp_path, policy=_policy())
+    assert any(g.startswith("submodule_url_query_refused") for g in ev["gaps"]), ev["gaps"]
+    assert ev["submodules"][0]["mirror"] is None
+    with pytest.raises(M.MirrorError):
+        M.restore(tmp_path / "bundle", tmp_path / "w", workroot=tmp_path, policy=_policy())
+
+
+def test_two_urls_that_differ_only_in_query_keep_distinct_identities(tmp_path):
+    """[HIGH] 3: redacted urls are identical; the fingerprint is what keeps the two sources apart."""
+    a, b = M.url_fingerprint("../sub?x=1"), M.url_fingerprint("../sub?x=2")
+    assert M.redact("../sub?x=1") == M.redact("../sub?x=2") == "../sub"
+    assert a != b
+    assert M.url_fingerprint("../sub") != a
+
+
+def test_recovery_replaces_an_unsound_bundle_with_a_sound_leftover(world, tmp_path):
+    """[HIGH] 2: an unsound current bundle used to be kept while the good backup was deleted."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-good"
+    shutil.copytree(bundle, backup)
+    oid = ev["lfs"]["objects"][0]["oid"]
+    (bundle / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).unlink()  # current copy now unsound
+
+    out = M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert out["action"] == "restored"
+    assert M.verify(bundle, workroot=tmp_path, policy=_policy())["matches"] is True
+    assert not backup.exists()
+
+
+def test_recovery_keeps_the_backup_when_nothing_sound_can_replace_the_current_bundle(world, tmp_path):
+    """An unsound current bundle and an unsound backup: refuse, and delete neither."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-also-bad"
+    shutil.copytree(bundle, backup)
+    oid = ev["lfs"]["objects"][0]["oid"]
+    for root in (bundle, backup):
+        (root / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).unlink()
+    with pytest.raises(M.MirrorError) as e:
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert "لا نسخة سليمة" in str(e.value)
+    assert backup.exists() and bundle.exists()
+
+
+def test_a_leftover_that_lost_an_lfs_object_is_not_adopted(world, tmp_path):
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-no-lfs"
+    os.replace(bundle, backup)
+    oid = ev["lfs"]["objects"][0]["oid"]
+    (backup / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).unlink()
+    with pytest.raises(M.MirrorError):
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert not bundle.exists()
+
+
+def test_a_leftover_with_a_broken_submodule_mirror_is_not_adopted(world, tmp_path):
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-broken-sub"
+    os.replace(bundle, backup)
+    shutil.rmtree(backup / ev["submodules"][0]["mirror"])
+    with pytest.raises(M.MirrorError):
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert not bundle.exists()
+
+
+def test_a_sound_current_bundle_still_cleans_leftovers(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    leftover = tmp_path / ".bundle.staging-old"
+    shutil.copytree(bundle, leftover)
+    out = M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert out["action"] == "cleaned"
+    assert not leftover.exists() and bundle.exists()
 

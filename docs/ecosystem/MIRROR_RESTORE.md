@@ -49,7 +49,9 @@ gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى 
 | سلامة مرآة submodule | `shallow` مرفوض، `fsck --strict`، وعدد المراجع والـcommits مسجّل في السجل | `submodule_shallow` / `submodule_fsck_failed` |
 | تحديث مرآة قائمة | فشل `fetch` يوقف العملية ولا يُنتج سجلًا يوحي بالنجاح | استثناء، والسجل السابق يبقى كما هو |
 | ذرّية التحديث | البناء يجري في مجلد staging ثم يُستبدل بعد نجاح كل الفحوص | فشل متأخر (بعد نجاح `fetch`) لا يغيّر الحزمة السابقة |
-| هوية سجل submodule | (المسار، gitlink commit، الاسم، العنوان) — والتباس ⇒ رفض | سجلان لنفس gitlink من مصدرين يبقيان منفصلين |
+| هوية سجل submodule | (المسار، gitlink commit، الاسم، **بصمة sha256 للعنوان الخام**) — والتباس ⇒ رفض | سجلان لنفس gitlink من مصدرين يبقيان منفصلين، حتى لو تطابق العنوان بعد التنقيح |
+| ثقة السجل | المخطط والبصمة قبل أي استخدام، وكل مسار مرآة يُحصر داخل الحزمة | سجل معدّل أو مسار خارج الحزمة يُرفض قبل تشغيل git |
+| سلامة النسخة قبل الاعتماد | المستودع + LFS بالـsha256 + كل مرآة submodule | لا تُحذف نسخة قديمة قبل أن تثبت سلامة الباقية |
 | الانقطاع أثناء الاستبدال | `recover` يعيد نسخة سليمة، ويرفض غير السليمة | `.<name>.old-*` لا يُعتمد إلا بعد فحص |
 | تحديث مرايا submodules | كل مرآة قائمة تُحدَّث من مصدرها، ثم تُفحص كالأصل | commit جديد غير موجود ⇒ لا يُسجّل مرآة قديمة كأنها محدثة |
 
@@ -73,7 +75,10 @@ gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى 
 4. الإعداد يُكتب بمفتاح **الاسم** (`submodule.<name>.url`) لا بالمسار: git يفتح الإعداد بالاسم، والمسار قد يختلف عنه.
 5. `submodule update --init` بلا `--recursive`، فلا يُتبع `.gitmodules` متداخل لم تُرآه الحزمة.
 6. بعد التهيئة يُفحص `remote.origin.url` لكل submodule ويجب أن يكون **داخل الحزمة**؛ أي مصدر آخر يُفشل الاستعادة.
-7. السجل المستخدم للاستعادة يُختار بأربعة أجزاء معًا: (المسار، gitlink commit، الاسم، العنوان). الاسم نفسه قد
+7. السجل المستخدم للاستعادة يُختار بأربعة أجزاء معًا: (المسار، gitlink commit، الاسم، **بصمة العنوان الخام** —
+   sha256 للنص كما هو، لا للعنوان المنقّح): التنقيح يحذف query، وعنوانان يختلفان في query فقط كانا يتطابقان بعده.
+   لذلك تُرفض عناوين submodule التي تحمل `?` أو `#` أصلًا (`submodule_url_query_refused`)، لأن الأداة لا تملك
+   هوية أمينة لها. الاسم نفسه قد
    يشير إلى مستودعين مختلفين على فرعين، والـgitlink قد يتطابق أيضًا — فاختيار جزء ناقص يختار مرآة الخصم.
    لا يوجد اختيار «الأقرب»: إن لم يوجد سجل واحد مطابق تمامًا تُرفض الاستعادة، والتباس سجلين متطابقين يُرفض قبل
    أي clone (`_assert_evidence_consistent`).
@@ -99,10 +104,15 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **موضع ملفات LFS**: تبقى في الحزمة (هي الأرشيف). شجرة الاستعادة كاملة، لكن الحزمة تبقى مصدر الوسائط؛
   `verify` يثبت أنها ما زالت فيها.
 - **لا تشغيل لكود المشروع**: لا checkout وقت المرآة، لا hooks، لا build.
+- **السجل مدخل غير موثوق**: قبل أي استخدام يُفحص المخطط والبصمة، وكل مسار مرآة يُحصر داخل الحزمة بعد
+  `resolve()`؛ المسار المطلق و`..` والرابط الرمزي الذي يخرج كلها تُرفض **قبل** تشغيل أي أمر git، لا بعده.
+  وبصمة السجل تشمل مسار المرآة وبصمة العنوان، فسجل عُدّل ليشير إلى مجلد آخر لا يمرّ بفحص البصمة.
 - **ذرّية التحديث — قابلة للاستعادة، لا ذرّية**: الحزمة الجديدة تُبنى وتُفحص في مجلد شقيق ثم تُستبدل برنيمتين.
   بين الرنيمتين **المسار غير موجود**، وانقطاع هناك يترك الحزمة السابقة في `.<name>.old-*`. عند التشغيل التالي
-  (أو بأمر `recover`) يُعاد النسخ **بعد** فحص: السجل يطابق بصمته، ورأس المستودع يطابق المسجّل، و`fsck` سليم،
-  والمستودع غير shallow. نسخة غير سليمة لا تُعتمد. هذا ما يستطيعه الكود، والتوثيق لا يسمّي الاستبدال atomic.
+  (أو بأمر `recover`) يُعاد النسخ **بعد** فحص كامل: السجل يطابق بصمته، ورأس المستودع يطابق المسجّل، و`fsck`
+  سليم، والمستودع غير shallow، **وكل ملف LFS يُجزَّأ ويطابق oid، وكل مرآة submodule محصورة وموجودة وغير shallow
+  و`san` وسليمة فحصًا والـcommit المثبّت فيها**. نسخة غير سليمة لا تُعتمد، ولا تُحذف نسخة قديمة قبل أن تثبت
+  سلامة الباقية — إن كانت الحزمة الحالية غير سليمة ولا بديل سليم، يُرفض الأمر ويبقى كل شيء كما هو. هذا ما يستطيعه الكود، والتوثيق لا يسمّي الاستبدال atomic.
   فشل أثناء البناء نفسه لا يمسّ الحزمة الحالية إطلاقًا.
 - **`verify` يعيد فحص تاريخ submodules**: لا يكتفي بوجود الـcommit المثبّت، بل يعيد `shallow` و`fsck` وعدد
   المراجع والـcommits ويقارنها بما سُجّل (`submodule_history_drift`).`
@@ -173,4 +183,7 @@ $ python -m app.oss_mirror restore bundle restored
 | الانقطاع بين الرنيمتين | `test_recovery_after_a_crash_between_the_two_renames`، `test_a_leftover_bundle_is_restored_by_the_next_mirror_run` |
 | رفض النسخة غير السليمة | `test_recovery_refuses_an_unsound_leftover`، `test_recovery_refuses_a_leftover_whose_record_does_not_match_its_content` |
 | فشل رنيمة staging | `test_a_failed_second_rename_puts_the_previous_bundle_back`، `test_a_successful_refresh_leaves_no_staging_or_trash_directories` |
+| مسار مرآة خارج الحزمة | `test_a_mirror_path_outside_the_bundle_is_refused_before_git_runs`، `test_an_absolute_mirror_path_is_refused`، `test_a_dotdot_mirror_path_is_refused`، `test_a_symlinked_mirror_that_escapes_the_bundle_is_refused`، `test_a_record_edited_without_resealing_is_refused` |
+| هوية العنوان بالبصمة | `test_two_urls_that_differ_only_in_query_keep_distinct_identities`، `test_a_submodule_url_with_a_query_is_refused_rather_than_half_identified` |
+| سلامة النسخة قبل الاعتماد | `test_recovery_replaces_an_unsound_bundle_with_a_sound_leftover`، `test_a_leftover_that_lost_an_lfs_object_is_not_adopted`، `test_a_leftover_with_a_broken_submodule_mirror_is_not_adopted`، `test_a_sound_current_bundle_still_cleans_leftovers` |
 | Evidence | `test_verify_rederives_the_record_from_the_bundle_alone`، `test_a_deleted_lfs_object_is_reported_by_verify` |

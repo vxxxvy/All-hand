@@ -72,6 +72,12 @@ class Policy:
 _USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@")
 
 
+def url_fingerprint(url: str) -> str:
+    """Identity of a source URL: the sha256 of the RAW value, so two urls that differ only in a query stay apart
+    without the query ever being written into the record."""
+    return hashlib.sha256(str(url or "").strip().encode("utf-8")).hexdigest()
+
+
 _SECRET_PARAM = re.compile(r"(?i)(token|access[_-]?token|key|api[_-]?key|secret|signature|sig|password|auth)=")
 
 
@@ -252,7 +258,11 @@ def canonical_digest(evidence: dict) -> str:
         "refs": sorted((r["ref"], r["sha"]) for r in evidence.get("history", {}).get("refs", [])),
         "shallow": evidence.get("history", {}).get("shallow"),
         "lfs": sorted((o["oid"], o["size"]) for o in evidence.get("lfs", {}).get("objects", [])),
-        "submodules": sorted((s["path"], s["commit"]) for s in evidence.get("submodules", [])),
+        # The mirror path and the url fingerprint are part of the digest on purpose: a record edited to point at
+        # another directory would otherwise hash to the same digest and pass the check meant to catch exactly that.
+        "submodules": sorted((s.get("path"), s.get("commit"), s.get("name") or "",
+                              s.get("url_fp") or url_fingerprint(s.get("url", "")),
+                              s.get("mirror") or "") for s in evidence.get("submodules", [])),
         "gaps": sorted(evidence.get("gaps", [])),
     }
     blob = json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -476,25 +486,66 @@ def _swap_in(staging: Path, root: Path) -> None:
     shutil.rmtree(trash, ignore_errors=True)
 
 
-def _bundle_is_sound(path: Path, policy: Policy) -> bool:
-    """A copy worth recovering: a record that hashes to its own digest, and a repository that is not shallow or broken."""
-    try:
-        evidence = json.loads((path / MARKER).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if evidence.get("schema") != SCHEMA:
-        return False
-    if evidence.get("digest") != canonical_digest(evidence):
-        return False
+def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]:
+    """Everything that must hold before a copy is adopted, or before any other copy is deleted.
+
+    The record hashing to itself proves the file was not edited; it proves nothing about the content. This checks
+    the content: the repository (shallow, fsck, head), every LFS object by sha256, and every submodule mirror
+    (confinement, shallow, fsck, pinned commit). A record that means missing content makes the copy incomplete.
+    """
+    problems: list[str] = []
     repo = path / "repo.git"
-    if not repo.is_dir() or _is_shallow(repo):
-        return False
+    if not repo.is_dir():
+        return ["repo_missing"]
+    if _is_shallow(repo):
+        problems.append("repo_shallow")
     try:
         _fsck(repo, policy)
-        head = _head_sha(repo, policy)
     except MirrorError:
+        return problems + ["repo_fsck"]
+    if _head_sha(repo, policy) != (evidence.get("commit") or {}).get("head"):
+        problems.append("head_mismatch")
+
+    for obj in (evidence.get("lfs") or {}).get("objects", []):
+        oid = obj.get("oid", "")
+        f = path / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+        if not f.is_file():
+            problems.append(f"lfs_missing:{oid[:12]}")
+        elif _sha256_file(f) != oid:
+            problems.append(f"lfs_corrupt:{oid[:12]}")
+
+    for e in evidence.get("submodules", []):
+        if not e.get("mirror"):
+            problems.append(f"submodule_unmirrored:{e.get('path')}")
+            continue
+        try:
+            target = _confined(path, e["mirror"], f"مرآة {e.get('path')}")
+        except MirrorError:
+            problems.append(f"submodule_escape:{e.get('path')}")
+            continue
+        if not target.is_dir():
+            problems.append(f"submodule_missing:{e.get('path')}")
+            continue
+        if _is_shallow(target):
+            problems.append(f"submodule_shallow:{e.get('path')}")
+        try:
+            _fsck(target, policy)
+        except MirrorError:
+            problems.append(f"submodule_fsck:{e.get('path')}")
+        if _git(["cat-file", "-e", f"{e['commit']}^{{commit}}"], target, policy=policy,
+                 allow_fail=True).returncode != 0:
+            problems.append(f"submodule_commit_missing:{e.get('path')}")
+    return problems
+
+
+def _bundle_is_sound(path: Path, policy: Policy) -> bool:
+    """A copy worth adopting: a record that hashes to its own digest, and content that passes every check."""
+    try:
+        evidence = json.loads((path / MARKER).read_text(encoding="utf-8"))
+        _check_record(evidence)
+    except (OSError, ValueError, MirrorError):
         return False
-    return head == (evidence.get("commit") or {}).get("head")
+    return not _soundness_problems(path, evidence, policy)
 
 
 def _stale_dirs(root: Path) -> list[Path]:
@@ -503,25 +554,50 @@ def _stale_dirs(root: Path) -> list[Path]:
 
 
 def recover(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
-    """Repair a bundle left behind by an interrupted swap; returns what was done, and never adopts an unsound copy."""
+    """Repair a bundle left behind by an interrupted swap.
+
+    Nothing is deleted until the copy that survives has passed every content check: an unsound current bundle is
+    replaced by a sound leftover (or refused), never kept while a good backup is thrown away.
+    """
     policy = policy or Policy(allow_file=True)
     root = confine(bundle, workroot) if workroot else Path(bundle).resolve()
+    stale = _stale_dirs(root)
+    if not stale:
+        return {"action": "none", "reason": "لا متبقيات" if root.exists() else "لا حزمة ولا متبقيات"}
+
+    current_sound = False
     if root.exists() and (root / MARKER).is_file():
+        try:
+            record = json.loads((root / MARKER).read_text(encoding="utf-8"))
+            _check_record(record)
+            current_sound = not _soundness_problems(root, record, policy)
+        except (OSError, ValueError, MirrorError):
+            current_sound = False
+    if current_sound:
+        for d in stale:
+            shutil.rmtree(d, ignore_errors=True)
+        return {"action": "cleaned", "reason": "الحزمة الحالية سليمة؛ حُذفت المتبقيات"}
+
+    for cand in stale:
+        if not _bundle_is_sound(cand, policy):
+            continue
+        if root.exists():
+            retired = root.parent / f".{root.name}.old-{os.getpid()}-{time.monotonic_ns()}"
+            os.replace(root, retired)
+            try:
+                os.replace(cand, root)
+            except BaseException:
+                if not root.exists():
+                    os.replace(retired, root)
+                raise
+            shutil.rmtree(retired, ignore_errors=True)
+        else:
+            os.replace(cand, root)
         for d in _stale_dirs(root):
             shutil.rmtree(d, ignore_errors=True)
-        return {"action": "none", "reason": "الحزمة موجودة وسليمة"}
-    if root.exists():
-        return {"action": "none", "reason": "المسار موجود بلا سجل إثبات؛ لن ألمسه"}
-    for cand in _stale_dirs(root):
-        if _bundle_is_sound(cand, policy):
-            os.replace(cand, root)
-            for d in _stale_dirs(root):
-                shutil.rmtree(d, ignore_errors=True)
-            return {"action": "restored", "from": cand.name, "digest": load_evidence(root).get("digest")}
-    stale = _stale_dirs(root)
-    if stale:
-        raise MirrorError("الحزمة مفقودة، ولا نسخة سليمة بين المتبقيات: " + ", ".join(p.name for p in stale))
-    raise MirrorError("لا حزمة في المسار ولا شيء لاستعادته.")
+        return {"action": "restored", "from": cand.name, "digest": load_evidence(root).get("digest")}
+
+    raise MirrorError("لا نسخة سليمة بين المتبقيات: " + ", ".join(p.name for p in stale) + ". لم أحذف شيئًا.")
 
 
 def _seed(previous: Path, staging: Path) -> Path | None:
@@ -639,14 +715,19 @@ def _mirror_submodules(root: Path, repo: Path, source: str, policy: Policy, gaps
             # Identity is (path, gitlink commit, name, url), never (path, commit) alone: the same gitlink can
             # legitimately point at two different repositories under the same name and path, and merging those
             # records would let a restore pick the other branch's source.
-            key = (path, commit, name or path, redact(url))
+            key = (path, commit, name or path, url_fingerprint(url))
             if key in seen:
                 seen[key].setdefault("refs", []).append(ref)
                 continue
-            record = {"path": path, "name": name, "url": redact(url), "commit": commit,
-                      "refs": [ref], "mirror": None, "present": False}
+            record = {"path": path, "name": name, "url": redact(url), "url_fp": url_fingerprint(url),
+                      "commit": commit, "refs": [ref], "mirror": None, "present": False}
             seen[key] = record
             out.append(record)
+            if "?" in url or "#" in url:
+                # redaction drops the query, so a url that carries one has no faithful identity: refuse it rather
+                # than half-identify a source (the fingerprint keeps records apart; this keeps the bundle honest).
+                gaps.append(f"submodule_url_query_refused:{path}")
+                continue
             # A different url for the same (path, commit, name) is legitimate upstream content — two branches,
             # two sources — so both records are kept and the restored tree decides between them.
             if policy.max_submodule_depth < 1:
@@ -706,11 +787,49 @@ def _audit_mirror(repo: Path, policy: Policy) -> dict:
 
 
 # ------------------------------------------------------------------ verify (no upstream touched)
-def load_evidence(bundle) -> dict:
+def load_evidence(bundle, *, check_digest: bool = False) -> dict:
     p = Path(bundle) / MARKER
     if not p.is_file():
         raise MirrorError(f"لا يوجد سجل إثبات في {Path(bundle).name}.")
-    return json.loads(p.read_text(encoding="utf-8"))
+    try:
+        record = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise MirrorError(f"سجل الإثبات غير صالح: {str(e)[:120]}") from None
+    if not isinstance(record, dict):
+        raise MirrorError("سجل الإثبات ليس كائنًا.")
+    if check_digest:
+        _check_record(record)
+    return record
+
+
+def _check_record(record: dict) -> None:
+    """A record is trusted only if its schema matches and it still hashes to its own digest.
+
+    Anything that reads a mirror path out of the record goes through this first: a hand-edited record could
+    otherwise point `restore` at a repository outside the bundle, and checking after the clone would be too late.
+    """
+    if record.get("schema") != SCHEMA:
+        raise MirrorError("مخطط سجل الإثبات غير معروف؛ لن أعتمد عليه.")
+    if record.get("digest") != canonical_digest(record):
+        raise MirrorError("سجل الإثبات لا يطابق بصمته (عُدِّل بعد الكتابة)؛ لن أعتمد عليه.")
+
+
+def _confined(root: Path, rel, what: str) -> Path:
+    """Resolve a path taken from the record and refuse anything that leaves the bundle.
+
+    Absolute paths, `..` segments, and a symlink whose target is outside are refused before Git ever runs.
+    """
+    if not isinstance(rel, str) or not rel.strip():
+        raise MirrorError(f"{what}: مسار مفقود في السجل.")
+    if os.path.isabs(rel) or re.match(r"^[A-Za-z]:[\\/]", rel):
+        raise MirrorError(f"{what}: مسار مطلق مرفوض ({rel}).")
+    if any(part in ("..", "") for part in Path(rel).parts):
+        raise MirrorError(f"{what}: مسار يحتوي '..' مرفوض ({rel}).")
+    base = Path(root).resolve()
+    target = (base / rel).resolve()
+    if target != base and base not in target.parents:
+        raise MirrorError(f"{what}: المسار {rel} يخرج من الحزمة (يشير إلى {target}).")
+    return target
 
 
 def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
@@ -735,7 +854,11 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
         "gaps": gaps,
     }
     for entry in stored.get("submodules", []):
-        target = root / entry["mirror"] if entry.get("mirror") else None
+        try:
+            target = _confined(root, entry["mirror"], f"مرآة {entry['path']}") if entry.get("mirror") else None
+        except MirrorError:
+            target = None
+            gaps.append(f"submodule_mirror_escapes_bundle:{entry['path']}")
         present = bool(target and target.is_dir() and _git(["cat-file", "-e", f"{entry['commit']}^{{commit}}"],
                                                            target, policy=policy, allow_fail=True).returncode == 0)
         if not present:
@@ -750,6 +873,9 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
         if drift:
             gaps.append(f"submodule_history_drift:{entry['path']}:{','.join(drift)}")
         now["submodules"].append({"path": entry["path"], "commit": entry["commit"], "present": present,
+                                  # carried so the digest of this record is comparable with the stored one
+                                  "name": entry.get("name"), "url_fp": entry.get("url_fp"),
+                                  "mirror": entry.get("mirror"),
                                   "mirror_refs": audit.get("refs"), "mirror_commits": audit.get("commits"),
                                   "mirror_fsck": audit.get("fsck"), "mirror_shallow": audit.get("shallow"),
                                   "drift": drift})
@@ -771,7 +897,7 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
     """
     policy = policy or Policy(allow_file=True)
     root = confine(bundle, workroot) if workroot else Path(bundle).resolve()
-    evidence = load_evidence(root)
+    evidence = load_evidence(root, check_digest=True)  # an edited record is refused, not interpreted
     _assert_evidence_consistent(evidence)  # refuse a contradictory record before any work is done
     target = confine(work, workroot) if workroot else Path(work).resolve()
     if target.exists() and any(target.iterdir()):
@@ -813,14 +939,16 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
             continue
         # Exactly one record must match all four parts. A near miss is never followed by a guess: an ambiguous
         # or unmatched submodule refuses the restore instead of picking the other branch's source.
-        tree_url = redact(tree_mods[name].get("url", ""))
+        tree_raw = tree_mods[name].get("url", "")
+        tree_fp = url_fingerprint(tree_raw)
         exact = [e for e in by_path.get(path, [])
-                 if e["commit"] == link and (e.get("name") or e["path"]) == name and e["url"] == tree_url]
+                 if e["commit"] == link and (e.get("name") or e["path"]) == name
+                 and (e.get("url_fp") or url_fingerprint(e.get("url", ""))) == tree_fp]
         if len(exact) != 1:
             if len(exact) > 1:
                 ambiguous.append(f"{path}@{commit[:12]}")
             elif any(e["commit"] == link for e in by_path.get(path, [])):
-                mismatched.append(f"{path} ({tree_url})")
+                mismatched.append(f"{path} ({redact(tree_raw)})")
             else:
                 unknown.append(f"{path}@{commit[:12]}")
             continue
@@ -830,7 +958,7 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
         if not pick.get("mirror"):
             unknown.append(f"{path}@{commit[:12]}")
             continue
-        local = (root / pick["mirror"]).resolve()
+        local = _confined(root, pick["mirror"], f"مرآة {path}")
         # keyed by the submodule NAME git uses, not by its path: they are allowed to differ
         _git(["config", f"submodule.{name}.url", str(local)], target, policy=policy)
         _git(["config", f"submodule.{name}.active", "true"], target, policy=policy)
@@ -926,7 +1054,8 @@ def _assert_evidence_consistent(evidence: dict) -> None:
     """A record set that describes two different things as the same is refused before anything is cloned."""
     seen: dict[tuple, int] = {}
     for i, e in enumerate(evidence.get("submodules", [])):
-        key = (e.get("path"), e.get("commit"), e.get("name") or e.get("path"), e.get("url"))
+        key = (e.get("path"), e.get("commit"), e.get("name") or e.get("path"),
+               e.get("url_fp") or url_fingerprint(e.get("url", "")))
         if key in seen:
             raise MirrorError(
                 f"التباس في السجلات: {e.get('path')}@{str(e.get('commit'))[:12]} مسجّل مرتين بلا ما يميّزه.")
