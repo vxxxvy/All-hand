@@ -67,7 +67,8 @@ except Exception as e:
 def in_ns(cmd, unpriv=True, timeout=60, env=None):
     full = ["sudo", "-n", "ip", "netns", "exec", NS] + (UNPRIV if unpriv else []) + \
         (["env", "-i", "PATH=/usr/bin:/bin", "HOME=/tmp"] + [f"{k}={v}" for k, v in (env or {}).items()]) + cmd
-    return subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+    # cwd=/tmp: uid 65534 cannot enter the runner workspace; a command failing on that would be a false "blocked"
+    return subprocess.run(full, capture_output=True, text=True, timeout=timeout, cwd="/tmp")
 
 
 def probe(host, port, kind="tcp", unpriv=True):
@@ -191,6 +192,7 @@ def test_git_alternative_channels_fail(netns):
         r = in_ns(["git", "-c", f"http.proxy=http://{PROXY}", "-c", "core.sshCommand=ssh -o BatchMode=yes "
                    "-o ConnectTimeout=5 -o StrictHostKeyChecking=no", "ls-remote", url], timeout=60)
         assert r.returncode != 0, url
+        assert "Invalid path" not in r.stderr and "Permission denied" not in r.stderr.split("ssh:")[0], r.stderr
 
 
 def test_submodule_pointing_outside_the_allowlist_fails(netns):
