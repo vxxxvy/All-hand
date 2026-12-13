@@ -1,0 +1,117 @@
+# مرآة قابلة للاستعادة — التشغيل والأدلة
+
+الأداة: `app/oss_mirror.py` · الاختبارات: `tests/test_oss_mirror.py` · السياسة: §§4 و5 و11 في
+`docs/ecosystem/OSS_INTEGRATION_POLICY.md`
+
+## المشكلة التي تحلها
+
+`git clone` ينجح والمشروع غير قابل للاستعادة. استنساخ shallow يبدو كاملًا حتى تحتاج تاريخًا؛ مرآة لم تُجلب
+ملفات LFS الخاصة بها تُفتح اليوم وتفشل يوم الاستعادة؛ مستودع أُعيد بلا commits الـsubmodules يشير إلى أشجار
+لا يملكها أحد. لذلك لا تُنتج هذه الأداة «نسخة تفتح»، بل **حزمة** ومعها سجل إثبات، و`restore` يُعيد اشتقاق
+السجل من الحزمة وحدها بينما المصدر الأصلي مفصول.
+
+## بنية الحزمة
+
+```
+<dest>/repo.git              مرآة bare للمصدر: كل المراجع، تاريخ كامل، بلا ملف shallow
+<dest>/submodules/<id>.git   مرآة bare لكل مستودع submodule يشير إليه أي مرجع
+<dest>/lfs/objects/…         ملفات LFS منسوخة خارج repo.git كي لا تعتمد الاستعادة عليه
+<dest>/agos-mirror.json      سجل الإثبات لآخر تشغيل
+```
+
+## الاستخدام
+
+```bash
+python -m app.oss_mirror mirror <source> <dest> [--expected-sha <40hex>] [--allow-file]
+python -m app.oss_mirror verify <dest>
+python -m app.oss_mirror restore <dest> <work>
+```
+
+- المصدر الافتراضي المسموح: `https` فقط. المصادر المحلية أو `file://` تحتاج `--allow-file` صراحةً (الاختبارات).
+- `ssh` غير مسموح افتراضيًا.
+- رمز الخروج 1 يعني وجود `gaps` (نقص مُسجّل)، لا رسالة نجاح؛ و2 يعني رفضًا قبل البدء.
+
+## ما يتحقق منه `mirror`
+
+| البند | كيف يُتحقق | ماذا يعني الفشل |
+| --- | --- | --- |
+| تاريخ كامل | `git clone --mirror --no-local` ثم وجود `repo.git/shallow` يُرفض | المصدر نفسه shallow ⇒ استثناء |
+| SHA | `commit.head` من `rev-parse`، ومقارنته بـ`--expected-sha` إن مُرّر | عدم التطابق ⇒ رفض، لا تسجيل |
+| المراجع | `git show-ref` كاملًا في `history.refs` | — |
+| السلامة | `git fsck --strict` | استثناء |
+| LFS | كل pointer في قاعدة الكائنات يُقرأ نصه، ويُقارن `size` المُعلن بحجم الملف المخزَّن بالبايت | `lfs_missing` في `gaps` |
+| Submodules | gitlinks في كل مرجع + `.gitmodules` لكل مرجع، ومرآة كل مستودع، ووجود الـcommit المثبّت | `submodule_commit_missing` |
+
+`lfs.verified` لا يعني «الأداة قالت نعم»: يعني أن كل oid له ملف بحجمه المعلن، والعدد مطابق لعدد الملفات المتعقبة.
+
+## ما يتحقق منه `restore`
+
+يُستنسخ من الحزمة وحدها، مع `GIT_ALLOW_PROTOCOL=file` فقط (الشبكة ممنوعة على مستوى git نفسه)، وكل عنوان
+submodule يُستبدل بمرآته داخل الحزمة، فلا يستطيع `.gitmodules` غير الموثوق الوصول إلى الخارج.
+
+ثم يُعاد التحقق من:
+
+- رأس الشجرة يطابق الـSHA المسجّل.
+- كل مرجع مسجّل موجود بنفس الـSHA في نسخة الاستعادة.
+- كل ملف LFS في شجرة العمل موجود بحجمه المعلن، لا pointer.
+- كل submodule مُهيّأ عند الـcommit المثبّت.
+- `network_allowed: false`.
+
+## Idempotency
+
+البصمة `digest` تُحسب على المحتوى فقط: SHA الرأس، المراجع مرتّبة، oids وحجوم LFS، مسارات وcommits
+submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسارات المحلية. فإعادة التشغيل على مصدر لم يتغير تعطي نفس
+البصمة حرفيًا، وتغيّر المصدر يعطي بصمة مختلفة مع `commit.head` الجديد — لا يُخفى التغيير ولا يُدّعى أنه لا شيء.
+
+## الحدود المعروفة (مسجّلة كـgaps، لا مخفية)
+
+- **submodules متداخلة**: يُكتشف وجودها ويُسجّل `nested_submodules_not_mirrored`. لا تُدّعى الاستعادة الكاملة لها.
+- **مسح الكائنات**: قاعدة كائنات أكبر من `MAX_OBJECT_SCAN` تُسجّل `object_scan_limited` بدل مسح صامت.
+- **موضع ملفات LFS**: تبقى في الحزمة (هي الأرشيف). شجرة الاستعادة كاملة، لكن الحزمة تبقى مصدر الوسائط؛
+  `verify` يثبت أنها ما زالت فيها.
+- **لا تشغيل لكود المشروع**: لا checkout وقت المرآة، لا hooks، لا build.
+
+## مثال إثبات فعلي (بيئة محلية، مصدران مفصولان)
+
+```
+$ python -m app.oss_mirror mirror /tmp/demoworld/upstream /tmp/demoworld/bundle --allow-file
+{"digest": "c8ab0944…54f39", "head": "58e221a5…cfef", "refs": 2, "lfs": 1, "submodules": 1, "gaps": []}
+
+$ mv upstream upstream_gone; mv subrepo subrepo_gone      # المصدر وsubmodule لم يبقَ لهما أثر
+$ python -m app.oss_mirror restore bundle restored
+{
+  "ok": true,
+  "head": "58e221a5…cfef",
+  "head_matches": true,
+  "refs_missing": [],
+  "lfs": {"files": 1, "missing": [], "sizes_match": true},
+  "submodules": [{"path": "vendor/sub", "commit": "c6fbb741…427e", "initialized": true, "matches": true}],
+  "submodule_update_exit": 0,
+  "network_allowed": false
+}
+```
+
+## الربط بالمانيفست (الخطوة التالية، غير منفَّذة هنا)
+
+بعد استعادة ناجحة يُقصد أن يُسجَّل في `manifests/<id>.yaml`:
+
+- `source.git_history: complete` من `history.shallow == false` وعدد المراجع.
+- `source.lfs: fetched_and_verified` من `lfs.verified` والعدد.
+- `source.submodules: fetched_and_verified` من `submodules[*].present`.
+- `verification.restore_test:` مسار ملف إخراج `restore` نفسه — لا كلمة «نجح».
+
+المدقّق `app/oss_manifest.py` يقبل بعدها المستوى L2 فقط إذا كانت هذه الحقول مملوءة؛ وهو لا يتحقق من صدقها،
+ولهذا يجب أن يكون الملف المُشار إليه هو إخراج الأداة، لا ملاحظة مكتوبة بيد.
+
+## خريطة القبول
+
+| شرط القبول | الاختبار |
+| --- | --- |
+| SHA | `test_expected_sha_is_checked_and_a_mismatch_is_refused` |
+| Git history | `test_mirror_records_every_ref_the_full_history_and_no_shallow_file`، `test_a_shallow_source_is_refused` |
+| LFS | `test_every_lfs_pointer_has_its_object_at_the_declared_size`، `test_restore_materialises_the_lfs_content_from_the_bundle` |
+| Submodules | `test_the_submodule_commit_is_mirrored_and_pinned`، `test_restore_brings_back_the_submodule_at_its_pinned_commit` |
+| Offline restore | `test_restore_rebuilds_the_project_with_the_upstream_gone` |
+| Idempotency | `test_a_second_run_changes_nothing_and_says_so`، `test_a_changed_upstream_changes_the_digest_instead_of_hiding` |
+| الأمن | `test_credentials_never_reach_the_evidence_or_an_error`، `test_a_destination_outside_the_work_root_is_refused`، `test_the_tool_refuses_to_take_over_a_directory_it_did_not_make` |
+| Evidence | `test_verify_rederives_the_record_from_the_bundle_alone`، `test_a_deleted_lfs_object_is_reported_by_verify` |
