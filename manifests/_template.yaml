@@ -1,0 +1,40 @@
+# قالب Manifest وفق §5 من docs/ecosystem/OSS_INTEGRATION_POLICY.md.
+# انسخه إلى manifests/<project-id>.yaml عند بدء استيراد مشروع فعلي.
+# لا تُملأ قيمة لم تُتحقق: اترك null أو UNVERIFIED — هذا ما يمنع رفع المستوى بلا دليل.
+project_id: "example-project"
+name: "Replace with the upstream project name"
+upstream_url: "https://github.com/owner/project"
+mirror_url: null
+imported_commit: null
+last_verified_at: null
+license:
+  expression: "UNVERIFIED"
+  evidence: "UNVERIFIED"
+source:
+  git_history: "unavailable"
+  branches_tags: "unavailable"
+  lfs: "not_used"
+  submodules: "not_used"
+runtime:
+  type: "container"
+  image_digest: null
+  build_recipe: null
+capabilities:
+  original_inventory: null
+  agos_exposed: []
+  known_gaps: []
+integration:
+  level: "L0"
+  adapter_path: null
+  tool_contracts: []
+  orchestrator_receipt_tests: []
+security:
+  permissions: []
+  network_egress: []
+  secrets_required: []
+  threat_review: "UNVERIFIED"
+verification:
+  tests: []
+  sbom: null
+  provenance_receipt: null
+  restore_test: "UNVERIFIED"
