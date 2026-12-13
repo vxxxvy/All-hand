@@ -125,3 +125,25 @@ jobs:
         run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
       - run: docker build -t agos-sandbox sandbox_worker
+
+  # Kernel-level egress enforcement (docs/environment/NETNS_NFTABLES.md): a worker network namespace whose only
+  # reachable endpoint is app/egress_proxy.py, nftables policy drop, IPv6 off. Runs on the ephemeral GitHub runner
+  # (root via sudo), never on the production server. AGOS_REQUIRE_NETNS=1: a missing prerequisite fails, never skips.
+  egress-netns:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 util-linux curl git
+      - run: pip install -r requirements-dev.txt
+      - name: worker namespace bypass tests (as uid 65534, no capabilities)
+        run: pytest -q -rs -s tests/test_netns_egress.py tests/test_egress_proxy.py
+        env:
+          AGOS_REQUIRE_NETNS: "1"
+      - name: tear down (always)
+        if: always()
+        run: sudo deploy/netns/agos-netns.sh down
