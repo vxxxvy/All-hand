@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -56,6 +58,10 @@ class Policy:
     max_submodule_depth: int = 1
     timeout: int = 3600
     extra_git_config: tuple[str, ...] = field(default=())
+    # An https URL is not a safe destination by itself: a project's .gitmodules can point at a loopback,
+    # private, link-local or metadata address. Resolving and refusing those is the only egress rule a process
+    # can enforce on itself; tests turn it off to reach their own local fixtures.
+    allow_private_hosts: bool = False
 
     def schemes(self) -> tuple[str, ...]:
         return self.allow_schemes + (("file",) if self.allow_file else ())
@@ -65,8 +71,16 @@ class Policy:
 _USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@")
 
 
+_SECRET_PARAM = re.compile(r"(?i)(token|access[_-]?token|key|api[_-]?key|secret|signature|sig|password|auth)=")
+
+
 def redact(url: str) -> str:
-    """A URL safe to write into evidence, a log or an error: credentials never survive."""
+    """A URL safe to write into evidence, a log or an error.
+
+    Userinfo is dropped, and so are the query and the fragment: a token or an access key in a query string is as
+    much a credential as one in the userinfo, and this tool has no reason to keep either — a git remote is
+    identified by scheme, host, port and path.
+    """
     u = str(url or "")
     u = _USERINFO.sub(r"\1", u)
     try:
@@ -76,7 +90,48 @@ def redact(url: str) -> str:
     netloc = parts.hostname or ""
     if parts.port:
         netloc = f"{netloc}:{parts.port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    kept_query = ""
+    if parts.query and not _SECRET_PARAM.search(parts.query):
+        kept_query = ""  # never carried: the record does not need it and cannot tell a harmless one from a secret
+    return urlunsplit((parts.scheme, netloc, parts.path, kept_query, ""))
+
+
+def _is_public(host: str) -> bool:
+    """True only for a globally routable address. Loopback, private, link-local, reserved and metadata fail."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(ip.is_global)
+
+
+def check_destination(url: str, policy: Policy) -> list[str]:
+    """Refuse a network destination that is not globally routable. Returns the addresses it resolved to."""
+    if policy.allow_private_hosts:
+        return []
+    scheme = _scheme(url)
+    if scheme == "file":
+        return []
+    if scheme == "ssh":
+        return []  # refused earlier by the scheme rule unless the policy allows ssh
+    try:
+        parts = urlsplit(url if "://" in url else "https://" + url.split(":", 1)[1])
+        host = parts.hostname or ""
+    except ValueError:
+        raise MirrorError(f"رابط غير صالح: {redact(url)}") from None
+    if not host:
+        raise MirrorError(f"رابط بلا مضيف: {redact(url)}")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError as e:
+        raise MirrorError(f"تعذّر تحليل المضيف {host}: {redact(str(e))[:120]}") from None
+    addresses = sorted({info[4][0] for info in infos})
+    bad = [a for a in addresses if not _is_public(a)]
+    if bad:
+        raise MirrorError(
+            f"وجهة غير عامة: {host} → {', '.join(bad[:3])} في {redact(url)}. "
+            "المرايا لا تتصل بعناوين داخلية أو محجوزة.")
+    return addresses
 
 
 def _scheme(url: str) -> str:
@@ -94,6 +149,7 @@ def _check_scheme(url: str, policy: Policy) -> None:
     if scheme not in policy.schemes():
         raise MirrorError(
             f"مخطط غير مسموح: {scheme} في {redact(url)}. المسموح: {', '.join(policy.schemes())}.")
+    check_destination(url, policy)
 
 
 def resolve_child_url(parent: str, url: str) -> str:
@@ -283,6 +339,7 @@ def _lfs_inventory(repo: Path, lfs_dir: Path, policy: Policy, gaps: list[str]) -
             listed_oids.add(first)
     missing: list[str] = []
     objects: dict[str, int] = {}
+    hashed = 0
     for oid, size in sorted(pointers.items()):
         obj = lfs_dir / "objects" / oid[:2] / oid[2:4] / oid
         if not obj.is_file():
@@ -292,12 +349,21 @@ def _lfs_inventory(repo: Path, lfs_dir: Path, policy: Policy, gaps: list[str]) -
         if actual != size:
             missing.append(f"{oid} (حجم {actual} بدل {size})")
             continue
+        # A size check cannot see a flipped byte. The oid IS the sha256 of the content, so hashing is the only
+        # check that proves the object is the object it claims to be — and verify() must do it too, not only restore.
+        if _sha256_file(obj) != oid:
+            missing.append(f"{oid} (المحتوى لا يطابق البصمة)")
+            continue
+        hashed += 1
         objects[oid] = size
     for oid in sorted(listed_oids - set(pointers)):
         # an oid the LFS index knows but no pointer in the object database explains: keep it, size from disk
         obj = lfs_dir / "objects" / oid[:2] / oid[2:4] / oid
-        if obj.is_file():
+        if obj.is_file() and _sha256_file(obj) == oid:
             objects[oid] = obj.stat().st_size
+            hashed += 1
+        elif obj.is_file():
+            missing.append(f"{oid} (المحتوى لا يطابق البصمة)")
         else:
             missing.append(oid)
     if missing:
@@ -308,6 +374,7 @@ def _lfs_inventory(repo: Path, lfs_dir: Path, policy: Policy, gaps: list[str]) -
         "objects": [{"oid": k, "size": v} for k, v in sorted(objects.items())],
         "missing": missing,
         "pointers": len(pointers),
+        "hashed": hashed,
     }
 
 
@@ -367,8 +434,9 @@ def mirror(source: str, dest, *, workroot, policy: Policy | None = None, expecte
         _git(["clone", "--mirror", "--no-local", source, str(repo)], policy=policy)
     else:
         _git(["remote", "set-url", "origin", source], repo, policy=policy)
-        _git(["fetch", "--prune", "--tags", "--force", "origin", "+refs/*:refs/*"], repo, policy=policy,
-             allow_fail=True)
+        # No allow_fail here on purpose: a refresh that silently failed would leave the previous evidence looking
+        # fresh. The exception aborts the run and the previous bundle is left exactly as it was.
+        _git(["fetch", "--prune", "--tags", "--force", "origin", "+refs/*:refs/*"], repo, policy=policy)
 
     if _is_shallow(repo):
         raise MirrorError("المرآة shallow — سياق git التاريخي غير محفوظ؛ ارفض وقارن مع المصدر.")
@@ -427,48 +495,85 @@ def _harvest_lfs(repo: Path, lfs_dir: Path) -> None:
 
 
 def _mirror_submodules(root: Path, repo: Path, source: str, policy: Policy, gaps: list[str]) -> list[dict]:
-    """Mirror every submodule repository referenced by any ref of the parent, and pin its commits."""
-    head = _head_sha(repo, policy)
-    mods = _gitmodules(repo, head, policy)
-    by_path = {v.get("path"): (name, v) for name, v in mods.items() if v.get("path")}
+    """Mirror every submodule repository referenced by any ref of the parent, and pin its commits.
+
+    `.gitmodules` is read AT EACH REF, not once at HEAD: a submodule can be renamed, moved or re-pointed between
+    branches, and a gitlink from a feature branch matched against HEAD's map would be pinned to the wrong
+    repository. Each submodule mirror is then checked like the parent — full history, no shallow file, fsck — because
+    the pinned commit existing proves nothing about the rest of that repository.
+    """
+    refs = [r["ref"] for r in _refs(repo, policy)]
     out: list[dict] = []
-    seen: set[tuple[str, str]] = set()
-    for ref in [r["ref"] for r in _refs(repo, policy)]:
+    seen: dict[tuple[str, str], dict] = {}
+    mirrored: dict[str, dict] = {}
+    for ref in refs:
+        mods = _gitmodules(repo, ref, policy)
+        by_path = {v.get("path"): (name, v) for name, v in mods.items() if v.get("path")}
         for path, commit in _gitlinks(repo, ref, policy):
             name, entry = by_path.get(path, (None, {}))
             url = entry.get("url") or ""
             if not url:
-                gaps.append(f"submodule_url_unknown:{path}")
+                gaps.append(f"submodule_url_unknown:{path}@{ref}")
                 continue
-            resolved = resolve_child_url(source, url)
             key = (path, commit)
             if key in seen:
+                if seen[key]["name"] != name:
+                    # the same gitlink reached under two names: refuse to guess which one the restore should use
+                    gaps.append(f"submodule_name_ambiguous:{path}:{seen[key]['name']}|{name}")
+                seen[key].setdefault("refs", []).append(ref)
                 continue
-            seen.add(key)
+            record = {"path": path, "name": name, "url": redact(url), "commit": commit,
+                      "refs": [ref], "mirror": None, "present": False}
+            seen[key] = record
+            out.append(record)
             if policy.max_submodule_depth < 1:
                 gaps.append(f"submodule_not_mirrored:{path}")
                 continue
+            resolved = resolve_child_url(source, url)
             try:
                 _check_scheme(resolved, policy)
             except MirrorError as e:
                 gaps.append(f"submodule_scheme:{path}:{e}")
-                out.append({"path": path, "name": name, "url": redact(url), "commit": commit,
-                            "mirror": None, "present": False})
                 continue
             slug = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:12]
+            record["resolved"] = redact(resolved)
+            record["mirror"] = f"submodules/{slug}.git"
             target = root / "submodules" / f"{slug}.git"
-            if not target.exists():
-                _git(["clone", "--mirror", "--no-local", resolved, str(target)], policy=policy)
-            present = _git(["cat-file", "-e", f"{commit}^{{commit}}"], target, policy=policy,
-                           allow_fail=True).returncode == 0
-            if not present:
+            if slug not in mirrored:
+                if not target.exists():
+                    _git(["clone", "--mirror", "--no-local", resolved, str(target)], policy=policy)
+                info = _audit_mirror(target, policy)
+                mirrored[slug] = info
+                if info["shallow"]:
+                    gaps.append(f"submodule_shallow:{path}")
+                if info["fsck"] != "ok":
+                    gaps.append(f"submodule_fsck_failed:{path}")
+                record["mirror_refs"] = info["refs"]
+                record["mirror_commits"] = info["commits"]
+                record["mirror_fsck"] = info["fsck"]
+                record["mirror_shallow"] = info["shallow"]
+            record["present"] = (_git(["cat-file", "-e", f"{commit}^{{commit}}"], target, policy=policy,
+                                      allow_fail=True).returncode == 0)
+            if not record["present"]:
                 gaps.append(f"submodule_commit_missing:{path}:{commit}")
             if _gitlinks(target, _head_sha(target, policy), policy):
                 gaps.append(f"nested_submodules_not_mirrored:{path}")
-            out.append({"path": path, "name": name, "url": redact(url), "resolved": redact(resolved),
-                        "commit": commit, "mirror": f"submodules/{slug}.git", "present": present})
     out.sort(key=lambda s: (s["path"], s["commit"]))
     return out
+
+
+def _audit_mirror(repo: Path, policy: Policy) -> dict:
+    """What a submodule mirror has to prove too: full history, no shallow file, an intact object database."""
+    shallow = _is_shallow(repo)
+    fsck = "shallow"
+    if not shallow:
+        try:
+            fsck = _fsck(repo, policy)
+        except MirrorError:
+            fsck = "failed"
+    return {"shallow": shallow, "fsck": fsck,
+            "refs": len(_refs(repo, policy)),
+            "commits": int(_out(_git(["rev-list", "--all", "--count"], repo, policy=policy)) or 0)}
 
 
 # ------------------------------------------------------------------ verify (no upstream touched)
@@ -535,27 +640,46 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None) -> dic
     _git(["clone", "--no-checkout", str(root / "repo.git"), str(target)],
          policy=Policy(**{**policy.__dict__, "allow_file": True}), env=offline)
 
-    for entry in evidence.get("submodules", []):
+    # the tree has to exist before a submodule can be initialised into it
+    _git(["checkout", "--force", evidence["commit"]["head"]], target, policy=policy, allow_fail=True, env=offline)
+
+    # Trust boundary: the .gitmodules in the restored tree is upstream content. Every submodule it names must be
+    # one this bundle mirrored, and its url must be the one recorded — otherwise a project could add a submodule
+    # pointing anywhere (a file:// path outside the bundle included) and `git submodule update` would follow it.
+    tree_mods = _worktree_gitmodules(target, policy)
+    by_name = {(e.get("name") or e.get("path")): e for e in evidence.get("submodules", [])}
+    # A tree submodule is trusted only if the bundle holds its mirror: an entry the mirror recorded as a gap is
+    # exactly the case where git would otherwise fall back to the url in .gitmodules.
+    unknown = sorted(n for n in tree_mods if n not in by_name or not by_name[n].get("mirror"))
+    mismatched = sorted(n for n, v in tree_mods.items()
+                        if n in by_name and redact(v.get("url", "")) != by_name[n]["url"])
+    if unknown or mismatched:
+        raise MirrorError(
+            "الاستعادة رفضت .gitmodules في الشجرة: "
+            + ("submodules غير موجودة في الحزمة: " + ", ".join(unknown) + ". " if unknown else "")
+            + ("عناوين لا تطابق السجل: " + ", ".join(mismatched) + "." if mismatched else "")
+            + " لا تُتبع عناوين المصدر الأصلي.")
+
+    configured: dict[str, dict] = {}
+    for name, entry in by_name.items():
         if not entry.get("mirror"):
             continue
         local = (root / entry["mirror"]).resolve()
-        _git(["config", f"submodule.{entry['path']}.url", str(local)], target, policy=policy)
-        _git(["config", f"submodule.{entry['path']}.active", "true"], target, policy=policy)
+        # keyed by the submodule NAME git uses, not by its path: they are allowed to differ
+        _git(["config", f"submodule.{name}.url", str(local)], target, policy=policy)
+        _git(["config", f"submodule.{name}.active", "true"], target, policy=policy)
+        _git(["config", f"submodule.{name}.update", "checkout"], target, policy=policy)
+        configured[name] = entry
 
-    # the tree has to exist before a submodule can be initialised into it
-    _git(["checkout", "--force", evidence["commit"]["head"]], target, policy=policy, allow_fail=True, env=offline)
+    # --init only: a recursive walk would descend into nested .gitmodules that this bundle never mirrored
     sub = _git(["submodule", "update", "--init"], target, policy=policy, allow_fail=True, env=offline)
 
-    # The LFS media is written here, from the bundle, instead of being smudged by `git lfs checkout`: that step
-    # behaves differently across git-lfs releases (a custom lfs.storage is not read the same way everywhere), and
-    # a restore that depends on the runner's git-lfs build is not a restore. Writing the bytes lets the check hash
-    # the result against the oid, which is the sha256 of the content itself.
     lfs = _materialise_lfs(target, root / "lfs" / "objects")
-    return _verify_restore(target, evidence, sub, policy, lfs)
+    return _verify_restore(target, evidence, sub, policy, lfs, root)
 
 
 def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProcess, policy: Policy,
-                    lfs: dict) -> dict:
+                    lfs: dict, bundle_root: Path) -> dict:
     head = _out(_git(["rev-parse", "HEAD"], target, policy=policy, allow_fail=True))
     want = evidence["commit"]["head"]
     out_refs: dict[str, str] = {}
@@ -590,14 +714,27 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
         lfs_missing.append(f"عدد الملفات في نسخة الاستعادة {checked} بدل {len(declared)}")
 
     subs = []
+    bundle_abs = Path(bundle_root).resolve()
     for entry in evidence.get("submodules", []):
+        if not entry.get("mirror"):
+            continue
         cp = _git(["submodule", "status", entry["path"]], target, policy=policy, allow_fail=True)
         line = (cp.stdout or "").rstrip("\n")  # the leading flag IS the answer: never strip it
         flag = line[:1]
         got = re.sub(r"^[ +\-U]", "", line)[:40]
+        # where did this submodule actually come from? It must be the bundle's own mirror, never the upstream.
+        origin = _out(_git(["config", "--get", "remote.origin.url"], target / entry["path"],
+                           policy=policy, allow_fail=True))
+        inside = False
+        if origin:
+            try:
+                inside = Path(origin).resolve().is_relative_to(bundle_abs)
+            except (OSError, ValueError):
+                inside = False
         subs.append({"path": entry["path"], "commit": entry["commit"], "found": got,
-                     "initialized": flag in (" ", "+"),
-                     "matches": got == entry["commit"] and flag in (" ", "+")})
+                     "initialized": flag in (" ", "+"), "origin": redact(origin),
+                     "origin_in_bundle": inside,
+                     "matches": got == entry["commit"] and flag in (" ", "+") and inside})
 
     ok = (head == want and not missing_refs and not lfs_missing and sizes_ok
           and all(s["matches"] for s in subs) and sub.returncode == 0)
@@ -611,6 +748,22 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
         "submodule_update_exit": sub.returncode,
         "network_allowed": False,
     }
+
+
+def _worktree_gitmodules(target: Path, policy: Policy) -> dict[str, dict]:
+    """name -> {path, url} from the .gitmodules of the restored tree (upstream content: untrusted input)."""
+    gm = target / ".gitmodules"
+    if not gm.is_file():
+        return {}
+    cp = _git(["config", "-f", str(gm), "--get-regexp", r"^submodule\..*\.(path|url)$"], target,
+              policy=policy, allow_fail=True)
+    out: dict[str, dict] = {}
+    for line in _out(cp).splitlines():
+        key, _, value = line.partition(" ")
+        m = re.match(r"^submodule\.(.+)\.(path|url)$", key)
+        if m:
+            out.setdefault(m.group(1), {})[m.group(2)] = value
+    return out
 
 
 def _materialise_lfs(target: Path, storage: Path) -> dict:

@@ -383,3 +383,222 @@ def test_the_cli_reports_the_gate_in_its_exit_code(world, tmp_path, capsys):
 def test_the_cli_refuses_an_unreadable_bundle(tmp_path, capsys):
     assert M.main(["verify", str(tmp_path / "nothing")]) == 2
     assert "لا يوجد سجل" in capsys.readouterr().err
+
+
+# ================================================================ review findings (PR #536)
+# Each test here is a regression for one finding: the behaviour it names was wrong before the fix.
+
+def _submodule_world(tmp_path):
+    """A parent whose .gitmodules gives a submodule a NAME that is not its PATH."""
+    root = tmp_path / "named"
+    root.mkdir()
+    lib = _init(root / "lib")
+    _commit(lib, "lib", {"lib.py": "VERSION = 7\n"})
+    other = _init(root / "other")
+    _commit(other, "other", {"other.py": "OTHER = 1\n"})
+    up = _init(root / "up")
+    _commit(up, "base", {"README.md": "up\n"})
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "--name", "widget-lib",
+         "../lib", "vendor/widget", cwd=up)
+    _git("commit", "-q", "-m", "add widget under a different name", cwd=up)
+    return {"root": root, "lib": lib, "other": other, "up": up}
+
+
+def test_a_submodule_named_differently_from_its_path_is_restored_from_the_bundle(tmp_path):
+    """[HIGH] 1: git keys submodule config by NAME. Using the path left the override unapplied and fell back."""
+    w = _submodule_world(tmp_path)
+    ev = M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    assert len(ev["submodules"]) == 1
+    entry = ev["submodules"][0]
+    assert entry["name"] == "widget-lib" and entry["path"] == "vendor/widget"
+    assert entry["present"] is True
+
+    shutil.move(str(w["up"]), str(w["root"] / "up-gone"))
+    shutil.move(str(w["lib"]), str(w["root"] / "lib-gone"))
+    res = M.restore(tmp_path / "bundle", tmp_path / "restored", workroot=tmp_path, policy=_policy())
+    assert res["ok"] is True, res
+    assert res["submodules"][0]["initialized"] is True
+    assert res["submodules"][0]["origin_in_bundle"] is True
+    assert (tmp_path / "restored" / "vendor" / "widget" / "lib.py").read_text(encoding="utf-8") == "VERSION = 7\n"
+
+
+def test_restore_refuses_a_submodule_the_bundle_never_mirrored_instead_of_fetching_it(tmp_path):
+    """[HIGH] 1: an untrusted .gitmodules must not be able to send git to a file:// path outside the bundle."""
+    w = _submodule_world(tmp_path)
+    outside = _init(w["root"] / "outside")
+    _commit(outside, "outside", {"marker.txt": "DO NOT COPY\n"})
+    with open(w["up"] / ".gitmodules", "a", encoding="utf-8") as fh:
+        fh.write('[submodule "escape"]\n\tpath = vendor/escape\n\turl = ' + str(outside) + '\n')
+    _git("add", ".gitmodules", cwd=w["up"])
+    _git("commit", "-q", "-m", "add an unmirrored submodule", cwd=w["up"])
+
+    # depth 0: the tool records that it did NOT mirror the submodules — exactly the gap the restore must respect
+    ev = M.mirror(str(w["up"]), "bundle", workroot=tmp_path, policy=_policy(max_submodule_depth=0))
+    assert any(g.startswith("submodule_not_mirrored") for g in ev["gaps"])
+    with pytest.raises(M.MirrorError) as e:
+        M.restore(tmp_path / "bundle", tmp_path / "restored", workroot=tmp_path, policy=_policy())
+    assert "غير موجودة في الحزمة" in str(e.value) or "لا تطابق السجل" in str(e.value)
+    clone = tmp_path / "restored" / "vendor" / "escape"
+    assert not clone.exists() or not (clone / "marker.txt").exists()
+
+
+def test_verify_hashes_lfs_content_so_a_flipped_byte_is_caught(world, tmp_path):
+    """[HIGH] 2: a same-size corruption passed verify(), which only compared sizes."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    oid = ev["lfs"]["objects"][0]["oid"]
+    obj = tmp_path / "bundle" / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+    data = bytearray(obj.read_bytes())
+    data[0] ^= 0xFF  # same length, different content
+    obj.write_bytes(bytes(data))
+    assert obj.stat().st_size == ev["lfs"]["objects"][0]["size"]
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("lfs_missing") for g in res["gaps"])
+
+
+def test_a_mirror_can_report_its_own_lfs_hash_count(world, tmp_path):
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    assert ev["lfs"]["hashed"] == len(ev["lfs"]["objects"]) == 1
+
+
+def test_each_ref_is_matched_against_its_own_gitmodules(tmp_path):
+    """[HIGH] 3: the map was read at HEAD and applied to every ref, so a re-pointed submodule was mirrored wrong."""
+    root = tmp_path / "moved"
+    root.mkdir()
+    one = _init(root / "lib-one")
+    _commit(one, "one", {"which.txt": "one\n"})
+    two = _init(root / "lib-two")
+    _commit(two, "two", {"which.txt": "two\n"})
+    up = _init(root / "up")
+    first = _commit(up, "base", {"README.md": "up\n"})
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "../lib-one", "vendor/lib", cwd=up)
+    _git("commit", "-q", "-m", "lib points at one", cwd=up)
+    main_head = _git("rev-parse", "HEAD", cwd=up).stdout.strip()
+    _git("checkout", "-q", "-b", "alt", cwd=up)
+    # re-point the submodule the way a maintainer would: drop it, then add it against the other repository
+    _git("rm", "-q", "-f", "vendor/lib", cwd=up)
+    shutil.rmtree(up / "vendor", ignore_errors=True)
+    shutil.rmtree(up / ".git" / "modules", ignore_errors=True)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "../lib-two", "vendor/lib", cwd=up)
+    _git("commit", "-q", "-m", "lib points at two", cwd=up)
+    alt_head = _git("rev-parse", "HEAD", cwd=up).stdout.strip()
+
+    ev = M.mirror(str(up), "bundle", workroot=tmp_path, policy=_policy())
+    assert ev["gaps"] == [], ev["gaps"]
+    # one entry per (path, gitlink commit), each recorded with the refs it was seen at
+    on_main = [e for e in ev["submodules"] if "refs/heads/main" in e["refs"]]
+    on_alt = [e for e in ev["submodules"] if "refs/heads/alt" in e["refs"]]
+    assert len(on_main) == 1 and len(on_alt) == 1, ev["submodules"]
+    assert on_main[0]["url"] == "../lib-one", on_main
+    assert on_alt[0]["url"] == "../lib-two", on_alt
+    assert on_main[0]["mirror"] != on_alt[0]["mirror"]
+    # each pinned commit lives in the mirror that belongs to it, and in that one only
+    m1 = tmp_path / "bundle" / on_main[0]["mirror"]
+    m2 = tmp_path / "bundle" / on_alt[0]["mirror"]
+    assert _git("cat-file", "-e", on_main[0]["commit"] + "^{commit}", cwd=m1, check=False).returncode == 0
+    assert _git("cat-file", "-e", on_alt[0]["commit"] + "^{commit}", cwd=m2, check=False).returncode == 0
+    assert _git("cat-file", "-e", on_alt[0]["commit"] + "^{commit}", cwd=m1, check=False).returncode != 0
+    assert main_head != alt_head
+
+
+def test_a_shallow_submodule_repository_is_recorded_as_a_gap(tmp_path):
+    """[HIGH] 4: only the pinned commit was checked; the rest of the submodule's history was never audited."""
+    root = tmp_path / "shallow-sub"
+    root.mkdir()
+    lib = _init(root / "lib")
+    for i in range(3):
+        _commit(lib, f"c{i}", {"n.txt": f"{i}\n"})
+    shallow = root / "lib-shallow"
+    _git("clone", "-q", "--depth", "1", "file://" + str(lib), str(shallow))
+    up = _init(root / "up")
+    _commit(up, "base", {"README.md": "up\n"})
+    _git("-c", "protocol.file.allow=always", "submodule", "add", str(shallow), "vendor/lib", cwd=up)
+    _git("commit", "-q", "-m", "add shallow-backed submodule", cwd=up)
+
+    ev = M.mirror(str(up), "bundle", workroot=tmp_path, policy=_policy())
+    assert any(g.startswith("submodule_shallow") for g in ev["gaps"]), ev["gaps"]
+    assert ev["submodules"][0]["mirror_shallow"] is True
+    assert ev["submodules"][0]["mirror_fsck"] != "ok"
+
+
+def test_a_submodule_mirror_records_its_own_refs_commits_and_fsck(world, tmp_path):
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    sub = ev["submodules"][0]
+    assert sub["mirror_fsck"] == "ok" and sub["mirror_shallow"] is False
+    assert sub["mirror_refs"] >= 2 and sub["mirror_commits"] >= 2
+
+
+def test_a_failed_refresh_aborts_instead_of_reporting_the_old_bundle_as_fresh(world, tmp_path):
+    """[HIGH] 5: the fetch result was ignored, so a failed update produced a plausible-looking record."""
+    first = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    before = (tmp_path / "bundle" / M.MARKER).read_text(encoding="utf-8")
+    shutil.move(str(world["up"]), str(world["root"] / "up-gone"))
+    with pytest.raises(M.MirrorError):
+        M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    after = (tmp_path / "bundle" / M.MARKER).read_text(encoding="utf-8")
+    assert before == after  # the previous record is untouched, not silently re-dated
+    assert json.loads(after)["digest"] == first["digest"]
+
+
+@pytest.mark.parametrize("url", [
+    "https://host/x?token=abc123",
+    "https://host/x?access_token=abc123",
+    "https://host/x?api_key=abc123&page=2",
+    "https://host/x?signature=abc123",
+    "https://host/x?a=1#access_token=abc123",
+    "https://user:pw@host/x?key=abc123",
+])
+def test_no_secret_survives_redaction(url):
+    """[HIGH] 6: query and fragment were kept, so a token in a query string reached the record and the errors."""
+    out = M.redact(url)
+    assert "abc123" not in out and "pw" not in out.split("@")[0]
+    assert "?" not in out and "#" not in out
+
+
+def test_the_evidence_never_carries_a_query_string(tmp_path):
+    """The record keeps scheme, host, port and path only — a query cannot be classified as safe."""
+    assert M.redact("https://host/a/b?x=1") == "https://host/a/b"
+
+
+@pytest.mark.parametrize("url", [
+    "https://127.0.0.1/x",
+    "https://localhost/x",
+    "https://10.1.2.3/x",
+    "https://192.168.1.5/x",
+    "https://169.254.169.254/latest/meta-data",
+    "https://[::1]/x",
+])
+def test_a_destination_that_is_not_public_is_refused_before_any_connection(url, tmp_path):
+    """[HIGH] 7: an https url passed the scheme check whatever it pointed at, metadata endpoints included."""
+    with pytest.raises(M.MirrorError) as e:
+        M.mirror(url, "bundle", workroot=tmp_path, policy=M.Policy())
+    assert "وجهة غير عامة" in str(e.value)
+
+
+def test_allowing_private_hosts_is_the_only_difference(tmp_path):
+    """The refusal above is the policy, not a network accident: with the flag the call proceeds and fails at connect."""
+    with pytest.raises(M.MirrorError) as e:
+        M.mirror("https://127.0.0.1:1/nope", "bundle", workroot=tmp_path,
+                 policy=M.Policy(allow_private_hosts=True))
+    assert "وجهة غير عامة" not in str(e.value)
+
+
+def test_a_submodule_pointing_at_an_internal_address_is_refused(tmp_path):
+    root = tmp_path / "internal"
+    root.mkdir()
+    up = _init(root / "up")
+    _commit(up, "base", {"README.md": "up\n"})
+    (up / ".gitmodules").write_text('[submodule "meta"]\n\tpath = vendor/meta\n'
+                                    '\turl = https://169.254.169.254/vendor.git\n', encoding="utf-8")
+    _git("add", ".gitmodules", cwd=up)
+    # a real gitlink, so the entry is not merely a .gitmodules line with nothing pointing at it
+    _git("update-index", "--add", "--cacheinfo", "160000," + "b" * 40 + ",vendor/meta", cwd=up)
+    _git("commit", "-q", "-m", "submodule at a metadata address", cwd=up)
+    ev = M.mirror(str(up), "bundle", workroot=tmp_path, policy=_policy())
+    assert any(g.startswith("submodule_scheme:") or "وجهة غير عامة" in g for g in ev["gaps"]), ev["gaps"]
+    assert ev["submodules"] == [] or ev["submodules"][0]["present"] is False
+

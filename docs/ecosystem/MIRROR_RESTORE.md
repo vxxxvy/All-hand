@@ -39,15 +39,31 @@ python -m app.oss_mirror restore <dest> <work>
 | SHA | `commit.head` من `rev-parse`، ومقارنته بـ`--expected-sha` إن مُرّر | عدم التطابق ⇒ رفض، لا تسجيل |
 | المراجع | `git show-ref` كاملًا في `history.refs` | — |
 | السلامة | `git fsck --strict` | استثناء |
-| LFS | كل pointer في قاعدة الكائنات يُقرأ نصه، ويُقارن `size` المُعلن بحجم الملف المخزَّن بالبايت | `lfs_missing` في `gaps` |
-| Submodules | gitlinks في كل مرجع + `.gitmodules` لكل مرجع، ومرآة كل مستودع، ووجود الـcommit المثبّت | `submodule_commit_missing` |
+| LFS | كل pointer في قاعدة الكائنات يُقرأ نصه، ويُقارن `size` المُعلن بحجم الملف، **ثم تُحسب `sha256` للملف وتُقارن بالـoid** | `lfs_missing` في `gaps` |
+| Submodules | gitlinks في كل مرجع، و`.gitmodules` **لكل مرجع على حدة**، ومرآة كل مستودع، ووجود الـcommit المثبّت | `submodule_commit_missing` |
+| سلامة مرآة submodule | `shallow` مرفوض، `fsck --strict`، وعدد المراجع والـcommits مسجّل في السجل | `submodule_shallow` / `submodule_fsck_failed` |
+| تحديث مرآة قائمة | فشل `fetch` يوقف العملية ولا يُنتج سجلًا يوحي بالنجاح | استثناء، والسجل السابق يبقى كما هو |
 
-`lfs.verified` لا يعني «الأداة قالت نعم»: يعني أن كل oid له ملف بحجمه المعلن، والعدد مطابق لعدد الملفات المتعقبة.
+`lfs.verified` لا يعني «الأداة قالت نعم»: يعني أن كل oid له ملف بحجمه المعلن **وأن `sha256` للملف يساوي الـoid** —
+والـoid هو تجزئة المحتوى، فقلب بايت واحد يكسر الدليل حتى لو بقي الحجم مطابقًا. و`lfs.hashed` يعلن كم ملفًا جرى
+تجزئته فعلًا.
+
+`.gitmodules` يُقرأ لكل مرجع على حدة: submodule قد يُعاد توجيهه أو يُسمّى باسم آخر بين فرع وآخر، ومطابقة gitlink
+من فرع ببيانات HEAD تربطه بمستودع خاطئ. ومرآة كل submodule تُفحص مثل الأصل — لا يكفي وجود الـcommit المثبّت.
 
 ## ما يتحقق منه `restore`
 
-يُستنسخ من الحزمة وحدها، مع `GIT_ALLOW_PROTOCOL=file` فقط (الشبكة ممنوعة على مستوى git نفسه)، وكل عنوان
-submodule يُستبدل بمرآته داخل الحزمة، فلا يستطيع `.gitmodules` غير الموثوق الوصول إلى الخارج.
+يُستنسخ من الحزمة وحدها، مع `GIT_ALLOW_PROTOCOL=file` فقط (الشبكة ممنوعة على مستوى git نفسه).
+
+حدّ الثقة في الـsubmodules: `.gitmodules` في الشجرة المستعادة هو محتوى upstream، أي مدخل غير موثوق. لذلك:
+
+1. يُقرأ من الشجرة ويُطابق اسمًا وعنوانًا مع سجل الحزمة.
+2. أي submodule في الشجرة **لا مرآة له في الحزمة** يرفض الاستعادة كلها بدل أن يترك git يعود إلى عنوان
+   `.gitmodules` (حالة `max_submodule_depth=0` أو مخطط مرفوض هي الحالة الخطرة بالضبط).
+3. عنوان مختلف عن المسجّل ⇒ رفض.
+4. الإعداد يُكتب بمفتاح **الاسم** (`submodule.<name>.url`) لا بالمسار: git يفتح الإعداد بالاسم، والمسار قد يختلف عنه.
+5. `submodule update --init` بلا `--recursive`، فلا يُتبع `.gitmodules` متداخل لم تُرآه الحزمة.
+6. بعد التهيئة يُفحص `remote.origin.url` لكل submodule ويجب أن يكون **داخل الحزمة**؛ أي مصدر آخر يُفشل الاستعادة.
 
 ثم يُعاد التحقق من:
 
@@ -70,6 +86,12 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **موضع ملفات LFS**: تبقى في الحزمة (هي الأرشيف). شجرة الاستعادة كاملة، لكن الحزمة تبقى مصدر الوسائط؛
   `verify` يثبت أنها ما زالت فيها.
 - **لا تشغيل لكود المشروع**: لا checkout وقت المرآة، لا hooks، لا build.
+- **الوجهة الشبكية**: أي عنوان (`https` أو عنوان من `.gitmodules`) يُحلَّل ويُرفض إن كان loopback أو خاصًا أو
+  link-local أو محجوزًا (`169.254.169.254` مثلًا) قبل أي اتصال. هذا حدّ يفرضه البرنامج على نفسه؛ إعادة توجيه
+  بعد الفحص أو تغيّر DNS بين التحليل والاتصال لا يمنعه فحص داخل العملية، والطبقة التالية له وكيل egress أو
+  netns — مسجّلة هنا كحدّ لا كضمان.
+- **التنقيح**: `redact()` يحذف userinfo **وquery وfragment** معًا، لأن رمزًا في query ليس أقل خطورة من رمز في
+  userinfo، والأداة لا تحتاج أيًّا منهما لتعرّف المصدر (scheme وhost وport وpath تكفي).
 
 ## مثال إثبات فعلي (بيئة محلية، مصدران مفصولان)
 
@@ -113,5 +135,12 @@ $ python -m app.oss_mirror restore bundle restored
 | Submodules | `test_the_submodule_commit_is_mirrored_and_pinned`، `test_restore_brings_back_the_submodule_at_its_pinned_commit` |
 | Offline restore | `test_restore_rebuilds_the_project_with_the_upstream_gone` |
 | Idempotency | `test_a_second_run_changes_nothing_and_says_so`، `test_a_changed_upstream_changes_the_digest_instead_of_hiding` |
-| الأمن | `test_credentials_never_reach_the_evidence_or_an_error`، `test_a_destination_outside_the_work_root_is_refused`، `test_the_tool_refuses_to_take_over_a_directory_it_did_not_make` |
+| الأمن | `test_credentials_never_reach_the_evidence_or_an_error`، `test_no_secret_survives_redaction`، `test_a_destination_outside_the_work_root_is_refused`، `test_the_tool_refuses_to_take_over_a_directory_it_did_not_make` |
+| submodule باسم ≠ مساره | `test_a_submodule_named_differently_from_its_path_is_restored_from_the_bundle` |
+| `.gitmodules` غير موثوق | `test_restore_refuses_a_submodule_the_bundle_never_mirrored_instead_of_fetching_it` |
+| تلف LFS بنفس الحجم | `test_verify_hashes_lfs_content_so_a_flipped_byte_is_caught` |
+| `.gitmodules` لكل مرجع | `test_each_ref_is_matched_against_its_own_gitmodules` |
+| سلامة مرآة submodule | `test_a_shallow_submodule_repository_is_recorded_as_a_gap`، `test_a_submodule_mirror_records_its_own_refs_commits_and_fsck` |
+| فشل التحديث | `test_a_failed_refresh_aborts_instead_of_reporting_the_old_bundle_as_fresh` |
+| وجهة داخلية | `test_a_destination_that_is_not_public_is_refused_before_any_connection`، `test_a_submodule_pointing_at_an_internal_address_is_refused` |
 | Evidence | `test_verify_rederives_the_record_from_the_bundle_alone`، `test_a_deleted_lfs_object_is_reported_by_verify` |
