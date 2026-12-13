@@ -192,7 +192,8 @@ def test_git_alternative_channels_fail(netns):
         r = in_ns(["git", "-c", f"http.proxy=http://{PROXY}", "-c", "core.sshCommand=ssh -o BatchMode=yes "
                    "-o ConnectTimeout=5 -o StrictHostKeyChecking=no", "ls-remote", url], timeout=60)
         assert r.returncode != 0, url
-        assert "Invalid path" not in r.stderr and "Permission denied" not in r.stderr.split("ssh:")[0], r.stderr
+        assert "Invalid path" not in r.stderr, r.stderr  # failed for the network, not for the cwd
+        assert "publickey" not in r.stderr, "ssh reached github.com: the namespace leaked"
 
 
 def test_submodule_pointing_outside_the_allowlist_fails(netns):
