@@ -1,5 +1,10 @@
 # AGOS Ecosystem — Architecture Plan
 
+> **Superseded in part (2026-12-13).** Merged by the owner as a record of the proposal. Where it conflicts with
+> `docs/ecosystem/OSS_INTEGRATION_POLICY.md` — in particular §D "Integrate as independent modules (not vendored
+> wholesale)" — the policy governs: the original source is mirrored whole, with history, LFS and submodules
+> (policy §2–§4). The environment work is tracked in `docs/environment/`.
+
 **Status:** Proposal (PR for review). Builds on the existing phased architecture in
 `docs/architecture/AGOS_TARGET_ARCHITECTURE.md` and the current code on `main`.
 
