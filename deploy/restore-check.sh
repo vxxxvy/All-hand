@@ -12,7 +12,7 @@ set -euo pipefail
 cd "${AGOS_DIR:-/opt/agos-project}"
 DIR="$(realpath "${1:-backups/db}")"
 WANT="${2:-latest}"
-IMAGE="${RESTORE_IMAGE:-pgvector/pgvector:pg17}"
+IMAGE="${RESTORE_IMAGE:-pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061}"
 NAME="agos-restore-check-$$"
 SCRIPTS="$(realpath "$(dirname "$0")")"
 mkdir -p receipts

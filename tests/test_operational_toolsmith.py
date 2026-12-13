@@ -125,7 +125,7 @@ def test_approval_refused_when_hash_changed_under_it(env, monkeypatch):
 
 def _docker_ok():
     try:
-        return subprocess.run(["docker", "image", "inspect", "python:3.12-slim"], capture_output=True,
+        return subprocess.run(["docker", "image", "inspect", toolsmith.DEFAULT_IMAGE], capture_output=True,
                               timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False

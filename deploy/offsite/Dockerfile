@@ -1,6 +1,6 @@
 # AGOS off-server backup sidecar (deploy/offsite-backup.sh). Small, no app code, no secrets baked in.
 # rclone: R2 / B2 / S3 / Google Drive / sftp; age: client-side encryption; postgresql17-client: restore checks.
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # The test sandbox cannot reach https package mirrors through its proxy; apk verifies package signatures either way.
 ARG APK_REPO_SCHEME=https
 RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/apk/repositories; fi \
