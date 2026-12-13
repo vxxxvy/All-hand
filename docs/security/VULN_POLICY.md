@@ -59,15 +59,23 @@ An expired exception is not renewed silently: a new entry with a new approval is
 - Private evidence repository (`reeveero-tech/All-hand-private`): the full SBOM and scanner reports per commit,
   under `scans/<commit-sha>/`, with retention as stated in that repository's `RETENTION.md`.
 
-## 6. Baseline measured on 2026-12-13 (before this policy)
+## 6. Baseline measured on 2026-12-13
 
-| Target | Critical | High | Fixable C/H | Verdict |
+Local run (before this policy) and CI run 49089664119, job `supply-chain`, commit `cc1997f0` (same pinned tools):
+
+| Target | Critical | High | Blocking under section 2 | Verdict |
 |---|---|---|---|---|
-| source, `cryptography==44.0.0` | 0 | 7 | 7 | FAIL, fixed here by `cryptography==51.0.1` |
-| source after the bump | 0 | 0 | 0 | PASS |
+| source, `cryptography==44.0.0` (local, before the bump) | 0 | 7 | 7 | FAIL; fixed here by `cryptography==51.0.1` |
+| source after the bump (CI) | 0 | 0 | 0 | PASS |
 | `python:3.12-slim@5b5fe805...` | 0 | 89 | 31 | FAIL |
 | `alpine:3.22@49340b34...` | 1 | 21 | 22 | FAIL |
-| `pgvector/pgvector:pg17@5b07d56d...` | 1 | 98 | 8 | FAIL |
+| `mcr.microsoft.com/playwright/python:v1.49.1-noble@42e251ec...` | 652 | 2083 | 2728 | FAIL |
+| `pgvector/pgvector:pg17@5b07d56d...` | 1 | 98 | 9 | FAIL |
+| `hashicorp/vault@4e33b126...` (CI only) | 17 | 137 | 141 | FAIL |
+| `all-hand` built image | 0 | 89 | 31 | FAIL (inherits python:3.12-slim) |
+| `agos-sandbox` built image | 2 | 97 | 36 | FAIL |
+
+Total blocking: 2998. Most of them sit in the playwright base image, which is a two-year-old release (v1.49.1).
 
 The image failures are real and are **not** waived: no exception was created, because only the owner can approve
 one. Remediation options (owner decision): move to newer base digests / newer distribution releases, rebuild with
