@@ -1,0 +1,380 @@
+{
+  "_doc": "Gate A-H checklist (directive section 12). Status values: PASS (with evidence), FAIL, UNVERIFIED. Evaluated by python -m app.env_readiness. Changing any byte invalidates an owner approval.",
+  "as_of": "2026-12-13",
+  "gates": {
+    "A": [
+      {
+        "item": "Runner host specs documented and verified",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "no dedicated runner host exists yet; RUNNER_OPTIONS.md is a recommendation awaiting owner approval"
+      },
+      {
+        "item": "storage, quotas and alerts documented",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "connection stability and capacity measured",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "security updates applied or exceptions documented",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "no unnecessary privileges",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "emergency stop known and tested",
+        "status": "UNVERIFIED",
+        "evidence": []
+      }
+    ],
+    "B": [
+      {
+        "item": "rootless execution proven",
+        "status": "FAIL",
+        "evidence": [],
+        "note": "sandbox_worker runs as root inside the container to switch uids (sandbox_worker/README.md)"
+      },
+      {
+        "item": "OCI images pinned by digest",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_image_pins.py",
+          "PR #538 (merged a485a69a)"
+        ]
+      },
+      {
+        "item": "no privileged containers",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "no host Docker socket",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "CPU/RAM/PIDs/disk/time limits effective and tested",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "limits exist in sandbox_worker compose; not tested on a runner host"
+      },
+      {
+        "item": "read-only filesystem by default",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "isolated workspace per task",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "no secrets in images, logs or artifacts",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "gitleaks covers the repository only, not built images or run artifacts"
+      },
+      {
+        "item": "basic escape / privilege-boundary tests pass",
+        "status": "UNVERIFIED",
+        "evidence": []
+      }
+    ],
+    "C": [
+      {
+        "item": "deny-by-default enforced",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #541 (tests/test_netns_egress.py, CI job egress-netns)"
+        ],
+        "note": "not merged; proven only on an ephemeral GitHub runner"
+      },
+      {
+        "item": "no direct connection bypassing proxy/firewall",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #541"
+        ]
+      },
+      {
+        "item": "IPv4 and IPv6 controlled",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #540",
+          "PR #541"
+        ]
+      },
+      {
+        "item": "DNS rebinding tests pass",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #540 test_dns_rebinding_cannot_change_the_connected_address"
+        ]
+      },
+      {
+        "item": "redirect/private/loopback/link-local/metadata tests pass",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #540",
+          "PR #541"
+        ]
+      },
+      {
+        "item": "submodule/LFS/build-script egress tests pass",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #541 test_submodule_pointing_outside_the_allowlist_fails"
+        ],
+        "note": "LFS and build-script egress not yet tested in the namespace"
+      },
+      {
+        "item": "fail-closed when the proxy is down",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #541 test_proxy_down_means_no_egress"
+        ]
+      },
+      {
+        "item": "allow/deny logs present and auditable",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #540 decision records"
+        ]
+      },
+      {
+        "item": "independent review of the egress barrier",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "needs a reviewer other than the author agent"
+      }
+    ],
+    "D": [
+      {
+        "item": "storage layout, ownership and permissions documented",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "encrypted, separate backup available",
+        "status": "FAIL",
+        "evidence": [],
+        "note": "offsite backup workflow is DISABLED until the owner picks a destination (deploy/OFFSITE.md)"
+      },
+      {
+        "item": "runner permissions cannot erase backups",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "needs an append-only / object-lock destination chosen by the owner"
+      },
+      {
+        "item": "restore drill to a separate space succeeds",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR (oss bundle backup) tests/test_oss_bundle_backup.py"
+        ],
+        "note": "CI drill only; not on the runner host"
+      },
+      {
+        "item": "Git/LFS/submodules/fingerprints verification succeeds",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_oss_mirror.py",
+          "PR #536 (merged 536c4099)"
+        ]
+      },
+      {
+        "item": "RPO/RTO approved by the owner",
+        "status": "UNVERIFIED",
+        "evidence": []
+      }
+    ],
+    "E": [
+      {
+        "item": "mirror/verify/restore tested on known fixtures",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_oss_mirror.py",
+          "docs/ecosystem/MIRROR_RESTORE.md"
+        ]
+      },
+      {
+        "item": "tampering and missing fields rejected",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_oss_mirror.py",
+          "tests/test_oss_manifest.py"
+        ]
+      },
+      {
+        "item": "restore never replaces sound data with a damaged candidate",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_oss_mirror.py",
+          "docs/ecosystem/MIRROR_RESTORE.md (recover)"
+        ]
+      },
+      {
+        "item": "nested submodule and object-scan limits documented",
+        "status": "PASS",
+        "evidence": [
+          "app/oss_mirror.py max_submodule_depth=1, MAX_OBJECT_SCAN",
+          "docs/ecosystem/MIRROR_RESTORE.md"
+        ]
+      },
+      {
+        "item": "no completeness claim when gaps exist",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_oss_mirror.py (gaps reported)"
+        ]
+      }
+    ],
+    "F": [
+      {
+        "item": "SBOM can be generated and verified",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #539 (CI job supply-chain)",
+          "All-hand-private evidence branch scans/64e4cd35.../manifest.json"
+        ],
+        "note": "not merged"
+      },
+      {
+        "item": "vulnerability and secret scanning works",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #539",
+          "ci.yml gitleaks (secrets: on main)"
+        ],
+        "note": "vulnerability gate currently FAILS on base images (2998 blocking)"
+      },
+      {
+        "item": "dependency and image pinning documented",
+        "status": "PASS",
+        "evidence": [
+          "requirements.txt pins",
+          "tests/test_image_pins.py"
+        ]
+      },
+      {
+        "item": "licence review process defined",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "docs/ecosystem/OSS_INTEGRATION_POLICY.md to be checked by the owner for a licence-review procedure"
+      },
+      {
+        "item": "advisory / vulnerability handling defined",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR #539 docs/security/VULN_POLICY.md"
+        ]
+      }
+    ],
+    "G": [
+      {
+        "item": "Orchestrator is the only coordination point",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "Tool Registry is durable",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_tool_registry.py"
+        ]
+      },
+      {
+        "item": "Tool Contracts defined and checked",
+        "status": "PASS",
+        "evidence": [
+          "tests/test_tool_contract.py"
+        ]
+      },
+      {
+        "item": "Security/Policy before execution",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "PR (controller/workers) app/oss_controller.py"
+        ]
+      },
+      {
+        "item": "durable receipts for every execution",
+        "status": "UNVERIFIED",
+        "evidence": [],
+        "note": "run ledgers are unkeyed SHA-256 chains (app/receipts.py); keyed only for the operations journal"
+      },
+      {
+        "item": "deterministic verification present",
+        "status": "PASS",
+        "evidence": [
+          "app/verification_chain.py",
+          "tests/test_vuln_gate.py (PR #539)"
+        ]
+      },
+      {
+        "item": "Graph + Vector memory available",
+        "status": "PASS",
+        "evidence": [
+          "app/memory_hybrid.py",
+          "tests/test_memory_hybrid.py"
+        ]
+      },
+      {
+        "item": "important agent state durable",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "no direct bypass path",
+        "status": "UNVERIFIED",
+        "evidence": []
+      }
+    ],
+    "H": [
+      {
+        "item": "roles and permissions documented",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "All-hand-private REPO_DECISIONS.md"
+        ]
+      },
+      {
+        "item": "human review before merge, deploy or publication",
+        "status": "FAIL",
+        "evidence": [],
+        "note": "public main requires 0 approving reviews; private repo protection blocked by the Free plan (HTTP 403)"
+      },
+      {
+        "item": "incident response and stop policy exist",
+        "status": "UNVERIFIED",
+        "evidence": [
+          "docs/security/INCIDENT_2026-11-30_run_40ba70b3b0e5.md"
+        ]
+      },
+      {
+        "item": "logs contain no secrets or unnecessary data",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "alerts and resource/failure monitoring work",
+        "status": "UNVERIFIED",
+        "evidence": []
+      },
+      {
+        "item": "owner approval of the first real import documented",
+        "status": "FAIL",
+        "evidence": [],
+        "note": "absent by design until every gate passes"
+      }
+    ]
+  }
+}
