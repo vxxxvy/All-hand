@@ -44,9 +44,9 @@ gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى 
 | SHA | `commit.head` من `rev-parse`، ومقارنته بـ`--expected-sha` إن مُرّر | عدم التطابق ⇒ رفض، لا تسجيل |
 | المراجع | `git show-ref` كاملًا في `history.refs` | — |
 | السلامة | `git fsck --strict` | استثناء |
-| LFS | كل pointer في قاعدة الكائنات يُقرأ نصه، ويُقارن `size` المُعلن بحجم الملف، **ثم تُحسب `sha256` للملف وتُقارن بالـoid** | `lfs_missing` في `gaps` |
+| LFS | كل pointer في قاعدة الكائنات يُقرأ نصه، ويُقارن **`size` المُعلن في الـpointer** بحجم الملف على القرص، **ثم تُحسب `sha256` للملف وتُقارن بالـoid**؛ وكل مقطع من مسار الكائن يُرفض إن كان رابطًا رمزيًا، والمسار النهائي يجب أن يبقى داخل الحزمة | `lfs_missing` / `lfs_disk_size_mismatch` / `lfs_symlink` في `gaps` |
 | Submodules | gitlinks في كل مرجع، و`.gitmodules` **لكل مرجع على حدة**، ومرآة كل مستودع، ووجود الـcommit المثبّت | `submodule_commit_missing` |
-| سلامة مرآة submodule | `shallow` مرفوض، `fsck --strict`، وعدد المراجع والـcommits مسجّل في السجل | `submodule_shallow` / `submodule_fsck_failed` |
+| سلامة مرآة submodule | `shallow` مرفوض، `fsck --strict`، وعدد المراجع والـcommits مسجّل في السجل، **وبصمة حتمية لمجموعة المراجع (الاسم وSHA لكل مرجع) تُسجَّل وتُعاد اشتقاقها وتُقارن** | `submodule_shallow` / `submodule_fsck_failed` / `submodule_refs_fingerprint_missing` |
 | تحديث مرآة قائمة | فشل `fetch` يوقف العملية ولا يُنتج سجلًا يوحي بالنجاح | استثناء، والسجل السابق يبقى كما هو |
 | ذرّية التحديث | البناء يجري في مجلد staging ثم يُستبدل بعد نجاح كل الفحوص | فشل متأخر (بعد نجاح `fetch`) لا يغيّر الحزمة السابقة |
 | هوية سجل submodule | (المسار، gitlink commit، الاسم، **بصمة sha256 للعنوان الخام**) — والتباس ⇒ رفض | سجلان لنفس gitlink من مصدرين يبقيان منفصلين، حتى لو تطابق العنوان بعد التنقيح |
@@ -107,7 +107,8 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **السجل ليس دليل أصالة**: بصمة السجل تكشف تعديلًا لم يُعَد ختمه فقط. سجل يمكن إعادة ختمه بعد حذف سطر، فيصير
   متماسكًا وخاطئًا. لذلك يشتق فحص السلامة الحقيقة من محتوى Git نفسه: كل المراجع، وكل مؤشر LFS في قاعدة الكائنات،
   وكل gitlink و`.gitmodules` في كل مرجع — ثم يقارن بالسجل **في الاتجاهين**، ويرفض المفقود والزائد وغير المسجّل،
-  ويفحص كل ملف LFS بالـsha256، وكل مرآة submodule (حصر، وجود، shallow، fsck، الـcommit المثبّت، وانحراف التاريخ).
+  ويفحص كل ملف LFS بالـsha256 **وبالحجم المُعلن في الـpointer وبلا رابط رمزي يخرج من الحزمة**، وكل مرآة submodule
+  (حصر، وجود، shallow، fsck، الـcommit المثبّت، وبصمة المراجع، وانحراف التاريخ).
   إن تعذّر مسح قاعدة الكائنات سجل `lfs_scan_limited` ورُفضت الحزمة: «لم أستطع الإثبات» ليس «سليم».
 - **السجل مدخل غير موثوق**: قبل أي استخدام يُفحص المخطط والبصمة، وكل مسار مرآة يُحصر داخل الحزمة بعد
   `resolve()`؛ المسار المطلق و`..` والرابط الرمزي الذي يخرج كلها تُرفض **قبل** تشغيل أي أمر git، لا بعده.
@@ -120,7 +121,10 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
   سلامة الباقية — إن كانت الحزمة الحالية غير سليمة ولا بديل سليم، يُرفض الأمر ويبقى كل شيء كما هو. هذا ما يستطيعه الكود، والتوثيق لا يسمّي الاستبدال atomic.
   فشل أثناء البناء نفسه لا يمسّ الحزمة الحالية إطلاقًا.
 - **`verify` يعيد فحص تاريخ submodules**: لا يكتفي بوجود الـcommit المثبّت، بل يعيد `shallow` و`fsck` وعدد
-  المراجع والـcommits ويقارنها بما سُجّل (`submodule_history_drift`).`
+  المراجع والـcommits ويقارنها بما سُجّل (`submodule_history_drift`). والعدد ليس هوية: مرآة أخرى قد تحمل العدد نفسه
+  والـcommit المثبّت وتجتاز `fsck`، فالسجل يضم أيضًا `mirror_refs_fp` — بصمة sha256 لمجموعة (الاسم، SHA) لكل مرجع —
+  تُشتق من المرآة نفسها عند `verify` و`recover` وتُقارن؛ سجل بلا بصمة مراجع يُرفض
+  (`submodule_refs_fingerprint_missing`)، لأن العدّ وحده لا يثبت أن المجموعة هي نفسها.
 - **الوجهة الشبكية والأداة ليست جاهزة للاستيراد الحقيقي**: سجل الإثبات يسجّل `egress_guard: "dns-check-only"`.
   أي عنوان (`https` أو عنوان من `.gitmodules`) يُحلَّل ويُرفض إن كان loopback أو خاصًا أو
   link-local أو محجوزًا (`169.254.169.254` مثلًا) قبل أي اتصال. هذا حدّ يفرضه البرنامج على نفسه؛ إعادة توجيه
@@ -182,6 +186,9 @@ $ python -m app.oss_mirror restore bundle restored
 | استعادة فرع بعنوان مختلف | `test_each_branch_is_restored_with_its_own_submodule_record`، `test_restoring_a_ref_the_mirror_does_not_have_is_refused` |
 | تحديث submodule بين تشغيلين | `test_a_second_mirror_run_picks_up_a_new_submodule_commit` |
 | تلف تاريخ submodule | `test_verify_catches_a_submodule_mirror_that_lost_history`، `test_verify_catches_a_submodule_mirror_marked_shallow` |
+| كائن LFS رابط خارجي | `test_an_lfs_object_that_links_out_of_the_bundle_is_refused`، `test_recover_does_not_adopt_a_leftover_whose_lfs_object_links_outside` |
+| حجم كائن LFS | `test_a_truncated_lfs_object_is_a_size_finding_not_only_a_hash_finding`، `test_the_size_check_uses_the_pointer_not_the_record` |
+| هوية مراجع مرآة submodule | `test_a_submodule_mirror_with_the_same_counts_and_another_ref_set_is_refused`، `test_recover_refuses_a_leftover_with_the_same_counts_and_another_ref_set`، `test_a_record_without_a_ref_fingerprint_is_unsound_even_when_resealed` |
 | فشل متأخر في التحديث | `test_a_late_failure_leaves_the_previous_bundle_untouched` |
 | gitlink واحد ومصدران | `test_one_gitlink_two_sources_keeps_two_records_and_restores_each_branch` |
 | التباس السجلات | `test_an_ambiguous_record_set_refuses_the_restore_without_touching_any_source`، `test_a_record_with_a_changed_url_still_refuses` |

@@ -258,11 +258,12 @@ def canonical_digest(evidence: dict) -> str:
         "refs": sorted((r["ref"], r["sha"]) for r in evidence.get("history", {}).get("refs", [])),
         "shallow": evidence.get("history", {}).get("shallow"),
         "lfs": sorted((o["oid"], o["size"]) for o in evidence.get("lfs", {}).get("objects", [])),
-        # The mirror path and the url fingerprint are part of the digest on purpose: a record edited to point at
-        # another directory would otherwise hash to the same digest and pass the check meant to catch exactly that.
+        # The mirror path, the url fingerprint and the ref fingerprint are part of the digest on purpose: a record
+        # edited to point at another directory or another ref set would otherwise hash to the same digest.
         "submodules": sorted((s.get("path"), s.get("commit"), s.get("name") or "",
                               s.get("url_fp") or url_fingerprint(s.get("url", "")),
-                              s.get("mirror") or "") for s in evidence.get("submodules", [])),
+                              s.get("mirror") or "", s.get("mirror_refs_fp") or "")
+                             for s in evidence.get("submodules", [])),
         "gaps": sorted(evidence.get("gaps", [])),
     }
     blob = json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -285,6 +286,17 @@ def _refs(repo: Path, policy: Policy) -> list[dict]:
         rows.append({"ref": ref, "sha": sha.strip()})
     rows.sort(key=lambda r: r["ref"])
     return rows
+
+
+def _refs_fingerprint(refs: list[dict]) -> str:
+    """The identity of a mirror's whole ref set: every name with its SHA, sorted, hashed.
+
+    Counts are not identity. Another mirror can hold the same number of refs and the same number of commits,
+    contain the pinned commit and pass fsck, and still be a different repository — so the record stores this
+    value and verify()/recover() re-derive it from the mirror they find.
+    """
+    blob = json.dumps(sorted((r["ref"], r["sha"]) for r in refs), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _head_sha(repo: Path, policy: Policy) -> str:
@@ -339,6 +351,35 @@ def _lfs_pointer_objects(repo: Path, policy: Policy, gaps: list[str]) -> dict[st
     return found
 
 
+def _lfs_object_problems(bundle: Path, oid: str, declared: int | None) -> list[str]:
+    """Prove the object on disk is the object its Git pointer declares.
+
+    `is_file()` and `open()` both follow a symlink, so a path inside the bundle that links to a file outside it —
+    whose content happens to hash to the same oid — passed a hash-only check. Every path segment is refused if it
+    is a link, the resolved path must stay inside the bundle, and the size must equal the size the pointer
+    declares. `declared=None` skips the size comparison for a caller that has no pointer size to compare with.
+    """
+    base = Path(bundle).resolve()
+    p = base
+    for part in ("lfs", "objects", oid[:2], oid[2:4], oid):
+        p = p / part
+        if p.is_symlink():
+            return [f"lfs_symlink:{oid}:{part}"]
+    if not p.is_file():
+        return [f"lfs_missing:{oid}"]
+    if base not in p.resolve().parents:
+        return [f"lfs_escapes_bundle:{oid}"]
+    problems: list[str] = []
+    actual = p.stat().st_size
+    if declared is not None and actual != declared:
+        # A size the pointer declares and a size the disk holds are two independent facts: an object of another
+        # size is a different object even before hashing it.
+        problems.append(f"lfs_disk_size_mismatch:{oid}:{actual}!={declared}")
+    if _sha256_file(p) != oid:
+        problems.append(f"lfs_corrupt:{oid}")
+    return problems
+
+
 def _lfs_inventory(repo: Path, lfs_dir: Path, policy: Policy, gaps: list[str]) -> dict:
     """Verify that every LFS pointer has its object, of the exact size the pointer declares."""
     pointers = _lfs_pointer_objects(repo, policy, gaps)
@@ -352,31 +393,23 @@ def _lfs_inventory(repo: Path, lfs_dir: Path, policy: Policy, gaps: list[str]) -
     objects: dict[str, int] = {}
     hashed = 0
     for oid, size in sorted(pointers.items()):
-        obj = lfs_dir / "objects" / oid[:2] / oid[2:4] / oid
-        if not obj.is_file():
-            missing.append(oid)
-            continue
-        actual = obj.stat().st_size
-        if actual != size:
-            missing.append(f"{oid} (حجم {actual} بدل {size})")
-            continue
-        # A size check cannot see a flipped byte. The oid IS the sha256 of the content, so hashing is the only
-        # check that proves the object is the object it claims to be — and verify() must do it too, not only restore.
-        if _sha256_file(obj) != oid:
-            missing.append(f"{oid} (المحتوى لا يطابق البصمة)")
+        # One implementation for verify() and restore(): a link out of the bundle, a file of the wrong size and a
+        # flipped byte are each a different finding, and a hash-only check would have accepted all three cases
+        # where the content happens to match.
+        problems = _lfs_object_problems(lfs_dir.parent, oid, size if size >= 0 else None)
+        if problems:
+            missing.append(f"{oid} ({problems[0]})")
             continue
         hashed += 1
         objects[oid] = size
     for oid in sorted(listed_oids - set(pointers)):
         # an oid the LFS index knows but no pointer in the object database explains: keep it, size from disk
-        obj = lfs_dir / "objects" / oid[:2] / oid[2:4] / oid
-        if obj.is_file() and _sha256_file(obj) == oid:
-            objects[oid] = obj.stat().st_size
-            hashed += 1
-        elif obj.is_file():
-            missing.append(f"{oid} (المحتوى لا يطابق البصمة)")
+        problems = _lfs_object_problems(lfs_dir.parent, oid, None)
+        if problems:
+            missing.append(f"{oid} ({problems[0]})")
         else:
-            missing.append(oid)
+            objects[oid] = (lfs_dir / "objects" / oid[:2] / oid[2:4] / oid).stat().st_size
+            hashed += 1
     if missing:
         gaps.append("lfs_missing:" + ",".join(missing[:5]))
     return {
@@ -527,17 +560,21 @@ def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]
     for oid, size in sorted(actual_lfs.items()):
         if oid not in recorded_lfs:
             problems.append(f"lfs_unrecorded:{oid}")
-        elif recorded_lfs[oid] != size:
+        elif size >= 0 and recorded_lfs[oid] != size:
             problems.append(f"lfs_size_mismatch:{oid}")
-        f = path / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
-        if not f.is_file():
-            problems.append(f"lfs_missing:{oid}")
-        elif _sha256_file(f) != oid:
-            problems.append(f"lfs_corrupt:{oid}")
+        if size < 0:
+            # a pointer with no size line cannot be held to a size, so it can never be proof of content
+            problems.append(f"lfs_size_undeclared:{oid}")
+        # The record's copy of the size is not the standard: the object on disk is checked against the size the
+        # Git pointer declares, and refused if it is a link out of the bundle.
+        problems.extend(_lfs_object_problems(path, oid, size if size >= 0 else None))
     for oid in sorted(k for k in recorded_lfs if k not in actual_lfs):
         problems.append(f"lfs_pointer_missing:{oid}")
     objects_dir = path / "lfs" / "objects"
-    if objects_dir.is_dir():
+    if objects_dir.is_symlink():
+        # the stray-object walk below would otherwise follow the link out of the bundle
+        problems.append("lfs_objects_symlink")
+    elif objects_dir.is_dir():
         for f in objects_dir.glob("*/*/*"):
             if f.is_file() and f.name not in actual_lfs:
                 problems.append(f"lfs_extra_object:{f.name}")
@@ -584,10 +621,13 @@ def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]
                  allow_fail=True).returncode != 0:
             problems.append(f"submodule_commit_missing:{e.get('path')}:{e.get('commit')}")
         audit = _audit_mirror(target, policy)
-        drift = [k for k in ("mirror_refs", "mirror_commits", "mirror_fsck", "mirror_shallow")
+        drift = [k for k in ("mirror_refs", "mirror_refs_fp", "mirror_commits", "mirror_fsck", "mirror_shallow")
                  if k in e and audit.get(k.replace("mirror_", "")) != e[k]]
         if drift:
             problems.append(f"submodule_history_drift:{e.get('path')}:{','.join(drift)}")
+        if e.get("mirror_refs") is not None and not e.get("mirror_refs_fp"):
+            # counts alone cannot tell one mirror from another; without the fingerprint the ref set is unproven
+            problems.append(f"submodule_refs_fingerprint_missing:{e.get('path')}")
     return problems
 
 
@@ -811,10 +851,14 @@ def _mirror_submodules(root: Path, repo: Path, source: str, policy: Policy, gaps
                     gaps.append(f"submodule_shallow:{path}")
                 if info["fsck"] != "ok":
                     gaps.append(f"submodule_fsck_failed:{path}")
-                record["mirror_refs"] = info["refs"]
-                record["mirror_commits"] = info["commits"]
-                record["mirror_fsck"] = info["fsck"]
-                record["mirror_shallow"] = info["shallow"]
+            # Every record that points at this mirror carries its identity, not only the first one: a second
+            # submodule entry for the same path at another commit shares the mirror and must prove it too.
+            info = mirrored[slug]
+            record["mirror_refs"] = info["refs"]
+            record["mirror_refs_fp"] = info["refs_fp"]
+            record["mirror_commits"] = info["commits"]
+            record["mirror_fsck"] = info["fsck"]
+            record["mirror_shallow"] = info["shallow"]
             record["present"] = (_git(["cat-file", "-e", f"{commit}^{{commit}}"], target, policy=policy,
                                       allow_fail=True).returncode == 0)
             if not record["present"]:
@@ -826,7 +870,11 @@ def _mirror_submodules(root: Path, repo: Path, source: str, policy: Policy, gaps
 
 
 def _audit_mirror(repo: Path, policy: Policy) -> dict:
-    """What a submodule mirror has to prove too: full history, no shallow file, an intact object database."""
+    """What a submodule mirror has to prove too: full history, no shallow file, an intact object database.
+
+    The refs are counted AND fingerprinted: the count says how many, the fingerprint says which ones, and only
+    the second can tell this mirror from another one built to look the same.
+    """
     shallow = _is_shallow(repo)
     fsck = "shallow"
     if not shallow:
@@ -834,8 +882,9 @@ def _audit_mirror(repo: Path, policy: Policy) -> dict:
             fsck = _fsck(repo, policy)
         except MirrorError:
             fsck = "failed"
+    refs = _refs(repo, policy)
     return {"shallow": shallow, "fsck": fsck,
-            "refs": len(_refs(repo, policy)),
+            "refs": len(refs), "refs_fp": _refs_fingerprint(refs),
             "commits": int(_out(_git(["rev-list", "--all", "--count"], repo, policy=policy)) or 0)}
 
 
@@ -920,7 +969,7 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
         # with what the mirror recorded, so a shallow or truncated submodule mirror cannot pass a verify().
         audit = _audit_mirror(target, policy) if (target and target.is_dir()) else {}
         drift = []
-        for key in ("mirror_refs", "mirror_commits", "mirror_fsck", "mirror_shallow"):
+        for key in ("mirror_refs", "mirror_refs_fp", "mirror_commits", "mirror_fsck", "mirror_shallow"):
             if key in entry and audit.get(key.replace("mirror_", "")) != entry[key]:
                 drift.append(key)
         # drift is reported by _soundness_problems, so verify and recovery apply one standard
@@ -928,7 +977,8 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
                                   # carried so the digest of this record is comparable with the stored one
                                   "name": entry.get("name"), "url_fp": entry.get("url_fp"),
                                   "mirror": entry.get("mirror"),
-                                  "mirror_refs": audit.get("refs"), "mirror_commits": audit.get("commits"),
+                                  "mirror_refs": audit.get("refs"), "mirror_refs_fp": audit.get("refs_fp"),
+                                  "mirror_commits": audit.get("commits"),
                                   "mirror_fsck": audit.get("fsck"), "mirror_shallow": audit.get("shallow"),
                                   "drift": drift})
     now["digest"] = canonical_digest(now)
@@ -1033,7 +1083,7 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None, ref: s
     # --init only: a recursive walk would descend into nested .gitmodules that this bundle never mirrored
     sub = _git(["submodule", "update", "--init"], target, policy=policy, allow_fail=True, env=offline)
 
-    lfs = _materialise_lfs(target, root / "lfs" / "objects")
+    lfs = _materialise_lfs(target, root)
     return _verify_restore(target, evidence, sub, policy, lfs, root,
                            sorted(configured.values(), key=lambda e: e["path"]), commit)
 
@@ -1136,11 +1186,13 @@ def _worktree_gitmodules(target: Path, policy: Policy) -> dict[str, dict]:
     return out
 
 
-def _materialise_lfs(target: Path, storage: Path) -> dict:
+def _materialise_lfs(target: Path, bundle: Path) -> dict:
     """Write every LFS file of the restored tree from the bundle, then prove it by hashing.
 
     An LFS oid is the sha256 of the content, so `sha256(written file) == oid` is a content proof, not a size
-    check. A pointer left in place, a truncated object or a missing one is reported and fails the restore.
+    check. A pointer left in place, a truncated object or a missing one is reported and fails the restore. The
+    source object is proved first — a regular file inside the bundle, of the size the pointer declares — so a
+    link out of the bundle cannot fill the restored tree with a file from outside it.
     """
     rows = _out(_git(["lfs", "ls-files", "--long"], target, policy=None, allow_fail=True))
     written, missing, corrupt = 0, [], []
@@ -1153,13 +1205,14 @@ def _materialise_lfs(target: Path, storage: Path) -> dict:
         if (oid, rel) in seen:
             continue
         seen.add((oid, rel))
-        src = storage / oid[:2] / oid[2:4] / oid
+        src = bundle / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
         dst = target / rel
-        if not src.is_file():
-            missing.append(rel)
-            continue
-        if _sha256_file(src) != oid:
-            corrupt.append(rel)
+        problems = _lfs_object_problems(bundle, oid, None)
+        if problems:
+            if any(p.startswith("lfs_corrupt") for p in problems):
+                corrupt.append(rel)
+            else:
+                missing.append(rel)
             continue
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)

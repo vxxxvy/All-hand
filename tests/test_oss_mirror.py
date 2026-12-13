@@ -1183,3 +1183,128 @@ def test_recover_refuses_a_self_consistent_but_incomplete_copy_and_keeps_the_bac
     assert res["matches"] is True and res["gaps"] == []
     assert not backup.exists()  # adopted as the bundle, not deleted as junk
 
+
+
+# ================================================================ sixth review round (PR #536)
+# Two findings, both against the same standard: what the bundle claims must be a fact about its content, not a
+# number that a different content can also produce.
+
+def _lfs_object(bundle: pathlib.Path, oid: str) -> pathlib.Path:
+    return bundle / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+
+
+def test_an_lfs_object_that_links_out_of_the_bundle_is_refused(world, tmp_path):
+    """[HIGH] 1: is_file() and open() follow a symlink, so an object linking outside passed a hash-only check."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    oid = ev["lfs"]["objects"][0]["oid"]
+    outside = tmp_path / "outside.bin"
+    shutil.move(str(_lfs_object(bundle, oid)), str(outside))  # same bytes, same oid, outside the bundle
+    _lfs_object(bundle, oid).symlink_to(outside)
+
+    res = M.verify(bundle, workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("lfs_symlink") for g in res["gaps"]), res["gaps"]
+
+
+def test_recover_does_not_adopt_a_leftover_whose_lfs_object_links_outside(world, tmp_path):
+    """[HIGH] 1: recover() decides what to keep, so the same link must not be enough to become the bundle."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-linked"
+    os.replace(bundle, backup)
+    oid = ev["lfs"]["objects"][0]["oid"]
+    outside = tmp_path / "outside.bin"
+    shutil.move(str(_lfs_object(backup, oid)), str(outside))
+    _lfs_object(backup, oid).symlink_to(outside)
+
+    with pytest.raises(M.MirrorError):
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert not bundle.exists()  # nothing sound to adopt, so no copy is put in place
+
+
+def test_a_truncated_lfs_object_is_a_size_finding_not_only_a_hash_finding(world, tmp_path):
+    """[HIGH] 1: the size the pointer declares is compared with the size on disk, independently of the hash."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    oid = ev["lfs"]["objects"][0]["oid"]
+    declared = ev["lfs"]["objects"][0]["size"]
+    obj = _lfs_object(bundle, oid)
+    obj.write_bytes(obj.read_bytes()[:-1024])
+
+    res = M.verify(bundle, workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    codes = " ".join(res["gaps"])
+    assert f"lfs_disk_size_mismatch:{oid}:{declared - 1024}!={declared}" in codes, res["gaps"]
+    assert f"lfs_corrupt:{oid}" in codes, res["gaps"]
+
+
+def test_the_size_check_uses_the_pointer_not_the_record(world, tmp_path):
+    """[HIGH] 1: a genuine object passes at its declared size and fails at any other; the record is not consulted."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    oid, declared = ev["lfs"]["objects"][0]["oid"], ev["lfs"]["objects"][0]["size"]
+    assert M._lfs_object_problems(tmp_path / "bundle", oid, declared) == []
+    off = M._lfs_object_problems(tmp_path / "bundle", oid, declared + 1)
+    assert any(p.startswith(f"lfs_disk_size_mismatch:{oid}") for p in off), off
+
+
+def test_mirror_records_the_ref_fingerprint_of_each_submodule_mirror(world, tmp_path):
+    """[HIGH] 2: the counts were recorded; the identity of the ref set is what the record now carries too."""
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    sub = ev["submodules"][0]
+    mirror = tmp_path / "bundle" / sub["mirror"]
+    assert sub["mirror_refs_fp"] == M._refs_fingerprint(M._refs(mirror, _policy()))
+    assert len(sub["mirror_refs_fp"]) == 64
+
+
+def test_a_submodule_mirror_with_the_same_counts_and_another_ref_set_is_refused(world, tmp_path):
+    """[HIGH] 2: same ref count, same commit count, the pinned commit present, fsck clean — and another ref set."""
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    sub = bundle / ev["submodules"][0]["mirror"]
+    root_commit = _git("rev-list", "--max-parents=0", "refs/heads/main", cwd=sub).stdout.strip()
+    # another ref set with the same shape: one branch and one tag, the same two commits, the pinned one included
+    _git("update-ref", "-d", "refs/heads/main", cwd=sub)
+    _git("update-ref", "refs/heads/other", root_commit, cwd=sub)
+
+    audit = M._audit_mirror(sub, _policy())
+    assert audit["refs"] == ev["submodules"][0]["mirror_refs"]
+    assert audit["commits"] == ev["submodules"][0]["mirror_commits"]
+    assert audit["fsck"] == "ok" and audit["shallow"] is False
+
+    res = M.verify(bundle, workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any("submodule_history_drift" in g and "mirror_refs_fp" in g for g in res["gaps"]), res["gaps"]
+
+
+def test_recover_refuses_a_leftover_with_the_same_counts_and_another_ref_set(world, tmp_path):
+    """[HIGH] 2: the swap decision must not rest on counts either."""
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-swapped"
+    os.replace(bundle, backup)
+    sub = backup / ev["submodules"][0]["mirror"]
+    root_commit = _git("rev-list", "--max-parents=0", "refs/heads/main", cwd=sub).stdout.strip()
+    _git("update-ref", "-d", "refs/heads/main", cwd=sub)
+    _git("update-ref", "refs/heads/other", root_commit, cwd=sub)
+
+    with pytest.raises(M.MirrorError):
+        M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert not bundle.exists()
+
+
+def test_a_record_without_a_ref_fingerprint_is_unsound_even_when_resealed(world, tmp_path):
+    """[HIGH] 2: without the fingerprint the ref set is unproven, so a record that only has counts cannot pass."""
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    _reseed(tmp_path / "bundle", lambda ev: ev["submodules"][0].pop("mirror_refs_fp", None))
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("submodule_refs_fingerprint_missing") for g in res["gaps"]), res["gaps"]
