@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AGOS Dashboard — UI Mockup</title>
+<style>
+  :root{--bg:#0b0f1a;--panel:#121826;--panel2:#1a2233;--border:#26304a;--text:#e6ecf7;--muted:#8b96ad;--accent:#4f8cff;--accent2:#22c55e;--warn:#f59e0b;--danger:#ef4444;}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Segoe UI',Tahoma,sans-serif;background:var(--bg);color:var(--text);padding:20px}
+  .wrap{max-width:1200px;margin:0 auto}
+  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}
+  .logo{font-size:22px;font-weight:700;letter-spacing:.5px}
+  .logo span{color:var(--accent)}
+  .top-actions{display:flex;gap:10px}
+  .btn{background:var(--accent);color:#fff;border:none;padding:9px 16px;border-radius:8px;cursor:pointer;font-weight:600}
+  .btn.ghost{background:transparent;border:1px solid var(--border);color:var(--muted)}
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
+  .card .label{color:var(--muted);font-size:13px;margin-bottom:6px}
+  .card .value{font-size:26px;font-weight:700}
+  .card .sub{color:var(--muted);font-size:12px;margin-top:4px}
+  .two{display:grid;grid-template-columns:2fr 1fr;gap:14px}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
+  .panel h3{font-size:15px;margin-bottom:12px;color:var(--text)}
+  .timeline{display:flex;flex-direction:column;gap:10px}
+  .run{display:flex;align-items:center;gap:12px;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:12px}
+  .dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
+  .dot.ok{background:var(--accent2)} .dot.run{background:var(--accent);animation:pulse 1.2s infinite}
+  .dot.warn{background:var(--warn)} .dot.err{background:var(--danger)}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+  .run .info{flex:1}
+  .run .title{font-weight:600;font-size:14px}
+  .run .meta{color:var(--muted);font-size:12px}
+  .run .time{color:var(--muted);font-size:12px}
+  .tools{display:flex;flex-direction:column;gap:8px}
+  .tool{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid var(--border)}
+  .tool:last-child{border-bottom:none}
+  .bar{height:6px;background:var(--panel2);border-radius:4px;overflow:hidden;margin-top:6px}
+  .bar i{display:block;height:100%;background:var(--accent)}
+  .approval{display:flex;align-items:center;justify-content:space-between;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px}
+  .approval .a-title{font-size:14px;font-weight:600}
+  .approval .a-meta{color:var(--muted);font-size:12px}
+  .approval .actions{display:flex;gap:8px}
+  .btn.sm{padding:6px 12px;font-size:12px}
+  .btn.green{background:var(--accent2)} .btn.red{background:var(--danger)}
+  .mock-banner{background:var(--warn);color:#1a1206;font-weight:600;padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}
+  .memory{display:flex;flex-direction:column;gap:8px}
+  .mem-item{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid var(--border)}
+  .mem-item:last-child{border-bottom:none}
+  .mem-item .k{color:var(--muted)}
+  .note{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5}
+  @media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.two{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="mock-banner">⚠️ نموذج تجريبي — جميع الأرقام والبيانات أدناه تجريبية (Mock Data) وليست من النظام الفعلي</div>
+<div class="wrap">
+  <header>
+    <div class="logo">AGOS <span>Ecosystem</span></div>
+    <div class="top-actions"><button class="btn ghost">الإعدادات</button><button class="btn">تشغيل جديد</button></div>
+  </header>
+  <div class="grid">
+    <div class="card"><div class="label">عمليات نشطة</div><div class="value">12</div><div class="sub">+3 هذا اليوم</div></div>
+    <div class="card"><div class="label">أدوات متصلة</div><div class="value">34</div><div class="sub">6 قيد المراجعة</div></div>
+    <div class="card"><div class="label">ذاكرة (سجلات)</div><div class="value">8,412</div><div class="sub">هجينة: متجهات + رسم بياني</div></div>
+    <div class="card"><div class="label">طلبات موافقة</div><div class="value">4</div><div class="sub">بانتظار المالك</div></div>
+  </div>
+  <div class="two">
+    <div class="panel">
+      <h3>الخط الزمني للعمليات</h3>
+      <div class="timeline">
+        <div class="run"><div class="dot run"></div><div class="info"><div class="title">جمع معلومات — أخبار تقنية</div><div class="meta">وكيل بحث · 3 مصادر · 14 ثانية</div></div><div class="time">الآن</div></div>
+        <div class="run"><div class="dot ok"></div><div class="info"><div class="title">تحليل مستودع مفتوح المصدر</div><div class="meta">وكيل مراجعة · تم التحقق</div></div><div class="time">قبل 2 د</div></div>
+        <div class="run"><div class="dot warn"></div><div class="info"><div class="title">أتمتة متصفح — صفحة عامة</div><div class="meta">بانتظار موافقة المالك</div></div><div class="time">قبل 5 د</div></div>
+        <div class="run"><div class="dot err"></div><div class="info"><div class="title">اختبار فشل — وحدة بحث</div><div class="meta">اقتراح إصلاح جاهز للمراجعة</div></div><div class="time">قبل 9 د</div></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>استخدام الأدوات</h3>
+      <div class="tools">
+        <div class="tool"><span>بحث ويب</span><span>42%</span></div><div class="bar"><i style="width:42%"></i></div>
+        <div class="tool"><span>أخبار / واجهات عامة</span><span>28%</span></div><div class="bar"><i style="width:28%"></i></div>
+        <div class="tool"><span>متصفح (Playwright)</span><span>18%</span></div><div class="bar"><i style="width:18%"></i></div>
+        <div class="tool"><span>ذاكرة / بحث</span><span>12%</span></div><div class="bar"><i style="width:12%"></i></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>متصفح الذاكرة (Memory Browser)</h3>
+      <div class="memory">
+        <div class="mem-item"><span class="k">نوع</span><span>متجهات + رسم بياني (هجين)</span></div>
+        <div class="mem-item"><span class="k">سجلات</span><span>8,412</span></div>
+        <div class="mem-item"><span class="k">أحدث إدخال</span><span>قبل 3 د</span></div>
+        <div class="mem-item"><span class="k">بحث</span><span>متجهات + رسم بياني</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="panel" style="margin-top:14px">
+    <h3>قائمة موافقات المالك</h3>
+    <div class="approval">
+      <div><div class="a-title">أتمتة متصفح: جمع بيانات من صفحة عامة</div><div class="a-meta">Playwright · نطاق: صفحة واحدة · بدون بيانات اعتماد</div></div>
+      <div class="actions"><button class="btn sm green">موافقة</button><button class="btn sm red">رفض</button></div>
+    </div>
+    <div class="approval">
+      <div><div class="a-title">دمج وحدة LangChain كوحدة مستقلة</div><div class="a-meta">تكامل مفتوح المصدر · اختبار معزول مطلوب</div></div>
+      <div class="actions"><button class="btn sm green">موافقة</button><button class="btn sm red">رفض</button></div>
+    </div>
+    <div class="note">ملاحظة: أزرار الموافقة والرفض والتشغيل في هذا النموذج غير متصلة بعد بأي API — إنها عناصر واجهة تجريبية فقط.</div>
+  </div>
+</div>
+</body>
+</html>
