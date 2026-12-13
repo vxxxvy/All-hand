@@ -542,19 +542,20 @@ def restore(bundle, work, *, workroot=None, policy: Policy | None = None) -> dic
         _git(["config", f"submodule.{entry['path']}.url", str(local)], target, policy=policy)
         _git(["config", f"submodule.{entry['path']}.active", "true"], target, policy=policy)
 
-    # Put the LFS media where git-lfs looks for it inside THIS clone rather than relying on lfs.storage, whose
-    # read semantics differ between git-lfs releases: the restored clone must not depend on the bundle staying put.
-    _install_lfs_objects(root / "lfs" / "objects", target / ".git" / "lfs" / "objects")
-
     # the tree has to exist before a submodule can be initialised into it
     _git(["checkout", "--force", evidence["commit"]["head"]], target, policy=policy, allow_fail=True, env=offline)
     sub = _git(["submodule", "update", "--init"], target, policy=policy, allow_fail=True, env=offline)
-    _git(["lfs", "checkout"], target, policy=policy, allow_fail=True, env=offline)
 
-    return _verify_restore(target, evidence, sub, policy)
+    # The LFS media is written here, from the bundle, instead of being smudged by `git lfs checkout`: that step
+    # behaves differently across git-lfs releases (a custom lfs.storage is not read the same way everywhere), and
+    # a restore that depends on the runner's git-lfs build is not a restore. Writing the bytes lets the check hash
+    # the result against the oid, which is the sha256 of the content itself.
+    lfs = _materialise_lfs(target, root / "lfs" / "objects")
+    return _verify_restore(target, evidence, sub, policy, lfs)
 
 
-def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProcess, policy: Policy) -> dict:
+def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProcess, policy: Policy,
+                    lfs: dict) -> dict:
     head = _out(_git(["rev-parse", "HEAD"], target, policy=policy, allow_fail=True))
     want = evidence["commit"]["head"]
     out_refs: dict[str, str] = {}
@@ -576,26 +577,15 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
         if got != sha:
             missing_refs.append(f"{ref} (متوقع {sha[:12]}, وجد {str(got)[:12]})")
 
-    # Prove the CONTENT reached the working tree: the stored media does not have to live inside the clone.
+    # The materialisation already hashed every file against its oid; here the count must also match the record.
     declared = {o["oid"]: o["size"] for o in evidence.get("lfs", {}).get("objects", [])}
-    lfs_rows = _out(_git(["lfs", "ls-files", "--long"], target, policy=policy, allow_fail=True))
-    lfs_missing: list[str] = []
-    sizes_ok = True
-    checked = 0
-    for line in lfs_rows.splitlines():
-        parts = line.split(" ", 2)
-        if len(parts) != 3:
-            continue
-        oid, marker, rel = parts[0].strip(), parts[1].strip(), parts[2]
-        checked += 1
-        f = target / rel
-        if marker != "*" or not f.is_file():
-            lfs_missing.append(rel)
-            continue
-        expected_size = declared.get(oid)
-        if expected_size is not None and f.stat().st_size != expected_size:
+    lfs_missing = list(lfs["missing"])
+    checked = lfs["files"]
+    sizes_ok = not lfs["missing"]
+    for oid, size in declared.items():
+        found = _lfs_object_path(target, oid)
+        if found and found.stat().st_size != size:
             sizes_ok = False
-            lfs_missing.append(rel)
     if checked != len(declared):
         lfs_missing.append(f"عدد الملفات في نسخة الاستعادة {checked} بدل {len(declared)}")
 
@@ -623,22 +613,44 @@ def _verify_restore(target: Path, evidence: dict, sub: subprocess.CompletedProce
     }
 
 
-def _install_lfs_objects(src: Path, dst: Path) -> None:
-    """Hardlink (or copy) the bundle's LFS media into a clone's own store, so checkout can smudge offline."""
-    if not src.is_dir():
-        return
-    for base, _dirs, files in os.walk(src):
-        rel = os.path.relpath(base, src)
-        out = dst / rel if rel != "." else dst
-        out.mkdir(parents=True, exist_ok=True)
-        for name in files:
-            s_obj, d_obj = Path(base) / name, out / name
-            if d_obj.exists():
-                continue
-            try:
-                os.link(s_obj, d_obj)
-            except OSError:
-                shutil.copy2(s_obj, d_obj)
+def _materialise_lfs(target: Path, storage: Path) -> dict:
+    """Write every LFS file of the restored tree from the bundle, then prove it by hashing.
+
+    An LFS oid is the sha256 of the content, so `sha256(written file) == oid` is a content proof, not a size
+    check. A pointer left in place, a truncated object or a missing one is reported and fails the restore.
+    """
+    rows = _out(_git(["lfs", "ls-files", "--long"], target, policy=None, allow_fail=True))
+    written, missing, corrupt = 0, [], []
+    seen: set[tuple[str, str]] = set()
+    for line in rows.splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) != 3:
+            continue
+        oid, rel = parts[0].strip(), parts[2]
+        if (oid, rel) in seen:
+            continue
+        seen.add((oid, rel))
+        src = storage / oid[:2] / oid[2:4] / oid
+        dst = target / rel
+        if not src.is_file():
+            missing.append(rel)
+            continue
+        if _sha256_file(src) != oid:
+            corrupt.append(rel)
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink():
+                dst.unlink()
+            shutil.copy2(src, dst)
+        except OSError:
+            missing.append(rel)
+            continue
+        if _sha256_file(dst) != oid:
+            corrupt.append(rel)
+            continue
+        written += 1
+    return {"files": written, "missing": missing + corrupt, "corrupt": corrupt}
 
 
 def _lfs_object_path(target: Path, oid: str) -> Path | None:

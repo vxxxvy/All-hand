@@ -227,6 +227,19 @@ def test_restore_brings_back_the_submodule_at_its_pinned_commit(world, tmp_path)
     assert _git("rev-parse", "HEAD", cwd=work / "vendor" / "sub").stdout.strip() == ev["submodules"][0]["commit"]
 
 
+@needs_lfs
+def test_a_tampered_lfs_object_fails_the_restore_instead_of_writing_garbage(world, tmp_path):
+    """The oid is the sha256 of the content, so a restore that writes it can prove what it wrote."""
+    ev = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    oid = ev["lfs"]["objects"][0]["oid"]
+    obj = tmp_path / "bundle" / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+    obj.write_bytes(b"tampered" * 10)
+    res = M.restore(tmp_path / "bundle", tmp_path / "restored", workroot=tmp_path, policy=_policy())
+    assert res["ok"] is False
+    assert "payload.bin" in res["lfs"]["missing"]
+    assert not (tmp_path / "restored" / "payload.bin").read_bytes().startswith(b"tampered")
+
+
 def test_restore_refuses_a_target_that_is_not_empty(world, tmp_path):
     bundle = tmp_path / "bundle"
     M.mirror(str(world["up"]), bundle, workroot=tmp_path, policy=_policy())
