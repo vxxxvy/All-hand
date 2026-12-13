@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,7 @@ TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
 TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
 SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
 SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
+from . import jellykit  # noqa: E402  (pure-compute tools, object input)
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
 GEN_PREFIX = "gen:"
@@ -104,6 +106,206 @@ BUILTIN_POLICY = {
     # drafts and tests a tool in isolation, then files a tool.promote request (native approval: promotion is the
     # owner's decision, app/toolsmith.py)
     "toolsmith": ("compute", "approval"),
+    "add": ("compute", "auto"),
+    "add_days": ("compute", "auto"),
+    "area_converter": ("compute", "auto"),
+    "average_calculator": ("compute", "auto"),
+    "bmi_calculator": ("compute", "auto"),
+    "break_even_calculator": ("compute", "auto"),
+    "bytes_converter": ("compute", "auto"),
+    "cagr_calculator": ("compute", "auto"),
+    "compound_interest": ("compute", "auto"),
+    "date_difference": ("compute", "auto"),
+    "dice_roller": ("compute", "auto"),
+    "discount_calculator": ("compute", "auto"),
+    "divide": ("compute", "auto"),
+    "duration_calculator": ("compute", "auto"),
+    "electricity_cost_calculator": ("compute", "auto"),
+    "exponent_calculator": ("compute", "auto"),
+    "factorial_calculator": ("compute", "auto"),
+    "fibonacci": ("compute", "auto"),
+    "fraction_calculator": ("compute", "auto"),
+    "fuel_cost_calculator": ("compute", "auto"),
+    "gcd_lcm": ("compute", "auto"),
+    "golden_ratio": ("compute", "auto"),
+    "length_converter": ("compute", "auto"),
+    "logarithm_calculator": ("compute", "auto"),
+    "markup_calculator": ("compute", "auto"),
+    "modulo_calculator": ("compute", "auto"),
+    "multiply": ("compute", "auto"),
+    "number_base_converter": ("compute", "auto"),
+    "percentage_calculator": ("compute", "auto"),
+    "percentage_change": ("compute", "auto"),
+    "prime_checker": ("compute", "auto"),
+    "profit_margin": ("compute", "auto"),
+    "proportion_calculator": ("compute", "auto"),
+    "quadratic_solver": ("compute", "auto"),
+    "random_name": ("compute", "auto"),
+    "random_number": ("compute", "auto"),
+    "random_picker": ("compute", "auto"),
+    "ratio_calculator": ("compute", "auto"),
+    "roi_calculator": ("compute", "auto"),
+    "roman_numerals": ("compute", "auto"),
+    "rule_of_72": ("compute", "auto"),
+    "salary_calculator": ("compute", "auto"),
+    "simple_interest": ("compute", "auto"),
+    "speed_converter": ("compute", "auto"),
+    "split_bill": ("compute", "auto"),
+    "subtract": ("compute", "auto"),
+    "temperature_converter": ("compute", "auto"),
+    "time_calculator": ("compute", "auto"),
+    "timestamp_converter": ("compute", "auto"),
+    "tip_calculator": ("compute", "auto"),
+    "unit_converter": ("compute", "auto"),
+    "unit_price": ("compute", "auto"),
+    "unix_timestamp": ("compute", "auto"),
+    "vat_calculator": ("compute", "auto"),
+    "volume_converter": ("compute", "auto"),
+    "week_number": ("compute", "auto"),
+    "weight_converter": ("compute", "auto"),
+    "weighted_average": ("compute", "auto"),
+    "working_days": ("compute", "auto"),
+    "slugify": ("compute", "auto"),
+    "word_count": ("compute", "auto"),
+    "reverse_string": ("compute", "auto"),
+    "palindrome_check": ("compute", "auto"),
+    "anagram_check": ("compute", "auto"),
+    "base64_encode": ("compute", "auto"),
+    "base64_decode": ("compute", "auto"),
+    "hex_encode": ("compute", "auto"),
+    "hex_decode": ("compute", "auto"),
+    "url_encode": ("compute", "auto"),
+    "url_decode": ("compute", "auto"),
+    "json_validate": ("compute", "auto"),
+    "json_pretty": ("compute", "auto"),
+    "csv_to_table": ("compute", "auto"),
+    "md5_hash": ("compute", "auto"),
+    "sha1_hash": ("compute", "auto"),
+    "sha256_hash": ("compute", "auto"),
+    "uuid_generate": ("compute", "auto"),
+    "luhn_check": ("compute", "auto"),
+    "isbn_check": ("compute", "auto"),
+    "password_strength": ("compute", "auto"),
+    "case_convert": ("compute", "auto"),
+    "truncate_text": ("compute", "auto"),
+    "extract_urls": ("compute", "auto"),
+    "extract_emails": ("compute", "auto"),
+    "levenshtein": ("compute", "auto"),
+    "rot13": ("compute", "auto"),
+    "caesar_cipher": ("compute", "auto"),
+    "morse_encode": ("compute", "auto"),
+    "morse_decode": ("compute", "auto"),
+    "binary_encode": ("compute", "auto"),
+    "binary_decode": ("compute", "auto"),
+    'amount_in_words': ("compute", "auto"),
+    'ascii_converter': ("compute", "auto"),
+    'aspect_ratio_calculator': ("compute", "auto"),
+    'character_counter': ("compute", "auto"),
+    'cidr_splitter': ("compute", "auto"),
+    'code_point_converter': ("compute", "auto"),
+    'commission_calculator': ("compute", "auto"),
+    'conventional_commit': ("compute", "auto"),
+    'conversion_rate_calculator': ("compute", "auto"),
+    'cpc_calculator': ("compute", "auto"),
+    'cpm_calculator': ("compute", "auto"),
+    'csv_delimiter_converter': ("compute", "auto"),
+    'csv_formatter': ("compute", "auto"),
+    'csv_split_column': ("compute", "auto"),
+    'csv_to_json': ("compute", "auto"),
+    'csv_to_tsv': ("compute", "auto"),
+    'ctr_calculator': ("compute", "auto"),
+    'dpi_calculator': ("compute", "auto"),
+    'duplicate_word_finder': ("compute", "auto"),
+    'emi_calculator': ("compute", "auto"),
+    'extract_hashtags': ("compute", "auto"),
+    'extract_mentions': ("compute", "auto"),
+    'extract_numbers': ("compute", "auto"),
+    'extract_phone_numbers': ("compute", "auto"),
+    'fancy_text_generator': ("compute", "auto"),
+    'fancy_to_plain_text': ("compute", "auto"),
+    'find_replace': ("compute", "auto"),
+    'freelance_rate_calculator': ("compute", "auto"),
+    'git_branch_name': ("compute", "auto"),
+    'github_url_parser': ("compute", "auto"),
+    'grid_calculator': ("compute", "auto"),
+    'hashtag_formatter': ("compute", "auto"),
+    'html_decode': ("compute", "auto"),
+    'html_entities': ("compute", "auto"),
+    'http_headers_reference': ("compute", "auto"),
+    'http_status': ("compute", "auto"),
+    'inflation_calculator': ("compute", "auto"),
+    'ip_range_to_cidr': ("compute", "auto"),
+    'json_diff': ("compute", "auto"),
+    'json_escape': ("compute", "auto"),
+    'json_flatten': ("compute", "auto"),
+    'json_formatter': ("compute", "auto"),
+    'json_minifier': ("compute", "auto"),
+    'json_path': ("compute", "auto"),
+    'json_sort_keys': ("compute", "auto"),
+    'json_to_csv': ("compute", "auto"),
+    'json_to_tsv': ("compute", "auto"),
+    'json_to_yaml': ("compute", "auto"),
+    'json_unescape': ("compute", "auto"),
+    'json_unflatten': ("compute", "auto"),
+    'json_validator': ("compute", "auto"),
+    'jwt_decoder': ("compute", "auto"),
+    'jwt_generator': ("compute", "auto"),
+    'jwt_inspect': ("compute", "auto"),
+    'line_counter': ("compute", "auto"),
+    'line_numbers': ("compute", "auto"),
+    'loan_calculator': ("compute", "auto"),
+    'lorem_ipsum': ("compute", "auto"),
+    'markdown_toc': ("compute", "auto"),
+    'mime_lookup': ("compute", "auto"),
+    'mortgage_calculator': ("compute", "auto"),
+    'number_to_words': ("compute", "auto"),
+    'paragraph_counter': ("compute", "auto"),
+    'percentile_calculator': ("compute", "auto"),
+    'px_to_rem': ("compute", "auto"),
+    'query_string_builder': ("compute", "auto"),
+    'query_string_parser': ("compute", "auto"),
+    'reading_time': ("compute", "auto"),
+    'regex_escape': ("compute", "auto"),
+    'remove_duplicate_lines': ("compute", "auto"),
+    'remove_empty_lines': ("compute", "auto"),
+    'remove_extra_spaces': ("compute", "auto"),
+    'repeated_phrase_finder': ("compute", "auto"),
+    'responsive_font_calculator': ("compute", "auto"),
+    'revenue_calculator': ("compute", "auto"),
+    'reverse_lines': ("compute", "auto"),
+    'roas_calculator': ("compute", "auto"),
+    'savings_goal': ("compute", "auto"),
+    'semver_compare': ("compute", "auto"),
+    'sentence_counter': ("compute", "auto"),
+    'shuffle_lines': ("compute", "auto"),
+    'small_caps_text': ("compute", "auto"),
+    'smart_quotes': ("compute", "auto"),
+    'sort_lines': ("compute", "auto"),
+    'spacing_calculator': ("compute", "auto"),
+    'sql_formatter': ("compute", "auto"),
+    'sql_in_clause': ("compute", "auto"),
+    'sql_insert_generator': ("compute", "auto"),
+    'sql_minifier': ("compute", "auto"),
+    'standard_deviation': ("compute", "auto"),
+    'statistics_calculator': ("compute", "auto"),
+    'strip_html_tags': ("compute", "auto"),
+    'text_analyzer': ("compute", "auto"),
+    'text_cleaner': ("compute", "auto"),
+    'text_diff': ("compute", "auto"),
+    'text_redactor': ("compute", "auto"),
+    'trim_whitespace': ("compute", "auto"),
+    'tsv_to_csv': ("compute", "auto"),
+    'unicode_inspector': ("compute", "auto"),
+    'upside_down_text': ("compute", "auto"),
+    'url_cleaner': ("compute", "auto"),
+    'url_decoder': ("compute", "auto"),
+    'url_encoder': ("compute", "auto"),
+    'url_parser': ("compute", "auto"),
+    'utm_builder': ("compute", "auto"),
+    'utm_cleaner': ("compute", "auto"),
+    'viewport_calculator': ("compute", "auto"),
+    'whitespace_visualizer': ("compute", "auto"),
+    'yaml_to_json': ("compute", "auto"),
     # the owner's own mail test: a real message (to the owner himself); the owner's authenticated click is the
     # approval (native), no role has it, and the effects ledger makes a retry with the same key a replay
     "owner_mail_self_test": ("message", "approval"),
@@ -121,8 +323,119 @@ UNLEDGERED_EFFECTS: dict[str, dict] = {}  # empty since roadmap 1.7: monitor ale
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
                    "approved_mail_send", "monitor_alert_mail")
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
-                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail")
-
+                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+    "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days",
+    "slugify", "word_count", "reverse_string", "palindrome_check", "anagram_check", "base64_encode", "base64_decode", "hex_encode", "hex_decode", "url_encode", "url_decode", "json_validate", "json_pretty", "csv_to_table", "md5_hash", "sha1_hash", "sha256_hash", "uuid_generate", "luhn_check", "isbn_check", "password_strength", "case_convert", "truncate_text", "extract_urls", "extract_emails", "levenshtein", "rot13", "caesar_cipher", "morse_encode", "morse_decode", "binary_encode", "binary_decode",
+    'amount_in_words',
+    'ascii_converter',
+    'aspect_ratio_calculator',
+    'character_counter',
+    'cidr_splitter',
+    'code_point_converter',
+    'commission_calculator',
+    'conventional_commit',
+    'conversion_rate_calculator',
+    'cpc_calculator',
+    'cpm_calculator',
+    'csv_delimiter_converter',
+    'csv_formatter',
+    'csv_split_column',
+    'csv_to_json',
+    'csv_to_tsv',
+    'ctr_calculator',
+    'dpi_calculator',
+    'duplicate_word_finder',
+    'emi_calculator',
+    'extract_hashtags',
+    'extract_mentions',
+    'extract_numbers',
+    'extract_phone_numbers',
+    'fancy_text_generator',
+    'fancy_to_plain_text',
+    'find_replace',
+    'freelance_rate_calculator',
+    'git_branch_name',
+    'github_url_parser',
+    'grid_calculator',
+    'hashtag_formatter',
+    'html_decode',
+    'html_entities',
+    'http_headers_reference',
+    'http_status',
+    'inflation_calculator',
+    'ip_range_to_cidr',
+    'json_diff',
+    'json_escape',
+    'json_flatten',
+    'json_formatter',
+    'json_minifier',
+    'json_path',
+    'json_sort_keys',
+    'json_to_csv',
+    'json_to_tsv',
+    'json_to_yaml',
+    'json_unescape',
+    'json_unflatten',
+    'json_validator',
+    'jwt_decoder',
+    'jwt_generator',
+    'jwt_inspect',
+    'line_counter',
+    'line_numbers',
+    'loan_calculator',
+    'lorem_ipsum',
+    'markdown_toc',
+    'mime_lookup',
+    'mortgage_calculator',
+    'number_to_words',
+    'paragraph_counter',
+    'percentile_calculator',
+    'px_to_rem',
+    'query_string_builder',
+    'query_string_parser',
+    'reading_time',
+    'regex_escape',
+    'remove_duplicate_lines',
+    'remove_empty_lines',
+    'remove_extra_spaces',
+    'repeated_phrase_finder',
+    'responsive_font_calculator',
+    'revenue_calculator',
+    'reverse_lines',
+    'roas_calculator',
+    'savings_goal',
+    'semver_compare',
+    'sentence_counter',
+    'shuffle_lines',
+    'small_caps_text',
+    'smart_quotes',
+    'sort_lines',
+    'spacing_calculator',
+    'sql_formatter',
+    'sql_in_clause',
+    'sql_insert_generator',
+    'sql_minifier',
+    'standard_deviation',
+    'statistics_calculator',
+    'strip_html_tags',
+    'text_analyzer',
+    'text_cleaner',
+    'text_diff',
+    'text_redactor',
+    'trim_whitespace',
+    'tsv_to_csv',
+    'unicode_inspector',
+    'upside_down_text',
+    'url_cleaner',
+    'url_decoder',
+    'url_encoder',
+    'url_parser',
+    'utm_builder',
+    'utm_cleaner',
+    'viewport_calculator',
+    'whitespace_visualizer',
+    'yaml_to_json',
+)
 
 def _builtin_schema(name: str, arg: str) -> dict:
     t = {"type": "object"} if name in _OBJECT_ARGS else {"type": "string"}
@@ -460,7 +773,11 @@ async def call(name: str, args, allowed) -> str:
             return file_request(s, a)
     else:
         runner = execute
-    return await tool_contract.run(eff, args, runner)
+    etok = tool_contract.ENTRY.set(eff.name)  # the registry admits this call: name, role and tier are decided above
+    try:
+        return await tool_contract.run(eff, args, runner)
+    finally:
+        tool_contract.ENTRY.reset(etok)
 
 
 def _as_args(spec: ToolSpec, args) -> dict:
@@ -494,7 +811,14 @@ def file_request(spec: ToolSpec, args) -> str:
 
 
 async def execute(spec: ToolSpec, args) -> str:
-    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`)."""
+    """Runs a tool, without any tier check (callers: `call` for auto tools, `execute_approved`, the owner's admin
+    actions), and only as the runner of tool_contract.run: called any other way (the review of 39d62974: a public
+    function that opened the gateway) it refuses and runs nothing, for builtin, generated and MCP tools alike."""
+    from . import tool_contract
+    if tool_contract.RUN.get() != spec.name:
+        audit("refused_direct_execute", spec.name, "agent", "", None)
+        return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{spec.name}' خارج سجل الأدوات وعقدها مرفوض؛ "
+                "لم يُنفَّذ شيء.")
     if spec.is_generated:
         from . import toolsmith
         out = await toolsmith.execute(spec, _as_args(spec, args))
@@ -515,6 +839,56 @@ async def execute(spec: ToolSpec, args) -> str:
         return await tools.call_builtin(spec.name, args)
     finally:
         tool_contract.GATEWAY.reset(tok)
+
+
+# The owner's own admin actions (app/admin.py): builtins no role has, run by the owner's authenticated request through the
+# contract and the effects ledger. The only tools run_owner_action accepts, and only for app/admin.py.
+OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail"})
+
+
+async def _refuse_text(msg: str) -> str:
+    return msg
+
+
+def run_owner_action(eff: ToolSpec, args):
+    """Runs one of OWNER_ACTION_TOOLS through tool_contract.run for app/admin.py. Returns the coroutine to await.
+
+    The caller is checked here, at call time (a coroutine body would see the event loop as its caller): the module
+    globals must be app/admin.py's. Anyone else, or any other tool, is refused and nothing runs.
+
+    There is no module-level helper that opens ENTRY for this path: the coroutine that does is defined below, after the
+    checks, and takes no parameter. It captures only the tool NAME, and it decides again from the registry, inside the
+    code that opens ENTRY, that the name is one of OWNER_ACTION_TOOLS, that the tool is registered and that it is not
+    forbidden. The tier is read again from the registry, never taken from the caller's spec. The owner's authenticated
+    admin request is the approval for these three tools (their default tier is `approval`, and the admin request is
+    that approval); no other tool ever reaches this path, whatever its tier."""
+    from . import tool_contract
+    admin = sys.modules.get("app.admin")
+    name = getattr(eff, "name", "")
+    if (admin is None or sys._getframe(1).f_globals is not getattr(admin, "__dict__", None)  # noqa: SLF001
+            or not isinstance(name, str) or name not in OWNER_ACTION_TOOLS or get(name) is None):
+        audit("refused_owner_action", str(name)[:200], "agent", "", None)
+        return _refuse_text(f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض؛ "
+                            "إجراءات المالك تُشغَّل من لوحة الإدارة فقط. لم يُنفَّذ شيء.")
+
+    async def _owner_entry() -> str:
+        # the admission is opened only here, and only after this code has decided for itself (not the wrapper, not the
+        # caller) that this is an owner tool, registered, and not forbidden
+        spec = get(name)
+        if name not in OWNER_ACTION_TOOLS or spec is None:
+            audit("refused_owner_action", name[:200], "agent", "", None)
+            return f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض. لم يُنفَّذ شيء."
+        cur = effective(spec)
+        if cur.tier == "forbidden":
+            audit("refused_forbidden", cur.name, "owner", "", None)
+            return f"{tool_contract.ERROR_MARK}: الأداة '{cur.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
+        etok = tool_contract.ENTRY.set(cur.name)
+        try:
+            return await tool_contract.run(cur, args, execute)
+        finally:
+            tool_contract.ENTRY.reset(etok)
+
+    return _owner_entry()
 
 
 # The registered read tools an orchestrator component (the research manager) runs for its own research. A fixed
@@ -559,9 +933,11 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
         return text
 
     ctok = tool_contract.CALLER.set(caller)
+    etok = tool_contract.ENTRY.set(eff.name)  # name, role and the `auto` tier are decided above
     try:
         text = await tool_contract.run(eff, args, runner)
     finally:
+        tool_contract.ENTRY.reset(etok)
         tool_contract.CALLER.reset(ctok)
     return text, box.get("data"), tool_contract.LAST_STATUS.get()
 
@@ -590,10 +966,12 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
             tool_contract.LAST_STATUS.set(""))
+    etok = tool_contract.ENTRY.set(eff.name)  # the owner approved this exact call; the tier was re-checked above
     try:
         out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
         status = tool_contract.LAST_STATUS.get()
     finally:
+        tool_contract.ENTRY.reset(etok)
         for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
                            tool_contract.LAST_STATUS), toks):
             var.reset(t)

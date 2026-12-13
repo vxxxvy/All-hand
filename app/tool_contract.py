@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -47,7 +48,72 @@ LAST_STATUS: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_las
 CALLER: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_caller", default="agent")
 # Set only by the registry while it runs a tool it has admitted (tool_registry.execute / call_data). The builtin
 # implementations refuse to run without it: there is no path to a tool that skips the registry and this contract.
-GATEWAY: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_gateway", default="")
+
+
+_THIS_MODULE = globals()
+
+
+def _make_admission(label: str, may_open):
+    """An admission: readable by anyone, openable only by code `may_open(frame)` accepts.
+
+    Two layers, because a ContextVar kept in a closure is still reachable through `fn.__closure__` (the review of
+    39d62974 showed `GATEWAY.set.__closure__` -> the ContextVar -> `.set(name)`):
+    1. what the variable holds is a grant object, and `get()` returns a name only for a genuine grant. Setting a bare
+       name (or any other object) on an extracted variable admits nothing: `get()` still answers "".
+    2. `set()` mints a grant only for a caller `may_open` accepts (identity of module globals, never a copied name).
+    In-process limit, stated plainly: Python cannot hide state from code running in the same process. Code that walks
+    the closures, reads the seal and builds a grant by hand can still forge one. That is deliberate hostile code in
+    the server process, and only process isolation stops it; this closes every public and accidental path.
+    """
+    var: contextvars.ContextVar = contextvars.ContextVar(f"agos_{label}", default=None)
+    seal = object()
+
+    class Grant:
+        __slots__ = ("name", "seal")
+
+    class Admission:
+        __slots__ = ()
+
+        @staticmethod
+        def get() -> str:
+            g = var.get()
+            return g.name if type(g) is Grant and g.seal is seal else ""
+
+        @staticmethod
+        def set(name: str):
+            if not may_open(sys._getframe(1)):  # noqa: SLF001
+                raise PermissionError(f"the {label} can only be opened by its owner module")
+            g = Grant()
+            g.name, g.seal = name, seal
+            return var.set(g)
+
+        @staticmethod
+        def reset(token) -> None:
+            var.reset(token)
+
+    return Admission()
+
+
+def _from_registry(frame) -> bool:
+    mod = sys.modules.get("app.tool_registry")
+    return mod is not None and frame.f_globals is getattr(mod, "__dict__", None)
+
+
+def _from_here(frame) -> bool:
+    return frame.f_globals is _THIS_MODULE
+
+
+# The gateway: opened only by the tool registry while it runs a tool it has admitted (tools._gate, jellykit).
+GATEWAY = _make_admission("tool_gateway", _from_registry)
+# The contract run: opened only by tool_contract._attempts around the runner it calls. tool_registry.execute refuses to
+# run unless this admits its tool, so execute cannot be called around tool_contract.run (schema, limits, log).
+RUN = _make_admission("contract_run", _from_here)
+# The entry admission (the review of 27bc329f: _attempts() and run() could be called around the registry's checks and
+# still opened RUN). Opened only by the tool registry's own entries (call, call_data, execute_approved and the owner's
+# admin actions via run_owner_action), each after its own role / tier / policy decision. _attempts opens RUN only while
+# ENTRY admits this very tool, so calling run() or _attempts() directly, with tool_registry.execute as the runner or
+# any other, can never run a registered tool: execute() finds no RUN and refuses.
+ENTRY = _make_admission("contract_entry", _from_registry)
 PENDING_MARK = "بانتظار موافقة المالك"
 TRANSIENT = re.compile(r"(timeout|timed out|time-out|مهلة|429|too many requests|50[0234]\b|temporarily|"
                        r"connection (?:reset|refused|error)|connecterror|readtimeout|تعذر الاتصال|غير متاح مؤقت)", re.I)
@@ -182,6 +248,8 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  output={"type": "text", "verifier": "request_filed",
                          "note": "tests run in isolation; promotion is the owner's decision (tool.promote)"})),
 }
+from .jellykit.contracts import BUILTIN as _JK_BUILTIN  # noqa: E402
+BUILTIN.update({n: (s, c) for n, (s, c) in _JK_BUILTIN.items()})  # jellykit calculators
 OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
 
 
@@ -640,6 +708,9 @@ async def _attempts(spec, c, args, runner, entry, attempts):
     text, status, facts = "", "error", {}
     for k in range(1, attempts + 1):
         entry["attempts"] = k
+        # the runner may execute this registered tool only if the registry admitted the call (ENTRY) and we are inside
+        # the contract; a direct call of run() / _attempts() has no ENTRY, so RUN stays closed and execute() refuses
+        run_tok = RUN.set(spec.name) if ENTRY.get() == spec.name else None
         try:
             raw = await asyncio.wait_for(runner(spec, args), timeout=c.timeout_s)
         except asyncio.TimeoutError:
@@ -651,6 +722,9 @@ async def _attempts(spec, c, args, runner, entry, attempts):
             text, status, facts = f"{ERROR_MARK}: فشلت الأداة {spec.name} ({type(e).__name__}).", "error", {"exception": type(e).__name__}
         else:
             text, status, facts = verify_output(spec, c, raw)
+        finally:
+            if run_tok is not None:
+                RUN.reset(run_tok)
         retryable = status == "timeout" or (status == "error" and bool(TRANSIENT.search(text[:500])))
         if status in ("ok", "pending") or not retryable or k == attempts:
             break

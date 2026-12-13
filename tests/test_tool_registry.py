@@ -168,7 +168,7 @@ def test_approval_round_trip_runs_exact_args_once(env, counted):
         assert res.json()["request"]["status"] == "done" and "36" in res.json()["request"]["result"]["output"]
         assert c.post(f"/api/admin/requests/{r['id']}/approve", headers=H).status_code == 409
     assert counted == ["units = 12\nunits * 3"]  # exactly once, exactly the stored program
-    ev = [e["event"] for e in reg.audit_log()]
+    ev = [e["event"] for e in reg.audit_log(limit=500)]  # enough headroom for the full tool inventory
     assert "approval_requested" in ev and "approval_executed" in ev
 
 

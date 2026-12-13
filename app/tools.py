@@ -924,6 +924,7 @@ async def read_with_session(spec) -> str:
 
 
 EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
+from . import jellykit  # noqa: E402  (pure-compute tools)
 SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
 
 
@@ -1128,6 +1129,240 @@ TOOLS = {
 }
 
 
+async def _jellykit_dispatch(name: str, args) -> str:
+    """Run one jellykit pure-compute tool. Only the registry calls this, inside its gateway."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != name:
+        return f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{name}' خارج سجل الأدوات مرفوض؛ لم يُنفَّذ شيء."
+    fn = jellykit.call(name)
+    if fn is None:
+        return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
+    try:
+        return str(fn(args if isinstance(args, dict) else {}))
+    except Exception as e:
+        return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
+
+# ------------------------------------------------------------------ jellykit (pure-compute calculators)
+# Each jellykit tool routes through the same gateway: registry tier/roles, contract schema/limits/usage log.
+_jellykit_tools = {
+    "add": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add")},
+    "add_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("add_days")},
+    "area_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("area_converter")},
+    "average_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("average_calculator")},
+    "bmi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bmi_calculator")},
+    "break_even_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("break_even_calculator")},
+    "bytes_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("bytes_converter")},
+    "cagr_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("cagr_calculator")},
+    "compound_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("compound_interest")},
+    "date_difference": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("date_difference")},
+    "dice_roller": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("dice_roller")},
+    "discount_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("discount_calculator")},
+    "divide": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("divide")},
+    "duration_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("duration_calculator")},
+    "electricity_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("electricity_cost_calculator")},
+    "exponent_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("exponent_calculator")},
+    "factorial_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("factorial_calculator")},
+    "fibonacci": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fibonacci")},
+    "fraction_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fraction_calculator")},
+    "fuel_cost_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("fuel_cost_calculator")},
+    "gcd_lcm": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("gcd_lcm")},
+    "golden_ratio": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("golden_ratio")},
+    "length_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("length_converter")},
+    "logarithm_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("logarithm_calculator")},
+    "markup_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("markup_calculator")},
+    "modulo_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("modulo_calculator")},
+    "multiply": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("multiply")},
+    "number_base_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("number_base_converter")},
+    "percentage_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_calculator")},
+    "percentage_change": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("percentage_change")},
+    "prime_checker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("prime_checker")},
+    "profit_margin": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("profit_margin")},
+    "proportion_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("proportion_calculator")},
+    "quadratic_solver": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("quadratic_solver")},
+    "random_name": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_name")},
+    "random_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_number")},
+    "random_picker": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("random_picker")},
+    "ratio_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("ratio_calculator")},
+    "roi_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roi_calculator")},
+    "roman_numerals": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("roman_numerals")},
+    "rule_of_72": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rule_of_72")},
+    "salary_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("salary_calculator")},
+    "simple_interest": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("simple_interest")},
+    "speed_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("speed_converter")},
+    "split_bill": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("split_bill")},
+    "subtract": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("subtract")},
+    "temperature_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("temperature_converter")},
+    "time_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("time_calculator")},
+    "timestamp_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("timestamp_converter")},
+    "tip_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("tip_calculator")},
+    "unit_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_converter")},
+    "unit_price": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unit_price")},
+    "unix_timestamp": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("unix_timestamp")},
+    "vat_calculator": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("vat_calculator")},
+    "volume_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("volume_converter")},
+    "week_number": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("week_number")},
+    "weight_converter": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weight_converter")},
+    "weighted_average": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("weighted_average")},
+    "working_days": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("working_days")},
+}
+# ------------------------------------------------------------------ jellykit batch-3 tools (pure-compute)
+# Same gateway as the calculators: registry tier/roles, contract schema/limits/usage log.
+_batch3_tools = {
+    'amount_in_words': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('amount_in_words')},
+    'ascii_converter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('ascii_converter')},
+    'aspect_ratio_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('aspect_ratio_calculator')},
+    'character_counter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('character_counter')},
+    'cidr_splitter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('cidr_splitter')},
+    'code_point_converter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('code_point_converter')},
+    'commission_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('commission_calculator')},
+    'conventional_commit': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('conventional_commit')},
+    'conversion_rate_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('conversion_rate_calculator')},
+    'cpc_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('cpc_calculator')},
+    'cpm_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('cpm_calculator')},
+    'csv_delimiter_converter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('csv_delimiter_converter')},
+    'csv_formatter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('csv_formatter')},
+    'csv_split_column': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('csv_split_column')},
+    'csv_to_json': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('csv_to_json')},
+    'csv_to_tsv': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('csv_to_tsv')},
+    'ctr_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('ctr_calculator')},
+    'dpi_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('dpi_calculator')},
+    'duplicate_word_finder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('duplicate_word_finder')},
+    'emi_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('emi_calculator')},
+    'extract_hashtags': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('extract_hashtags')},
+    'extract_mentions': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('extract_mentions')},
+    'extract_numbers': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('extract_numbers')},
+    'extract_phone_numbers': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('extract_phone_numbers')},
+    'fancy_text_generator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('fancy_text_generator')},
+    'fancy_to_plain_text': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('fancy_to_plain_text')},
+    'find_replace': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('find_replace')},
+    'freelance_rate_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('freelance_rate_calculator')},
+    'git_branch_name': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('git_branch_name')},
+    'github_url_parser': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('github_url_parser')},
+    'grid_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('grid_calculator')},
+    'hashtag_formatter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('hashtag_formatter')},
+    'html_decode': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('html_decode')},
+    'html_entities': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('html_entities')},
+    'http_headers_reference': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('http_headers_reference')},
+    'http_status': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('http_status')},
+    'inflation_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('inflation_calculator')},
+    'ip_range_to_cidr': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('ip_range_to_cidr')},
+    'json_diff': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_diff')},
+    'json_escape': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_escape')},
+    'json_flatten': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_flatten')},
+    'json_formatter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_formatter')},
+    'json_minifier': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_minifier')},
+    'json_path': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_path')},
+    'json_sort_keys': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_sort_keys')},
+    'json_to_csv': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_to_csv')},
+    'json_to_tsv': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_to_tsv')},
+    'json_to_yaml': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_to_yaml')},
+    'json_unescape': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_unescape')},
+    'json_unflatten': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_unflatten')},
+    'json_validator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('json_validator')},
+    'jwt_decoder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('jwt_decoder')},
+    'jwt_generator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('jwt_generator')},
+    'jwt_inspect': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('jwt_inspect')},
+    'line_counter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('line_counter')},
+    'line_numbers': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('line_numbers')},
+    'loan_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('loan_calculator')},
+    'lorem_ipsum': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('lorem_ipsum')},
+    'markdown_toc': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('markdown_toc')},
+    'mime_lookup': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('mime_lookup')},
+    'mortgage_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('mortgage_calculator')},
+    'number_to_words': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('number_to_words')},
+    'paragraph_counter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('paragraph_counter')},
+    'percentile_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('percentile_calculator')},
+    'px_to_rem': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('px_to_rem')},
+    'query_string_builder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('query_string_builder')},
+    'query_string_parser': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('query_string_parser')},
+    'reading_time': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('reading_time')},
+    'regex_escape': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('regex_escape')},
+    'remove_duplicate_lines': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('remove_duplicate_lines')},
+    'remove_empty_lines': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('remove_empty_lines')},
+    'remove_extra_spaces': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('remove_extra_spaces')},
+    'repeated_phrase_finder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('repeated_phrase_finder')},
+    'responsive_font_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('responsive_font_calculator')},
+    'revenue_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('revenue_calculator')},
+    'reverse_lines': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('reverse_lines')},
+    'roas_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('roas_calculator')},
+    'savings_goal': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('savings_goal')},
+    'semver_compare': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('semver_compare')},
+    'sentence_counter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('sentence_counter')},
+    'shuffle_lines': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('shuffle_lines')},
+    'small_caps_text': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('small_caps_text')},
+    'smart_quotes': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('smart_quotes')},
+    'sort_lines': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('sort_lines')},
+    'spacing_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('spacing_calculator')},
+    'sql_formatter': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('sql_formatter')},
+    'sql_in_clause': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('sql_in_clause')},
+    'sql_insert_generator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('sql_insert_generator')},
+    'sql_minifier': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('sql_minifier')},
+    'standard_deviation': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('standard_deviation')},
+    'statistics_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('statistics_calculator')},
+    'strip_html_tags': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('strip_html_tags')},
+    'text_analyzer': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('text_analyzer')},
+    'text_cleaner': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('text_cleaner')},
+    'text_diff': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('text_diff')},
+    'text_redactor': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('text_redactor')},
+    'trim_whitespace': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('trim_whitespace')},
+    'tsv_to_csv': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('tsv_to_csv')},
+    'unicode_inspector': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('unicode_inspector')},
+    'upside_down_text': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('upside_down_text')},
+    'url_cleaner': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('url_cleaner')},
+    'url_decoder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('url_decoder')},
+    'url_encoder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('url_encoder')},
+    'url_parser': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('url_parser')},
+    'utm_builder': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('utm_builder')},
+    'utm_cleaner': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('utm_cleaner')},
+    'viewport_calculator': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('viewport_calculator')},
+    'whitespace_visualizer': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('whitespace_visualizer')},
+    'yaml_to_json': {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc('yaml_to_json')},
+}
+TOOLS.update(_batch3_tools)
+
+# ------------------------------------------------------------------ jellykit text & data utilities (pure-compute)
+# Same gateway as the calculators: registry tier/roles, contract schema/limits/usage log.
+_textutils_tools = {
+    "slugify": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("slugify")},
+    "word_count": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("word_count")},
+    "reverse_string": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("reverse_string")},
+    "palindrome_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("palindrome_check")},
+    "anagram_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("anagram_check")},
+    "base64_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("base64_encode")},
+    "base64_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("base64_decode")},
+    "hex_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("hex_encode")},
+    "hex_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("hex_decode")},
+    "url_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("url_encode")},
+    "url_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("url_decode")},
+    "json_validate": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("json_validate")},
+    "json_pretty": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("json_pretty")},
+    "csv_to_table": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("csv_to_table")},
+    "md5_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("md5_hash")},
+    "sha1_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("sha1_hash")},
+    "sha256_hash": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("sha256_hash")},
+    "uuid_generate": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("uuid_generate")},
+    "luhn_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("luhn_check")},
+    "isbn_check": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("isbn_check")},
+    "password_strength": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("password_strength")},
+    "case_convert": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("case_convert")},
+    "truncate_text": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("truncate_text")},
+    "extract_urls": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("extract_urls")},
+    "extract_emails": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("extract_emails")},
+    "levenshtein": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("levenshtein")},
+    "rot13": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("rot13")},
+    "caesar_cipher": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("caesar_cipher")},
+    "morse_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("morse_encode")},
+    "morse_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("morse_decode")},
+    "binary_encode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("binary_encode")},
+    "binary_decode": {"fn": _jellykit_dispatch, "arg": "spec", "desc": jellykit.desc("binary_decode")},
+}
+TOOLS.update(_textutils_tools)
+TOOLS.update(_jellykit_tools)
+
+
+
+
+
 
 async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
     """Every agent tool call: the tool registry checks the name, the role and the tier (auto / owner approval /
@@ -1170,6 +1405,16 @@ async def call_builtin(name: str, args) -> str:
         if isinstance(args, dict) and "path" in args:
             val = args
         return await spec["fn"](val if isinstance(val, dict) else str(val or ""))
+    if name in jellykit.JK_TOOLS:
+        # pure local computation: registry+contract checks already ran (gateway), the function needs the arg object
+        fn = jellykit.call(name)
+        if fn is None:
+            return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
+        arg = args if isinstance(args, dict) else (val or {})
+        try:
+            return str(fn(arg if isinstance(arg, dict) else {}))
+        except Exception as e:  # the function already returns error text for known bad input; this is the last resort
+            return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
     return await spec["fn"](str(val or ""))
 
 

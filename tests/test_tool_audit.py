@@ -41,7 +41,7 @@ def isolated(tmp_path, monkeypatch):
 def test_identity_one_name_one_tool_everywhere():
     b = reg.builtins()
     assert set(b) == set(tools.TOOLS) == set(reg.BUILTIN_POLICY) == set(tool_contract.BUILTIN)
-    assert len(b) == len(set(b)) == 18
+    assert len(b) == len(set(b)) == len(tools.TOOLS)
     assert set(tools.DATA) <= set(b)  # a structured form only for a registered tool
     for name in b:
         assert not name.startswith((reg.MCP_PREFIX, "gen:"))  # builtin names cannot collide with MCP/generated

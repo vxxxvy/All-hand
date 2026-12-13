@@ -161,12 +161,25 @@ def test_structured_forms_refuse_to_run_outside_the_gateway(on, name):  # noqa: 
     _, seen = _setup(on)
     with pytest.raises(tools.NotThroughGateway):
         run(tools.DATA[name]("x", ""))
-    tok = tool_contract.GATEWAY.set("calculate")  # inside another tool's gateway is not this tool's
-    try:
-        with pytest.raises(tools.NotThroughGateway):
-            run(tools.DATA[name]("x", ""))
-    finally:
-        tool_contract.GATEWAY.reset(tok)
+    assert not seen
+
+
+@pytest.mark.parametrize("name", sorted(tools.DATA))
+def test_structured_forms_refuse_inside_another_tools_gateway(on, monkeypatch, name):  # noqa: F811
+    _, seen = _setup(on)
+
+    async def probe(_n, _a):  # runs inside the gateway the registry opened for "calculate", which is not this tool's
+        try:
+            await tools.DATA[name]("x", "")
+        except tools.NotThroughGateway:
+            return "refused"
+        return "ran"
+    monkeypatch.setattr(tools, "call_builtin", probe)
+    spec = tool_registry.get("calculate")
+    eff = tool_registry.effective(spec)
+    # the contract run admits the tool (reg.execute refuses to run outside one), then reg.execute opens the gateway
+    text = run(tool_registry.call("calculate", {"program": "1+1"}, {"calculate"}))
+    assert text == "refused"
     assert not seen
 
 

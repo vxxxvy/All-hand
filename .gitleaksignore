@@ -63,3 +63,9 @@ f127f10455eeb4baddce6565ff671e59c38c956d:tests/test_g160_1_secret_redaction.py:j
 13fc37d6e4f1d8f4eea7bda75510acf671a9c160:docs/audit/M4/logs/08_docker_inspect_ci.json:generic-api-key:163
 # why: documentation placeholder "X-API-Key: your-…" in a curl usage example.
 34049b20a17a64042933efc83329fb3457ef0d1c:SECURITY.md:curl-auth-header:32
+
+# why: unsigned fixture JWT (header {alg: HS256}, literal signature "sig") in a jwt_decoder known-answer test of
+#      the jellykit batch-3 tests; not a credential. Replaced by a run-time built value in the next commit.
+b1fa44067513187ebf30460e0f7d99756495f5ef:tests/test_jellykit_batch3.py:generic-api-key:114
+# why: same unsigned fixture JWT family (jwt_inspect, "exp" claim only, literal signature "sig"); not a credential.
+b1fa44067513187ebf30460e0f7d99756495f5ef:tests/test_jellykit_batch3.py:generic-api-key:177

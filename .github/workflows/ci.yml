@@ -39,7 +39,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri rclone age  # rclone + age: off-server backup tests
+      # git-lfs: the mirror tests fetch and verify LFS objects (tests/test_oss_mirror.py); AGOS_REQUIRE_LFS below
+      # makes a missing binary a failure rather than a silent skip.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri rclone age git-lfs  # rclone + age: off-server backup tests
       - run: pip install -r requirements-dev.txt playwright==1.65.3
       # The v4 UI (docs/UI_VERIFICATION.md): the committed bundle web/v4 (what the image serves) must be exactly what
       # ui/ builds from its lockfile, and that bundle is driven in a real Chromium by tests/browser in `pytest -q`
@@ -58,6 +60,10 @@ jobs:
           drift="$(git status --porcelain --untracked-files=all web/v4)"
           if [ -n "$drift" ]; then echo "$drift"; echo "web/v4 differs from a fresh build of ui/: rebuild and commit it"; exit 1; fi
       - run: python -m playwright install --with-deps chromium
+      # docs/ecosystem/OSS_INTEGRATION_POLICY.md §5/§6: a manifest may not declare an integration level its
+      # evidence does not cover (deterministic, offline, no model).
+      - name: the OSS manifests obey the policy contract
+        run: python -m app.oss_manifest check manifests/*.yaml
       - name: install PostgREST (pinned version, checksum verified)
         run: |
           set -euo pipefail
@@ -101,6 +107,7 @@ jobs:
       - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200
+          AGOS_REQUIRE_LFS: "1"  # a mirror test that silently skipped would leave the LFS claim unproven
           AGOS_REQUIRE_KMS_IT: "1"     # tests/test_key_authority.py must run against the sandbox Vault here
           AGOS_REQUIRE_GITLEAKS: "1"   # tests/test_secret_scan.py must run here, never skip
           AGOS_REQUIRE_PG_IT: "1"      # tests/test_tg_state_postgres.py must run here (real Postgres + PostgREST)
