@@ -11,14 +11,14 @@ DOCKER="${DOCKER:-docker}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
-MINIO_IMAGE="${MINIO_IMAGE:-pgsty/minio:latest}"   # MinIO community build (minio/minio images are no longer published)
-PG_IMAGE=pgvector/pgvector:pg17
+MINIO_IMAGE="${MINIO_IMAGE:-pgsty/minio:latest@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372}"   # MinIO community build (minio/minio images are no longer published)
+PG_IMAGE=pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
-  $DOCKER run --rm --network none -v "$W:/w" alpine:3.22 rm -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  $DOCKER run --rm --network none -v "$W:/w" alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f rm -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -87,7 +87,7 @@ $DOCKER run -d --name $P-minio --network host -e MINIO_ROOT_USER=fakeminio -e MI
 mkdir -p "$W/sftp"
 printf 'Port 52222\nListenAddress 127.0.0.1\nProtocol 2\nHostKey /etc/ssh/ssh_host_ed25519_key\nUseDNS no\nPermitRootLogin no\nX11Forwarding no\nAllowTcpForwarding no\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\nChrootDirectory %%h\nPasswordAuthentication no\n' > "$W/sftp/sshd_config"
 $DOCKER run -d --name $P-sftp --network host -v "$W/sftp/sshd_config:/etc/ssh/sshd_config:ro" \
-  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp agos::1001:1001:upload >/dev/null
+  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475 agos::1001:1001:upload >/dev/null
 for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
 sleep 2
 

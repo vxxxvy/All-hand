@@ -103,7 +103,7 @@ jobs:
           curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"1.21.4"'
       # the toolsmith's real isolation container (app/toolsmith.py AGOS_TOOLSMITH_IMAGE default): without the image
       # tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped in every CI run (TOOL_AUDIT T-8)
-      - run: docker pull -q python:3.12-slim
+      - run: docker pull -q python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
       - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200

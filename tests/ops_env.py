@@ -80,7 +80,7 @@ def local_sandbox(monkeypatch):
 
 def docker_ok() -> bool:
     try:
-        p = subprocess.run(["docker", "image", "inspect", os.environ.get("AGOS_TOOLSMITH_IMAGE", "python:3.12-slim")],
+        p = subprocess.run(["docker", "image", "inspect", os.environ.get("AGOS_TOOLSMITH_IMAGE", toolsmith.DEFAULT_IMAGE)],
                            capture_output=True, timeout=30)
         return p.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
