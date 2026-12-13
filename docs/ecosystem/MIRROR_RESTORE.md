@@ -51,7 +51,7 @@ gitlink commit، الاسم) معًا: الاسم نفسه قد يشير إلى 
 | ذرّية التحديث | البناء يجري في مجلد staging ثم يُستبدل بعد نجاح كل الفحوص | فشل متأخر (بعد نجاح `fetch`) لا يغيّر الحزمة السابقة |
 | هوية سجل submodule | (المسار، gitlink commit، الاسم، **بصمة sha256 للعنوان الخام**) — والتباس ⇒ رفض | سجلان لنفس gitlink من مصدرين يبقيان منفصلين، حتى لو تطابق العنوان بعد التنقيح |
 | ثقة السجل | المخطط والبصمة قبل أي استخدام، وكل مسار مرآة يُحصر داخل الحزمة | سجل معدّل أو مسار خارج الحزمة يُرفض قبل تشغيل git |
-| سلامة النسخة قبل الاعتماد | المستودع + LFS بالـsha256 + كل مرآة submodule | لا تُحذف نسخة قديمة قبل أن تثبت سلامة الباقية |
+| سلامة النسخة قبل الاعتماد | مشتقة من محتوى Git: المراجع، مؤشرات LFS، gitlinks و`.gitmodules`، ثم مقارنة ثنائية الاتجاه بالسجل | لا تُحذف نسخة قديمة قبل أن تثبت سلامة الباقية |
 | الانقطاع أثناء الاستبدال | `recover` يعيد نسخة سليمة، ويرفض غير السليمة | `.<name>.old-*` لا يُعتمد إلا بعد فحص |
 | تحديث مرايا submodules | كل مرآة قائمة تُحدَّث من مصدرها، ثم تُفحص كالأصل | commit جديد غير موجود ⇒ لا يُسجّل مرآة قديمة كأنها محدثة |
 
@@ -104,6 +104,11 @@ submodules، و`gaps`. **تُستثنى** أزمنة التشغيل والمسا
 - **موضع ملفات LFS**: تبقى في الحزمة (هي الأرشيف). شجرة الاستعادة كاملة، لكن الحزمة تبقى مصدر الوسائط؛
   `verify` يثبت أنها ما زالت فيها.
 - **لا تشغيل لكود المشروع**: لا checkout وقت المرآة، لا hooks، لا build.
+- **السجل ليس دليل أصالة**: بصمة السجل تكشف تعديلًا لم يُعَد ختمه فقط. سجل يمكن إعادة ختمه بعد حذف سطر، فيصير
+  متماسكًا وخاطئًا. لذلك يشتق فحص السلامة الحقيقة من محتوى Git نفسه: كل المراجع، وكل مؤشر LFS في قاعدة الكائنات،
+  وكل gitlink و`.gitmodules` في كل مرجع — ثم يقارن بالسجل **في الاتجاهين**، ويرفض المفقود والزائد وغير المسجّل،
+  ويفحص كل ملف LFS بالـsha256، وكل مرآة submodule (حصر، وجود، shallow، fsck، الـcommit المثبّت، وانحراف التاريخ).
+  إن تعذّر مسح قاعدة الكائنات سجل `lfs_scan_limited` ورُفضت الحزمة: «لم أستطع الإثبات» ليس «سليم».
 - **السجل مدخل غير موثوق**: قبل أي استخدام يُفحص المخطط والبصمة، وكل مسار مرآة يُحصر داخل الحزمة بعد
   `resolve()`؛ المسار المطلق و`..` والرابط الرمزي الذي يخرج كلها تُرفض **قبل** تشغيل أي أمر git، لا بعده.
   وبصمة السجل تشمل مسار المرآة وبصمة العنوان، فسجل عُدّل ليشير إلى مجلد آخر لا يمرّ بفحص البصمة.
@@ -185,5 +190,8 @@ $ python -m app.oss_mirror restore bundle restored
 | فشل رنيمة staging | `test_a_failed_second_rename_puts_the_previous_bundle_back`، `test_a_successful_refresh_leaves_no_staging_or_trash_directories` |
 | مسار مرآة خارج الحزمة | `test_a_mirror_path_outside_the_bundle_is_refused_before_git_runs`، `test_an_absolute_mirror_path_is_refused`، `test_a_dotdot_mirror_path_is_refused`، `test_a_symlinked_mirror_that_escapes_the_bundle_is_refused`، `test_a_record_edited_without_resealing_is_refused` |
 | هوية العنوان بالبصمة | `test_two_urls_that_differ_only_in_query_keep_distinct_identities`، `test_a_submodule_url_with_a_query_is_refused_rather_than_half_identified` |
-| سلامة النسخة قبل الاعتماد | `test_recovery_replaces_an_unsound_bundle_with_a_sound_leftover`، `test_a_leftover_that_lost_an_lfs_object_is_not_adopted`، `test_a_leftover_with_a_broken_submodule_mirror_is_not_adopted`، `test_a_sound_current_bundle_still_cleans_leftovers` |
+| سجل معاد ختمه وكاذب | `test_a_record_with_a_deleted_lfs_entry_is_unsound_even_when_resealed`، `test_a_record_with_a_deleted_submodule_entry_is_unsound_even_when_resealed`، `test_a_record_with_an_extra_submodule_entry_is_unsound`، `test_a_record_with_a_changed_submodule_url_is_unsound` |
+| كائنات LFS زائدة أو بحجم مختلف | `test_an_unrecorded_lfs_object_on_disk_is_detected`، `test_a_record_with_a_changed_lfs_oid_or_size_is_unsound` |
+| مرجع لا يعرفه السجل | `test_a_ref_the_record_does_not_know_is_detected` |
+| سلامة النسخة قبل الاعتماد | `test_recover_refuses_a_self_consistent_but_incomplete_copy_and_keeps_the_backup`، `test_recovery_replaces_an_unsound_bundle_with_a_sound_leftover`، `test_a_leftover_that_lost_an_lfs_object_is_not_adopted`، `test_a_leftover_with_a_broken_submodule_mirror_is_not_adopted`، `test_a_sound_current_bundle_still_cleans_leftovers` |
 | Evidence | `test_verify_rederives_the_record_from_the_bundle_alone`، `test_a_deleted_lfs_object_is_reported_by_verify` |

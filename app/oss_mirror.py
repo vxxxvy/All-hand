@@ -487,11 +487,13 @@ def _swap_in(staging: Path, root: Path) -> None:
 
 
 def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]:
-    """Everything that must hold before a copy is adopted, or before any other copy is deleted.
+    """Derive what the bundle actually holds and compare it with the record — the record is not the truth.
 
-    The record hashing to itself proves the file was not edited; it proves nothing about the content. This checks
-    the content: the repository (shallow, fsck, head), every LFS object by sha256, and every submodule mirror
-    (confinement, shallow, fsck, pinned commit). A record that means missing content makes the copy incomplete.
+    The record hashing to itself only proves the file was not edited: a record can be resealed after deleting an
+    entry, and then it is internally consistent and wrong. So this walks the Git content itself — every ref, every
+    LFS pointer in the object database, every gitlink and `.gitmodules` of every ref — and refuses a bundle whose
+    content and record disagree in either direction, whose LFS objects are missing, corrupt, unrecorded or stray,
+    or whose submodule mirror is absent, shallow, broken or drifted.
     """
     problems: list[str] = []
     repo = path / "repo.git"
@@ -506,25 +508,71 @@ def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]
     if _head_sha(repo, policy) != (evidence.get("commit") or {}).get("head"):
         problems.append("head_mismatch")
 
-    for obj in (evidence.get("lfs") or {}).get("objects", []):
-        oid = obj.get("oid", "")
+    # ---- refs: every ref the record claims, compared with the ones the repository really has
+    actual_refs = sorted((r["ref"], r["sha"]) for r in _refs(repo, policy))
+    recorded_refs = sorted((r.get("ref"), r.get("sha")) for r in (evidence.get("history") or {}).get("refs", []))
+    if actual_refs != recorded_refs:
+        missing = sorted(set(recorded_refs) - set(actual_refs))
+        extra = sorted(set(actual_refs) - set(recorded_refs))
+        problems.append("refs_mismatch:" + ";".join(
+            [f"missing:{r}@{s[:12]}" for r, s in missing[:3]] + [f"unrecorded:{r}@{s[:12]}" for r, s in extra[:3]]))
+
+    # ---- LFS: the pointers in the object database are the source of truth, not the record's list
+    scan_gaps: list[str] = []
+    actual_lfs = _lfs_pointer_objects(repo, policy, scan_gaps)
+    if any(g.startswith("object_scan_limited") for g in scan_gaps):
+        # without a full scan nothing about LFS can be proven, and "could not prove" is not "sound"
+        problems.append("lfs_scan_limited")
+    recorded_lfs = {o.get("oid"): o.get("size") for o in (evidence.get("lfs") or {}).get("objects", [])}
+    for oid, size in sorted(actual_lfs.items()):
+        if oid not in recorded_lfs:
+            problems.append(f"lfs_unrecorded:{oid}")
+        elif recorded_lfs[oid] != size:
+            problems.append(f"lfs_size_mismatch:{oid}")
         f = path / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
         if not f.is_file():
-            problems.append(f"lfs_missing:{oid[:12]}")
+            problems.append(f"lfs_missing:{oid}")
         elif _sha256_file(f) != oid:
-            problems.append(f"lfs_corrupt:{oid[:12]}")
+            problems.append(f"lfs_corrupt:{oid}")
+    for oid in sorted(k for k in recorded_lfs if k not in actual_lfs):
+        problems.append(f"lfs_pointer_missing:{oid}")
+    objects_dir = path / "lfs" / "objects"
+    if objects_dir.is_dir():
+        for f in objects_dir.glob("*/*/*"):
+            if f.is_file() and f.name not in actual_lfs:
+                problems.append(f"lfs_extra_object:{f.name}")
 
+    # ---- submodules: gitlinks and .gitmodules of EVERY ref, compared with the record in both directions
+    recorded_subs: dict[tuple, dict] = {}
     for e in evidence.get("submodules", []):
+        key = (e.get("path"), e.get("commit"), e.get("name") or e.get("path"),
+               e.get("url_fp") or url_fingerprint(e.get("url", "")))
+        recorded_subs[key] = e
+    actual_subs: dict[tuple, None] = {}
+    for ref, _sha in actual_refs:
+        mods = _gitmodules(repo, ref, policy)
+        by_path = {v.get("path"): (n, v) for n, v in mods.items() if v.get("path")}
+        for spath, commit in _gitlinks(repo, ref, policy):
+            name, entry = by_path.get(spath, (None, {}))
+            url = entry.get("url") or ""
+            actual_subs[(spath, commit, name or spath, url_fingerprint(url))] = None
+    for key in sorted(set(actual_subs) - set(recorded_subs)):
+        problems.append(f"submodule_unrecorded:{key[0]}@{str(key[1])[:12]}")
+    for key in sorted(set(recorded_subs) - set(actual_subs)):
+        problems.append(f"submodule_stale_record:{key[0]}@{str(key[1])[:12]}")
+
+    for key, e in sorted(recorded_subs.items()):
         if not e.get("mirror"):
             problems.append(f"submodule_unmirrored:{e.get('path')}")
             continue
         try:
             target = _confined(path, e["mirror"], f"مرآة {e.get('path')}")
         except MirrorError:
-            problems.append(f"submodule_escape:{e.get('path')}")
+            problems.append(f"submodule_mirror_escapes_bundle:{e.get('path')}")
             continue
         if not target.is_dir():
-            problems.append(f"submodule_missing:{e.get('path')}")
+            problems.append(f"submodule_mirror_missing:{e.get('path')}")
+            problems.append(f"submodule_commit_missing:{e.get('path')}:{e.get('commit')}")
             continue
         if _is_shallow(target):
             problems.append(f"submodule_shallow:{e.get('path')}")
@@ -534,7 +582,12 @@ def _soundness_problems(path: Path, evidence: dict, policy: Policy) -> list[str]
             problems.append(f"submodule_fsck:{e.get('path')}")
         if _git(["cat-file", "-e", f"{e['commit']}^{{commit}}"], target, policy=policy,
                  allow_fail=True).returncode != 0:
-            problems.append(f"submodule_commit_missing:{e.get('path')}")
+            problems.append(f"submodule_commit_missing:{e.get('path')}:{e.get('commit')}")
+        audit = _audit_mirror(target, policy)
+        drift = [k for k in ("mirror_refs", "mirror_commits", "mirror_fsck", "mirror_shallow")
+                 if k in e and audit.get(k.replace("mirror_", "")) != e[k]]
+        if drift:
+            problems.append(f"submodule_history_drift:{e.get('path')}:{','.join(drift)}")
     return problems
 
 
@@ -862,7 +915,7 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
         present = bool(target and target.is_dir() and _git(["cat-file", "-e", f"{entry['commit']}^{{commit}}"],
                                                            target, policy=policy, allow_fail=True).returncode == 0)
         if not present:
-            gaps.append(f"submodule_commit_missing:{entry['path']}:{entry['commit']}")
+            pass  # reported by _soundness_problems below, which derives the same thing from the content
         # The pinned commit being present says nothing about the rest of that repository: re-audit it and compare
         # with what the mirror recorded, so a shallow or truncated submodule mirror cannot pass a verify().
         audit = _audit_mirror(target, policy) if (target and target.is_dir()) else {}
@@ -870,8 +923,7 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
         for key in ("mirror_refs", "mirror_commits", "mirror_fsck", "mirror_shallow"):
             if key in entry and audit.get(key.replace("mirror_", "")) != entry[key]:
                 drift.append(key)
-        if drift:
-            gaps.append(f"submodule_history_drift:{entry['path']}:{','.join(drift)}")
+        # drift is reported by _soundness_problems, so verify and recovery apply one standard
         now["submodules"].append({"path": entry["path"], "commit": entry["commit"], "present": present,
                                   # carried so the digest of this record is comparable with the stored one
                                   "name": entry.get("name"), "url_fp": entry.get("url_fp"),
@@ -882,9 +934,15 @@ def verify(bundle, *, workroot=None, policy: Policy | None = None) -> dict:
     now["digest"] = canonical_digest(now)
     now["stored_digest"] = stored.get("digest")
     now["matches"] = now["digest"] == stored.get("digest")
+    # One standard for verify and recover: problems derived from the content, compared with the record in both
+    # directions, plus the digest comparison (which only catches an edit that was not resealed).
+    problems = _soundness_problems(root, stored, policy)
     if not now["matches"]:
-        gaps.append("digest_mismatch")
-    now["gaps"] = gaps
+        problems.append("digest_mismatch")
+    # "matches" answers "is this bundle sound and identical to its record", not "is the digest equal": a bundle
+    # that lost an LFS object matches its record perfectly and is still unusable.
+    now["matches"] = not problems
+    now["gaps"] = problems
     return now
 
 

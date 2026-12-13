@@ -455,7 +455,8 @@ def test_verify_hashes_lfs_content_so_a_flipped_byte_is_caught(world, tmp_path):
     assert obj.stat().st_size == ev["lfs"]["objects"][0]["size"]
     res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
     assert res["matches"] is False
-    assert any(g.startswith("lfs_missing") for g in res["gaps"])
+    # a same-size corruption is a different finding from a missing object, and both are reported
+    assert any(g.startswith("lfs_corrupt") for g in res["gaps"]), res["gaps"]
 
 
 def test_a_mirror_can_report_its_own_lfs_hash_count(world, tmp_path):
@@ -1067,4 +1068,118 @@ def test_a_sound_current_bundle_still_cleans_leftovers(world, tmp_path):
     out = M.recover(bundle, workroot=tmp_path, policy=_policy())
     assert out["action"] == "cleaned"
     assert not leftover.exists() and bundle.exists()
+
+
+# ================================================================ fifth review round (PR #536)
+# Every case below edits the record AND re-seals it, so the digest is no longer what catches the problem: the
+# content behind the record has to disagree with it for the check to work.
+
+def _reseed(bundle: pathlib.Path, mutate) -> None:
+    marker = bundle / M.MARKER
+    ev = json.loads(marker.read_text(encoding="utf-8"))
+    mutate(ev)
+    ev["digest"] = M.canonical_digest(ev)
+    marker.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+
+
+def test_a_record_with_a_deleted_lfs_entry_is_unsound_even_when_resealed(world, tmp_path):
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    _reseed(tmp_path / "bundle", lambda ev: ev["lfs"].update(objects=[], pointers=0))
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("lfs_unrecorded") for g in res["gaps"]), res["gaps"]
+
+
+def test_a_record_with_a_changed_lfs_oid_or_size_is_unsound(world, tmp_path):
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    pristine = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    real_oid = pristine["lfs"]["objects"][0]["oid"]
+    _reseed(tmp_path / "bundle", lambda ev: ev["lfs"]["objects"][0].update(oid="f" * 64))
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    codes = " ".join(res["gaps"])
+    assert "lfs_unrecorded" in codes and "lfs_pointer_missing" in codes, res["gaps"]
+
+    # put the real oid back and lie about the size instead
+    _reseed(tmp_path / "bundle", lambda ev: ev["lfs"]["objects"][0].update(oid=real_oid, size=1))
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert any(g.startswith("lfs_size_mismatch") for g in res["gaps"]), res["gaps"]
+
+
+def test_an_unrecorded_lfs_object_on_disk_is_detected(world, tmp_path):
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    stray = tmp_path / "bundle" / "lfs" / "objects" / "aa" / "bb" / ("a" * 64)
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_bytes(b"stray")
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("lfs_extra_object") for g in res["gaps"]), res["gaps"]
+
+
+def test_a_record_with_a_deleted_submodule_entry_is_unsound_even_when_resealed(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    _reseed(tmp_path / "bundle", lambda ev: ev.update(submodules=[]))
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("submodule_unrecorded") for g in res["gaps"]), res["gaps"]
+
+
+def test_a_record_with_an_extra_submodule_entry_is_unsound(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+
+    def add(ev):
+        ghost = json.loads(json.dumps(ev["submodules"][0]))
+        ghost.update(path="vendor/ghost", commit="9" * 40)
+        ev["submodules"].append(ghost)
+    _reseed(tmp_path / "bundle", add)
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("submodule_stale_record") for g in res["gaps"]), res["gaps"]
+
+
+def test_a_record_with_a_changed_submodule_url_is_unsound(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+
+    def move(ev):
+        e = ev["submodules"][0]
+        e["url"], e["url_fp"] = "../elsewhere", M.url_fingerprint("../elsewhere")
+    _reseed(tmp_path / "bundle", move)
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    codes = " ".join(res["gaps"])
+    assert "submodule_unrecorded" in codes and "submodule_stale_record" in codes, res["gaps"]
+
+
+def test_a_ref_the_record_does_not_know_is_detected(world, tmp_path):
+    M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    _git("branch", "sneaked", world["head"], cwd=tmp_path / "bundle" / "repo.git")
+    res = M.verify(tmp_path / "bundle", workroot=tmp_path, policy=_policy())
+    assert res["matches"] is False
+    assert any(g.startswith("refs_mismatch") and "unrecorded" in g for g in res["gaps"]), res["gaps"]
+
+
+def test_recover_refuses_a_self_consistent_but_incomplete_copy_and_keeps_the_backup(world, tmp_path):
+    """The decisive case: the record is valid, the digest is valid, and the content is not there."""
+    if not world["lfs"]:
+        pytest.skip("git-lfs غير مثبّت")
+    pristine = M.mirror(str(world["up"]), "bundle", workroot=tmp_path, policy=_policy())
+    bundle = tmp_path / "bundle"
+    backup = tmp_path / ".bundle.old-pristine"
+    shutil.copytree(bundle, backup)
+
+    oid = pristine["lfs"]["objects"][0]["oid"]
+    (bundle / "lfs" / "objects" / oid[:2] / oid[2:4] / oid).unlink()
+    _reseed(bundle, lambda ev: ev["lfs"].update(objects=[], pointers=0))  # internally consistent, and wrong
+
+    out = M.recover(bundle, workroot=tmp_path, policy=_policy())
+    assert out["action"] == "restored"
+    assert out["digest"] == pristine["digest"]
+    res = M.verify(bundle, workroot=tmp_path, policy=_policy())
+    assert res["matches"] is True and res["gaps"] == []
+    assert not backup.exists()  # adopted as the bundle, not deleted as junk
 
