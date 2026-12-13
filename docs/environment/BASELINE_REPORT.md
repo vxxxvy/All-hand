@@ -1,6 +1,6 @@
 # AGOS — تقرير الحالة الأساسية لبيئة استيراد OSS (المرحلة 0)
 
-**الحالة:** READY_FOR_REVIEW (مسودة، غير مدموجة)  
+**الحالة:** COMPLETE (المرحلة 0). حُدِّث بعد دمج PR #530 و#534 و#536 بقرار المالك (2026-12-13، انظر §2.1)  
 **المرجع:** «التوجيه التنفيذي الشامل لبناء بيئة استيراد مشاريع OSS الحقيقية»، §13 المرحلة 0 و§20  
 **نوع الفحص:** قراءة فقط. لم يُعدَّل كود، ولم يُتصل بأي خادم، ولم يُستورد أي مشروع، ولم يُنشأ أي حساب أو منظمة.  
 **تاريخ الفحص:** 2026-12-13 (UTC)
@@ -30,13 +30,27 @@
 | #535 | السياسة الموحدة + عقد المانيفست الحتمي (L0–L7) | **مدموج** في `main` (`eae601fe`) | `gh pr view 535` |
 | #536 | مرآة قابلة للاستعادة (تاريخ كامل، LFS، submodules) | **مفتوح، غير مدموج**، ليس draft. آخر HEAD `b505b1c3`. CI `49078618446` = SUCCESS (`test`). `reviewDecision` فارغ: **لا توجد مراجعة موافقة رسمية مسجلة على GitHub** | `gh pr view 536` |
 
+### 2.1 الدمج بأمر المالك (2026-12-13)
+
+طلب المالك دمج الطلبات المفتوحة بالترتيب. قواعد حماية `main` (`gh api …/branches/main/protection`): الفحص `test` إلزامي،
+والفرع يجب أن يكون محدّثًا (`strict: true`)، و0 مراجعات إلزامية، والدمج التلقائي معطّل في المستودع.
+
+| PR | المحتوى | الدمج |
+|---|---|---|
+| #536 | أداة المرآة + `MIRROR_RESTORE.md` + الاختبارات | `536c4099911d6b6ee12b5195734ed21d59c09aa3`. دُمج أولًا لأن #530 و#534 رُفضا لتأخرهما عن `main` (`BEHIND`)، فاختلف الترتيب عن الأقدم أولًا |
+| #530 | `ARCHITECTURE_PLAN.md`، `OPEN_SOURCE_TOOLS.md`، `UI_MOCKUP.html` (توثيق) | بعد تحديث الفرع ونجاح `test` |
+| #534 | `OSS_INTEGRATION_STRATEGY_V2.md` (توثيق) | بعد تحديث الفرع ونجاح `test` |
+
+`docs/ecosystem/OSS_INTEGRATION_POLICY.md` (من #535) ينص على أنه يحل محل ما يتعارض معه في #530 §D (`not vendored wholesale`)
+وفي #534. دمج #530 و#534 لا يغيّر ذلك: السياسة هي المرجع النافذ.
+
 ### تعارضات مع التوجيه (موثقة، لم يُعدَّل شيء)
 
-1. **[MEDIUM] §2 البند 5 و6 من التوجيه** يذكران `docs/ecosystem/MIRROR_RESTORE.md` و`app/oss_mirror.py` كمراجع قائمة.
-   الواقع: الملفان **غير موجودين على `main`**، وهما في فرع `oss-mirror-import` (PR #536) فقط. أي اعتماد عليهما الآن
-   هو اعتماد على كود غير مدموج.
-2. **[LOW] §2 البند 6** يقول إن PR #536 «خضع لمراجعة وقبول على مستوى الكود». على GitHub لا يوجد review بحالة APPROVED.
-   سجل التعليقات يحمل جولات مراجعة حتى «Round 8». القبول قد يكون حدث خارج GitHub: **UNVERIFIED**. يحتاج تأكيد المالك.
+1. **[MEDIUM — أُغلق]** §2 البند 5 و6 من التوجيه يذكران `docs/ecosystem/MIRROR_RESTORE.md` و`app/oss_mirror.py`
+   كمراجع قائمة، وكانا عند الفحص في PR #536 فقط. **أُغلق بدمج #536 في `main`** (`536c4099`) بأمر المالك.
+2. **[LOW — حسمه المالك]** §2 البند 6 يقول إن PR #536 «خضع لمراجعة وقبول على مستوى الكود». لا يوجد review بحالة APPROVED
+   على GitHub (قواعد الحماية لا تشترطه: `required_approving_review_count = 0`). دُمج بأمر المالك الصريح في 2026-12-13.
+   **الدمج قبول للكود، وليس تصريحًا باستيراد حقيقي** (§2 البند 6 من التوجيه).
 3. **[LOW] §10 من التوجيه** يعطي مثال manifest بحقول متداخلة (`project:`, `source.commit_sha`…). المخطط النافذ في المستودع
    هو §5 من `OSS_INTEGRATION_POLICY.md` بحقول مختلفة (`project_id`, `imported_commit`, `source.git_history`…).
    التوجيه نفسه يقول إن مثاله توضيحي، فالمرجع هو مخطط المستودع. لم يُنشأ مخطط منافس.
@@ -49,8 +63,8 @@
 | مدقق المانيفست الحتمي (L0–L7 تراكمي، رفض overclaim) | `app/oss_manifest.py`، `tests/test_oss_manifest.py` | على `main` | محليًا: `72 passed`؛ `python -m app.oss_manifest check manifests/*.yaml` ⇒ `_template.yaml` سليم، L0 معلن = L0 مُسند |
 | خطوة CI للمانيفستات | `.github/workflows/ci.yml` | على `main` | الخطوة `the OSS manifests obey the policy contract` موجودة |
 | مانيفستات مشاريع حقيقية | `manifests/` | **لا يوجد سوى `_template.yaml`** | `ls manifests` — صحيح ومتوقع: لم يُستورد شيء |
-| أداة mirror/verify/restore/recover | `app/oss_mirror.py` (1297 سطرًا) | **PR #536 فقط** | محليًا على `b505b1c3` (Python 3.14، git-lfs): `tests/test_oss_mirror.py` ⇒ `94 passed, 1 warning`، 0 skipped |
-| توثيق المرآة وخريطة القبول | `docs/ecosystem/MIRROR_RESTORE.md` | **PR #536 فقط** | قُرئ |
+| أداة mirror/verify/restore/recover | `app/oss_mirror.py` (1297 سطرًا) | على `main` منذ دمج #536 | محليًا على `b505b1c3` (Python 3.14، git-lfs): `tests/test_oss_mirror.py` ⇒ `94 passed, 1 warning`، 0 skipped |
+| توثيق المرآة وخريطة القبول | `docs/ecosystem/MIRROR_RESTORE.md` | على `main` منذ دمج #536 | قُرئ |
 | حاجز الشبكة في أداة المرآة | `app/oss_mirror.py` | `egress_guard: "dns-check-only"` — فحص داخل العملية يحلل الاسم ويرفض العناوين الخاصة/المحلية قبل الاتصال، و`GIT_ALLOW_PROTOCOL=file` في restore | **ليس حاجزًا مفروضًا.** لا يمنع DNS rebinding ولا redirects ولا اتصالات build scripts. التوثيق نفسه يعترف بذلك |
 | صندوق تنفيذ الأدوات | `sandbox_worker/` | حاوية بلا شبكة (`network_mode: none` حسب التعليق)، وno-new-privileges، وقدرات مقلّصة. **تعمل كـroot داخل الحاوية** لتبديل uid كل workspace | Dockerfile قُرئ. إعداد compose الفعلي على الخادم: **UNVERIFIED** (غير موجود في المستودع) |
 | حاوية toolsmith لمرة واحدة | `app/toolsmith.py` | `--network none --read-only --cap-drop ALL no-new-privileges --pids-limit 64 --memory 256m --cpus 1 --user 65534` | السطور 51–53. مخصصة لأدوات صغيرة، لا لبناء مشاريع OSS |
@@ -73,7 +87,7 @@
 | B — Runner والعزل | **FAIL** | لا يوجد Runner لأحمال mirror/build/test. لا يوجد فصل للعمال الخمسة في §5.2. لا تشغيل rootless مثبت (الصندوق الحالي root داخل الحاوية). لا quotas للقرص. الصور غير مثبتة بـdigest |
 | C — الشبكة | **FAIL** (حاسم) | `dns-check-only` فقط. لا proxy/netns/firewall مفروض. لا اختبارات rebinding/redirect/IPv6/bypass/fail-closed من داخل Runner |
 | D — التخزين والاستعادة | **FAIL** للمرايا | النسخ الخارجي يغطي قاعدة البيانات فقط وهو معطّل. لا تقسيم تخزين للمرايا/LFS/OCI/cache. لا RPO/RTO معتمدين |
-| E — المرآة وسلامة المصدر | **جزئي، غير مدموج** | الكود والاختبارات قوية (94 اختبارًا: tampering، resealed digest، crash recovery). لكن PR #536 غير مدموج، ولا مراجعة GitHub رسمية. القيود الموثقة: nested submodules غير مرآة، وحد `MAX_OBJECT_SCAN` |
+| E — المرآة وسلامة المصدر | **جزئي** | الكود والاختبارات قوية (94 اختبارًا: tampering، resealed digest، crash recovery)، ومدموجة الآن. لم تُختبر بعد داخل Runner معزول، ولا مراجعة مستقلة (§13 المرحلة 5). القيود الموثقة: nested submodules غير مرآة، وحد `MAX_OBJECT_SCAN` |
 | F — سلسلة التوريد | **FAIL** | لا أداة SBOM (لا syft/cyclonedx/trivy/grype في المستودع). لا فحص ثغرات للصور. فحص الأسرار موجود. عملية مراجعة التراخيص موصوفة في السياسة، لكنها غير مؤتمتة |
 | G — التكامل داخل AGOS | **موجود جزئيًا، UNVERIFIED لـOSS** | Orchestrator وRegistry وContracts وReceipts وGraph+Vector موجودة بالكود. لا يوجد Adapter ولا مسار L5/L6 لأي مشروع OSS. لم يُختبر هنا أن أداة المرآة تُستدعى عبر المسار المركزي (هي CLI مستقلة حاليًا) |
 | H — الحوكمة والتشغيل | **FAIL** | لا Runbook حوادث خاص بـRunner. لا موافقة مالك موثقة على أول استيراد (متوقع) |
@@ -88,7 +102,7 @@
    rebinding، redirect، IP مباشر، IPv6، metadata، proxy bypass، build-script egress، وfail-closed.
 3. تثبيت `python:3.12-slim` وبقية الصور بـdigest.
 4. إضافة توليد SBOM وفحص ثغرات مثبتي الإصدار والـchecksum في CI.
-5. ربط أداة المرآة بالمانيفست (الخطوة المؤجلة في `MIRROR_RESTORE.md`)، بعد دمج #536 فقط.
+5. ربط أداة المرآة بالمانيفست (الخطوة المؤجلة في `MIRROR_RESTORE.md`) — صار ممكنًا بعد دمج #536.
 6. مسودة `INCIDENT_RESPONSE.md` لـRunner.
 
 ## 6. البيانات المطلوبة لفحص الخادم المنزلي (§4)
@@ -110,7 +124,6 @@
 
 - وجود الخادم المنزلي ومواصفاته وشبكته — كله.
 - هل الخادم المنزلي هو نفسه الخادم الموثق في `SERVER_ACCESS.md` أم جهاز آخر.
-- قبول PR #536 خارج GitHub.
 - إعداد compose الفعلي لـ`sandbox_worker` على الخادم، وعدم تركيب docker.sock فعليًا.
 - اختبارات Registry/Contract/Receipts/Orchestrator/Memory: موجودة ويشغّلها CI، لكنها لم تُشغَّل يدويًا في هذا الفحص.
   الاعتماد على CI run `49048333574`.
