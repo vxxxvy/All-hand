@@ -182,6 +182,23 @@ def dockerfile_bases(text: str) -> list[str]:
     return bases
 
 
+COPY_LINE = re.compile(r"^\s*(?:COPY|ADD)\s+(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def dockerfile_copy_sources(text: str) -> list[str]:
+    """Local sources of COPY/ADD (not --from=stage, not URLs): they must exist in the build context."""
+    srcs = []
+    for m in COPY_LINE.finditer(_uncommented(text)):
+        words = m.group(1).split()
+        if any(w.lower().startswith("--from") for w in words):
+            continue
+        words = [w for w in words if not w.startswith("--")]
+        if words and words[0].startswith("["):  # JSON form: skip rather than misparse
+            continue
+        srcs += [w for w in words[:-1] if "://" not in w]
+    return srcs
+
+
 def check(root: Path = ROOT) -> list[str]:
     data = load_targets(root)
     targets = {t["ref"]: t for t in data["registry_images"]}
@@ -200,6 +217,10 @@ def check(root: Path = ROOT) -> list[str]:
         if not df.is_file():
             errors.append(f"built: {b['name']} has no Dockerfile at {df.relative_to(root).as_posix()}")
             continue
+        ctx = root / b["context"]
+        for src in dockerfile_copy_sources(df.read_text(encoding="utf-8")):
+            if not any(ctx.glob(src)):
+                errors.append(f"built: {b['name']} copies {src}, which is not in its build context {b['context']}/")
         for base in dockerfile_bases(df.read_text(encoding="utf-8")):
             t = targets.get(base)
             if t is None:

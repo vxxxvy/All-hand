@@ -60,6 +60,16 @@ def repo(tmp_path):
     for f in files:
         (dst / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / f, dst / f)
+    for b in data["built_images"]:  # COPY sources must exist in the context; directories as empty placeholders
+        df = ROOT / b["context"] / b["dockerfile"]
+        for src in ii.dockerfile_copy_sources(df.read_text(encoding="utf-8")):
+            for p in (ROOT / b["context"]).glob(src):
+                q = dst / p.relative_to(ROOT)
+                if p.is_dir():
+                    q.mkdir(parents=True, exist_ok=True)
+                else:
+                    q.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, q)
     assert ii.check(dst) == []
     return dst
 
@@ -207,3 +217,29 @@ def test_documented_exclusion_hides_only_its_glob(repo):
     assert ii.check(repo) == []
     (repo / "vendorx.json").write_text(json.dumps({"image": UNREG}))
     assert any(e.startswith("missing:") for e in ii.check(repo))
+
+
+# ---- build context: COPY sources must exist where `docker build` will look (CI run 49528015446) ----
+
+def test_offsite_builds_from_the_deploy_context():
+    b = next(b for b in _targets(ROOT)["built_images"] if b["name"] == "agos-offsite")
+    assert (b["context"], b["dockerfile"]) == ("deploy", "offsite/Dockerfile")  # as tests/integration/offsite_roundtrip.sh
+
+
+def test_wrong_build_context_fails(repo):
+    data = _targets(repo)
+    b = next(b for b in data["built_images"] if b["name"] == "agos-offsite")
+    b["context"], b["dockerfile"] = "deploy/offsite", "Dockerfile"  # the bug: COPY ../*.sh cannot be found
+    _write_targets(repo, data)
+    errors = ii.check(repo)
+    assert any(e.startswith("built: agos-offsite copies backup-manifest.sql") for e in errors), errors
+
+
+def test_copied_file_removed_from_context_fails(repo):
+    (repo / "browser_worker/safety.py").unlink()
+    assert any(e.startswith("built: agos-browser copies safety.py") for e in ii.check(repo))
+
+
+def test_copy_sources_parser():
+    text = "FROM x AS b\nCOPY --chown=1:1 a.sh b/*.py /dst/\nCOPY --from=b /out /out\nADD https://e.x/f /f\n# COPY gone /x\n"
+    assert ii.dockerfile_copy_sources(text) == ["a.sh", "b/*.py"]

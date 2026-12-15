@@ -49,7 +49,7 @@
     {"name": "all-hand", "context": ".", "dockerfile": "Dockerfile", "build_args": ["AGOS_BUILD_COMMIT"]},
     {"name": "agos-sandbox", "context": "sandbox_worker", "dockerfile": "Dockerfile", "build_args": []},
     {"name": "agos-browser", "context": "browser_worker", "dockerfile": "Dockerfile", "build_args": []},
-    {"name": "agos-offsite", "context": "deploy/offsite", "dockerfile": "Dockerfile", "build_args": []}
+    {"name": "agos-offsite", "context": "deploy", "dockerfile": "offsite/Dockerfile", "build_args": []}
   ],
   "reference_scan": {
     "_doc": "Files searched for image references: all Git-tracked and untracked-not-ignored files. Each exclusion must say why it cannot hold a used image.",
