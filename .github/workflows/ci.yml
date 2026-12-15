@@ -191,7 +191,9 @@ jobs:
       # with an uncataloged browser binary unless a --component covers it: evidence read from that very image (image id,
       # the binary's sha256, its raw --version output, no network) and the Grype scan of the CPE of that version. The
       # gate binds the evidence to the SBOM (image id, file sha256) and the CPE to the version. No version: step fails.
-      - name: helper for browser binaries Syft does not catalog
+      # The same for gawk built from the GNU release (agos-sandbox), under both CPEs NVD uses for it (gnu, fossies).
+      # Per CPE, a canary: the scan of a version with known CVEs must match, or the CPE scan proves nothing.
+      - name: helper for binaries Syft does not catalog (browsers, gawk from source)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/sc"
@@ -200,7 +202,7 @@ jobs:
           run_ref="$1"; gate_name="$2"; sbom="$3"
           PYTHONPATH="$GITHUB_WORKSPACE" python -m app.vuln_gate --print-gaps "$sbom" > "$sbom.gaps"
           n=0
-          while read -r path vendor product; do
+          while read -r path vendor product canary; do
             n=$((n+1))
             # One container of that image, never given a network: its image id, the binary's bytes, its --version.
             cid=$(docker create --network none --entrypoint "$path" "$run_ref" --version)
@@ -208,8 +210,6 @@ jobs:
             sha=$(docker cp "$cid:$path" - | tar -xO | sha256sum | cut -d' ' -f1)
             out=$(docker start -a "$cid" < /dev/null)
             docker rm -f "$cid" > /dev/null
-            if [[ "$out" =~ ([0-9]+(\.[0-9]+){3}) ]]; then ver="${BASH_REMATCH[1]}"
-            else echo "no version from $path in $run_ref: $out" >&2; exit 2; fi
             evidence="$sbom.component$n.evidence.json"
             python - "$evidence" "$image_id" "$path" "$sha" "$out" <<'PY'
           import json, sys
@@ -217,10 +217,19 @@ jobs:
           json.dump({"schema": "agos.component-evidence/v1", "imageID": image_id, "path": path, "sha256": sha,
                      "version_output": out}, open(f, "w", encoding="utf-8"), indent=2, sort_keys=True)
           PY
+            # the version is the gate's own parse of the raw output (no separate regex here)
+            if ! ver=$(PYTHONPATH="$GITHUB_WORKSPACE" python -m app.vuln_gate --parse-version "$vendor:$product" "$evidence")
+            then echo "no $vendor:$product version from $path in $run_ref: $out" >&2; exit 2; fi
             report="$sbom.component$n.json"
             grype "cpe:2.3:a:${vendor}:${product}:${ver}:*:*:*:*:*:*:*" -q -o json > "$report"
             echo "component of $gate_name: $path = ${vendor}:${product} ${ver} sha256:${sha} (image ${image_id})"
             echo "--component ${gate_name}=${path}=$RUNNER_TEMP/sc/$evidence=$RUNNER_TEMP/sc/$report" >> images.args
+            can="$sbom.canary.$vendor.$product.json"
+            if [ ! -f "$can" ]; then
+              grype "cpe:2.3:a:${vendor}:${product}:${canary}:*:*:*:*:*:*:*" -q -o json > "$can"
+              echo "canary of $gate_name: ${vendor}:${product} ${canary}"
+              echo "--canary ${gate_name}=${vendor}:${product}=$RUNNER_TEMP/sc/$can" >> images.args
+            fi
           done < "$sbom.gaps"
           SH
       - name: per-image SBOM, then scan of that SBOM (registry images, by digest)

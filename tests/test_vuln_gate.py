@@ -413,12 +413,19 @@ def cpe_report(cpe=CPE160, *matches):
     return r
 
 
+CANARY_CHROME = "cpe:2.3:a:google:chrome:100.0.4896.60:*:*:*:*:*:*:*"
+
+
+def canary_file(tmp_path, cpe=CANARY_CHROME, name="canary.json", product="chrome", version="100.0.4896.60"):
+    return _write(tmp_path, name, cpe_report(cpe, match("CVE-2022-1232", "High", pkg=product, ver=version)))
+
+
 def test_uncataloged_chrome_is_a_gap_and_a_cataloged_one_is_not():
-    assert vg.binary_gaps(REF, sbom(files=("/bin/sh", CHROME, SHELL))) == {CHROME: ("google", "chrome"),
-                                                                           SHELL: ("google", "chrome")}
+    assert vg.binary_gaps(REF, sbom(files=("/bin/sh", CHROME, SHELL))) == {CHROME: (("google", "chrome"),),
+                                                                           SHELL: (("google", "chrome"),)}
     assert vg.binary_gaps(REF, sbom(files=(CHROME,), claimed=(CHROME,))) == {}
     old = "/ms-playwright/chromium-1148/chrome-linux/chrome"  # the v1.49.1 layout, which Syft did catalog
-    assert vg.binary_gaps(REF, sbom(files=(old,))) == {old: ("google", "chrome")}
+    assert vg.binary_gaps(REF, sbom(files=(old,))) == {old: (("google", "chrome"),)}
     assert vg.binary_gaps(REF, sbom(files=("/usr/bin/chromedriver", "/x/chrome.sh"))) == {}
 
 
@@ -428,7 +435,7 @@ def test_sbom_without_file_list_fails_closed():
 
 
 BIN_SHA = "ab" * 32
-GAPS = {CHROME: ("google", "chrome")}
+GAPS = {CHROME: (("google", "chrome"),)}
 
 
 def evidence(**over):
@@ -456,7 +463,7 @@ def test_evidence_from_the_repo_digest_of_the_same_image_binds():
 
 
 def test_component_bound_to_image_file_and_version():
-    assert bind() == {"path": CHROME, "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID}
+    assert bind() == {"path": CHROME, "vendor": "google", "product": "chrome", "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID}
     old = evidence(version_output="Chromium 131.0.6778.33")  # the v1.49.1 wording
     assert bind(old, cpe_report("cpe:2.3:a:google:chrome:131.0.6778.33:*:*:*:*:*:*:*"))["version"] == "131.0.6778.33"
 
@@ -526,11 +533,12 @@ def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_pat
     other = _write(tmp_path, "c2.json", cpe_report("cpe:2.3:a:mozilla:firefox:162.0:*:*:*:*:*:*:*"))
     older = _write(tmp_path, "c3.json", cpe_report("cpe:2.3:a:google:chrome:159.0.1.1:*:*:*:*:*:*:*"))
     img = f"--image={REF}={sb}={rp}"
+    common += [f"--canary={REF}=google:chrome={canary_file(tmp_path)}"]
     out = tmp_path / "sum.json"
     assert vg.main([img] + common) == 2                                            # the gap is not covered
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={clean}", "--summary-json", str(out)] + common) == 0
     comp = json.loads(out.read_text())["targets"][0]["components"]
-    assert comp == [{"path": CHROME, "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID,
+    assert comp == [{"path": CHROME, "vendor": "google", "product": "chrome", "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID,
                      "evidence_sha256": vg.sha256_file(ev), "report_sha256": vg.sha256_file(clean),
                      "scan": {"source_type": "cpe", "source_target": CPE160, "grype_timestamp": "2026-12-12T01:00:00Z"}}]
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={vuln}"] + common) == 1   # High with a fix: blocks
@@ -553,7 +561,8 @@ def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_pat
 def test_print_gaps_lists_uncovered_binaries(tmp_path, capsys):
     sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", SHELL, CHROME)))
     assert vg.main(["--print-gaps", str(sb)]) == 0
-    assert capsys.readouterr().out.splitlines() == [f"{CHROME} google chrome", f"{SHELL} google chrome"]
+    assert capsys.readouterr().out.splitlines() == [f"{CHROME} google chrome 100.0.4896.60",
+                                                    f"{SHELL} google chrome 100.0.4896.60"]
     assert vg.main(["--print-gaps", str(_write(tmp_path, "n.json", sbom(files=())))]) == 2
 
 
@@ -621,6 +630,7 @@ def test_cli_fabricated_empty_cpe_report_is_refused(tmp_path):
     stale = _write(tmp_path, "stale.json", stale)
     real = _write(tmp_path, "real.json", cpe_report())
     img = f"--image={REF}={sb}={rp}"
+    common += [f"--canary={REF}=google:chrome={canary_file(tmp_path)}"]
     out = tmp_path / "sum.json"
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={fake}"] + common) == 2
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={stale}"] + common) == 2
@@ -663,3 +673,135 @@ def test_cli_source_report_must_come_from_the_pinned_scanner(tmp_path):
     fake = _write(tmp_path, "fake.json", {"matches": [], "descriptor": {"name": "grype", "version": "0.122.1"}})
     assert vg.main(["--target", f"src=source={ok}"] + common) == 0
     assert vg.main(["--target", f"src=source={fake}"] + common) == 2
+
+
+# ---- gawk built from the GNU release (agos-sandbox): no package database records it, and NVD files its CVEs under
+# two CPE vendors (gnu:gawk: CVE-2023-4156; fossies:gawk: CVE-2026-40467/-40468/-40469/-40553) -------------------
+
+GAWK = "/usr/local/bin/gawk"
+GAWK_OUT = ("GNU Awk 5.4.2, API 4.1, PMA Avon 8-g1, (GNU MPFR 4.2.2, GNU MP 6.3.0)\n"
+            "Copyright (C) 1989, 1991-2026 Free Software Foundation.\n\nThis program is free software; ...\n")
+GAWK_SHA = "cd" * 32
+
+
+def gawk_cpe(vendor, version="5.4.2"):
+    return f"cpe:2.3:a:{vendor}:gawk:{version}:*:*:*:*:*:*:*"
+
+
+def gawk_evidence(**over):
+    return evidence(**{"path": GAWK, "sha256": GAWK_SHA, "version_output": GAWK_OUT, **over})
+
+
+def test_gawk_outside_any_package_is_a_gap_under_both_cpe_vendors():
+    both = (("gnu", "gawk"), ("fossies", "gawk"))
+    assert vg.binary_gaps(REF, sbom(files=("/bin/sh", GAWK))) == {GAWK: both}
+    assert vg.binary_gaps(REF, sbom(files=("/usr/local/bin/gawk-5.4.2",))) == {"/usr/local/bin/gawk-5.4.2": both}
+    assert vg.binary_gaps(REF, sbom(files=("/usr/bin/gawk",), claimed=("/usr/bin/gawk",))) == {}   # Debian's: dpkg
+    assert vg.binary_gaps(REF, sbom(files=("/usr/bin/gawk",))) == {"/usr/bin/gawk": both}          # unclaimed: a gap
+    assert vg.binary_gaps(REF, sbom(files=("/usr/local/share/awk/join.awk", "/usr/bin/mawk", "/x/gawkfoo"))) == {}
+    link = sbom(files=("/usr/bin/gawk", GAWK))
+    link["files"][0]["metadata"] = {"type": "SymbolicLink", "linkDestination": GAWK}
+    link["files"][1]["metadata"] = {"type": "RegularFile"}
+    assert vg.binary_gaps(REF, link) == {GAWK: both}            # the link is not scanned twice, its target is
+    hard = sbom(files=("/usr/bin/gawk",))
+    hard["files"][0]["metadata"] = {"type": "HardLink"}
+    assert vg.binary_gaps(REF, hard) == {"/usr/bin/gawk": both}  # a hard link has bytes: still a gap
+    # every CPE the gate scans has a canary version
+    assert {c for _, cpes in vg.UNCATALOGED_BINARIES for c in cpes} <= set(vg.KNOWN_VULNERABLE)
+
+
+@pytest.mark.parametrize("out, version", [
+    (GAWK_OUT, "5.4.2"),
+    ("GNU Awk 5.2.1, API 3.2, PMA Avon 8-g1, (GNU MPFR 4.2.2, GNU MP 6.3.0)\nCopyright (C) 1989, 1991-2022 FSF.\n", "5.2.1"),
+    ("GNU Awk 5.4.2, API 4.1\n", "5.4.2"),
+    ("mawk 1.3.4 20250131\nCopyright 2008-2024,2025, Thomas E. Dickey\n", None),
+    ("GNU Awk 5.4, API 4.1\n", None),                       # not a three-part release
+    ("Copyright (C) 1989 FSF\nGNU Awk 5.4.2, API 4.1\n", None),   # the version line must come first
+    ("BusyBox v1.37.0 multi-call binary.\n", None),
+    (None, None),
+])
+def test_gawk_version_is_parsed_from_the_first_line_only(out, version):
+    assert vg.parse_version("gnu", "gawk", out) == version
+    assert vg.parse_version("fossies", "gawk", out) == version
+    assert vg.parse_version("google", "chrome", out) is None
+
+
+def test_gawk_component_binds_to_either_cpe_and_not_another():
+    gaps = vg.binary_gaps(REF, sbom(files=(GAWK,)))
+    for vendor in ("gnu", "fossies"):
+        rec = vg.bind_component(REF, GAWK, gaps, gawk_evidence(), cpe_report(gawk_cpe(vendor)), frozenset({IMG_ID}),
+                                GAWK_SHA)
+        assert (rec["vendor"], rec["product"], rec["version"]) == (vendor, "gawk", "5.4.2")
+    for cpe, msg in ((gawk_cpe("gnu", "5.2.1"), "CPE version"), (gawk_cpe("debian"), "not one of"),
+                     ("cpe:2.3:a:google:chrome:5.4.2:*:*:*:*:*:*:*", "not one of")):
+        with pytest.raises(vg.GateInputError, match=msg):
+            vg.bind_component(REF, GAWK, gaps, gawk_evidence(), cpe_report(cpe), frozenset({IMG_ID}), GAWK_SHA)
+
+
+def test_canary_must_be_the_known_vulnerable_cpe_and_match_something():
+    hit = match("CVE-2026-40468", "Critical", pkg="gawk", ver="5.4.0")
+    assert vg.check_canary(REF, "fossies", "gawk", cpe_report(gawk_cpe("fossies", "5.4.0"), hit)) == {
+        "cpe": gawk_cpe("fossies", "5.4.0"), "matches": ["CVE-2026-40468"]}
+    with pytest.raises(vg.GateInputError, match="mapping is dead"):
+        vg.check_canary(REF, "fossies", "gawk", cpe_report(gawk_cpe("fossies", "5.4.0")))
+    with pytest.raises(vg.GateInputError, match="the canary is"):
+        vg.check_canary(REF, "fossies", "gawk", cpe_report(gawk_cpe("fossies", "5.4.2"), hit))
+    with pytest.raises(vg.GateInputError, match="the canary is"):
+        vg.check_canary(REF, "fossies", "gawk", cpe_report(gawk_cpe("gnu", "5.4.0"), hit))
+    with pytest.raises(vg.GateInputError, match="no known vulnerable"):
+        vg.check_canary(REF, "debian", "gawk", cpe_report(gawk_cpe("debian", "5.4.0"), hit))
+
+
+def test_cli_gawk_needs_both_cpes_and_both_canaries(tmp_path):
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+                                       "--approvers", str(ROOT / "security/vuln-approvers.json"),
+                                       "--today", "2026-12-13"]
+    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", GAWK), digests={GAWK: GAWK_SHA}))
+    rp = _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
+    ev = _write(tmp_path, "e.json", gawk_evidence())
+    gnu = f"--component={REF}={GAWK}={ev}={_write(tmp_path, 'g.json', cpe_report(gawk_cpe('gnu')))}"
+    fos = f"--component={REF}={GAWK}={ev}={_write(tmp_path, 'f.json', cpe_report(gawk_cpe('fossies')))}"
+    fos_vuln = _write(tmp_path, "fv.json", cpe_report(gawk_cpe("fossies"),
+                                                      match("CVE-2026-9", "Critical", pkg="gawk", ver="5.4.2")))
+    can_g = f"--canary={REF}=gnu:gawk=" + str(canary_file(tmp_path, gawk_cpe("gnu", "5.1.0"), "cg.json", "gawk", "5.1.0"))
+    can_f = f"--canary={REF}=fossies:gawk=" + str(canary_file(tmp_path, gawk_cpe("fossies", "5.4.0"), "cf.json", "gawk",
+                                                                   "5.4.0"))
+    dead = f"--canary={REF}=fossies:gawk=" + str(_write(tmp_path, "cd.json", cpe_report(gawk_cpe("fossies", "5.4.0"))))
+    img = f"--image={REF}={sb}={rp}"
+    out = tmp_path / "sum.json"
+    assert vg.main([img, gnu, fos, can_g, can_f, "--summary-json", str(out)] + common) == 0
+    t = json.loads(out.read_text())["targets"][0]
+    assert sorted(c["cpe"] for c in t["components"]) == [gawk_cpe("fossies"), gawk_cpe("gnu")]
+    assert sorted(c["cpe"] for c in t["canaries"]) == [gawk_cpe("fossies", "5.4.0"), gawk_cpe("gnu", "5.1.0")]
+    assert vg.main([img, gnu, can_g, can_f] + common) == 2                  # fossies:gawk not scanned
+    assert vg.main([img, fos, can_g, can_f] + common) == 2                  # gnu:gawk not scanned
+    assert vg.main([img, gnu, fos, can_g] + common) == 2                    # no fossies canary
+    assert vg.main([img, gnu, fos, can_g, dead] + common) == 2              # fossies canary matches nothing
+    assert vg.main([img, gnu, fos, can_g, can_f, can_f] + common) == 2      # canary twice
+    assert vg.main([img, gnu, gnu, fos, can_g, can_f] + common) == 2        # component twice
+    chrome_canary = f"--canary={REF}=google:chrome={canary_file(tmp_path)}"
+    assert vg.main([img, gnu, fos, can_g, can_f, chrome_canary] + common) == 2   # no chrome in this image
+    assert vg.main([img, gnu, fos, can_g, can_f, f"--canary={REF}=fossies-gawk={tmp_path / 'cf.json'}"] + common) == 2
+    vuln = f"--component={REF}={GAWK}={ev}={fos_vuln}"
+    assert vg.main([img, gnu, vuln, can_g, can_f] + common) == 1            # its findings count
+
+
+def test_cli_print_gaps_and_parse_version_for_gawk(tmp_path, capsys):
+    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", GAWK)))
+    assert vg.main(["--print-gaps", str(sb)]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"{GAWK} gnu gawk 5.1.0", f"{GAWK} fossies gawk 5.4.0"]
+    ev = _write(tmp_path, "e.json", gawk_evidence())
+    assert vg.main(["--parse-version", "fossies:gawk", str(ev)]) == 0
+    assert capsys.readouterr().out == "5.4.2\n"
+    assert vg.main(["--parse-version", "google:chrome", str(ev)]) == 2
+    assert vg.main(["--parse-version", "gnu:gawk", str(_write(tmp_path, "m.json", gawk_evidence(
+        version_output="mawk 1.3.4 20250131\n")))]) == 2
+    assert vg.main(["--parse-version", "gnu:gawk", str(tmp_path / "none.json")]) == 2
+
+
+def test_ci_scans_every_cpe_with_the_gate_parsed_version_and_a_canary():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "while read -r path vendor product canary; do" in ci
+    assert 'python -m app.vuln_gate --parse-version "$vendor:$product" "$evidence"' in ci
+    assert '--canary ${gate_name}=${vendor}:${product}=' in ci
+    assert "BASH_REMATCH" not in ci   # no second, Chrome-only version regex

@@ -146,23 +146,30 @@ def test_sources_extra_sources_file_fails(tmp_path):
     assert run(["sources", "trixie", "20261215T000000Z"], env).returncode != 0
 
 
-def dockerfile_pins(path):
+def dockerfile_stages(path):
+    """[(sources, requires)] per FROM stage of the Dockerfile."""
     text = path.read_text().replace("\\\n", " ")
-    src = re.findall(r"deb_pin sources (\S+) (\S+)", text)
-    req = re.findall(r"deb_pin require ((?:[\w.+-]+=\S+\s*)+?)(?:&&|$)", text)
-    return src, [dict(s.split("=", 1) for s in r.split()) for r in req]
+    out = []
+    for stage in re.split(r"^FROM ", text, flags=re.M)[1:]:
+        src = re.findall(r"deb_pin sources (\S+) (\S+)", stage)
+        req = re.findall(r"deb_pin require ((?:[\w.+-]+=\S+\s*)+?)(?:&&|$)", stage)
+        out.append((src, [dict(s.split("=", 1) for s in r.split()) for r in req], stage))
+    return out
 
 
 @pytest.mark.parametrize("path", DOCKERFILES, ids=lambda p: str(p.relative_to(ROOT)))
 def test_dockerfile_uses_snapshot_and_requires_security_set(path):
-    src, req = dockerfile_pins(path)
-    assert src == [("trixie", "20261215T000000Z")]
-    assert len(req) == 1 and set(req[0]) == SECURITY_SET
-    text = path.read_text()
-    # the snapshot is configured before the first apt-get, and every apt-get runs after it
-    assert text.index("deb_pin sources") < text.index("apt-get")
+    stages = dockerfile_stages(path)
+    for src, req, stage in stages:
+        if "apt-get" in stage:
+            # every stage that installs packages takes them from the snapshot, configured before its first apt-get
+            assert src == [("trixie", "20261215T000000Z")]
+            assert stage.index("deb_pin sources") < stage.index("apt-get")
+            assert len(req) == 1
+    src, req, _ = stages[-1]   # the shipped image
+    assert len(req) == 1 and SECURITY_SET <= set(req[0])
 
 
 def test_dockerfiles_agree():
-    a, b = (dockerfile_pins(p) for p in DOCKERFILES)
-    assert a == b
+    a, b = (dockerfile_stages(p)[-1][1][0] for p in DOCKERFILES)
+    assert {k: a[k] for k in SECURITY_SET} == {k: b[k] for k in SECURITY_SET}

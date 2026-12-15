@@ -30,15 +30,18 @@ An optional direct scan of the same image must find nothing the SBOM report miss
 given exactly once, and nothing else.
 
 Binaries Syft cannot catalog (syft#5600: the ``chrome-binary`` classifier is blind to Chrome >= 153, so a Playwright
-image looks clean): the gate lists every file in the SBOM whose path is a known browser binary
-(``UNCATALOGED_BINARIES``) and that no SBOM package claims. Each such file must be covered by
+image looks clean; gawk built from the GNU release is in no package database): the gate lists every file in the SBOM
+whose path is a known binary (``UNCATALOGED_BINARIES``) and that no SBOM package claims, with every CPE it is known
+under (gawk: ``gnu:gawk`` and ``fossies:gawk``). Each CPE of each such file must be covered by
 ``--component NAME=PATH=EVIDENCE.json=REPORT.grype.json``. EVIDENCE (``agos.component-evidence/v1``) is read from
 that very image in CI: its ``imageID``, the binary's ``path`` and ``sha256``, and the raw ``version_output`` of
 ``<binary> --version``. The gate binds it: imageID must name the SBOM's image (its config, manifest or repo digest), sha256 must be the SBOM's digest of that file
 (Syft run with ``SYFT_FILE_METADATA_SELECTION=all``), the version is parsed by the gate itself from version_output,
 and REPORT must be the Grype scan of exactly ``cpe:2.3:a:<vendor>:<product>:<that version>``. Its findings count for
 the image like any other. Any mismatch (another image, another file, another version, another product), a gap
-without a component or a component for a path that is not a gap: exit 2.
+without a component or a component for a path that is not a gap: exit 2. Each CPE also needs
+``--canary NAME=VENDOR:PRODUCT=REPORT.grype.json``: the scan of its ``KNOWN_VULNERABLE`` version in the same DB, which
+must match at least one CVE; otherwise a clean component scan could only mean the CPE matches nothing (exit 2).
 
 Scanner provenance (``--scanner-version V --scanner-db DB_STATUS.json``, required): every Grype report (source, SBOM,
 direct, component) must carry Grype's own ``descriptor``: name ``grype``, version V, a valid DB whose schemaVersion,
@@ -70,15 +73,31 @@ APPROVAL_REF = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[1-9][0-9]*")
 IMAGE_TARGET = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
 
 
-# (path regex, CPE vendor, CPE product): browser binaries that Syft may leave uncataloged.
+# (path regex, ((CPE vendor, CPE product), ...)): binaries that Syft leaves uncataloged. Every CPE of a binary is
+# scanned: NVD records gawk's CVEs under two vendors (CVE-2023-4156 under gnu:gawk, CVE-2026-40467/-40468/-40469/
+# -40553 under fossies:gawk), so scanning one of them would miss the others.
+GAWK_CPES = (("gnu", "gawk"), ("fossies", "gawk"))
 UNCATALOGED_BINARIES = (
-    (re.compile(r"/chrome-linux(?:64)?/chrome$"), "google", "chrome"),
-    (re.compile(r"/chrome-headless-shell-linux(?:64)?/chrome-headless-shell$"), "google", "chrome"),
+    (re.compile(r"/chrome-linux(?:64)?/chrome$"), (("google", "chrome"),)),
+    (re.compile(r"/chrome-headless-shell-linux(?:64)?/chrome-headless-shell$"), (("google", "chrome"),)),
+    # gawk built from the GNU release (agos-sandbox): no package database records it
+    (re.compile(r"/bin/gawk(?:-[0-9]+(?:\.[0-9]+)*)?$"), GAWK_CPES),
 )
+_GAWK_VERSION = re.compile(r"GNU Awk ([0-9]+\.[0-9]+\.[0-9]+), API [0-9]+\.[0-9]+[^\n]*(?:\n.*)?", re.S)
 # (vendor, product): the only accepted shape of ``<binary> --version``, which the gate parses itself.
 VERSION_OUTPUT = {
     ("google", "chrome"): re.compile(r"(?:Google Chrome for Testing|Google Chrome|Chromium|HeadlessChrome) "
                                      r"([0-9]+(?:\.[0-9]+){3})"),
+    ("gnu", "gawk"): _GAWK_VERSION,
+    ("fossies", "gawk"): _GAWK_VERSION,
+}
+# (vendor, product): a version with known CVEs under exactly that CPE in the pinned Grype DB. Each image with a gap
+# of that CPE needs a ``--canary`` scan of it with at least one match: a CPE that matches nothing (wrong vendor,
+# renamed product, empty DB) would make every component scan of it vacuously clean.
+KNOWN_VULNERABLE = {
+    ("google", "chrome"): "100.0.4896.60",
+    ("gnu", "gawk"): "5.1.0",          # CVE-2023-4156 (fixed in 5.1.1)
+    ("fossies", "gawk"): "5.4.0",      # CVE-2026-40467/-40468/-40469/-40553 (fixed in 5.4.1)
 }
 EVIDENCE_SCHEMA = "agos.component-evidence/v1"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
@@ -272,8 +291,8 @@ def bind_image(name: str, sbom: dict, report: dict, direct: dict | None = None) 
             "repoDigests": smeta["repoDigests"]}
 
 
-def binary_gaps(name: str, sbom: dict) -> dict[str, tuple[str, str]]:
-    """{path: (vendor, product)} of known browser binaries in the SBOM's files that no SBOM package claims."""
+def binary_gaps(name: str, sbom: dict) -> dict[str, tuple[tuple[str, str], ...]]:
+    """{path: ((vendor, product), ...)} of known binaries in the SBOM's files that no SBOM package claims."""
     files = sbom.get("files")
     if not isinstance(files, list) or not files:
         raise GateInputError(f"SBOM of {name}: no file list, so uncataloged binaries cannot be ruled out")
@@ -284,9 +303,12 @@ def binary_gaps(name: str, sbom: dict) -> dict[str, tuple[str, str]]:
         path = ((f or {}).get("location") or {}).get("path") if isinstance(f, dict) else None
         if not isinstance(path, str) or path in claimed:
             continue
-        for rx, vendor, product in UNCATALOGED_BINARIES:
+        # a symbolic link (/usr/bin/gawk -> /usr/local/bin/gawk) has no bytes of its own; its target is a file here
+        if ((f.get("metadata") or {}).get("type") if isinstance(f.get("metadata"), dict) else None) == "SymbolicLink":
+            continue
+        for rx, cpes in UNCATALOGED_BINARIES:
             if rx.search(path):
-                gaps[path] = (vendor, product)
+                gaps[path] = cpes
     return gaps
 
 
@@ -352,15 +374,47 @@ def image_identities(binding: dict) -> frozenset[str]:
     return frozenset(i for i in ids if isinstance(i, str) and DIGEST.fullmatch(i))
 
 
-def bind_component(name: str, path: str, gaps: dict[str, tuple[str, str]], evidence: dict, report: dict,
+def parse_version(vendor: str, product: str, out) -> str | None:
+    """The version in ``<binary> --version`` output, parsed by the gate itself; None if it is not that product's."""
+    rx = VERSION_OUTPUT.get((vendor, product))
+    vm = rx.fullmatch(out.strip()) if rx is not None and isinstance(out, str) else None
+    return vm.group(1) if vm else None
+
+
+def check_canary(name: str, vendor: str, product: str, report: dict) -> dict:
+    """``report`` must be the Grype scan of ``KNOWN_VULNERABLE`` of that CPE, with at least one match."""
+    where = f"--canary {name}={vendor}:{product}"
+    known = KNOWN_VULNERABLE.get((vendor, product))
+    if known is None:
+        raise GateInputError(f"{where}: no known vulnerable version for this CPE")
+    src = report.get("source") if isinstance(report, dict) else None
+    cpe = src.get("target") if isinstance(src, dict) and src.get("type") == "cpe" else None
+    want = f"cpe:2.3:a:{vendor}:{product}:{known}:*:*:*:*:*:*:*"
+    if cpe != want:
+        raise GateInputError(f"{where}: report is of {cpe!r}, the canary is {want}")
+    ids = sorted({f["id"] for f in _findings(report)})
+    if not ids:
+        raise GateInputError(f"{where}: {want} matches nothing in this DB: the CPE mapping is dead and every component "
+                             "scan of it would be vacuously clean")
+    return {"cpe": want, "matches": ids}
+
+
+def bind_component(name: str, path: str, gaps: dict[str, tuple[tuple[str, str], ...]], evidence: dict, report: dict,
                    image_ids: frozenset[str], file_sha256: str | None) -> dict:
     """Bind ``evidence`` (read from the image) and ``report`` (Grype scan of a CPE) to the uncataloged binary ``path``
     of the image named by ``image_ids`` (``image_identities`` of its SBOM binding) whose SBOM records
     ``file_sha256`` for that path. Returns the component record."""
     where = f"--component {name}={path}"
     if path not in gaps:
-        raise GateInputError(f"{where}: not an uncataloged browser binary of that image's SBOM")
-    vendor, product = gaps[path]
+        raise GateInputError(f"{where}: not an uncataloged binary of that image's SBOM")
+    src = report.get("source") if isinstance(report, dict) else None
+    cpe = src.get("target") if isinstance(src, dict) and src.get("type") == "cpe" else None
+    m = COMPONENT_CPE.fullmatch(cpe) if isinstance(cpe, str) else None
+    if m is None:
+        raise GateInputError(f"{where}: report is not a Grype scan of a versioned CPE ({cpe!r})")
+    if (m.group(1), m.group(2)) not in gaps[path]:
+        raise GateInputError(f"{where}: CPE {cpe} is not one of {[':'.join(c) for c in gaps[path]]}")
+    vendor, product = m.group(1), m.group(2)
     if not isinstance(evidence, dict) or evidence.get("schema") != EVIDENCE_SCHEMA:
         raise GateInputError(f"{where}: evidence is not {EVIDENCE_SCHEMA}")
     if evidence.get("imageID") not in image_ids:
@@ -376,23 +430,15 @@ def bind_component(name: str, path: str, gaps: dict[str, tuple[str, str]], evide
                              "SYFT_FILE_METADATA_SELECTION=all), so the evidence cannot be bound to the image")
     if digest != file_sha256:
         raise GateInputError(f"{where}: evidence sha256 {digest} is not the SBOM's {file_sha256}: another binary")
-    rx = VERSION_OUTPUT.get((vendor, product))
     out = evidence.get("version_output")
-    vm = rx.fullmatch(out.strip()) if rx is not None and isinstance(out, str) else None
-    if vm is None:
+    version = parse_version(vendor, product, out)
+    if version is None:
         raise GateInputError(f"{where}: version_output {out!r} is not a {vendor}:{product} version line")
-    version = vm.group(1)
-    src = report.get("source") if isinstance(report, dict) else None
-    cpe = src.get("target") if isinstance(src, dict) and src.get("type") == "cpe" else None
-    m = COMPONENT_CPE.fullmatch(cpe) if isinstance(cpe, str) else None
-    if m is None:
-        raise GateInputError(f"{where}: report is not a Grype scan of a versioned CPE ({cpe!r})")
-    if (m.group(1), m.group(2)) != (vendor, product):
-        raise GateInputError(f"{where}: CPE {cpe} is not {vendor}:{product}")
     if m.group(3) != version:
         raise GateInputError(f"{where}: CPE version {m.group(3)} is not the binary's version {version}")
     _findings(report)
-    return {"path": path, "cpe": cpe, "version": version, "sha256": digest, "imageID": evidence["imageID"]}
+    return {"path": path, "vendor": vendor, "product": product, "cpe": cpe, "version": version, "sha256": digest,
+            "imageID": evidence["imageID"]}
 
 
 def required_targets(path: Path) -> tuple[set[str], set[str]]:
@@ -511,10 +557,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--image", action="append", default=[], metavar="NAME@sha256:D=SBOM.json=REPORT.json[=DIRECT.json]",
                    help="an image: its Syft JSON SBOM, the Grype report of that SBOM, optionally a direct scan")
     p.add_argument("--component", action="append", default=[], metavar="NAME@sha256:D=PATH=EVIDENCE.json=REPORT.json",
-                   help="evidence read from image NAME for a browser binary Syft did not catalog, and the Grype "
+                   help="evidence read from image NAME for a binary Syft did not catalog, and the Grype "
                         "report of its CPE (repeatable)")
+    p.add_argument("--canary", action="append", default=[], metavar="NAME@sha256:D=VENDOR:PRODUCT=REPORT.json",
+                   help="Grype report of the known vulnerable version of a CPE (KNOWN_VULNERABLE) that image NAME has "
+                        "a gap of: it must match at least one CVE")
     p.add_argument("--print-gaps", type=Path, metavar="SBOM.json",
-                   help="print 'PATH VENDOR PRODUCT' for each uncataloged browser binary in this SBOM, then exit")
+                   help="print 'PATH VENDOR PRODUCT CANARY_VERSION' for each CPE of each uncataloged binary in this "
+                        "SBOM, then exit")
+    p.add_argument("--parse-version", nargs=2, metavar=("VENDOR:PRODUCT", "EVIDENCE.json"),
+                   help="print the version the gate parses from the evidence's version_output, then exit (2 if none)")
     p.add_argument("--require-targets", type=Path, help="security/scan-targets.json: every target must be given")
     p.add_argument("--scanner-version", help="pinned Grype version every report must come from (required)")
     p.add_argument("--scanner-db", type=Path, metavar="DB_STATUS.json",
@@ -533,11 +585,25 @@ def main(argv: list[str] | None = None) -> int:
         except (GateInputError, OSError, json.JSONDecodeError) as exc:
             print(f"vuln_gate: invalid input, failing closed: {exc}", file=sys.stderr)
             return 2
-        for path, (vendor, product) in sorted(gaps.items()):
+        for path, cpes in sorted(gaps.items()):
             if " " in path:
                 print(f"vuln_gate: path with a space cannot be listed safely: {path!r}", file=sys.stderr)
                 return 2
-            print(path, vendor, product)
+            for vendor, product in cpes:
+                print(path, vendor, product, KNOWN_VULNERABLE[(vendor, product)])
+        return 0
+    if args.parse_version:
+        vendor, _, product = args.parse_version[0].partition(":")
+        try:
+            out = json.loads(Path(args.parse_version[1]).read_text(encoding="utf-8")).get("version_output")
+        except (OSError, json.JSONDecodeError, AttributeError) as exc:
+            print(f"vuln_gate: invalid input, failing closed: {exc}", file=sys.stderr)
+            return 2
+        version = parse_version(vendor, product, out)
+        if version is None:
+            print(f"vuln_gate: no {vendor}:{product} version in {out!r}", file=sys.stderr)
+            return 2
+        print(version)
         return 0
     try:
         if not args.target and not args.image:
@@ -562,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
             targets.append((name, kind, sreport))
             reports[name] = {"report_sha256": sha256_file(rp), "scan": receipt}
         names = []
-        gaps_by_image: dict[str, dict[str, tuple[str, str]]] = {}
+        gaps_by_image: dict[str, dict[str, tuple[tuple[str, str], ...]]] = {}
         sboms: dict[str, dict] = {}
         for spec in args.image:
             name, sep, rest = spec.partition("=")
@@ -585,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
             names.append(name)
             reports[name] = {"report_sha256": sha256_file(rp), "sbom_sha256": sha256_file(sp),
                              "binding": binding, "direct_checked": direct is not None, "components": [],
+                             "canaries": [],
                              "scan": receipt}
         for spec in args.component:
             parts = spec.split("=")
@@ -593,23 +660,48 @@ def main(argv: list[str] | None = None) -> int:
             name, path, ep, cp = parts
             if name not in gaps_by_image:
                 raise GateInputError(f"--component {name}: no such --image")
-            if any(c["path"] == path for c in reports[name]["components"]):
-                raise GateInputError(f"--component {name}={path} given twice")
             evidence = json.loads(Path(ep).read_text(encoding="utf-8"))
             creport = json.loads(Path(cp).read_text(encoding="utf-8"))
             creceipt = check_scanner(creport, f"--component {name}={path} report", scanner)
             record = bind_component(name, path, gaps_by_image[name], evidence, creport,
                                     image_identities(reports[name]["binding"]), sbom_file_sha256(sboms[name], path))
+            if any((c["path"], c["vendor"], c["product"]) == (path, record["vendor"], record["product"])
+                   for c in reports[name]["components"]):
+                raise GateInputError(f"--component {name}={path} {record['vendor']}:{record['product']} given twice")
             n, k, base = next(t for t in targets if t[0] == name)
             merged = {**base, "matches": list(base.get("matches") or []) + list(creport.get("matches") or [])}
             targets[[t[0] for t in targets].index(name)] = (n, k, merged)
             record.update(evidence_sha256=sha256_file(Path(ep)), report_sha256=sha256_file(Path(cp)), scan=creceipt)
             reports[name]["components"].append(record)
+        for spec in args.canary:
+            parts = spec.split("=")
+            if len(parts) != 3 or not all(parts) or parts[1].count(":") != 1:
+                raise GateInputError(f"--canary must be NAME=VENDOR:PRODUCT=REPORT, got {spec!r}")
+            name, cp, rp = parts
+            vendor, product = cp.split(":")
+            if name not in gaps_by_image:
+                raise GateInputError(f"--canary {name}: no such --image")
+            if not any((vendor, product) in cpes for cpes in gaps_by_image[name].values()):
+                raise GateInputError(f"--canary {name}={cp}: the image has no uncataloged binary of that CPE")
+            if any(c["cpe"].split(":")[3:5] == [vendor, product] for c in reports[name]["canaries"]):
+                raise GateInputError(f"--canary {name}={cp} given twice")
+            canary = json.loads(Path(rp).read_text(encoding="utf-8"))
+            receipt = check_scanner(canary, f"--canary {name}={cp} report", scanner)
+            record = check_canary(name, vendor, product, canary)
+            record.update(report_sha256=sha256_file(Path(rp)), scan=receipt)
+            reports[name]["canaries"].append(record)
         for name, gaps in gaps_by_image.items():
-            missing = sorted(set(gaps) - {c["path"] for c in reports[name]["components"]})
+            need = {(path, v, p) for path, cpes in gaps.items() for v, p in cpes}
+            missing = sorted(need - {(c["path"], c["vendor"], c["product"]) for c in reports[name]["components"]})
             if missing:
-                raise GateInputError(f"SBOM of {name}: browser binary {missing[0]} is not cataloged by Syft "
-                                     f"(syft#5600) and no --component report covers it ({len(missing)} uncovered)")
+                raise GateInputError(f"SBOM of {name}: binary {missing[0][0]} is not cataloged by Syft and no "
+                                     f"--component report of {missing[0][1]}:{missing[0][2]} covers it "
+                                     f"({len(missing)} uncovered)")
+            have = {tuple(c["cpe"].split(":")[3:5]) for c in reports[name]["canaries"]}
+            dead = sorted({(v, p) for _, v, p in need} - have)
+            if dead:
+                raise GateInputError(f"SBOM of {name}: no --canary for {dead[0][0]}:{dead[0][1]}, so a clean component "
+                                     "scan of it proves nothing")
         if args.require_targets:
             check_coverage(names, *required_targets(args.require_targets))
         summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today, args.scope)

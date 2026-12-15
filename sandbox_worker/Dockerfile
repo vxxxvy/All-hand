@@ -1,16 +1,78 @@
+# ---- gawk 5.4.2 from the GNU release (docs/security/SANDBOX_GAWK.md) --------------------------------------------
+# Debian trixie ships gawk 5.2.1 (CVE-2026-40468/-40469, Critical, wont-fix in Debian). The sandbox keeps gawk (no
+# switch to mawk) and builds the fixed upstream release instead: the tarball is checked against the SHA-256 of the
+# release signed by Arnold Robbins (D1967C63788713177D861ED7DF597815937EC0D2), gawk's own test suite must report
+# ALL TESTS PASSED, and the installed binary must reproduce gawk_compat/expected.json in the final image. Same base
+# digest and same Debian snapshot as the final stage, so the libraries it links are the ones shipped.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS gawk
+ARG GAWK_VERSION=5.4.2
+ARG GAWK_SHA256=b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a
+COPY --chmod=0755 deb_pin.sh /usr/local/sbin/deb_pin
+RUN deb_pin sources trixie 20261215T000000Z \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev make xz-utils libgmp-dev libmpfr-dev \
+        libreadline-dev locales \
+    && deb_pin require libgmp-dev=2:6.3.0+dfsg-3 libmpfr-dev=4.2.2-1 libreadline-dev=8.2-6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && localedef -i en_US -f UTF-8 en_US.UTF-8 && localedef -i el_GR -f UTF-8 el_GR.UTF-8 \
+    && localedef -i el_GR -f ISO-8859-7 el_GR.iso88597 && localedef -i fr_FR -f UTF-8 fr_FR.UTF-8 \
+    && localedef -i ja_JP -f UTF-8 ja_JP.UTF-8 && localedef -i ru_RU -f UTF-8 ru_RU.UTF-8
+WORKDIR /build
+RUN python3 -c "import hashlib, sys, urllib.request; v, want = sys.argv[1:]; \
+data = urllib.request.urlopen(f'https://ftp.gnu.org/gnu/gawk/gawk-{v}.tar.xz', timeout=300).read(); \
+got = hashlib.sha256(data).hexdigest(); \
+sys.exit(f'gawk-{v}.tar.xz sha256 {got} != {want}') if got != want else open('gawk.tar.xz', 'wb').write(data)" \
+        "$GAWK_VERSION" "$GAWK_SHA256" \
+    && tar -xJf gawk.tar.xz && rm gawk.tar.xz
+WORKDIR /build/gawk-${GAWK_VERSION}
+# SOURCE_DATE_EPOCH: the mtime of the release's own configure script, so nothing depends on when the build ran
+RUN export SOURCE_DATE_EPOCH="$(stat -c %Y configure)" \
+    && { ./configure --prefix=/usr/local --with-mpfr --with-readline > /build/configure.log 2>&1 \
+         || { tail -50 /build/configure.log; exit 1; }; } \
+    && { make -j"$(nproc)" > /build/make.log 2>&1 || { tail -80 /build/make.log; exit 1; }; }
+RUN (make check > /build/check.log 2>&1 || true) \
+    && grep -qx 'ALL TESTS PASSED' /build/check.log \
+    || { tail -80 /build/check.log; echo "gawk test suite failed" >&2; exit 1; }
+# installed stripped, without the duplicate gawk-X.Y.Z hard link, man and info pages (Debian slim drops those too)
+RUN make install-strip DESTDIR=/out > /build/install.log 2>&1 \
+    && rm -f "/out/usr/local/bin/gawk-${GAWK_VERSION}" && rm -rf /out/usr/local/share/man /out/usr/local/share/info \
+    && /out/usr/local/bin/gawk --version | head -1 \
+    && sha256sum /out/usr/local/bin/gawk
+
+# ---- agos-sandbox ---------------------------------------------------------------------------------------------
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 # Debian packages come from snapshot.debian.org at one fixed instant (deb_pin.sh sources), so a rebuild of this
 # commit installs the same versions. That snapshot carries the trixie-security fixes the python:3.12-slim digest
 # lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs). deb_pin.sh require fails the build unless every listed
 # package is installed at exactly that version. The python:3.12-slim base target stays in the scan on its own
-# (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions together.
+# (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions together (both stages).
 COPY --chmod=0755 deb_pin.sh /usr/local/sbin/deb_pin
 RUN deb_pin sources trixie 20261215T000000Z \
     && apt-get update && apt-get -y --no-install-recommends upgrade \
-    && apt-get install -y --no-install-recommends bash coreutils findutils grep sed gawk jq sqlite3 \
+    && apt-get install -y --no-install-recommends bash coreutils findutils grep sed jq sqlite3 \
+        libgmp10 libmpfr6 libreadline8t64 \
     && deb_pin require libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 libssl3t64=3.5.10-1~deb13u1 \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
+        libgmp10=2:6.3.0+dfsg-3 libmpfr6=4.2.2-1 libreadline8t64=8.2-6 \
     && rm -rf /var/lib/apt/lists/*
+# gawk, awk -> gawk, the extensions (/usr/local/lib/gawk), the awk library (/usr/local/share/awk), its helpers
+# (/usr/local/libexec/awk) and its translations. The scanner sees it through the gate's gawk component (both CPEs).
+COPY --from=gawk /out/usr/local/ /usr/local/
+# /usr/bin/awk is gawk (Debian alternatives, gawk's own priority 10 over mawk's 5) and /usr/bin/gawk exists, so
+# #!/usr/bin/awk and #!/usr/bin/gawk scripts keep running gawk. No Debian gawk package is installed.
+RUN update-alternatives --install /usr/bin/awk awk /usr/local/bin/gawk 10 \
+    && ln -s /usr/local/bin/gawk /usr/bin/gawk \
+    && ! dpkg-query -W gawk > /dev/null 2>&1 \
+    && [ "$(readlink -f /usr/bin/awk)" = /usr/local/bin/gawk ] \
+    && [ "$(readlink -f "$(command -v awk)")" = /usr/local/bin/gawk ] \
+    && gawk --version | head -1 \
+        | grep -qx 'GNU Awk 5.4.2, API 4.1, PMA Avon 8-g1, (GNU MPFR 4.2.2, GNU MP 6.3.0)'
+# the shipped binary, with the shipped libraries, against the recorded behaviour (60 cases; differences from 5.2.1
+# are only the reviewed ones in gawk_compat/run.py). Bind mount: nothing of the corpus stays in the image.
+RUN --mount=type=bind,source=gawk_compat,target=/tmp/gawk_compat \
+    python3 /tmp/gawk_compat/run.py check /usr/local/bin/gawk 5.4.2 \
+    && python3 /tmp/gawk_compat/run.py check /usr/local/bin/gawk 5.4.2-gnu \
+    && python3 /tmp/gawk_compat/run.py check /usr/bin/awk 5.4.2
 WORKDIR /srv
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
