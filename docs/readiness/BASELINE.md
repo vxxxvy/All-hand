@@ -6,6 +6,11 @@
 
 | التاريخ | البند | الحالة | الدليل / المرجع |
 |---|---|---|---|
+| 2026-12-15 | الحالة الإجمالية (بعد PRs الصور #550–#557) | **`NOT_READY`** | `supply-chain` لا يزال FAIL على كل PR. انظر القسم 9. لم يُدمج أي PR من #550–#557 |
+| 2026-12-15 | Playwright + agos-browser (#551→#552→#553) | **FIXED في CI، غير مدموج** | playwright 2770 → 0، وagos-browser 2793 → 0 (run 49544017243، SHA `584f871d`). E2E بمتصفح Chromium 160 حقيقي داخل الحاوية: 2 passed |
+| 2026-12-15 | sftp / minio / offsite (#554→#555→#556) | **FIXED في CI، غير مدموج (offsite: 2 متبقية)** | sftp 112 → 0، وminio 106 → 0 (pgsty/silo)، وagos-offsite 103 → 2 (age يستخدم x/crypto v0.55.0). `offsite-backup` = pass |
+| 2026-12-15 | agos-sandbox (#557) | **PARTIAL** | 36 → 33: الـ31 الموروثة من python-slim، و2 gawk Critical من نوع wont-fix (قرار المالك) |
+| 2026-12-15 | python-slim / all-hand / pgvector / Vault | **`NOT_READY`** | 31 / 31 / 44 / 27. الـdigest الحالي هو الأحدث لكل منها، وننتظر إعادة بناء upstream. دليل digest pgvector الإنتاجي لا يزال مطلوبًا |
 | 2026-12-15 | الحالة الإجمالية | **`NOT_READY`** | ثغرات صور لا تزال blocking (6204 في CI على #545)، ولا استثناءات معتمدة من المالك |
 | 2026-12-15 | الوصول إلى GitHub | **مفتوح** | وافق مالك المؤسسة على تطبيق OAuth، فدُفعت الفروع وفُتحت PRs #545–#549 |
 | 2026-12-15 | سياسة Actions في `vxxxvy` | **FIXED، مدموج** | المؤسسة تشترط pin كل Action بـSHA كامل، وكان كل run يفشل عند "Set up job". #549 دُمج (`3ff09a74`)، و`test` (الفحص المطلوب) أخضر |
@@ -149,3 +154,56 @@ a9f2a31570e66fc15cfc791b045958b689f8af23b8e55039ddcdee8dfd0ebbbe  sandbox_worker
 ## 8. بيان الصلاحيات
 
 لم يتم merge أو deploy أو release. لم تُغيّر إعدادات GitHub أو branch protection أو OAuth أو visibility. لم يُنشأ أو يُعدّل `owner-approval.json`. لم يُفعّل أي استثناء. لم يُستورد أو يُشغّل أي OSS.
+
+## 9. إصلاح الصور: أدلة CI على SHA النهائي لكل PR (2026-12-15)
+
+البوابة لم تُخفَّف. لا استثناءات (ملف الاستثناءات فارغ)، ولم تُستبعد أي صورة أو ملف من الفحص. كل صورة مثبتة بـdigest كامل. الرقم في الجدول هو عمود `blocking` من ملخص `supply-chain`، وهو Critical/High قابلة للإصلاح أو KEV، بعد دمج التكرار حسب (id، الحزمة).
+
+### 9.1 الـPRs
+
+| PR | الفرع / SHA النهائي | base | `test` | `supply-chain` | أخرى |
+|---|---|---|---|---|---|
+| #550 Docker E2E للمتصفح | `ci/browser-container-e2e` `be386e1c` | #547 | pass | fail (متوقع) | |
+| #551 بوابة fail-closed للمتصفحات غير المفهرسة في Syft | `fix/gate-uncataloged-browsers` `73d5d8a6` | #550 | pass | fail (متوقع) | |
+| #552 Playwright 1.66.0 | `fix/playwright-1.66` `fd85d58e` | #551 | pass (5468، E2E 2 passed) | fail | run 49544011831 |
+| #553 fastapi/uvicorn في browser-worker | `fix/browser-worker-fastapi` `584f871d` | #552 | pass (5468، E2E 2 passed) | fail | run 49544017243 |
+| #554 sftp alpine | `fix/sftp-alpine` `6a76c817` | #547 | pass (5459) | fail | offsite-backup pass، run 49540094546 |
+| #555 pgsty/silo بدل pgsty/minio | `fix/minio-silo` `f66740a0` | #554 | pass (5459) | fail | offsite-backup pass، run 49540370760 |
+| #556 alpine 3.25 لـoffsite | `fix/offsite-alpine-3.25` `e172004d` | #555 | pass | fail | offsite-backup pass (21 passed) |
+| #557 fastapi/uvicorn في sandbox | `fix/sandbox-fastapi` `d8d61c5b` | #547 | pass | fail | |
+
+### 9.2 قبل/بعد (blocking)
+
+| الهدف | قبل (#550) | بعد | PR | ما يبقى |
+|---|---|---|---|---|
+| playwright base | 2770 (C665/H2112، 2757 ID فريد، 23 حزمة، 13 KEV) | **0** (`v1.66.0-noble@sha256:3bf4f79e…`) | #552 | 7 High بلا إصلاح (CPEs قديمة لـfirefox، وgstreamer CVE-2025-3887) |
+| agos-browser | 2793 | 3 على #552، ثم **0** على #553 | #552، #553 | الـ3 هي starlette 0.41.3 (GHSA-7f5h-v6xp-fcq8 وGHSA-82w8-qh3p-5jfq وGHSA-wqp7-x3pw-xc5r)، أُصلحت بـstarlette 1.10.0 |
+| atmoz/sftp | 112 | **0** (`alpine@sha256:a4d5c4c5…`) | #554 | 9 High بلا إصلاح |
+| minio | 106 | **0** (`pgsty/silo:RELEASE.2026-12-07T07-00-00Z-distroless@sha256:f9785ef1…`) | #555 | لا شيء |
+| alpine (أساس offsite) | 22 (3.22) | **0** (3.25 `@sha256:69447917…`) | #556 | 9 High بلا إصلاح (busybox) |
+| agos-offsite | 103 | **2** | #556 | GO-2026-6354 وGO-2026-6355 في x/crypto v0.55.0 داخل age 1.4.0، والإصلاح في 0.56.0، ولا يوجد إصدار age يتضمنه |
+| agos-sandbox | 36 | **33** | #557 | 31 من python-slim، و2 gawk Critical (CVE-2026-40468/-40469) بحالة wont-fix |
+| python-slim / all-hand | 31 / 31 | بلا تغيير | — | الـdigest هو الأحدث. ننتظر إعادة بناء upstream (openssl، glibc) |
+| pgvector pg17 | 44 | بلا تغيير | — | الوسم هو الأحدث. digest الإنتاج غير مثبت (`NOT_READY`) |
+| vault 2.2.2 | 27 | بلا تغيير | — | 2.2.2 هو الأحدث |
+| source | 0 | 0 | — | |
+
+### 9.3 التحقق الوظيفي (ليس البناء فقط)
+
+- E2E داخل حاوية agos-browser المبنية فعليًا (`--network none` للخدمة): 2 passed على 1.49.1 (#550)، ثم 2 passed على 1.66.0/Chromium 160 (#552 و#553).
+- محليًا: `tests/integration/test_browser_sessions_live.py` نجح 2/2 على 1.49.1 و2/2 على 1.66.0. اختبارات المتصفح مع fastapi 0.165: 40 passed. sandbox server: 8/8 فحوصات موقعة قبل الترقية وبعدها.
+- offsite roundtrip حقيقي (sftp + silo + age + restic): 21 passed، 0 failed.
+
+### 9.4 فجوة Syft مع Chrome ≥153 (#551)
+
+Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600](https://github.com/anchore/syft/issues/5600)). بدون معالجة، كانت الصورة ستبدو نظيفة زورًا. لذلك تفشل البوابة (exit 2) عند وجود ثنائي متصفح غير مفهرس، إلا إذا مُرِّر `--component` بنتيجة `grype cpe:` للإصدار الفعلي المستخرج من الثنائي (`--version` مع `--network none`). في CI على #552 و#553 استُخرج `google:chrome 160.0.8195.19` لمسارَي chrome وchrome-headless-shell، وفُحص. اكتُشفت 4 من 4 mutations.
+
+### 9.5 فشلات متقطعة سابقة (غير مرتبطة بهذه التغييرات، ولم تُخفَ)
+
+- `tests/test_telegram.py:263 KeyError 'reply_markup'` (run 49540982202، على SHA سابق لـ#552)، ونجح عند إعادة التشغيل.
+- `tests/test_key_inventory_postgres.py::test_without_007…[transit]` (#554)، ونجح عند إعادة التشغيل.
+- #555: فشل البنية التحتية لأن مستودع apt packages.microsoft.com أعاد 403، ونجح عند إعادة التشغيل.
+
+### 9.6 الصلاحيات
+
+لم يُدمج أي PR من #550–#557. #548 و#549 دُمجا قبل تفويض "لا دمج". لم تُغيَّر branch protection أو إعدادات المؤسسة أو OAuth، ولم يُنشأ `owner-approval.json`.
