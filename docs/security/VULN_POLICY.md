@@ -13,11 +13,20 @@ decision, see section 7). Implementation: `app/vuln_gate.py`, tests: `tests/test
 | Syft JSON SBOM of every image built here (`built_images`: all-hand, agos-sandbox, agos-browser, agos-offsite) | Syft `docker:` | commit + local image id (`docker image inspect .Id`) |
 | Vulnerability report of each image SBOM (`grype sbom:`): **the gate decides on this** | Grype | SBOM SHA-256; `vuln_gate` refuses it unless imageID, manifestDigest and repoDigests equal the SBOM's and every matched package is in the SBOM |
 | Direct scan of the same image (`grype registry:` / `docker:`): cross-check | Grype | must find nothing the SBOM scan missed, otherwise exit 2 (measured 2026-12-15: the SBOM scan is a superset on all six registry images) |
+| Report of each browser binary Syft did not catalog (`--component`): CPE `google:chrome:<version>` with the version read from that binary in that image (`--version`, `--network none`) | Grype `cpe:` | the gate lists every known browser binary in the SBOM's file list that no package claims; each must be covered, otherwise exit 2; its findings count for the image |
 | Redacted summary (counts, blocking ids, exceptions used) | `python -m app.vuln_gate` | commit, report SHA-256, scanner version, DB build date |
 
 The scanners are downloaded from their GitHub releases and verified against a SHA-256 written in `ci.yml`
 (the same pattern as gitleaks). No GitHub Action from a third party runs in this job. The vulnerability database is
 fetched at scan time; its build date is recorded in the summary (it cannot be pinned without losing new advisories).
+
+Why the component row exists: Syft 1.57.2 (latest release) does not catalog Chrome 153 or later
+([anchore/syft#5600](https://github.com/anchore/syft/issues/5600)). Measured on 2026-12-15: the SBOM of
+`mcr.microsoft.com/playwright/python:v1.66.0-noble` lists `/ms-playwright/chromium-1259/chrome-linux64/chrome` as a
+file, but no package, so its scan shows 0 blocking findings whatever Chromium contains. The same gap applies to
+`chrome-headless-shell`. Without the component check, a Playwright upgrade would turn the gate green by hiding the
+browser. WebKit and FFmpeg builds bundled by Playwright are not cataloged by any tool used here; they stay
+**UNVERIFIED** (section 7).
 
 ## 2. Deterministic rejection rule
 
@@ -109,3 +118,7 @@ the distribution's security updates, or approve time-bound exceptions entry by e
 2. Choose the remediation route for the base-image findings (section 6).
 3. Approve the private evidence workflow that archives the detailed reports.
 4. Decide whether exception approvals must be cryptographically signed (today: reviewed PR + CODEOWNERS only).
+5. WebKit (`/ms-playwright/webkit-*`) and FFmpeg builds bundled by the Playwright base image are not cataloged by
+   Syft or Grype, so their vulnerability status is **UNVERIFIED**. agos-browser only launches Chromium. Options:
+   accept them as UNVERIFIED in the base-image target, or build agos-browser from a base that ships Chromium only.
+   Neither is done without your decision.

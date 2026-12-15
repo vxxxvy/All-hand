@@ -29,6 +29,13 @@ An optional direct scan of the same image must find nothing the SBOM report miss
 ``--require-targets security/scan-targets.json`` every registry image and every built image listed there must be
 given exactly once, and nothing else.
 
+Binaries Syft cannot catalog (syft#5600: the ``chrome-binary`` classifier is blind to Chrome >= 153, so a Playwright
+image looks clean): the gate lists every file in the SBOM whose path is a known browser binary
+(``UNCATALOGED_BINARIES``) and that no SBOM package claims. Each such file must be covered by
+``--component NAME=PATH=REPORT.grype.json``, a Grype report of the CPE ``vendor:product:version`` read from that
+binary in that image (``<binary> --version`` in CI); its findings count for the image like any other. A gap without a
+component, a component for a path that is not a gap, a CPE of another product or a non-numeric version: exit 2.
+
 Exit codes: 0 = pass, 1 = blocking findings, 2 = invalid input (fail closed).
 """
 from __future__ import annotations
@@ -49,6 +56,14 @@ REQUIRED_EXC_FIELDS = ("id", "package", "version", "target", "scope", "reason", 
 SCOPES = frozenset({"ci", "staging", "production"})
 APPROVAL_REF = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[1-9][0-9]*")
 IMAGE_TARGET = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
+
+
+# (path regex, CPE vendor, CPE product): browser binaries that Syft may leave uncataloged.
+UNCATALOGED_BINARIES = (
+    (re.compile(r"/chrome-linux(?:64)?/chrome$"), "google", "chrome"),
+    (re.compile(r"/chrome-headless-shell-linux(?:64)?/chrome-headless-shell$"), "google", "chrome"),
+)
+COMPONENT_CPE = re.compile(r"cpe:2\.3:a:([a-z0-9_-]+):([a-z0-9_-]+):([0-9]+(?:\.[0-9]+){1,3}):\*:\*:\*:\*:\*:\*:\*")
 
 
 class GateInputError(ValueError):
@@ -230,6 +245,39 @@ def bind_image(name: str, sbom: dict, report: dict, direct: dict | None = None) 
             "repoDigests": smeta["repoDigests"]}
 
 
+def binary_gaps(name: str, sbom: dict) -> dict[str, tuple[str, str]]:
+    """{path: (vendor, product)} of known browser binaries in the SBOM's files that no SBOM package claims."""
+    files = sbom.get("files")
+    if not isinstance(files, list) or not files:
+        raise GateInputError(f"SBOM of {name}: no file list, so uncataloged binaries cannot be ruled out")
+    claimed = {loc.get("path") for a in sbom.get("artifacts") or [] if isinstance(a, dict)
+               for loc in a.get("locations") or [] if isinstance(loc, dict)}
+    gaps = {}
+    for f in files:
+        path = ((f or {}).get("location") or {}).get("path") if isinstance(f, dict) else None
+        if not isinstance(path, str) or path in claimed:
+            continue
+        for rx, vendor, product in UNCATALOGED_BINARIES:
+            if rx.search(path):
+                gaps[path] = (vendor, product)
+    return gaps
+
+
+def bind_component(name: str, path: str, gaps: dict[str, tuple[str, str]], report: dict) -> str:
+    """Check that ``report`` is a Grype scan of the CPE of the uncataloged binary ``path``. Returns the CPE."""
+    if path not in gaps:
+        raise GateInputError(f"--component {name}={path}: not an uncataloged browser binary of that image's SBOM")
+    src = report.get("source") if isinstance(report, dict) else None
+    cpe = src.get("target") if isinstance(src, dict) and src.get("type") == "cpe" else None
+    m = COMPONENT_CPE.fullmatch(cpe) if isinstance(cpe, str) else None
+    if m is None:
+        raise GateInputError(f"--component {name}={path}: report is not a Grype scan of a versioned CPE ({cpe!r})")
+    if (m.group(1), m.group(2)) != gaps[path]:
+        raise GateInputError(f"--component {name}={path}: CPE {cpe} is not {':'.join(gaps[path])}")
+    _findings(report)
+    return cpe
+
+
 def required_targets(path: Path) -> tuple[set[str], set[str]]:
     """(registry image refs, built image names) from security/scan-targets.json."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -345,6 +393,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="a Grype JSON report of the source SBOM (repeatable); images must use --image")
     p.add_argument("--image", action="append", default=[], metavar="NAME@sha256:D=SBOM.json=REPORT.json[=DIRECT.json]",
                    help="an image: its Syft JSON SBOM, the Grype report of that SBOM, optionally a direct scan")
+    p.add_argument("--component", action="append", default=[], metavar="NAME@sha256:D=PATH=REPORT.json",
+                   help="Grype report of the CPE of a browser binary Syft did not catalog in image NAME (repeatable)")
+    p.add_argument("--print-gaps", type=Path, metavar="SBOM.json",
+                   help="print 'PATH VENDOR PRODUCT' for each uncataloged browser binary in this SBOM, then exit")
     p.add_argument("--require-targets", type=Path, help="security/scan-targets.json: every target must be given")
     p.add_argument("--exceptions", type=Path, default=Path("security/vuln-exceptions.json"))
     p.add_argument("--approvers", type=Path, default=Path("security/vuln-approvers.json"))
@@ -354,6 +406,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--summary-md", type=Path)
     p.add_argument("--commit", default="", help="commit SHA the reports belong to (recorded in the summary)")
     args = p.parse_args(argv)
+    if args.print_gaps:
+        try:
+            gaps = binary_gaps(str(args.print_gaps), json.loads(args.print_gaps.read_text(encoding="utf-8")))
+        except (GateInputError, OSError, json.JSONDecodeError) as exc:
+            print(f"vuln_gate: invalid input, failing closed: {exc}", file=sys.stderr)
+            return 2
+        for path, (vendor, product) in sorted(gaps.items()):
+            if " " in path:
+                print(f"vuln_gate: path with a space cannot be listed safely: {path!r}", file=sys.stderr)
+                return 2
+            print(path, vendor, product)
+        return 0
     try:
         if not args.target and not args.image:
             raise GateInputError("at least one --target or --image is required")
@@ -371,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
             targets.append((name, kind, json.loads(rp.read_text(encoding="utf-8"))))
             reports[name] = {"report_sha256": sha256_file(rp)}
         names = []
+        gaps_by_image: dict[str, dict[str, tuple[str, str]]] = {}
         for spec in args.image:
             name, sep, rest = spec.partition("=")
             paths = rest.split("=")
@@ -381,10 +446,33 @@ def main(argv: list[str] | None = None) -> int:
             report = json.loads(rp.read_text(encoding="utf-8"))
             direct = json.loads(Path(paths[2]).read_text(encoding="utf-8")) if len(paths) == 3 else None
             binding = bind_image(name, sbom, report, direct)
+            if name in gaps_by_image:
+                raise GateInputError(f"image target given twice: {name}")
+            gaps_by_image[name] = binary_gaps(name, sbom)
             targets.append((name, "image", report))
             names.append(name)
             reports[name] = {"report_sha256": sha256_file(rp), "sbom_sha256": sha256_file(sp),
-                             "binding": binding, "direct_checked": direct is not None}
+                             "binding": binding, "direct_checked": direct is not None, "components": []}
+        for spec in args.component:
+            parts = spec.split("=")
+            if len(parts) != 3 or not all(parts):
+                raise GateInputError(f"--component must be NAME=PATH=REPORT, got {spec!r}")
+            name, path, cp = parts
+            if name not in gaps_by_image:
+                raise GateInputError(f"--component {name}: no such --image")
+            if any(c["path"] == path for c in reports[name]["components"]):
+                raise GateInputError(f"--component {name}={path} given twice")
+            creport = json.loads(Path(cp).read_text(encoding="utf-8"))
+            cpe = bind_component(name, path, gaps_by_image[name], creport)
+            n, k, base = next(t for t in targets if t[0] == name)
+            merged = {**base, "matches": list(base.get("matches") or []) + list(creport.get("matches") or [])}
+            targets[[t[0] for t in targets].index(name)] = (n, k, merged)
+            reports[name]["components"].append({"path": path, "cpe": cpe, "report_sha256": sha256_file(Path(cp))})
+        for name, gaps in gaps_by_image.items():
+            missing = sorted(set(gaps) - {c["path"] for c in reports[name]["components"]})
+            if missing:
+                raise GateInputError(f"SBOM of {name}: browser binary {missing[0]} is not cataloged by Syft "
+                                     f"(syft#5600) and no --component report covers it ({len(missing)} uncovered)")
         if args.require_targets:
             check_coverage(names, *required_targets(args.require_targets))
         summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today, args.scope)

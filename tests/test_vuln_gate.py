@@ -265,8 +265,10 @@ def meta(image_id=IMG_ID, repo=REPO_D, man=MAN):
     return {"imageID": image_id, "manifestDigest": man, "repoDigests": [f"index.docker.io/library/alpine@sha256:{repo}"]}
 
 
-def sbom(ids=("p1", "p2"), **kw):
-    return {"schema": {"version": "16.1.13"}, "artifacts": [{"id": i} for i in ids],
+def sbom(ids=("p1", "p2"), files=("/bin/sh",), claimed=(), **kw):
+    arts = [{"id": i} for i in ids] + [{"id": f"c{n}", "locations": [{"path": c}]} for n, c in enumerate(claimed)]
+    return {"schema": {"version": "16.1.13"}, "artifacts": arts,
+            "files": [{"id": f"f{n}", "location": {"path": f}} for n, f in enumerate(files)],
             "source": {"type": "image", "metadata": meta(**kw)}}
 
 
@@ -369,3 +371,75 @@ def test_cli_image_binding_and_coverage(tmp_path):
     assert vg.main([f"--image={REF}={tmp_path / 'nope.json'}={rp}"] + common) == 2
     assert vg.main([f"--image={REF}={sb}"] + common) == 2
     assert vg.main([f"--image={REF}={rp}={sb}"] + common) == 2  # swapped SBOM and report
+
+
+# ---- browser binaries Syft does not catalog (syft#5600: Chrome >= 153 is invisible to it) -----------------------
+
+CHROME = "/ms-playwright/chromium-1259/chrome-linux64/chrome"
+SHELL = "/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux64/chrome-headless-shell"
+CPE160 = "cpe:2.3:a:google:chrome:160.0.8195.19:*:*:*:*:*:*:*"
+
+
+def cpe_report(cpe=CPE160, *matches):
+    r = report(*matches)
+    r["source"] = {"type": "cpe", "target": cpe}
+    return r
+
+
+def test_uncataloged_chrome_is_a_gap_and_a_cataloged_one_is_not():
+    assert vg.binary_gaps(REF, sbom(files=("/bin/sh", CHROME, SHELL))) == {CHROME: ("google", "chrome"),
+                                                                           SHELL: ("google", "chrome")}
+    assert vg.binary_gaps(REF, sbom(files=(CHROME,), claimed=(CHROME,))) == {}
+    old = "/ms-playwright/chromium-1148/chrome-linux/chrome"  # the v1.49.1 layout, which Syft did catalog
+    assert vg.binary_gaps(REF, sbom(files=(old,))) == {old: ("google", "chrome")}
+    assert vg.binary_gaps(REF, sbom(files=("/usr/bin/chromedriver", "/x/chrome.sh"))) == {}
+
+
+def test_sbom_without_file_list_fails_closed():
+    with pytest.raises(vg.GateInputError, match="no file list"):
+        vg.binary_gaps(REF, sbom(files=()))
+
+
+@pytest.mark.parametrize("bad", [
+    {"source": {"type": "image", "target": {}}},                                      # not a CPE scan
+    {"source": {"type": "cpe", "target": "cpe:2.3:a:mozilla:firefox:162.0:*:*:*:*:*:*:*"}},   # another product
+    {"source": {"type": "cpe", "target": "cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*"}},      # no version
+    {"source": {"type": "cpe", "target": "cpe:2.3:a:google:chrome:latest:*:*:*:*:*:*:*"}},  # not numeric
+])
+def test_component_report_must_be_the_cpe_of_that_binary(bad):
+    with pytest.raises(vg.GateInputError):
+        vg.bind_component(REF, CHROME, {CHROME: ("google", "chrome")}, {**report(), **bad})
+
+
+def test_component_for_a_path_that_is_not_a_gap_is_refused():
+    with pytest.raises(vg.GateInputError, match="not an uncataloged"):
+        vg.bind_component(REF, "/usr/bin/other", {CHROME: ("google", "chrome")}, cpe_report())
+
+
+def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_path):
+    common = ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+              "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]
+    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", CHROME)))
+    rp = _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
+    clean = _write(tmp_path, "c0.json", cpe_report())
+    vuln = _write(tmp_path, "c1.json", cpe_report(CPE160, match("CVE-2026-9", "High", pkg="chrome", ver="160.0.8195.19")))
+    other = _write(tmp_path, "c2.json", cpe_report("cpe:2.3:a:mozilla:firefox:162.0:*:*:*:*:*:*:*"))
+    img = f"--image={REF}={sb}={rp}"
+    out = tmp_path / "sum.json"
+    assert vg.main([img] + common) == 2                                            # the gap is not covered
+    assert vg.main([img, f"--component={REF}={CHROME}={clean}", "--summary-json", str(out)] + common) == 0
+    comp = json.loads(out.read_text())["targets"][0]["components"]
+    assert comp == [{"path": CHROME, "cpe": CPE160, "report_sha256": vg.sha256_file(clean)}]
+    assert vg.main([img, f"--component={REF}={CHROME}={vuln}"] + common) == 1     # High with a fix: blocks
+    assert vg.main([img, f"--component={REF}={CHROME}={other}"] + common) == 2    # CPE of another product
+    assert vg.main([img, f"--component={REF}=/bin/sh={clean}"] + common) == 2     # not a gap
+    assert vg.main([img, f"--component=other@{IMG_ID}={CHROME}={clean}"] + common) == 2   # no such image
+    assert vg.main([img, f"--component={REF}={CHROME}={clean}", f"--component={REF}={CHROME}={clean}"] + common) == 2
+    assert vg.main([img, f"--component={REF}={CHROME}"] + common) == 2            # malformed spec
+
+
+def test_print_gaps_lists_uncovered_binaries(tmp_path, capsys):
+    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", SHELL, CHROME)))
+    assert vg.main(["--print-gaps", str(sb)]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"{CHROME} google chrome", f"{SHELL} google chrome"]
+    assert vg.main(["--print-gaps", str(_write(tmp_path, "n.json", sbom(files=())))]) == 2
