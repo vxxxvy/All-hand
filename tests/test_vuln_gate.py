@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -270,7 +271,19 @@ def test_ci_pins_the_scanners_by_checksum():
     for key in ("SYFT_VERSION", "SYFT_SHA256", "GRYPE_VERSION", "GRYPE_SHA256"):
         assert f"{key}:" in ci
     assert "python -m app.vuln_gate" in ci
-    assert "upload-artifact" not in ci.split("supply-chain:")[1], "detailed reports must not be published here"
+    job = ci.split("supply-chain:")[1]
+    # directive 5/9: the raw evidence is kept as a downloadable artifact bound to commit and run, also on failure.
+    # The repository is public, so the job must hold no secret that a log or report could carry into the artifact.
+    assert "secrets." not in job, "the supply-chain job publishes its evidence: it must not see any secret"
+    up = job.split("uses: actions/upload-artifact@")
+    assert len(up) == 2, "exactly one evidence upload"
+    assert re.match(r"[0-9a-f]{40} ", up[1]), "upload-artifact pinned by full commit SHA"
+    step = up[0].rsplit("- name:", 1)[1] + up[1].split("\n      - ", 1)[0]
+    assert "if: always()" in step
+    assert "name: supply-chain-evidence-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}" in step
+    for pat in ("/sc/*.json", "/sc/*.log", "if-no-files-found: error"):
+        assert pat in step
+    assert "run-manifest.json" in job and "not a signature" in job
 
 
 # The weak check that lived here (only "", .py, .sh, .yml, .yaml; tests/ skipped) is replaced by

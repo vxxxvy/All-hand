@@ -82,6 +82,58 @@ Results:
 The final image runs `run.py check` for `/usr/local/bin/gawk` (`5.4.2` and `5.4.2-gnu`) and for `/usr/bin/awk`, with
 the shipped libraries. The corpus is bind-mounted and is not left in the image.
 
+## Persistent memory (PMA): unavailable in the sandbox (owner decision, directive 8.2)
+
+Status: gawk's persistent memory (`GAWK_PERSIST_FILE`) is **not offered** by agos-sandbox. It is not advertised as a
+sandbox capability. The binary, its PMA code and the separate CI test stay; no seccomp profile is widened.
+
+### The exact syscall
+
+`posix/gawkmisc.c`, `os_disable_aslr()` in gawk 5.4.2: when `GAWK_PERSIST_FILE` is set and
+`GAWK_PMA_REINCARNATION` is not, gawk sets `GAWK_PMA_REINCARNATION=true`, calls
+`personality(PER_LINUX | ADDR_NO_RANDOMIZE)`, that is `personality(0x0040000)`, and then `execv("/proc/self/exe")`.
+If the call fails it prints `warning: personality: Operation not permitted` and **execs anyway**. Docker's default
+seccomp profile allows `personality` only for a few fixed values (0x0, 0x8, 0x20000, 0x20008, 0xffffffff), not 0x0040000
+(https://github.com/moby/profiles/blob/main/seccomp/default.json, checked 2026-12-16).
+Without the personality call the code runs with ASLR on.
+
+### Measured (2026-12-16)
+
+| Binary | personality denied | Result on the second run of the same heap file |
+|---|---|---|
+| GNU 5.4.2 as shipped (PIE) | yes (LD_PRELOAD stub returning EPERM, locally; Docker default seccomp in CI) | **SIGSEGV** (rc 139) |
+| GNU 5.4.2 rebuilt non-PIE (`-fno-pie -no-pie`), local experiment only | yes (same stub) | works (3/3 runs) |
+| Debian 5.2.1 (`1:5.2.1-2+b1`, shipped before) | not called: 5.2.1 has no `os_disable_aslr` | works (local, ASLR on, `randomize_va_space=2`) |
+
+So this is a behaviour change from 5.2.1, not a pre-existing limit: 5.2.1's PMA worked without the syscall, 5.4.2's
+crashes without it. The CI step "study: gawk persistent memory under Docker's default seccomp profile" measures both
+binaries under the real default profile on every run (`pma-study.json` in the evidence artifact). It never changes the
+gate result.
+
+### Threat analysis of allowing personality(0x0040000)
+
+What it grants: the process (and what it execs) runs with ASLR off. That is exactly a weaker mitigation for the
+untrusted code the sandbox runs: addresses of the binary, libraries, stack and heap become predictable, which makes
+memory-corruption exploits (gawk has had them: CVE-2026-40467/-40468/-40469) much easier. The personality is inherited
+across `fork`/`exec`, so any job could call it once and run every later program without ASLR, not only gawk.
+Seccomp rules are per value, so an allow rule could be limited to 0x0040000 (no `READ_IMPLIES_EXEC`, no other flag);
+it would still disable ASLR for the whole job. No kernel privilege, capability or namespace escape is involved, and
+the jail's rlimits, uid separation and no-network stay. The cost is defence in depth, not isolation.
+
+Alternatives, none applied (each needs the owner):
+
+1. Keep as is (decided): PMA unavailable; a job that sets `GAWK_PERSIST_FILE` gets a crash on reuse of the file.
+2. Non-PIE gawk: works without the syscall in the local test, but the gawk binary itself loses ASLR for its code,
+   for every job, PMA or not. Weaker than option 3 for the common case.
+3. Seccomp allow for 0x0040000 only: ASLR off only for jobs that ask, but any job can ask.
+4. Unset `GAWK_PERSIST_FILE` in the jail's environment so the crash path is never reached: a capability restriction,
+   needs owner approval (section 6).
+
+No new seccomp profile is added to the repository or the runtime. The only non-default profile used anywhere is
+`seccomp=unconfined` for the one CI test container of the shipped binary (no network, no capabilities, read-only,
+nobody), kept as decided. The runtime seccomp profile of the production sandbox container is defined on the server,
+not in this repository: it is UNVERIFIED here and is assumed to be Docker's default.
+
 ## Closure evidence (to be filled from CI of the final SHA)
 
 | Condition | Evidence |

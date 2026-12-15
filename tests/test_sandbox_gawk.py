@@ -65,3 +65,19 @@ def test_compat_corpus_differences_are_only_the_reviewed_ones():
         if case in new:
             assert new[case]["exit"] == 0 and old[case] == new[case]
     assert new["mpfr-bignum"]["stdout"].startswith("1267650600228229401496703205376\n")
+
+
+def test_pma_stays_unavailable_without_a_new_seccomp_profile():
+    """Owner decision (directive 8.2): no seccomp widening. The only non-default profile anywhere is `unconfined` for
+    the CI test container of the shipped binary; the study runs on Docker's default profile; the doc says PMA is not
+    offered and names the exact syscall."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert re.findall(r"seccomp=(\S+)", ci) == ["unconfined"]
+    tracked = [p for p in ROOT.rglob("*.json") if ".git" not in p.parts and "node_modules" not in p.parts]
+    assert not [p for p in tracked if '"defaultAction"' in p.read_text(encoding="utf-8", errors="replace")], \
+        "no seccomp profile may be added without the owner's explicit approval"
+    study = ci.split("study: gawk persistent memory under Docker's default seccomp profile")[1].split("\n      - ")[0]
+    assert "if: always()" in study and "--security-opt" not in study
+    assert "gawk=1:5.2.1-2+b1" in study
+    doc = (ROOT / "docs/security/SANDBOX_GAWK.md").read_text(encoding="utf-8")
+    assert "**not offered**" in doc and "personality(0x0040000)" in doc

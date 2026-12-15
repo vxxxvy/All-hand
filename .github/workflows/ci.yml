@@ -321,3 +321,78 @@ jobs:
             echo ""; echo "grype db built: $(python -c "import json;print(json.load(open('db-status.json'))['built'])")"
           } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
+      # Measurement only (directive 8.2): does gawk's persistent memory work under Docker's DEFAULT seccomp profile, for
+      # the shipped gawk 5.4.2 and for Debian's gawk 5.2.1 (the version the image shipped before)? 5.4.x calls
+      # personality(PER_LINUX|ADDR_NO_RANDOMIZE) = personality(0x0040000) and re-execs itself; 5.2.1 never calls it.
+      # The reference container installs Debian gawk from the same snapshot inside the already-built all-hand image
+      # (no new image reference). It never changes the gate result (it runs after the gate, which already decided) and its
+      # outcome is kept as pma-study.json in the evidence artifact. No profile other than Docker's default is used.
+      - name: "study: gawk persistent memory under Docker's default seccomp profile (5.4.2 shipped vs Debian 5.2.1)"
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc"
+          docker run --name pma521 --user 0 --entrypoint sh all-hand -c \
+            'apt-get update -qq && apt-get install -y -qq --no-install-recommends gawk=1:5.2.1-2+b1 >/dev/null && dpkg-query -W gawk'
+          docker commit pma521 pma-ref-gawk521 > /dev/null && docker rm pma521 > /dev/null
+          opts=(--rm --network none --cap-drop ALL --read-only --tmpfs /tmp --user 65534:65534
+                -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat/pma_check.sh:/pma_check.sh:ro" --entrypoint sh)
+          # the PMA outcome is the measurement (recorded, not a failure); a setup error above still fails the step
+          if docker run "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk > pma.gawk542.default.log 2>&1
+          then a=pass; else a="fail rc=$?"; fi
+          if docker run "${opts[@]}" pma-ref-gawk521 /pma_check.sh /usr/bin/gawk > pma.gawk521.default.log 2>&1
+          then b=pass; else b="fail rc=$?"; fi
+          python - "$a" "$b" <<'PY'
+          import json, os, sys
+          json.dump({"schema": "agos.pma-study/v1", "commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+                     "seccomp": "docker default", "syscall": "personality(PER_LINUX|ADDR_NO_RANDOMIZE=0x0040000)",
+                     "gawk_5.4.2_shipped": sys.argv[1], "gawk_5.2.1_debian": sys.argv[2]},
+                    open("pma-study.json", "w"), indent=2, sort_keys=True)
+          PY
+          cat pma-study.json; tail -n 5 pma.*.log
+          { echo ""; echo "PMA study (default seccomp): 5.4.2 shipped: $a; Debian 5.2.1: $b"; } >> "$GITHUB_STEP_SUMMARY"
+      # Evidence retention (directive 5, 9): the raw SBOMs, every Grype report (SBOM, direct, component, canary), the
+      # component evidence, db-status.json, the gate summaries and the build logs are kept as one downloadable
+      # artifact named after commit + run, with run-manifest.json (commit, run, attempt, time, tool versions, image
+      # ids, sha256 of every file). Residual risk: this is not a signature; a step of this same job could forge
+      # files before upload. It binds evidence to the run, nothing more.
+      - name: evidence manifest (commit, run, image ids, sha256 of every file)
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc" 2>/dev/null || { echo "no evidence directory"; exit 0; }
+          ids=$(for n in all-hand agos-sandbox agos-browser agos-offsite; do
+                  echo "$n $(docker image inspect --format '{{.Id}}' "$n" 2>/dev/null || echo missing)"; done)
+          python - "$ids" <<'PY'
+          import datetime, hashlib, json, os, sys
+          files = {}
+          for f in sorted(os.listdir(".")):
+              if os.path.isfile(f) and f != "run-manifest.json":
+                  files[f] = hashlib.sha256(open(f, "rb").read()).hexdigest()
+          refs = open("images.txt").read().split() if os.path.exists("images.txt") else []
+          json.dump({"schema": "agos.supply-chain-evidence/v1", "commit": os.environ["GITHUB_SHA"],
+                     "ref": os.environ.get("GITHUB_REF", ""), "run_id": os.environ["GITHUB_RUN_ID"],
+                     "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "workflow": os.environ["GITHUB_WORKFLOW"],
+                     "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                     "syft": os.environ["SYFT_VERSION"], "grype": os.environ["GRYPE_VERSION"],
+                     "registry_images": {f"img{i}": r for i, r in enumerate(refs, 1)},
+                     "built_images": dict(l.split(" ", 1) for l in sys.argv[1].splitlines() if l),
+                     "files_sha256": files, "note": "bound to this run; not a signature"},
+                    open("run-manifest.json", "w"), indent=2, sort_keys=True)
+          print(len(files), "files")
+          PY
+      - name: keep the evidence (downloadable artifact)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: supply-chain-evidence-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sc/*.json
+            ${{ runner.temp }}/sc/*.md
+            ${{ runner.temp }}/sc/*.log
+            ${{ runner.temp }}/sc/*.gaps
+            ${{ runner.temp }}/sc/*.txt
+            ${{ runner.temp }}/sc/images.args
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 9
