@@ -109,6 +109,12 @@ Local run (before this policy) and CI run 49089664119, job `supply-chain`, commi
 
 Total blocking: 2998. Most of them sit in the playwright base image, which is a two-year-old release (v1.49.1).
 
+2026-12-15: the playwright base moves to `v1.66.0-noble@sha256:3bf4f79e...` (Chromium 160.0.8195.19, Firefox 162.0,
+WebKit 27.2). Measured locally with the same pinned tools (Grype DB 2026-12-15T06:25Z): v1.49.1 had 2770 blocking
+matches (2757 unique ids, 13 KEV); v1.66.0 has 0 blocking (Critical 0, High 7 without a fix, Medium 2574, Low 52),
+counting the Chromium binaries Syft does not catalog through the component check of section 1. The CI run of the
+upgrade PR is the evidence that counts; this local figure is not.
+
 The image failures are real and are **not** waived: no exception was created, because only the owner can approve
 one. Remediation options (owner decision): move to newer base digests / newer distribution releases, rebuild with
 the distribution's security updates, or approve time-bound exceptions entry by entry.

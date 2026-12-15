@@ -1,6 +1,6 @@
 # AGOS Browser Worker
 
-A real headless Chromium (Playwright 1.49.1) behind one signed endpoint. It runs as its own container next to the
+A real headless Chromium (Playwright 1.66.0, Chromium 160) behind one signed endpoint. It runs as its own container next to the
 app. The app (`app/research/browser.py`, `app/tools.py::fetch_raw`) calls it only when the plain HTTP reader could not
 read a page (JavaScript shell, 202/403/429/503, timeout, network error).
 
