@@ -1,0 +1,209 @@
+"""app/image_inventory.py: every image the repository uses is a scan target, and every target is used.
+
+Covers docs/readiness/BASELINE.md findings 5.1 (MinIO outside the scan, orphan/removed targets, built images not
+scanned) and 5.2 (references in JSON/TOML and under tests/ escaped the old check). Each mutation below was shown in
+the baseline to pass the old test; here it must fail.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from app import image_inventory as ii
+
+ROOT = Path(__file__).resolve().parents[1]
+D1 = "a" * 64
+UNREG = f"evil.example/unregistered:1@sha256:{D1}"
+
+
+# ---- the committed repository ---------------------------------------------------------------------
+
+def test_repository_inventory_is_clean():
+    assert ii.check(ROOT) == []
+
+
+def test_cli_exit_code_on_the_repository():
+    r = subprocess.run(["python", "-m", "app.image_inventory"], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+def test_baseline_gaps_are_now_targets():
+    data = ii.load_targets(ROOT)
+    refs = {t["ref"].split("@")[0] for t in data["registry_images"]}
+    assert {"pgsty/minio:latest", "atmoz/sftp"} <= refs  # used by workflow offsite-backup
+    assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite"}
+
+
+def test_every_built_image_is_built_in_ci():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    sc = ci.split("\n  supply-chain:")[1]
+    assert '["built_images"]' in sc and "--require-targets" in sc and "python -m app.image_inventory" in sc
+    assert 'grype "sbom:' in sc and "syft scan" in sc
+
+
+# ---- a scratch copy of the repository to mutate ----------------------------------------------------
+
+@pytest.fixture()
+def repo(tmp_path):
+    """A copy of only the files that matter (no .git: every file is scanned)."""
+    dst = tmp_path / "r"
+    data = ii.load_targets(ROOT)
+    files = {ii.TARGETS_FILE}
+    for t in data["registry_images"]:
+        files |= set(t["consumers"])
+    for b in data["built_images"]:
+        files.add((Path(b["context"]) / b["dockerfile"]).as_posix())
+    for f in files:
+        (dst / f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / f, dst / f)
+    assert ii.check(dst) == []
+    return dst
+
+
+def _targets(repo: Path) -> dict:
+    return json.loads((repo / ii.TARGETS_FILE).read_text())
+
+
+def _write_targets(repo: Path, data: dict) -> None:
+    (repo / ii.TARGETS_FILE).write_text(json.dumps(data, indent=2))
+
+
+@pytest.mark.parametrize("name,content", [
+    ("cfg/x.json", json.dumps({"services": {"a": {"image": UNREG}}})),
+    ("cfg/X.JSON", json.dumps([UNREG])),
+    ("cfg/x.toml", f'[svc]\nimage = "{UNREG}"\n'),
+    ("cfg/x.toml.TOML", f"image = '{UNREG}'\n"),
+    ("cfg/x.yaml", f"services:\n  a:\n    image: \"{UNREG}\"\n"),
+    ("cfg/x.yml", f"- {UNREG}\n"),
+    ("compose.YML", f"x:\n  image: {UNREG} # trailing comment\n"),
+    ("tests/integration/x.sh", f'IMG="${{IMG:-{UNREG}}}"\n'),
+    ("deploy/x/Dockerfile", f"FROM {UNREG}\n"),
+    ("deploy/x/Dockerfile.prod", f"FROM --platform=linux/amd64 {UNREG} AS b\n"),
+    ("app/x.py", f'IMAGE = "{UNREG}"\n'),
+    ("x.cfg", f"image={UNREG}\n"),
+    ("cfg/bad.json", '{"image": "' + UNREG + '",}'),  # unparseable JSON: raw text is searched, not skipped
+    ("cfg/bad.toml", f'image = "{UNREG}\n'),
+])
+def test_unregistered_reference_in_any_format_fails(repo, name, content):
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(content)
+    errors = ii.check(repo)
+    assert any(e.startswith(f"missing: {UNREG}") for e in errors), errors
+
+
+@pytest.mark.parametrize("name,content", [
+    ("cfg/x.toml", f'# image = "{UNREG}"\nother = 1\n'),
+    ("cfg/x.yaml", f"# image: {UNREG}\nother: 1\n"),
+    ("x.sh", f"  # docker run {UNREG}\necho ok\n"),
+    ("deploy/x/Dockerfile", f"# FROM {UNREG}\nFROM scratch\n"),
+    ("x.json", json.dumps({"image": "alpine:3.22"})),  # no digest: not a pinned reference (test_image_pins covers tags)
+])
+def test_comments_and_unpinned_strings_are_not_references(repo, name, content):
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(content)
+    assert ii.check(repo) == []
+
+
+def test_binary_files_are_skipped(repo):
+    (repo / "blob.bin").write_bytes(b"\0" + UNREG.encode())
+    assert ii.check(repo) == []
+
+
+def test_orphan_target_fails(repo):
+    data = _targets(repo)
+    data["registry_images"].append({"ref": UNREG, "roles": ["direct"], "consumers": ["nowhere.sh"], "why": "test"})
+    _write_targets(repo, data)
+    assert any(e.startswith(f"orphan: {UNREG}") for e in ii.check(repo))
+
+
+def test_removing_a_target_still_used_fails(repo):
+    data = _targets(repo)
+    minio = next(t for t in data["registry_images"] if t["ref"].startswith("pgsty/minio"))
+    data["registry_images"].remove(minio)
+    _write_targets(repo, data)
+    assert any(e.startswith(f"missing: {minio['ref']}") for e in ii.check(repo))
+
+
+def test_removing_a_base_target_because_a_derived_image_was_updated_fails(repo):
+    data = _targets(repo)
+    py = next(t for t in data["registry_images"] if t["ref"].startswith("python:3.12-slim"))
+    data["registry_images"].remove(py)
+    _write_targets(repo, data)
+    errors = ii.check(repo)
+    assert any(e.startswith("missing: python:3.12-slim") for e in errors)
+    assert any("FROM python:3.12-slim" in e and "not a digest-pinned scan target" in e for e in errors)
+
+
+def test_changed_digest_in_a_consumer_fails(repo):
+    df = repo / "deploy/offsite/Dockerfile"
+    text = df.read_text()
+    old = next(t["ref"] for t in _targets(repo)["registry_images"] if t["ref"].startswith("alpine:"))
+    df.write_text(text.replace(old, old[:-1] + ("0" if old[-1] != "0" else "1")))
+    errors = ii.check(repo)
+    assert any(e.startswith("missing: alpine:3.22@") for e in errors)
+
+
+def test_new_consumer_must_be_declared(repo):
+    (repo / "deploy/new.sh").write_text("docker run " + _targets(repo)["registry_images"][0]["ref"] + "\n")
+    assert any(e.startswith("consumers:") for e in ii.check(repo))
+
+
+def test_removed_consumer_must_be_recorded(repo):
+    (repo / "deploy/restore-check.sh").write_text("#!/bin/sh\necho moved\n")
+    errors = ii.check(repo)
+    assert any(e.startswith("consumers: pgvector/pgvector") for e in errors), errors
+
+
+def test_built_image_without_dockerfile_fails(repo):
+    data = _targets(repo)
+    data["built_images"].append({"name": "ghost", "context": "ghost", "dockerfile": "Dockerfile", "build_args": []})
+    _write_targets(repo, data)
+    assert any(e.startswith("built: ghost has no Dockerfile") for e in ii.check(repo))
+
+
+def test_base_role_must_match_a_dockerfile(repo):
+    data = _targets(repo)
+    vault = next(t for t in data["registry_images"] if t["ref"].startswith("hashicorp/vault"))
+    vault["roles"] = ["base"]
+    _write_targets(repo, data)
+    assert any(e.startswith("roles: hashicorp/vault") for e in ii.check(repo))
+
+
+def test_multistage_internal_stage_is_not_an_image():
+    assert ii.dockerfile_bases("FROM python:3@sha256:" + D1 + " AS build\nFROM build\nFROM scratch\n") == \
+        ["python:3@sha256:" + D1]
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.pop("schema"),
+    lambda d: d["registry_images"].append({"ref": "alpine:3.22", "roles": ["base"], "consumers": ["x"], "why": "x"}),
+    lambda d: d["registry_images"][0].update(roles=[]),
+    lambda d: d["registry_images"][0].update(roles=["final"]),
+    lambda d: d["registry_images"][0].update(why=" "),
+    lambda d: d["registry_images"][0].update(consumers=[]),
+    lambda d: d["registry_images"].append(dict(d["registry_images"][0])),
+    lambda d: d["built_images"].append({"name": "x"}),
+    lambda d: d["reference_scan"]["exclude"].append({"glob": "tests/**"}),  # an exclusion needs a reason
+])
+def test_malformed_targets_file_fails_closed(repo, mutate):
+    data = _targets(repo)
+    mutate(data)
+    _write_targets(repo, data)
+    with pytest.raises(ii.InventoryError):
+        ii.check(repo)
+    assert ii.main([str(repo)]) == 2
+
+
+def test_documented_exclusion_hides_only_its_glob(repo):
+    data = _targets(repo)
+    data["reference_scan"]["exclude"] = [{"glob": "vendor/**", "why": "third-party snapshot, never built or run"}]
+    _write_targets(repo, data)
+    (repo / "vendor/a").mkdir(parents=True)
+    (repo / "vendor/a/x.json").write_text(json.dumps({"image": UNREG}))
+    assert ii.check(repo) == []
+    (repo / "vendorx.json").write_text(json.dumps({"image": UNREG}))
+    assert any(e.startswith("missing:") for e in ii.check(repo))

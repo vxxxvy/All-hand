@@ -158,13 +158,17 @@ jobs:
             ./"$t" version | grep -E "^Version:\s+${!v}$"
             echo "$RUNNER_TEMP/$t" >> "$GITHUB_PATH"
           done
+      - name: every image the repository uses is a scan target (python -m app.image_inventory)
+        run: |
+          pip install -q pyyaml==6.0.5
+          python -m app.image_inventory
       - name: SBOM of the source dependencies (CycloneDX JSON)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/sc"
           syft scan dir:. -q --exclude './.git/**' --exclude './ui/node_modules/**' \
             -o cyclonedx-json="$RUNNER_TEMP/sc/source.cdx.json"
-      - name: scan the source SBOM and the digest-pinned images
+      - name: per-image SBOM, then scan of that SBOM (registry images, by digest)
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/sc"
@@ -173,33 +177,53 @@ jobs:
           grype "sbom:source.cdx.json" -q -o json > source.grype.json
           python - <<'PY' "$GITHUB_WORKSPACE/security/scan-targets.json" > images.txt
           import json, sys
-          print("\n".join(json.load(open(sys.argv[1]))["registry_images"]))
+          print("\n".join(t["ref"] for t in json.load(open(sys.argv[1]))["registry_images"]))
           PY
-          i=0; : > targets.txt
+          i=0; : > images.args
           while read -r img; do
             i=$((i+1))
-            grype "registry:${img}" --platform linux/amd64 -q -o json > "img${i}.grype.json"
-            echo "--target ${img}=image=$RUNNER_TEMP/sc/img${i}.grype.json" >> targets.txt
+            syft scan "registry:${img}" --platform linux/amd64 -q -o syft-json="img${i}.syft.json"
+            grype "sbom:img${i}.syft.json" -q -o json > "img${i}.grype.json"
+            grype "registry:${img}" --platform linux/amd64 -q -o json > "img${i}.direct.json"
+            echo "--image ${img}=$RUNNER_TEMP/sc/img${i}.syft.json=$RUNNER_TEMP/sc/img${i}.grype.json=$RUNNER_TEMP/sc/img${i}.direct.json" >> images.args
           done < images.txt
-      - name: scan the images this repository builds (bound to the local image id)
+      - name: build every image this repository declares, SBOM bound to the local image id
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/sc"
-          docker build -q --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand "$GITHUB_WORKSPACE" >/dev/null
-          docker build -q -t agos-sandbox "$GITHUB_WORKSPACE/sandbox_worker" >/dev/null
-          for b in all-hand agos-sandbox; do
-            id=$(docker image inspect --format '{{.Id}}' "$b")
-            grype "docker:$b" -q -o json > "$b.grype.json"
-            echo "--target ${b}@${id}=image=$RUNNER_TEMP/sc/$b.grype.json" >> targets.txt
-          done
+          python - <<'PY' "$GITHUB_WORKSPACE/security/scan-targets.json" > built.txt
+          import json, sys
+          for b in json.load(open(sys.argv[1]))["built_images"]:
+              print(b["name"], b["context"], b["dockerfile"], " ".join(b["build_args"]) or "-")
+          PY
+          while read -r name ctx df bargs; do
+            extra=()
+            if [ "$bargs" != "-" ]; then
+              for a in $bargs; do
+                case "$a" in AGOS_BUILD_COMMIT) extra+=(--build-arg "AGOS_BUILD_COMMIT=${{ github.sha }}");;
+                  *) echo "unknown build arg $a" >&2; exit 2;; esac
+              done
+            fi
+            docker build -q "${extra[@]}" -t "$name" -f "$GITHUB_WORKSPACE/$ctx/$df" "$GITHUB_WORKSPACE/$ctx" >/dev/null
+            id=$(docker image inspect --format '{{.Id}}' "$name")
+            syft scan "docker:$name" -q -o syft-json="$name.syft.json"
+            grype "sbom:$name.syft.json" -q -o json > "$name.grype.json"
+            grype "docker:$name" -q -o json > "$name.direct.json"
+            echo "--image ${name}@${id}=$RUNNER_TEMP/sc/$name.syft.json=$RUNNER_TEMP/sc/$name.grype.json=$RUNNER_TEMP/sc/$name.direct.json" >> images.args
+          done < built.txt
       - name: deterministic Critical/High gate (python -m app.vuln_gate)
         run: |
           set -euo pipefail
           python -m app.vuln_gate --commit "${{ github.sha }}" \
+            --require-targets "$GITHUB_WORKSPACE/security/scan-targets.json" \
             --target "source@${{ github.sha }}=source=$RUNNER_TEMP/sc/source.grype.json" \
-            $(cat "$RUNNER_TEMP/sc/targets.txt") \
+            $(cat "$RUNNER_TEMP/sc/images.args") \
             --summary-json "$RUNNER_TEMP/sc/summary.json" --summary-md "$RUNNER_TEMP/sc/summary.md" \
             && rc=0 || rc=$?
           if [ -f "$RUNNER_TEMP/sc/summary.md" ]; then cat "$RUNNER_TEMP/sc/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
-          echo "sbom sha256: $(sha256sum "$RUNNER_TEMP/sc/source.cdx.json" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""; echo "| SBOM | sha256 |"; echo "|---|---|"
+            cd "$RUNNER_TEMP/sc"; for f in source.cdx.json *.syft.json; do echo "| \`$f\` | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"; done
+            echo ""; echo "grype db built: $(python -c "import json;print(json.load(open('db-status.json'))['built'])")"
+          } >> "$GITHUB_STEP_SUMMARY"
           exit $rc

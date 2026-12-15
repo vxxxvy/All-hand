@@ -164,7 +164,8 @@ def test_cli_exit_codes_and_summary_binding(tmp_path):
     s = json.loads(out.read_text())
     assert s["commit"] == "abc123" and s["targets"][0]["report_sha256"] == vg.sha256_file(ok)
     assert s["targets"][0]["scanner"] == {"name": "grype", "version": "0.122.1", "db_built": "2026-12-12T00:00:00Z"}
-    assert vg.main(["--target", f"img=image={bad}"] + common) == 1
+    assert vg.main(["--target", f"src=source={bad}"] + common) == 1
+    assert vg.main(["--target", f"img=image={bad}"] + common) == 2  # images must come with their SBOM (--image)
     assert vg.main(["--target", "nonsense"] + common) == 2
     assert vg.main(common) == 2
 
@@ -195,13 +196,123 @@ def test_ci_pins_the_scanners_by_checksum():
     assert "upload-artifact" not in ci.split("supply-chain:")[1], "detailed reports must not be published here"
 
 
-def test_every_pinned_image_is_a_scan_target():
-    import re
-    targets = set(json.loads((ROOT / "security/scan-targets.json").read_text())["registry_images"])
-    ref = re.compile(r"([a-z0-9][\w./-]*(?::[\w.-]+)?@sha256:[0-9a-f]{64})")
-    files = [p for p in ROOT.rglob("*") if p.is_file() and p.suffix in {"", ".py", ".sh", ".yml", ".yaml"}
-             and not {"node_modules", ".git", "tests", "docs", "web"} & set(p.parts)
-             and (p.name.startswith("Dockerfile") or p.suffix)]
-    used = {m for p in files for m in ref.findall(p.read_text(errors="ignore"))}
-    assert used, "expected digest-pinned images in the repository"
-    assert used <= targets, f"pinned images missing from security/scan-targets.json: {sorted(used - targets)}"
+# The weak check that lived here (only "", .py, .sh, .yml, .yaml; tests/ skipped) is replaced by
+# app/image_inventory.py + tests/test_image_inventory.py (docs/readiness/BASELINE.md findings 5.1, 5.2).
+
+
+# ---- image binding: SBOM <-> report <-> digest (BASELINE 5.1) --------------------------------------
+
+IMG_ID = "sha256:" + "1" * 64
+MAN = "sha256:" + "2" * 64
+REPO_D = "3" * 64
+REF = f"alpine:3.22@sha256:{REPO_D}"
+
+
+def meta(image_id=IMG_ID, repo=REPO_D, man=MAN):
+    return {"imageID": image_id, "manifestDigest": man, "repoDigests": [f"index.docker.io/library/alpine@sha256:{repo}"]}
+
+
+def sbom(ids=("p1", "p2"), **kw):
+    return {"schema": {"version": "16.1.13"}, "artifacts": [{"id": i} for i in ids],
+            "source": {"type": "image", "metadata": meta(**kw)}}
+
+
+def img_report(*matches, **kw):
+    r = report(*matches)
+    r["source"] = {"type": "image", "target": meta(**kw)}
+    return r
+
+
+def amatch(vid, sev, aid="p1", **kw):
+    m = match(vid, sev, **kw)
+    m["artifact"]["id"] = aid
+    return m
+
+
+def test_bound_image_passes_binding():
+    b = vg.bind_image(REF, sbom(), img_report(amatch("CVE-1", "Medium")))
+    assert b["imageID"] == IMG_ID and b["repoDigests"][0].endswith(REPO_D)
+
+
+def test_built_image_binds_by_image_id():
+    vg.bind_image(f"all-hand@{IMG_ID}", sbom(), img_report())
+    with pytest.raises(vg.GateInputError, match="digest mismatch"):
+        vg.bind_image("all-hand@sha256:" + "9" * 64, sbom(), img_report())
+
+
+@pytest.mark.parametrize("name", ["alpine:3.22", "alpine@sha256:abc", f"alpine:3.22@sha512:{REPO_D}"])
+def test_tag_or_malformed_digest_is_refused(name):
+    with pytest.raises(vg.GateInputError):
+        vg.bind_image(name, sbom(), img_report())
+
+
+def test_substituted_digest_is_refused():
+    with pytest.raises(vg.GateInputError, match="digest mismatch"):
+        vg.bind_image(f"alpine:3.22@sha256:{'4' * 64}", sbom(), img_report())
+
+
+def test_sbom_of_another_image_is_refused():
+    with pytest.raises(vg.GateInputError, match="digest mismatch"):
+        vg.bind_image(REF, sbom(repo="5" * 64, image_id="sha256:" + "5" * 64), img_report())
+
+
+def test_report_of_another_image_is_refused():
+    with pytest.raises(vg.GateInputError, match="another image"):
+        vg.bind_image(REF, sbom(), img_report(image_id="sha256:" + "6" * 64))
+    with pytest.raises(vg.GateInputError, match="another image"):
+        vg.bind_image(REF, sbom(), img_report(man="sha256:" + "7" * 64))
+
+
+def test_report_not_derived_from_this_sbom_is_refused():
+    with pytest.raises(vg.GateInputError, match="not in the SBOM"):
+        vg.bind_image(REF, sbom(ids=("p1",)), img_report(amatch("CVE-1", "High", aid="zz")))
+
+
+@pytest.mark.parametrize("bad", [{}, {"source": {"type": "directory"}}, {"source": {"type": "image", "metadata": {}}},
+                                 {"artifacts": [], "source": {"type": "image", "metadata": meta()}}])
+def test_missing_or_broken_sbom_is_refused(bad):
+    with pytest.raises(vg.GateInputError):
+        vg.bind_image(REF, bad, img_report())
+
+
+def test_direct_scan_must_not_find_more_than_the_sbom_scan():
+    rep = img_report(amatch("CVE-1", "High"))
+    vg.bind_image(REF, sbom(), rep, img_report(amatch("CVE-1", "High")))
+    with pytest.raises(vg.GateInputError, match="SBOM scan missed"):
+        vg.bind_image(REF, sbom(), rep, img_report(amatch("CVE-1", "High"), amatch("CVE-2", "Critical")))
+    with pytest.raises(vg.GateInputError, match="another image"):
+        vg.bind_image(REF, sbom(), rep, img_report(image_id="sha256:" + "8" * 64))
+
+
+def _write(tmp_path, name, obj):
+    p = tmp_path / name
+    p.write_text(json.dumps(obj))
+    return p
+
+
+def _targets_file(tmp_path, regs=(REF,), built=("all-hand",)):
+    return _write(tmp_path, "t.json", {"registry_images": [{"ref": r} for r in regs],
+                                       "built_images": [{"name": b} for b in built]})
+
+
+def test_cli_image_binding_and_coverage(tmp_path):
+    common = ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+              "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]
+    sb, rp = _write(tmp_path, "s.json", sbom()), _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
+    crit = _write(tmp_path, "c.json", img_report(amatch("CVE-1", "Critical")))
+    reg, built = f"--image={REF}={sb}={rp}", f"--image=all-hand@{IMG_ID}={sb}={rp}"
+    out = tmp_path / "sum.json"
+    tf = _targets_file(tmp_path)
+    assert vg.main([reg, built, "--require-targets", str(tf), "--summary-json", str(out)] + common) == 0
+    s = json.loads(out.read_text())
+    t = s["targets"][0]
+    assert t["sbom_sha256"] == vg.sha256_file(sb) and t["report_sha256"] == vg.sha256_file(rp)
+    assert t["binding"]["imageID"] == IMG_ID and t["direct_checked"] is False
+    assert vg.main([f"--image={REF}={sb}={crit}", built, "--require-targets", str(tf)] + common) == 1
+    # a missing target, an undeclared built image, a duplicate, a missing SBOM file: all fail closed
+    assert vg.main([reg, "--require-targets", str(tf)] + common) == 2
+    assert vg.main([reg, built, f"--image=extra@{IMG_ID}={sb}={rp}", "--require-targets", str(tf)] + common) == 2
+    assert vg.main([reg, reg, built, "--require-targets", str(tf)] + common) == 2
+    assert vg.main([f"--image={REF}={tmp_path / 'nope.json'}={rp}"] + common) == 2
+    assert vg.main([f"--image={REF}={sb}"] + common) == 2
+    assert vg.main([f"--image={REF}={rp}={sb}"] + common) == 2  # swapped SBOM and report

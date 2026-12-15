@@ -1,11 +1,58 @@
 {
-  "_doc": "OCI images the supply-chain job scans by digest (docs/security/VULN_POLICY.md section 3). tests/test_vuln_gate.py fails if a digest-pinned image used by the repository is missing here, so a new image cannot escape the scan.",
+  "_doc": "Every OCI image the repository uses, scanned by digest from its own SBOM (docs/security/VULN_POLICY.md section 3). Policy: every registry image is its own scan target whatever its role (a base is scanned on its own AND through each image built on it), and every image built here is a target bound to its local image id. tests/test_image_inventory.py fails on a used image missing here, a target used nowhere, declared consumers that differ from the real uses, or a Dockerfile FROM that is not a base target.",
+  "schema": 2,
   "registry_images": [
-    "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
-    "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
-    "mcr.microsoft.com/playwright/python:v1.49.1-noble@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866",
-    "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
-    "hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569"
+    {
+      "ref": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+      "roles": ["base", "direct"],
+      "consumers": [".github/workflows/ci.yml", "Dockerfile", "app/toolsmith.py", "sandbox_worker/Dockerfile"],
+      "why": "base of all-hand and agos-sandbox; run directly by the toolsmith sandbox (app/toolsmith.py DEFAULT_IMAGE) and pulled in CI"
+    },
+    {
+      "ref": "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+      "roles": ["base", "direct"],
+      "consumers": ["deploy/offsite/Dockerfile", "tests/integration/offsite_roundtrip.sh"],
+      "why": "base of agos-offsite; run directly by the offsite-backup integration test"
+    },
+    {
+      "ref": "mcr.microsoft.com/playwright/python:v1.49.1-noble@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866",
+      "roles": ["base"],
+      "consumers": ["browser_worker/Dockerfile"],
+      "why": "base of agos-browser"
+    },
+    {
+      "ref": "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
+      "roles": ["direct"],
+      "consumers": ["deploy/restore-check.sh", "tests/integration/offsite_roundtrip.sh"],
+      "why": "restore drill and offsite round-trip database; production digest is UNVERIFIED (BASELINE 5.6)"
+    },
+    {
+      "ref": "hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569",
+      "roles": ["direct"],
+      "consumers": [".github/workflows/ci.yml"],
+      "why": "CI-only sandbox KMS (dev mode) for the key-authority tests"
+    },
+    {
+      "ref": "pgsty/minio:latest@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372",
+      "roles": ["direct"],
+      "consumers": ["tests/integration/offsite_roundtrip.sh"],
+      "why": "S3 endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan (BASELINE 5.1)"
+    },
+    {
+      "ref": "atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475",
+      "roles": ["direct"],
+      "consumers": ["tests/integration/offsite_roundtrip.sh"],
+      "why": "sftp endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan"
+    }
   ],
-  "built_images": ["all-hand", "agos-sandbox"]
+  "built_images": [
+    {"name": "all-hand", "context": ".", "dockerfile": "Dockerfile", "build_args": ["AGOS_BUILD_COMMIT"]},
+    {"name": "agos-sandbox", "context": "sandbox_worker", "dockerfile": "Dockerfile", "build_args": []},
+    {"name": "agos-browser", "context": "browser_worker", "dockerfile": "Dockerfile", "build_args": []},
+    {"name": "agos-offsite", "context": "deploy/offsite", "dockerfile": "Dockerfile", "build_args": []}
+  ],
+  "reference_scan": {
+    "_doc": "Files searched for image references: all Git-tracked and untracked-not-ignored files. Each exclusion must say why it cannot hold a used image.",
+    "exclude": []
+  }
 }

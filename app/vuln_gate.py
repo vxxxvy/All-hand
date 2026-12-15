@@ -17,6 +17,15 @@ Policy (VULN_POLICY.md section 2):
     ``security/vuln-approvers.json``, an approval reference, created <= today <= expires,
     and expires - created <= 90 days. Anything else is inactive and the finding blocks.
 
+Image binding (docs/readiness/BASELINE.md finding 5.1): an image target is given as
+``--image NAME=SBOM.syft.json=REPORT.grype.json[=DIRECT.grype.json]``. The verdict is taken from the report of the
+SBOM, and the gate refuses (exit 2) unless the SBOM is a Syft image SBOM whose digest is the one in NAME (registry
+images: ``repoDigests``; images built here, ``NAME=<name>@sha256:<image id>``: ``imageID``), the report describes the
+same image (same imageID, manifestDigest and repoDigests) and every matched package is one of the SBOM's packages.
+An optional direct scan of the same image must find nothing the SBOM report missed. With
+``--require-targets security/scan-targets.json`` every registry image and every built image listed there must be
+given exactly once, and nothing else.
+
 Exit codes: 0 = pass, 1 = blocking findings, 2 = invalid input (fail closed).
 """
 from __future__ import annotations
@@ -25,6 +34,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -134,6 +144,83 @@ def _matches(exc: dict, f: dict, target_name: str, kind: str) -> bool:
     return t in (None, "", kind, target_name)
 
 
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _image_meta(doc: dict, what: str) -> dict:
+    src = doc.get("source") if isinstance(doc, dict) else None
+    if not isinstance(src, dict) or src.get("type") != "image":
+        raise GateInputError(f"{what}: not an image document (source.type must be 'image')")
+    meta = src.get("metadata") if "metadata" in src else src.get("target")
+    if not isinstance(meta, dict):
+        raise GateInputError(f"{what}: image metadata missing")
+    out = {"imageID": meta.get("imageID"), "manifestDigest": meta.get("manifestDigest"),
+           "repoDigests": sorted(meta.get("repoDigests") or [])}
+    if not (isinstance(out["imageID"], str) and DIGEST.fullmatch(out["imageID"])):
+        raise GateInputError(f"{what}: imageID is not a sha256 digest")
+    return out
+
+
+def bind_image(name: str, sbom: dict, report: dict, direct: dict | None = None) -> dict:
+    """Prove that ``report`` is the scan of ``sbom`` and that both describe the image ``name``. Returns the binding."""
+    if "@sha256:" not in name or not DIGEST.fullmatch(name.rsplit("@", 1)[1]):
+        raise GateInputError(f"image target {name!r} must end in @sha256:<64 hex>")
+    want = name.rsplit("@", 1)[1]
+    smeta = _image_meta(sbom, f"SBOM of {name}")
+    if not isinstance(sbom.get("artifacts"), list) or "schema" not in sbom:
+        raise GateInputError(f"SBOM of {name}: not a Syft JSON SBOM (artifacts, schema)")
+    by_repo = {d.rsplit("@", 1)[-1] for d in smeta["repoDigests"]}
+    if want != smeta["imageID"] and want not in by_repo:
+        raise GateInputError(f"SBOM of {name}: digest mismatch (SBOM imageID {smeta['imageID']}, "
+                             f"repoDigests {smeta['repoDigests']})")
+    rmeta = _image_meta(report, f"report of {name}")
+    if rmeta != smeta:
+        raise GateInputError(f"report of {name}: describes another image than its SBOM ({rmeta} != {smeta})")
+    ids = {a.get("id") for a in sbom["artifacts"] if isinstance(a, dict)}
+    for m in report.get("matches") or []:
+        aid = (m.get("artifact") or {}).get("id") if isinstance(m, dict) else None
+        if aid not in ids:
+            raise GateInputError(f"report of {name}: matched package {aid!r} is not in the SBOM")
+    if direct is not None:
+        dmeta = _image_meta(direct, f"direct scan of {name}")
+        if dmeta["imageID"] != smeta["imageID"]:
+            raise GateInputError(f"direct scan of {name}: another image ({dmeta['imageID']})")
+        key = lambda f: (f["id"], f["package"], f["version"])
+        missed = {key(f) for f in _findings(direct)} - {key(f) for f in _findings(report)}
+        if missed:
+            raise GateInputError(f"direct scan of {name} found {len(missed)} finding(s) the SBOM scan missed, "
+                                 f"e.g. {sorted(missed)[:3]}: the SBOM is incomplete")
+    return {"imageID": smeta["imageID"], "manifestDigest": smeta["manifestDigest"],
+            "repoDigests": smeta["repoDigests"]}
+
+
+def required_targets(path: Path) -> tuple[set[str], set[str]]:
+    """(registry image refs, built image names) from security/scan-targets.json."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        regs = {t["ref"] for t in data["registry_images"]}
+        built = {b["name"] for b in data["built_images"]}
+    except (KeyError, TypeError) as exc:
+        raise GateInputError(f"{path}: malformed scan targets ({exc!r})") from exc
+    if not regs or not built:
+        raise GateInputError(f"{path}: no targets")
+    return regs, built
+
+
+def check_coverage(names: list[str], regs: set[str], built: set[str]) -> None:
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise GateInputError(f"image targets given twice: {dup}")
+    given_regs = {n for n in names if n in regs}
+    given_built = {n.rsplit("@", 1)[0] for n in names if n not in regs}
+    if regs - given_regs:
+        raise GateInputError(f"scan targets not scanned: {sorted(regs - given_regs)}")
+    if built - given_built:
+        raise GateInputError(f"built images not scanned: {sorted(built - given_built)}")
+    if given_built - built:
+        raise GateInputError(f"image targets not declared in scan-targets.json: {sorted(given_built - built)}")
+
+
 def evaluate(targets: list[tuple[str, str, dict]], exceptions: list[dict], approvers: frozenset[str],
              today: dt.date) -> dict:
     """targets: (name, kind, grype_report). Returns the redacted summary; summary['pass'] is the verdict."""
@@ -213,8 +300,11 @@ def sha256_file(path: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m app.vuln_gate", description=__doc__.splitlines()[0])
-    p.add_argument("--target", action="append", default=[], metavar="NAME=KIND=REPORT.json",
-                   help="a Grype JSON report; KIND is source or image (repeatable)")
+    p.add_argument("--target", action="append", default=[], metavar="NAME=source=REPORT.json",
+                   help="a Grype JSON report of the source SBOM (repeatable); images must use --image")
+    p.add_argument("--image", action="append", default=[], metavar="NAME@sha256:D=SBOM.json=REPORT.json[=DIRECT.json]",
+                   help="an image: its Syft JSON SBOM, the Grype report of that SBOM, optionally a direct scan")
+    p.add_argument("--require-targets", type=Path, help="security/scan-targets.json: every target must be given")
     p.add_argument("--exceptions", type=Path, default=Path("security/vuln-exceptions.json"))
     p.add_argument("--approvers", type=Path, default=Path("security/vuln-approvers.json"))
     p.add_argument("--today", help="ISO date to evaluate expiry against (default: today, UTC)")
@@ -223,23 +313,42 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--commit", default="", help="commit SHA the reports belong to (recorded in the summary)")
     args = p.parse_args(argv)
     try:
-        if not args.target:
-            raise GateInputError("at least one --target is required")
+        if not args.target and not args.image:
+            raise GateInputError("at least one --target or --image is required")
         today = dt.date.fromisoformat(args.today) if args.today else dt.datetime.now(dt.timezone.utc).date()
         targets = []
-        reports = {}
+        reports: dict[str, dict] = {}
         for spec in args.target:
             parts = spec.split("=", 2)
             if len(parts) != 3:
-                raise GateInputError(f"--target must be NAME=KIND=PATH, got {spec!r}")
+                raise GateInputError(f"--target must be NAME=source=PATH, got {spec!r}")
             name, kind, path = parts
+            if kind != "source":
+                raise GateInputError(f"--target {name}: kind {kind!r}; images must be given with --image (SBOM binding)")
             rp = Path(path)
             targets.append((name, kind, json.loads(rp.read_text(encoding="utf-8"))))
-            reports[name] = sha256_file(rp)
+            reports[name] = {"report_sha256": sha256_file(rp)}
+        names = []
+        for spec in args.image:
+            name, sep, rest = spec.partition("=")
+            paths = rest.split("=")
+            if not sep or len(paths) not in (2, 3) or not all(paths):
+                raise GateInputError(f"--image must be NAME=SBOM=REPORT[=DIRECT], got {spec!r}")
+            sp, rp = Path(paths[0]), Path(paths[1])
+            sbom = json.loads(sp.read_text(encoding="utf-8"))
+            report = json.loads(rp.read_text(encoding="utf-8"))
+            direct = json.loads(Path(paths[2]).read_text(encoding="utf-8")) if len(paths) == 3 else None
+            binding = bind_image(name, sbom, report, direct)
+            targets.append((name, "image", report))
+            names.append(name)
+            reports[name] = {"report_sha256": sha256_file(rp), "sbom_sha256": sha256_file(sp),
+                             "binding": binding, "direct_checked": direct is not None}
+        if args.require_targets:
+            check_coverage(names, *required_targets(args.require_targets))
         summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today)
         summary["commit"] = args.commit or "UNVERIFIED"
         for t in summary["targets"]:
-            t["report_sha256"] = reports[t["name"]]
+            t.update(reports[t["name"]])
     except (GateInputError, OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"vuln_gate: invalid input, failing closed: {exc}", file=sys.stderr)
         return 2

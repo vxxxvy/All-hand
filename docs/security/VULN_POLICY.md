@@ -9,8 +9,10 @@ decision, see section 7). Implementation: `app/vuln_gate.py`, tests: `tests/test
 |---|---|---|
 | SBOM of the source dependencies (`requirements*.txt`, `ui/package-lock.json`, workflow actions), CycloneDX JSON | Syft 1.57.2, SHA-256 checked | `commit` = `github.sha` |
 | Vulnerability report of that SBOM | Grype 0.122.1, SHA-256 checked | same commit, SBOM SHA-256 |
-| Vulnerability report of every digest-pinned registry image (`security/scan-targets.json`) | Grype | the image `@sha256:` digest |
-| Vulnerability report of the images built here (`all-hand`, `agos-sandbox`) | Grype `docker:` | commit + local image id (`docker image inspect .Id`) |
+| Syft JSON SBOM of every registry image in `security/scan-targets.json` (base and direct-use alike) | Syft | the image `@sha256:` digest (`repoDigests`) |
+| Syft JSON SBOM of every image built here (`built_images`: all-hand, agos-sandbox, agos-browser, agos-offsite) | Syft `docker:` | commit + local image id (`docker image inspect .Id`) |
+| Vulnerability report of each image SBOM (`grype sbom:`): **the gate decides on this** | Grype | SBOM SHA-256; `vuln_gate` refuses it unless imageID, manifestDigest and repoDigests equal the SBOM's and every matched package is in the SBOM |
+| Direct scan of the same image (`grype registry:` / `docker:`): cross-check | Grype | must find nothing the SBOM scan missed, otherwise exit 2 (measured 2026-12-15: the SBOM scan is a superset on all six registry images) |
 | Redacted summary (counts, blocking ids, exceptions used) | `python -m app.vuln_gate` | commit, report SHA-256, scanner version, DB build date |
 
 The scanners are downloaded from their GitHub releases and verified against a SHA-256 written in `ci.yml`
@@ -35,8 +37,16 @@ Malformed input (bad report, bad exceptions file, unknown target kind) exits 2: 
 
 ## 3. Scope
 
-`security/scan-targets.json` lists every registry image. A test fails if any `@sha256:`-pinned image referenced by
-the repository is missing from it, so a new image cannot escape the scan.
+`security/scan-targets.json` (schema 2) lists every registry image with its role (`base`: a Dockerfile builds on it;
+`direct`: run as is), its consumers (the files that use it) and why, plus every image built here. Policy: **every
+registry image is a target on its own, whatever its role**, and every built image is a target too, so a base image is
+scanned both alone and through each image derived from it; updating a derived image never removes its base target.
+
+`python -m app.image_inventory` (run first in the `supply-chain` job, and by `tests/test_image_inventory.py`) reads
+every tracked file, parsing JSON, TOML and YAML so that only real values count, and fails on: a used image missing
+from the targets, a target used nowhere, declared consumers that differ from the real uses, a Dockerfile `FROM` that
+is not a `base` target, or a built image without a Dockerfile. `vuln_gate --require-targets` then refuses a run in
+which any target was not scanned.
 
 ## 4. Exceptions (time-bound, human-approved)
 
