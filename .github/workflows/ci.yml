@@ -289,6 +289,21 @@ jobs:
             echo "--image ${name}@${id}=$RUNNER_TEMP/sc/$name.syft.json=$RUNNER_TEMP/sc/$name.grype.json=$RUNNER_TEMP/sc/$name.direct.json" >> images.args
             bash "$RUNNER_TEMP/sc/components.sh" "$name" "${name}@${id}" "$name.syft.json" < /dev/null
           done < built.txt
+      # gawk's test "pma" is left out of the build's make check (Docker's default seccomp profile denies the
+      # personality(ADDR_NO_RANDOMIZE) call gawk's persistent memory needs) and runs here on the shipped binary:
+      # seccomp unconfined for this one test container only, no network, no capabilities, read-only root, as nobody.
+      # The result under the default profile is recorded too (it is what a sandbox job gets).
+      - name: "agos-sandbox: gawk persistent memory (gawk's test pma) on the shipped binary"
+        run: |
+          set -euo pipefail
+          opts=(--rm --network none --cap-drop ALL --read-only --tmpfs /tmp --user 65534:65534
+                -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat/pma_check.sh:/pma_check.sh:ro" --entrypoint sh)
+          docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk
+          if docker run "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk; then
+            echo "default seccomp profile: gawk persistent memory works"
+          else
+            echo "default seccomp profile: gawk persistent memory unavailable (personality denied)"
+          fi
       - name: deterministic Critical/High gate (python -m app.vuln_gate)
         run: |
           set -euo pipefail

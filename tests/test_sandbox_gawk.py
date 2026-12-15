@@ -27,6 +27,11 @@ def test_gawk_is_built_from_the_verified_release_in_a_separate_stage():
     assert "https://ftp.gnu.org/gnu/gawk/gawk-{v}.tar.xz" in build and "if got != want" in build
     assert "grep -qx 'ALL TESTS PASSED' /build/check.log" in build        # gawk's own suite must pass
     assert "SOURCE_DATE_EPOCH" in build
+    # only the persistent-memory test is left out of the build (seccomp), and CI runs it on the shipped binary
+    assert "make check NEED_PMA= >" in build and build.count("NEED_PMA") == 2
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert 'docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk' in ci
+    assert (COMPAT / "pma_check.sh").stat().st_mode & 0o111
 
 
 def test_final_image_has_no_debian_gawk_and_awk_is_gawk():
