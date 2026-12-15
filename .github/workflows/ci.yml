@@ -98,9 +98,9 @@ jobs:
           echo "AGOS_TEST_VAULT_ROOT_TOKEN=${tok}" >> "$GITHUB_ENV"
           docker run -d --name agos-kms-sbx --network host --cap-add=IPC_LOCK \
             -e VAULT_DEV_ROOT_TOKEN_ID="${tok}" -e VAULT_DEV_LISTEN_ADDRESS=127.0.0.1:8200 \
-            hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569 server -dev
+            hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6 server -dev
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health >/dev/null && break; sleep 1; done
-          curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"1.21.4"'
+          curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"2.2.2"'
       # the toolsmith's real isolation container (app/toolsmith.py AGOS_TOOLSMITH_IMAGE default): without the image
       # tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped in every CI run (TOOL_AUDIT T-8)
       - run: docker pull -q python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016

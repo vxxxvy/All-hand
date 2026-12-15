@@ -93,7 +93,7 @@ Local run (before this policy) and CI run 49089664119, job `supply-chain`, commi
 | `alpine:3.22@49340b34...` | 1 | 21 | 22 | FAIL |
 | `mcr.microsoft.com/playwright/python:v1.49.1-noble@42e251ec...` | 652 | 2083 | 2728 | FAIL |
 | `pgvector/pgvector:pg17@5b07d56d...` | 1 | 98 | 9 | FAIL |
-| `hashicorp/vault@4e33b126...` (CI only) | 17 | 137 | 141 | FAIL |
+| `hashicorp/vault@4e33b126...` (CI only, Vault 1.21.4; replaced by 2.2.2 on 2026-12-15, see VAULT_FINDINGS.md) | 17 | 137 | 141 | FAIL |
 | `all-hand` built image | 0 | 89 | 31 | FAIL (inherits python:3.12-slim) |
 | `agos-sandbox` built image | 2 | 97 | 36 | FAIL |
 
