@@ -265,10 +265,13 @@ def meta(image_id=IMG_ID, repo=REPO_D, man=MAN):
     return {"imageID": image_id, "manifestDigest": man, "repoDigests": [f"index.docker.io/library/alpine@sha256:{repo}"]}
 
 
-def sbom(ids=("p1", "p2"), files=("/bin/sh",), claimed=(), **kw):
+def sbom(ids=("p1", "p2"), files=("/bin/sh",), claimed=(), digests=None, **kw):
     arts = [{"id": i} for i in ids] + [{"id": f"c{n}", "locations": [{"path": c}]} for n, c in enumerate(claimed)]
+    digests = digests or {}
     return {"schema": {"version": "16.1.13"}, "artifacts": arts,
-            "files": [{"id": f"f{n}", "location": {"path": f}} for n, f in enumerate(files)],
+            "files": [{"id": f"f{n}", "location": {"path": f},
+                       **({"digests": [{"algorithm": "sha256", "value": digests[f]}]} if f in digests else {})}
+                      for n, f in enumerate(files)],
             "source": {"type": "image", "metadata": meta(**kw)}}
 
 
@@ -400,42 +403,110 @@ def test_sbom_without_file_list_fails_closed():
         vg.binary_gaps(REF, sbom(files=()))
 
 
+BIN_SHA = "ab" * 32
+GAPS = {CHROME: ("google", "chrome")}
+
+
+def evidence(**over):
+    e = {"schema": "agos.component-evidence/v1", "imageID": IMG_ID, "path": CHROME, "sha256": BIN_SHA,
+         "version_output": "Google Chrome for Testing 160.0.8195.19 \n"}
+    e.update(over)
+    return e
+
+
+def bind(ev=None, rep=None, image_id=IMG_ID, file_sha=BIN_SHA, path=CHROME):
+    return vg.bind_component(REF, path, GAPS, evidence() if ev is None else ev,
+                             cpe_report() if rep is None else rep, image_id, file_sha)
+
+
+def test_component_bound_to_image_file_and_version():
+    assert bind() == {"path": CHROME, "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID}
+    old = evidence(version_output="Chromium 131.0.6778.33")  # the v1.49.1 wording
+    assert bind(old, cpe_report("cpe:2.3:a:google:chrome:131.0.6778.33:*:*:*:*:*:*:*"))["version"] == "131.0.6778.33"
+
+
 @pytest.mark.parametrize("bad", [
     {"source": {"type": "image", "target": {}}},                                      # not a CPE scan
-    {"source": {"type": "cpe", "target": "cpe:2.3:a:mozilla:firefox:162.0:*:*:*:*:*:*:*"}},   # another product
+    {"source": {"type": "cpe", "target": "cpe:2.3:a:mozilla:firefox:160.0.8195.19:*:*:*:*:*:*:*"}},   # another product
     {"source": {"type": "cpe", "target": "cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*"}},      # no version
     {"source": {"type": "cpe", "target": "cpe:2.3:a:google:chrome:latest:*:*:*:*:*:*:*"}},  # not numeric
 ])
 def test_component_report_must_be_the_cpe_of_that_binary(bad):
     with pytest.raises(vg.GateInputError):
-        vg.bind_component(REF, CHROME, {CHROME: ("google", "chrome")}, {**report(), **bad})
+        bind(rep={**report(), **bad})
+
+
+@pytest.mark.parametrize("cpe", [
+    "cpe:2.3:a:google:chrome:159.0.8195.19:*:*:*:*:*:*:*",    # older major: fewer CVEs would match
+    "cpe:2.3:a:google:chrome:160.0.8195.20:*:*:*:*:*:*:*",    # one patch off
+    "cpe:2.3:a:google:chrome:999.0.0.0:*:*:*:*:*:*:*",        # a version with no CVEs at all
+])
+def test_component_report_of_another_chrome_version_is_refused(cpe):
+    with pytest.raises(vg.GateInputError, match="CPE version"):
+        bind(rep=cpe_report(cpe))
+
+
+@pytest.mark.parametrize("over, msg", [
+    ({"schema": "v0"}, "evidence is not"),
+    ({"imageID": "sha256:" + "9" * 64}, "read from image"),                    # read from another image
+    ({"path": SHELL}, "another file"),
+    ({"sha256": "cd" * 32}, "another binary"),                                # another binary than the SBOM's
+    ({"sha256": "AB" * 32}, "64 hex"),
+    ({"version_output": "Google Chrome for Testing 160.0.8195"}, "not a google:chrome version line"),
+    ({"version_output": "Mozilla Firefox 160.0.8195.19"}, "not a google:chrome version line"),
+    ({"version_output": "Google Chrome for Testing 160.0.8195.19\nChromium 1.0.0.0"}, "version line"),
+    ({"version_output": None}, "version line"),
+])
+def test_component_evidence_mismatch_is_refused(over, msg):
+    with pytest.raises(vg.GateInputError, match=msg):
+        bind(evidence(**over))
+
+
+def test_component_needs_the_sbom_digest_of_the_file():
+    with pytest.raises(vg.GateInputError, match="records no sha256"):
+        bind(file_sha=None)
 
 
 def test_component_for_a_path_that_is_not_a_gap_is_refused():
     with pytest.raises(vg.GateInputError, match="not an uncataloged"):
-        vg.bind_component(REF, "/usr/bin/other", {CHROME: ("google", "chrome")}, cpe_report())
+        bind(path="/usr/bin/other")
+
+
+def test_sbom_file_sha256_reads_the_syft_digest():
+    sb = sbom(files=("/bin/sh", CHROME), digests={CHROME: BIN_SHA})
+    assert vg.sbom_file_sha256(sb, CHROME) == BIN_SHA
+    assert vg.sbom_file_sha256(sb, "/bin/sh") is None
 
 
 def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_path):
     common = ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
               "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]
-    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", CHROME)))
+    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", CHROME), digests={CHROME: BIN_SHA}))
     rp = _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
+    ev = _write(tmp_path, "e.json", evidence())
+    ev_other = _write(tmp_path, "e2.json", evidence(sha256="cd" * 32))
     clean = _write(tmp_path, "c0.json", cpe_report())
     vuln = _write(tmp_path, "c1.json", cpe_report(CPE160, match("CVE-2026-9", "High", pkg="chrome", ver="160.0.8195.19")))
     other = _write(tmp_path, "c2.json", cpe_report("cpe:2.3:a:mozilla:firefox:162.0:*:*:*:*:*:*:*"))
+    older = _write(tmp_path, "c3.json", cpe_report("cpe:2.3:a:google:chrome:159.0.1.1:*:*:*:*:*:*:*"))
     img = f"--image={REF}={sb}={rp}"
     out = tmp_path / "sum.json"
     assert vg.main([img] + common) == 2                                            # the gap is not covered
-    assert vg.main([img, f"--component={REF}={CHROME}={clean}", "--summary-json", str(out)] + common) == 0
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={clean}", "--summary-json", str(out)] + common) == 0
     comp = json.loads(out.read_text())["targets"][0]["components"]
-    assert comp == [{"path": CHROME, "cpe": CPE160, "report_sha256": vg.sha256_file(clean)}]
-    assert vg.main([img, f"--component={REF}={CHROME}={vuln}"] + common) == 1     # High with a fix: blocks
-    assert vg.main([img, f"--component={REF}={CHROME}={other}"] + common) == 2    # CPE of another product
-    assert vg.main([img, f"--component={REF}=/bin/sh={clean}"] + common) == 2     # not a gap
-    assert vg.main([img, f"--component=other@{IMG_ID}={CHROME}={clean}"] + common) == 2   # no such image
-    assert vg.main([img, f"--component={REF}={CHROME}={clean}", f"--component={REF}={CHROME}={clean}"] + common) == 2
-    assert vg.main([img, f"--component={REF}={CHROME}"] + common) == 2            # malformed spec
+    assert comp == [{"path": CHROME, "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID,
+                     "evidence_sha256": vg.sha256_file(ev), "report_sha256": vg.sha256_file(clean)}]
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={vuln}"] + common) == 1   # High with a fix: blocks
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={other}"] + common) == 2  # CPE of another product
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={older}"] + common) == 2  # CPE of another version
+    assert vg.main([img, f"--component={REF}={CHROME}={ev_other}={clean}"] + common) == 2   # another binary
+    assert vg.main([img, f"--component={REF}=/bin/sh={ev}={clean}"] + common) == 2   # not a gap
+    assert vg.main([img, f"--component=other@{IMG_ID}={CHROME}={ev}={clean}"] + common) == 2   # no such image
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={clean}", f"--component={REF}={CHROME}={ev}={clean}"]
+                   + common) == 2
+    assert vg.main([img, f"--component={REF}={CHROME}={clean}"] + common) == 2       # old 3-field spec
+    nodigest = _write(tmp_path, "s2.json", sbom(files=("/bin/sh", CHROME)))
+    assert vg.main([f"--image={REF}={nodigest}={rp}", f"--component={REF}={CHROME}={ev}={clean}"] + common) == 2
 
 
 def test_print_gaps_lists_uncovered_binaries(tmp_path, capsys):

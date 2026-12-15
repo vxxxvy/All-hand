@@ -176,8 +176,9 @@ jobs:
           syft scan dir:. -q --exclude './.git/**' --exclude './ui/node_modules/**' \
             -o cyclonedx-json="$RUNNER_TEMP/sc/source.cdx.json"
       # syft#5600: Syft does not catalog Chrome >= 153, so a Playwright image would look clean. The gate refuses an SBOM
-      # with an uncataloged browser binary unless a --component report covers it; the version is read from that binary
-      # in that very image (--version, no network), then Grype scans the CPE. No version, no run: the step fails.
+      # with an uncataloged browser binary unless a --component covers it: evidence read from that very image (image id,
+      # the binary's sha256, its raw --version output, no network) and the Grype scan of the CPE of that version. The
+      # gate binds the evidence to the SBOM (image id, file sha256) and the CPE to the version. No version: step fails.
       - name: helper for browser binaries Syft does not catalog
         run: |
           set -euo pipefail
@@ -189,16 +190,32 @@ jobs:
           n=0
           while read -r path vendor product; do
             n=$((n+1))
-            out=$(docker run --rm --network none --entrypoint "$path" "$run_ref" --version < /dev/null)
+            # One container of that image, never given a network: its image id, the binary's bytes, its --version.
+            cid=$(docker create --network none --entrypoint "$path" "$run_ref" --version)
+            image_id=$(docker inspect --format '{{.Image}}' "$cid")
+            sha=$(docker cp "$cid:$path" - | tar -xO | sha256sum | cut -d' ' -f1)
+            out=$(docker start -a "$cid" < /dev/null)
+            docker rm -f "$cid" > /dev/null
             if [[ "$out" =~ ([0-9]+(\.[0-9]+){3}) ]]; then ver="${BASH_REMATCH[1]}"
             else echo "no version from $path in $run_ref: $out" >&2; exit 2; fi
+            evidence="$sbom.component$n.evidence.json"
+            python - "$evidence" "$image_id" "$path" "$sha" "$out" <<'PY'
+          import json, sys
+          f, image_id, path, sha, out = sys.argv[1:]
+          json.dump({"schema": "agos.component-evidence/v1", "imageID": image_id, "path": path, "sha256": sha,
+                     "version_output": out}, open(f, "w", encoding="utf-8"), indent=2, sort_keys=True)
+          PY
             report="$sbom.component$n.json"
             grype "cpe:2.3:a:${vendor}:${product}:${ver}:*:*:*:*:*:*:*" -q -o json > "$report"
-            echo "component of $gate_name: $path = ${vendor}:${product} ${ver}"
-            echo "--component ${gate_name}=${path}=$RUNNER_TEMP/sc/$report" >> images.args
+            echo "component of $gate_name: $path = ${vendor}:${product} ${ver} sha256:${sha} (image ${image_id})"
+            echo "--component ${gate_name}=${path}=$RUNNER_TEMP/sc/$evidence=$RUNNER_TEMP/sc/$report" >> images.args
           done < "$sbom.gaps"
           SH
       - name: per-image SBOM, then scan of that SBOM (registry images, by digest)
+        env:
+          # sha256 of every regular file, also those no package owns: the gate binds component evidence to it.
+          SYFT_FILE_METADATA_SELECTION: all
+          SYFT_FILE_METADATA_DIGESTS: sha256
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/sc"
@@ -219,6 +236,10 @@ jobs:
             bash "$RUNNER_TEMP/sc/components.sh" "$img" "$img" "img${i}.syft.json" < /dev/null
           done < images.txt
       - name: build every image this repository declares, SBOM bound to the local image id
+        env:
+          # sha256 of every regular file, also those no package owns: the gate binds component evidence to it.
+          SYFT_FILE_METADATA_SELECTION: all
+          SYFT_FILE_METADATA_DIGESTS: sha256
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/sc"
