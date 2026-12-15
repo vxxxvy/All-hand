@@ -277,7 +277,11 @@ jobs:
                   *) echo "unknown build arg $a" >&2; exit 2;; esac
               done
             fi
-            docker build -q "${extra[@]}" -t "$name" -f "$GITHUB_WORKSPACE/$ctx/$df" "$GITHUB_WORKSPACE/$ctx" >/dev/null
+            # the full build log is kept; on failure its tail is shown (the failing step's own output)
+            if ! docker build --progress=plain "${extra[@]}" -t "$name" -f "$GITHUB_WORKSPACE/$ctx/$df" \
+                "$GITHUB_WORKSPACE/$ctx" > "$name.build.log" 2>&1; then
+              tail -n 150 "$name.build.log"; echo "build of $name failed" >&2; exit 1
+            fi
             id=$(docker image inspect --format '{{.Id}}' "$name")
             syft scan "docker:$name" -q -o syft-json="$name.syft.json"
             grype "sbom:$name.syft.json" -q -o json > "$name.grype.json"
