@@ -45,7 +45,7 @@ MAX_HTML = 3_000_000
 MAX_TEXT = 500_000
 ACTIONS = ("render", "screenshot_text")
 UA = os.environ.get("BROWSER_UA", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                                  "Chrome/131.0.0.0 Safari/537.36")
+                                  "Chrome/160.0.0.0 Safari/537.36")
 LOCALE = os.environ.get("BROWSER_LOCALE", "ar-SA")
 # "chromium" = Chromium's own (new) headless mode, the same browser a person runs; no stealth patches are applied.
 CHANNEL = os.environ.get("BROWSER_CHANNEL", "chromium")
