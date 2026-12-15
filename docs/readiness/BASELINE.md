@@ -6,8 +6,10 @@
 
 | التاريخ | البند | الحالة | الدليل / المرجع |
 |---|---|---|---|
-| 2026-12-15 | الحالة الإجمالية | **`NOT_READY`** | ثغرات صور لا تزال blocking، ولا استثناءات معتمدة من المالك، ولم يُدفع أو يُدمج أي فرع |
-| 2026-12-15 | الوصول إلى GitHub | **BLOCKED** | push وفتح PR يرفضان بـ403: مؤسسة `vxxxvy` فعّلت OAuth App access restrictions. أُرسل طلب واحد للمالك في تقرير الإغلاق. الفروع مُسلّمة كـgit bundle/patches |
+| 2026-12-15 | الحالة الإجمالية | **`NOT_READY`** | ثغرات صور لا تزال blocking (6204 في CI على #545)، ولا استثناءات معتمدة من المالك |
+| 2026-12-15 | الوصول إلى GitHub | **مفتوح** | وافق مالك المؤسسة على تطبيق OAuth، فدُفعت الفروع وفُتحت PRs #545–#549 |
+| 2026-12-15 | سياسة Actions في `vxxxvy` | **FIXED، مدموج** | المؤسسة تشترط pin كل Action بـSHA كامل، وكان كل run يفشل عند "Set up job". #549 دُمج (`3ff09a74`)، و`test` (الفحص المطلوب) أخضر |
+| 2026-12-15 | PRs #545–#547 في CI | **`supply-chain` = FAIL (متوقع)** | البوابة تعمل end-to-end في CI: تُبنى الصور الأربع وتُفحص، ثم 6204 blocking (run 49531373137). تصحيح context بناء agos-offsite (`deploy`)، و`image_inventory` يتحقق الآن من وجود مصادر COPY. لا دمج قبل معالجة الصور |
 | 2026-12-15 | 5.1/5.2 PR-B + PR-C (`fix/image-gate-sbom`، فوق #539) | **FIXED محليًا، UNVERIFIED في CI** | `app/image_inventory.py` (JSON/TOML/YAML بـparser، بلا استبعاد `tests`)، SBOM لكل صورة (syft) + `grype sbom:` + ربط digest، والصور النهائية الأربع تُبنى وتُفحص. 43 اختبار inventory + اختبارات binding |
 | 2026-12-15 | 5.8 PR-I (`fix/vuln-exceptions-strict`) | **FIXED محليًا، UNVERIFIED في CI** | 13 حقلًا إلزاميًا، target بـdigest كامل، scope، `approval_ref`، رفض الأهداف العامة. 9/9 mutations اكتُشفت. ملف الاستثناءات فارغ |
 | 2026-12-15 | 5.5 Vault (`fix/vault-2.2.2`) | **PARTIAL** | الـdigest القديم كان Vault **1.21.4** (156 blocking، 1 KEV). الجديد 2.2.2: 27 blocking (21 Alpine + 6 Go)، 0 KEV. Transit حقيقي: 129 passed/4 skipped. `docs/security/VAULT_FINDINGS.md`. ثغرات Go تبقى blockers |
