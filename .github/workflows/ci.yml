@@ -124,6 +124,15 @@ jobs:
       - name: the image loads the baked embedding model offline (vector memory)
         run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
+      - name: agos-browser ships Chromium only (no WebKit, Firefox, FFmpeg or headless shell)
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --user 0 --entrypoint sh agos-browser -c '
+            set -eu
+            test "$(ls -A /ms-playwright)" = "chromium-1259"
+            found=$(find / -xdev -type f \( -name "ffmpeg*" -o -name "MiniBrowser" -o -name "firefox" -o -name "chrome-headless-shell" \) -print)
+            if [ -n "$found" ]; then echo "unexpected browser binaries: $found" >&2; exit 1; fi
+            /ms-playwright/chromium-1259/chrome-linux64/chrome --version'
       # The real worker container (Chromium + Playwright from the base image) must pass the authorized-session
       # end-to-end scenario: building the image alone proves nothing about the browser inside it.
       - name: browser worker container end to end (tests/integration/test_browser_sessions_docker.py)

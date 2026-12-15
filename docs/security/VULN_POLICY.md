@@ -26,8 +26,10 @@ Why the component row exists: Syft 1.57.2 (latest release) does not catalog Chro
 `mcr.microsoft.com/playwright/python:v1.66.0-noble` lists `/ms-playwright/chromium-1259/chrome-linux64/chrome` as a
 file, but no package, so its scan shows 0 blocking findings whatever Chromium contains. The same gap applies to
 `chrome-headless-shell`. Without the component check, a Playwright upgrade would turn the gate green by hiding the
-browser. WebKit and FFmpeg builds bundled by Playwright are not cataloged by any tool used here; they stay
-**UNVERIFIED** (section 7).
+browser. WebKit and FFmpeg builds bundled by Playwright are not cataloged by any tool used here, so their status in
+the Playwright image is **UNVERIFIED** (section 7). agos-browser does not ship them: it copies only
+`/ms-playwright/chromium-1259` from that image (build stage) onto `ubuntu:noble` pinned by digest, and the build fails if
+anything else is under `/ms-playwright`. The Playwright image is still scanned as a target of its own.
 
 ## 2. Deterministic rejection rule
 
@@ -125,7 +127,9 @@ the distribution's security updates, or approve time-bound exceptions entry by e
 2. Choose the remediation route for the base-image findings (section 6).
 3. Approve the private evidence workflow that archives the detailed reports.
 4. Decide whether exception approvals must be cryptographically signed (today: reviewed PR + CODEOWNERS only).
-5. WebKit (`/ms-playwright/webkit-*`) and FFmpeg builds bundled by the Playwright base image are not cataloged by
-   Syft or Grype, so their vulnerability status is **UNVERIFIED**. agos-browser only launches Chromium. Options:
-   accept them as UNVERIFIED in the base-image target, or build agos-browser from a base that ships Chromium only.
-   Neither is done without your decision.
+5. WebKit (`/ms-playwright/webkit-*`) and FFmpeg builds bundled by the Playwright image are not cataloged by
+   Syft or Grype, so their vulnerability status is **UNVERIFIED** in that image. Proposed (PR, not merged):
+   agos-browser ships Chromium only (`chromium-1259` copied from the digest-pinned Playwright image onto a
+   digest-pinned `ubuntu:noble`), so WebKit, Firefox, FFmpeg and the headless shell are absent from the final image.
+   The Playwright image remains a scanned build-stage target; its WebKit/FFmpeg stay UNVERIFIED there, and that is
+   not evidence of safety.
