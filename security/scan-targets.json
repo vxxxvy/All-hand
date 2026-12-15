@@ -39,7 +39,7 @@
       "why": "S3 endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan (BASELINE 5.1)"
     },
     {
-      "ref": "atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475",
+      "ref": "atmoz/sftp:alpine@sha256:a4d5c4c5d7e43148f42ff049af68258f6b0a9dadacccd279bc6ef66de5ab680d",
       "roles": ["direct"],
       "consumers": ["tests/integration/offsite_roundtrip.sh"],
       "why": "sftp endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan"

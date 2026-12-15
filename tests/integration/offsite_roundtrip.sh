@@ -87,7 +87,7 @@ $DOCKER run -d --name $P-minio --network host -e MINIO_ROOT_USER=fakeminio -e MI
 mkdir -p "$W/sftp"
 printf 'Port 52222\nListenAddress 127.0.0.1\nProtocol 2\nHostKey /etc/ssh/ssh_host_ed25519_key\nUseDNS no\nPermitRootLogin no\nX11Forwarding no\nAllowTcpForwarding no\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\nChrootDirectory %%h\nPasswordAuthentication no\n' > "$W/sftp/sshd_config"
 $DOCKER run -d --name $P-sftp --network host -v "$W/sftp/sshd_config:/etc/ssh/sshd_config:ro" \
-  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475 agos::1001:1001:upload >/dev/null
+  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp:alpine@sha256:a4d5c4c5d7e43148f42ff049af68258f6b0a9dadacccd279bc6ef66de5ab680d agos::1001:1001:upload >/dev/null
 for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
 sleep 2
 
