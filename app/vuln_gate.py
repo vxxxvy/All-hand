@@ -34,7 +34,7 @@ image looks clean): the gate lists every file in the SBOM whose path is a known 
 (``UNCATALOGED_BINARIES``) and that no SBOM package claims. Each such file must be covered by
 ``--component NAME=PATH=EVIDENCE.json=REPORT.grype.json``. EVIDENCE (``agos.component-evidence/v1``) is read from
 that very image in CI: its ``imageID``, the binary's ``path`` and ``sha256``, and the raw ``version_output`` of
-``<binary> --version``. The gate binds it: imageID must be the SBOM's, sha256 must be the SBOM's digest of that file
+``<binary> --version``. The gate binds it: imageID must name the SBOM's image (its config, manifest or repo digest), sha256 must be the SBOM's digest of that file
 (Syft run with ``SYFT_FILE_METADATA_SELECTION=all``), the version is parsed by the gate itself from version_output,
 and REPORT must be the Grype scan of exactly ``cpe:2.3:a:<vendor>:<product>:<that version>``. Its findings count for
 the image like any other. Any mismatch (another image, another file, another version, another product), a gap
@@ -284,18 +284,28 @@ def sbom_file_sha256(sbom: dict, path: str) -> str | None:
     return None
 
 
+def image_identities(binding: dict) -> frozenset[str]:
+    """Digests that name the image of a binding: its config digest (imageID), its manifest digest and its repo digests.
+    Docker reports the index digest for a container of a registry image pulled by digest, Syft the config digest."""
+    ids = {binding.get("imageID"), binding.get("manifestDigest")}
+    ids |= {d.rsplit("@", 1)[-1] for d in binding.get("repoDigests") or []}
+    return frozenset(i for i in ids if isinstance(i, str) and DIGEST.fullmatch(i))
+
+
 def bind_component(name: str, path: str, gaps: dict[str, tuple[str, str]], evidence: dict, report: dict,
-                   image_id: str, file_sha256: str | None) -> dict:
+                   image_ids: frozenset[str], file_sha256: str | None) -> dict:
     """Bind ``evidence`` (read from the image) and ``report`` (Grype scan of a CPE) to the uncataloged binary ``path``
-    of the image whose SBOM has ``image_id`` and records ``file_sha256`` for that path. Returns the component record."""
+    of the image named by ``image_ids`` (``image_identities`` of its SBOM binding) whose SBOM records
+    ``file_sha256`` for that path. Returns the component record."""
     where = f"--component {name}={path}"
     if path not in gaps:
         raise GateInputError(f"{where}: not an uncataloged browser binary of that image's SBOM")
     vendor, product = gaps[path]
     if not isinstance(evidence, dict) or evidence.get("schema") != EVIDENCE_SCHEMA:
         raise GateInputError(f"{where}: evidence is not {EVIDENCE_SCHEMA}")
-    if evidence.get("imageID") != image_id:
-        raise GateInputError(f"{where}: evidence was read from image {evidence.get('imageID')!r}, the SBOM is of {image_id}")
+    if evidence.get("imageID") not in image_ids:
+        raise GateInputError(f"{where}: evidence was read from image {evidence.get('imageID')!r}, the SBOM is of "
+                             f"{sorted(image_ids)}")
     if evidence.get("path") != path:
         raise GateInputError(f"{where}: evidence is of another file ({evidence.get('path')!r})")
     digest = evidence.get("sha256")
@@ -322,7 +332,7 @@ def bind_component(name: str, path: str, gaps: dict[str, tuple[str, str]], evide
     if m.group(3) != version:
         raise GateInputError(f"{where}: CPE version {m.group(3)} is not the binary's version {version}")
     _findings(report)
-    return {"path": path, "cpe": cpe, "version": version, "sha256": digest, "imageID": image_id}
+    return {"path": path, "cpe": cpe, "version": version, "sha256": digest, "imageID": evidence["imageID"]}
 
 
 def required_targets(path: Path) -> tuple[set[str], set[str]]:
@@ -515,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
             evidence = json.loads(Path(ep).read_text(encoding="utf-8"))
             creport = json.loads(Path(cp).read_text(encoding="utf-8"))
             record = bind_component(name, path, gaps_by_image[name], evidence, creport,
-                                    reports[name]["binding"]["imageID"], sbom_file_sha256(sboms[name], path))
+                                    image_identities(reports[name]["binding"]), sbom_file_sha256(sboms[name], path))
             n, k, base = next(t for t in targets if t[0] == name)
             merged = {**base, "matches": list(base.get("matches") or []) + list(creport.get("matches") or [])}
             targets[[t[0] for t in targets].index(name)] = (n, k, merged)

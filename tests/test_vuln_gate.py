@@ -414,9 +414,21 @@ def evidence(**over):
     return e
 
 
-def bind(ev=None, rep=None, image_id=IMG_ID, file_sha=BIN_SHA, path=CHROME):
+def bind(ev=None, rep=None, image_ids=frozenset({IMG_ID}), file_sha=BIN_SHA, path=CHROME):
     return vg.bind_component(REF, path, GAPS, evidence() if ev is None else ev,
-                             cpe_report() if rep is None else rep, image_id, file_sha)
+                             cpe_report() if rep is None else rep, image_ids, file_sha)
+
+
+def test_image_identities_are_the_bound_digests_only():
+    assert vg.image_identities(vg.bind_image(REF, sbom(), img_report())) == {IMG_ID, MAN, f"sha256:{REPO_D}"}
+
+
+def test_evidence_from_the_repo_digest_of_the_same_image_binds():
+    # docker inspect of a container of ref@<index digest> reports that index digest; Syft records the config digest
+    repo = f"sha256:{REPO_D}"
+    assert bind(evidence(imageID=repo), image_ids=frozenset({IMG_ID, repo}))["imageID"] == repo
+    with pytest.raises(vg.GateInputError, match="read from image"):
+        bind(evidence(imageID=repo), image_ids=frozenset({IMG_ID}))
 
 
 def test_component_bound_to_image_file_and_version():
@@ -500,6 +512,10 @@ def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_pat
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={other}"] + common) == 2  # CPE of another product
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={older}"] + common) == 2  # CPE of another version
     assert vg.main([img, f"--component={REF}={CHROME}={ev_other}={clean}"] + common) == 2   # another binary
+    ev_repo = _write(tmp_path, "e3.json", evidence(imageID=f"sha256:{REPO_D}"))       # docker's index digest
+    assert vg.main([img, f"--component={REF}={CHROME}={ev_repo}={clean}"] + common) == 0
+    ev_alien = _write(tmp_path, "e4.json", evidence(imageID="sha256:" + "9" * 64))
+    assert vg.main([img, f"--component={REF}={CHROME}={ev_alien}={clean}"] + common) == 2   # another image
     assert vg.main([img, f"--component={REF}=/bin/sh={ev}={clean}"] + common) == 2   # not a gap
     assert vg.main([img, f"--component=other@{IMG_ID}={CHROME}={ev}={clean}"] + common) == 2   # no such image
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={clean}", f"--component={REF}={CHROME}={ev}={clean}"]
