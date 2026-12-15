@@ -148,6 +148,9 @@ jobs:
       SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
       GRYPE_VERSION: "0.122.1"
       GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+      # one DB for the whole job: `grype db update` once, then no silent refresh between scans (the gate checks
+      # every report against db-status.json and fails closed on a mismatch)
+      GRYPE_DB_AUTO_UPDATE: "false"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -268,6 +271,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m app.vuln_gate --commit "${{ github.sha }}" \
+            --scanner-version "$GRYPE_VERSION" --scanner-db "$RUNNER_TEMP/sc/db-status.json" \
             --require-targets "$GITHUB_WORKSPACE/security/scan-targets.json" \
             --target "source@${{ github.sha }}=source=$RUNNER_TEMP/sc/source.grype.json" \
             $(cat "$RUNNER_TEMP/sc/images.args") \

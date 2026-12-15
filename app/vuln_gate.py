@@ -40,6 +40,14 @@ and REPORT must be the Grype scan of exactly ``cpe:2.3:a:<vendor>:<product>:<tha
 the image like any other. Any mismatch (another image, another file, another version, another product), a gap
 without a component or a component for a path that is not a gap: exit 2.
 
+Scanner provenance (``--scanner-version V --scanner-db DB_STATUS.json``, required): every Grype report (source, SBOM,
+direct, component) must carry Grype's own ``descriptor``: name ``grype``, version V, a valid DB whose schemaVersion,
+built and from (URL with the DB checksum) are those of ``grype db status -o json`` taken in the same job, and a
+configuration that filters nothing: only-fixed and only-notfixed false, ignore-wontfix empty, no exclude, no VEX
+document, and ignore rules identical to Grype V's built-in defaults (pinned by hash in ``GRYPE_DEFAULT_IGNORE``).
+The summary records this receipt. It shows the reports are consistent with one pinned scanner and one DB in that
+job; it is not a signature: whoever can write files in the job could forge them.
+
 Exit codes: 0 = pass, 1 = blocking findings, 2 = invalid input (fail closed).
 """
 from __future__ import annotations
@@ -75,6 +83,14 @@ VERSION_OUTPUT = {
 EVIDENCE_SCHEMA = "agos.component-evidence/v1"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 COMPONENT_CPE = re.compile(r"cpe:2\.3:a:([a-z0-9_-]+):([a-z0-9_-]+):([0-9]+(?:\.[0-9]+){1,3}):\*:\*:\*:\*:\*:\*:\*")
+
+
+# Grype's built-in ignore rules (kernel headers matched through their upstream source), sha256 of the canonical JSON
+# (sort_keys, separators=(",", ":")) of descriptor.configuration.ignore. Measured on 33 reports of 0.122.1 (image,
+# directory and cpe sources); tests/fixtures/grype_0.122.1_default_ignore.json is that list. A new scanner version
+# needs a new, measured entry: an unknown version fails closed.
+GRYPE_DEFAULT_IGNORE = {"0.122.1": "de91806bbc574052d009c46ef8fcbe768232385cd2639ae9853cb6f73692d1d5"}
+DB_STATUS_FIELDS = ("schemaVersion", "built", "from")
 
 
 class GateInputError(ValueError):
@@ -274,6 +290,50 @@ def binary_gaps(name: str, sbom: dict) -> dict[str, tuple[str, str]]:
     return gaps
 
 
+def load_scanner(version: str, db_status: dict) -> dict:
+    """The expected scanner: Grype ``version`` (with a pinned default ignore list) and its ``grype db status``."""
+    if version not in GRYPE_DEFAULT_IGNORE:
+        raise GateInputError(f"--scanner-version {version!r}: no measured default ignore list for this Grype version")
+    if not isinstance(db_status, dict) or db_status.get("valid") is not True:
+        raise GateInputError("--scanner-db: not a valid 'grype db status -o json'")
+    db = {k: db_status.get(k) for k in DB_STATUS_FIELDS}
+    if not all(isinstance(v, str) and v for v in db.values()):
+        raise GateInputError(f"--scanner-db: missing {[k for k, v in db.items() if not v]}")
+    return {"name": "grype", "version": version, "db": db, "default_ignore_sha256": GRYPE_DEFAULT_IGNORE[version]}
+
+
+def _canon_sha256(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_scanner(report: dict, what: str, scanner: dict) -> dict:
+    """Refuse a report that is not Grype's own output from the expected scanner, DB and an unfiltered configuration.
+    Returns the per-report receipt (what was scanned)."""
+    de = report.get("descriptor") if isinstance(report, dict) else None
+    if not isinstance(de, dict) or de.get("name") != "grype":
+        raise GateInputError(f"{what}: no Grype descriptor: not a Grype report")
+    if de.get("version") != scanner["version"]:
+        raise GateInputError(f"{what}: made by Grype {de.get('version')!r}, the pinned scanner is {scanner['version']}")
+    st = ((de.get("db") or {}).get("status")) if isinstance(de.get("db"), dict) else None
+    if not isinstance(st, dict) or st.get("valid") is not True:
+        raise GateInputError(f"{what}: the report's vulnerability DB is not marked valid")
+    for k in DB_STATUS_FIELDS:
+        if st.get(k) != scanner["db"][k]:
+            raise GateInputError(f"{what}: DB {k} {st.get(k)!r} is not the job's DB ({scanner['db'][k]!r})")
+    cfg = de.get("configuration")
+    if not isinstance(cfg, dict):
+        raise GateInputError(f"{what}: Grype configuration missing")
+    for k, want in (("only-fixed", False), ("only-notfixed", False), ("ignore-wontfix", ""),
+                    ("exclude", []), ("vex-documents", []), ("vex-add", [])):
+        if cfg.get(k) != want:
+            raise GateInputError(f"{what}: Grype ran with {k}={cfg.get(k)!r}: findings may be filtered")
+    if _canon_sha256(cfg.get("ignore")) != scanner["default_ignore_sha256"]:
+        raise GateInputError(f"{what}: Grype ignore rules differ from its built-in defaults: findings may be filtered")
+    src = report.get("source") if isinstance(report.get("source"), dict) else {}
+    return {"source_type": src.get("type"), "source_target": src.get("target") if src.get("type") == "cpe" else None,
+            "grype_timestamp": de.get("timestamp")}
+
+
 def sbom_file_sha256(sbom: dict, path: str) -> str | None:
     """The SBOM's sha256 of the regular file ``path`` (Syft records it with SYFT_FILE_METADATA_SELECTION=all)."""
     for f in sbom.get("files") or []:
@@ -456,6 +516,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--print-gaps", type=Path, metavar="SBOM.json",
                    help="print 'PATH VENDOR PRODUCT' for each uncataloged browser binary in this SBOM, then exit")
     p.add_argument("--require-targets", type=Path, help="security/scan-targets.json: every target must be given")
+    p.add_argument("--scanner-version", help="pinned Grype version every report must come from (required)")
+    p.add_argument("--scanner-db", type=Path, metavar="DB_STATUS.json",
+                   help="'grype db status -o json' of the DB used in this job (required)")
     p.add_argument("--exceptions", type=Path, default=Path("security/vuln-exceptions.json"))
     p.add_argument("--approvers", type=Path, default=Path("security/vuln-approvers.json"))
     p.add_argument("--scope", default="ci", choices=sorted(SCOPES), help="environment the verdict is for")
@@ -479,6 +542,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not args.target and not args.image:
             raise GateInputError("at least one --target or --image is required")
+        if not args.scanner_version or not args.scanner_db:
+            raise GateInputError("--scanner-version and --scanner-db are required (scanner provenance)")
+        scanner = load_scanner(args.scanner_version, json.loads(args.scanner_db.read_text(encoding="utf-8")))
+        scanner["db_status_sha256"] = sha256_file(args.scanner_db)
         today = dt.date.fromisoformat(args.today) if args.today else dt.datetime.now(dt.timezone.utc).date()
         targets = []
         reports: dict[str, dict] = {}
@@ -490,8 +557,10 @@ def main(argv: list[str] | None = None) -> int:
             if kind != "source":
                 raise GateInputError(f"--target {name}: kind {kind!r}; images must be given with --image (SBOM binding)")
             rp = Path(path)
-            targets.append((name, kind, json.loads(rp.read_text(encoding="utf-8"))))
-            reports[name] = {"report_sha256": sha256_file(rp)}
+            sreport = json.loads(rp.read_text(encoding="utf-8"))
+            receipt = check_scanner(sreport, f"report of {name}", scanner)
+            targets.append((name, kind, sreport))
+            reports[name] = {"report_sha256": sha256_file(rp), "scan": receipt}
         names = []
         gaps_by_image: dict[str, dict[str, tuple[str, str]]] = {}
         sboms: dict[str, dict] = {}
@@ -504,6 +573,9 @@ def main(argv: list[str] | None = None) -> int:
             sbom = json.loads(sp.read_text(encoding="utf-8"))
             report = json.loads(rp.read_text(encoding="utf-8"))
             direct = json.loads(Path(paths[2]).read_text(encoding="utf-8")) if len(paths) == 3 else None
+            receipt = check_scanner(report, f"report of {name}", scanner)
+            if direct is not None:
+                check_scanner(direct, f"direct scan of {name}", scanner)
             binding = bind_image(name, sbom, report, direct)
             if name in gaps_by_image:
                 raise GateInputError(f"image target given twice: {name}")
@@ -512,7 +584,8 @@ def main(argv: list[str] | None = None) -> int:
             targets.append((name, "image", report))
             names.append(name)
             reports[name] = {"report_sha256": sha256_file(rp), "sbom_sha256": sha256_file(sp),
-                             "binding": binding, "direct_checked": direct is not None, "components": []}
+                             "binding": binding, "direct_checked": direct is not None, "components": [],
+                             "scan": receipt}
         for spec in args.component:
             parts = spec.split("=")
             if len(parts) != 4 or not all(parts):
@@ -524,12 +597,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise GateInputError(f"--component {name}={path} given twice")
             evidence = json.loads(Path(ep).read_text(encoding="utf-8"))
             creport = json.loads(Path(cp).read_text(encoding="utf-8"))
+            creceipt = check_scanner(creport, f"--component {name}={path} report", scanner)
             record = bind_component(name, path, gaps_by_image[name], evidence, creport,
                                     image_identities(reports[name]["binding"]), sbom_file_sha256(sboms[name], path))
             n, k, base = next(t for t in targets if t[0] == name)
             merged = {**base, "matches": list(base.get("matches") or []) + list(creport.get("matches") or [])}
             targets[[t[0] for t in targets].index(name)] = (n, k, merged)
-            record.update(evidence_sha256=sha256_file(Path(ep)), report_sha256=sha256_file(Path(cp)))
+            record.update(evidence_sha256=sha256_file(Path(ep)), report_sha256=sha256_file(Path(cp)), scan=creceipt)
             reports[name]["components"].append(record)
         for name, gaps in gaps_by_image.items():
             missing = sorted(set(gaps) - {c["path"] for c in reports[name]["components"]})
@@ -540,6 +614,10 @@ def main(argv: list[str] | None = None) -> int:
             check_coverage(names, *required_targets(args.require_targets))
         summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today, args.scope)
         summary["commit"] = args.commit or "UNVERIFIED"
+        summary["scanner"] = scanner
+        # the receipt: this exact invocation, the scanner/DB above and each report's sha256 + Grype receipt below,
+        # all under one commit
+        summary["invocation"] = ["python", "-m", "app.vuln_gate", *(sys.argv[1:] if argv is None else argv)]
         for t in summary["targets"]:
             t.update(reports[t["name"]])
     except (GateInputError, OSError, json.JSONDecodeError, ValueError) as exc:

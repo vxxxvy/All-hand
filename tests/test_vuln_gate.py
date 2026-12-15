@@ -20,9 +20,29 @@ def match(vid, sev, pkg="cryptography", ver="44.0.0", fix="fixed", versions=("50
             "artifact": {"name": pkg, "version": ver, "type": "python"}}
 
 
+DEFAULT_IGNORE = json.loads((Path(__file__).parent / "fixtures" / "grype_0.122.1_default_ignore.json")
+                            .read_text(encoding="utf-8"))
+DB_STATUS = {"schemaVersion": "v6.1.10", "built": "2026-12-12T00:00:00Z", "valid": True,
+             "from": "https://grype.anchore.io/databases/v6/vulnerability-db_v6.1.10_x.tar.zst?checksum=sha256%3Aab"}
+
+
+def descriptor(**over):
+    d = {"name": "grype", "version": "0.122.1", "timestamp": "2026-12-12T01:00:00Z",
+         "db": {"status": {**DB_STATUS, "path": "/x/vulnerability.db"}},
+         "configuration": {"only-fixed": False, "only-notfixed": False, "ignore-wontfix": "", "exclude": [],
+                           "vex-documents": [], "vex-add": [], "ignore": DEFAULT_IGNORE}}
+    d.update(over)
+    return d
+
+
 def report(*matches):
-    return {"matches": list(matches), "descriptor": {"name": "grype", "version": "0.122.1",
-                                                     "db": {"status": {"built": "2026-12-12T00:00:00Z"}}}}
+    return {"matches": list(matches), "descriptor": descriptor()}
+
+
+def scanner_args(tmp_path):
+    db = tmp_path / "db-status.json"
+    db.write_text(json.dumps(DB_STATUS), encoding="utf-8")
+    return ["--scanner-version", "0.122.1", "--scanner-db", str(db)]
 
 
 IMG = "alpine:3.22@sha256:" + "3" * 64
@@ -203,15 +223,19 @@ def test_malformed_exceptions_file_exits_2(tmp_path, content):
     rp.write_text(json.dumps(report()))
     ep = tmp_path / "e.json"
     ep.write_text(content)
-    assert vg.main(["--target", f"t=source={rp}", "--exceptions", str(ep),
-                    "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]) == 2
+    good = tmp_path / "good.json"
+    good.write_text('{"exceptions": []}')
+    base = ["--target", f"t=source={rp}", "--approvers", str(ROOT / "security/vuln-approvers.json"),
+            "--today", "2026-12-13"] + scanner_args(tmp_path)
+    assert vg.main(base + ["--exceptions", str(good)]) == 0       # the same call is valid with a good file
+    assert vg.main(base + ["--exceptions", str(ep)]) == 2
 
 
 def test_cli_exit_codes_and_summary_binding(tmp_path):
     ok, bad = tmp_path / "ok.json", tmp_path / "bad.json"
     ok.write_text(json.dumps(report(match("CVE-1", "Medium"))))
     bad.write_text(json.dumps(report(match("CVE-1", "Critical"))))
-    common = ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
               "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]
     out = tmp_path / "s.json"
     assert vg.main(["--target", f"src=source={ok}", "--commit", "abc123", "--summary-json", str(out)] + common) == 0
@@ -354,7 +378,7 @@ def _targets_file(tmp_path, regs=(REF,), built=("all-hand",)):
 
 
 def test_cli_image_binding_and_coverage(tmp_path):
-    common = ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
               "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]
     sb, rp = _write(tmp_path, "s.json", sbom()), _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
     crit = _write(tmp_path, "c.json", img_report(amatch("CVE-1", "Critical")))
@@ -491,7 +515,7 @@ def test_sbom_file_sha256_reads_the_syft_digest():
 
 
 def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_path):
-    common = ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
               "--approvers", str(ROOT / "security/vuln-approvers.json"), "--today", "2026-12-13"]
     sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", CHROME), digests={CHROME: BIN_SHA}))
     rp = _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
@@ -507,7 +531,8 @@ def test_cli_uncataloged_binary_needs_a_component_and_its_findings_count(tmp_pat
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={clean}", "--summary-json", str(out)] + common) == 0
     comp = json.loads(out.read_text())["targets"][0]["components"]
     assert comp == [{"path": CHROME, "cpe": CPE160, "version": "160.0.8195.19", "sha256": BIN_SHA, "imageID": IMG_ID,
-                     "evidence_sha256": vg.sha256_file(ev), "report_sha256": vg.sha256_file(clean)}]
+                     "evidence_sha256": vg.sha256_file(ev), "report_sha256": vg.sha256_file(clean),
+                     "scan": {"source_type": "cpe", "source_target": CPE160, "grype_timestamp": "2026-12-12T01:00:00Z"}}]
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={vuln}"] + common) == 1   # High with a fix: blocks
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={other}"] + common) == 2  # CPE of another product
     assert vg.main([img, f"--component={REF}={CHROME}={ev}={older}"] + common) == 2  # CPE of another version
@@ -530,3 +555,111 @@ def test_print_gaps_lists_uncovered_binaries(tmp_path, capsys):
     assert vg.main(["--print-gaps", str(sb)]) == 0
     assert capsys.readouterr().out.splitlines() == [f"{CHROME} google chrome", f"{SHELL} google chrome"]
     assert vg.main(["--print-gaps", str(_write(tmp_path, "n.json", sbom(files=())))]) == 2
+
+
+# ---- scanner provenance (review of #551): a report must be Grype's own output from the pinned scanner and DB
+
+SCANNER = vg.load_scanner("0.122.1", DB_STATUS)
+
+
+def test_real_grype_descriptor_shape_is_accepted():
+    assert vg.check_scanner(cpe_report(), "r", SCANNER)["source_target"] == CPE160
+
+
+@pytest.mark.parametrize("mutate, msg", [
+    (lambda r: r.pop("descriptor"), "no Grype descriptor"),                           # hand-written JSON
+    (lambda r: r["descriptor"].update(name="trivy"), "no Grype descriptor"),
+    (lambda r: r["descriptor"].update(version="0.99.0"), "pinned scanner"),
+    (lambda r: r["descriptor"]["db"]["status"].update(valid=False), "not marked valid"),
+    (lambda r: r["descriptor"]["db"]["status"].update(built="2026-11-01T00:00:00Z"), "DB built"),
+    (lambda r: r["descriptor"]["db"]["status"].update(schemaVersion="v5.0.0"), "DB schemaVersion"),
+    (lambda r: r["descriptor"]["db"]["status"].update(**{"from": "https://evil/db.tar.zst"}), "DB from"),
+    (lambda r: r["descriptor"].pop("configuration"), "configuration missing"),
+    (lambda r: r["descriptor"]["configuration"].update(**{"only-fixed": True}), "only-fixed"),
+    (lambda r: r["descriptor"]["configuration"].update(**{"only-notfixed": True}), "only-notfixed"),
+    (lambda r: r["descriptor"]["configuration"].update(**{"ignore-wontfix": "wont-fix"}), "ignore-wontfix"),
+    (lambda r: r["descriptor"]["configuration"].update(exclude=["/ms-playwright/**"]), "exclude"),
+    (lambda r: r["descriptor"]["configuration"].update(**{"vex-documents": ["x.vex.json"]}), "vex-documents"),
+    (lambda r: r["descriptor"]["configuration"]["ignore"].append({"vulnerability": "CVE-2026-1"}), "ignore rules"),
+    (lambda r: r["descriptor"]["configuration"].update(ignore=[]), "ignore rules"),
+])
+def test_report_not_from_the_pinned_unfiltered_scanner_is_refused(mutate, msg):
+    r = json.loads(json.dumps(cpe_report()))
+    mutate(r)
+    with pytest.raises(vg.GateInputError, match=msg):
+        vg.check_scanner(r, "r", SCANNER)
+
+
+def test_unknown_scanner_version_or_bad_db_status_fails_closed():
+    with pytest.raises(vg.GateInputError, match="no measured default ignore"):
+        vg.load_scanner("0.123.0", DB_STATUS)
+    with pytest.raises(vg.GateInputError, match="not a valid"):
+        vg.load_scanner("0.122.1", {**DB_STATUS, "valid": False})
+    with pytest.raises(vg.GateInputError, match="missing"):
+        vg.load_scanner("0.122.1", {k: v for k, v in DB_STATUS.items() if k != "from"})
+
+
+def test_ci_scanner_version_has_a_measured_ignore_pin():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    pinned = [line.split('"')[1] for line in ci.splitlines() if line.strip().startswith("GRYPE_VERSION:")]
+    assert pinned and all(v in vg.GRYPE_DEFAULT_IGNORE for v in pinned)
+    assert vg._canon_sha256(DEFAULT_IGNORE) == vg.GRYPE_DEFAULT_IGNORE["0.122.1"]
+    assert "--scanner-version" in ci and "--scanner-db" in ci
+
+
+def test_cli_fabricated_empty_cpe_report_is_refused(tmp_path):
+    """A hand-written report with the right CPE and no matches must not cover the binary."""
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+                                       "--approvers", str(ROOT / "security/vuln-approvers.json"),
+                                       "--today", "2026-12-13"]
+    sb = _write(tmp_path, "s.json", sbom(files=("/bin/sh", CHROME), digests={CHROME: BIN_SHA}))
+    rp = _write(tmp_path, "r.json", img_report(amatch("CVE-1", "Medium")))
+    ev = _write(tmp_path, "e.json", evidence())
+    fake = _write(tmp_path, "fake.json", {"matches": [], "source": {"type": "cpe", "target": CPE160}})
+    stale = json.loads(json.dumps(cpe_report()))
+    stale["descriptor"]["db"]["status"]["built"] = "2026-01-01T00:00:00Z"
+    stale = _write(tmp_path, "stale.json", stale)
+    real = _write(tmp_path, "real.json", cpe_report())
+    img = f"--image={REF}={sb}={rp}"
+    out = tmp_path / "sum.json"
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={fake}"] + common) == 2
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={stale}"] + common) == 2
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={real}", "--summary-json", str(out)] + common) == 0
+    summ = json.loads(out.read_text())
+    assert summ["scanner"]["version"] == "0.122.1" and summ["scanner"]["db"]["built"] == DB_STATUS["built"]
+    assert summ["scanner"]["db_status_sha256"] == vg.sha256_file(tmp_path / "db-status.json")
+    assert summ["invocation"][3:] == [img, f"--component={REF}={CHROME}={ev}={real}", "--summary-json", str(out)] + common
+    comp = summ["targets"][0]["components"][0]
+    assert comp["scan"]["source_target"] == CPE160 and comp["report_sha256"] == vg.sha256_file(real)
+    no_scanner = [a for a in common if a not in scanner_args(tmp_path)]
+    assert vg.main([img, f"--component={REF}={CHROME}={ev}={real}"] + no_scanner) == 2
+
+
+def test_cli_image_and_direct_reports_must_come_from_the_pinned_scanner(tmp_path):
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+                                       "--approvers", str(ROOT / "security/vuln-approvers.json"),
+                                       "--today", "2026-12-13"]
+    sb = _write(tmp_path, "s.json", sbom())
+    good = img_report(amatch("CVE-1", "Medium"))
+    rp = _write(tmp_path, "r.json", good)
+    filtered = json.loads(json.dumps(good))
+    filtered["descriptor"]["configuration"]["only-fixed"] = True        # same image, findings filtered
+    fp = _write(tmp_path, "f.json", filtered)
+    bare = {k: v for k, v in good.items() if k != "descriptor"}           # hand-made, no descriptor
+    bp = _write(tmp_path, "b.json", bare)
+    assert vg.main([f"--image={REF}={sb}={rp}"] + common) == 0
+    assert vg.main([f"--image={REF}={sb}={rp}={rp}"] + common) == 0
+    assert vg.main([f"--image={REF}={sb}={fp}"] + common) == 2            # the image report itself
+    assert vg.main([f"--image={REF}={sb}={bp}"] + common) == 2
+    assert vg.main([f"--image={REF}={sb}={rp}={fp}"] + common) == 2       # the direct scan
+    assert vg.main([f"--image={REF}={sb}={rp}={bp}"] + common) == 2
+
+
+def test_cli_source_report_must_come_from_the_pinned_scanner(tmp_path):
+    common = scanner_args(tmp_path) + ["--exceptions", str(ROOT / "security/vuln-exceptions.json"),
+                                       "--approvers", str(ROOT / "security/vuln-approvers.json"),
+                                       "--today", "2026-12-13"]
+    ok = _write(tmp_path, "ok.json", report())
+    fake = _write(tmp_path, "fake.json", {"matches": [], "descriptor": {"name": "grype", "version": "0.122.1"}})
+    assert vg.main(["--target", f"src=source={ok}"] + common) == 0
+    assert vg.main(["--target", f"src=source={fake}"] + common) == 2
