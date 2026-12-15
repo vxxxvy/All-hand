@@ -34,7 +34,7 @@ def test_cli_exit_code_on_the_repository():
 def test_baseline_gaps_are_now_targets():
     data = ii.load_targets(ROOT)
     refs = {t["ref"].split("@")[0] for t in data["registry_images"]}
-    assert {"pgsty/minio:latest", "atmoz/sftp:alpine"} <= refs  # used by workflow offsite-backup
+    assert {"pgsty/silo:RELEASE.2026-12-07T07-00-00Z-distroless", "atmoz/sftp:alpine"} <= refs  # used by workflow offsite-backup
     assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite"}
 
 
@@ -132,7 +132,7 @@ def test_orphan_target_fails(repo):
 
 def test_removing_a_target_still_used_fails(repo):
     data = _targets(repo)
-    minio = next(t for t in data["registry_images"] if t["ref"].startswith("pgsty/minio"))
+    minio = next(t for t in data["registry_images"] if t["ref"].startswith("pgsty/silo"))
     data["registry_images"].remove(minio)
     _write_targets(repo, data)
     assert any(e.startswith(f"missing: {minio['ref']}") for e in ii.check(repo))
