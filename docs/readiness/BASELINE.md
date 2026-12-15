@@ -2,6 +2,22 @@
 
 **الحالة الإجمالية: `NOT_READY`**. يوجد blockers مثبتة (القسم 4). هذا المستند لا يغيّر أي سلوك، ولا يمنح أي موافقة، ولا يفعّل أي استثناء.
 
+## 0. سجل الحالة الحي (يُحدَّث مع كل تغيير؛ الأحدث أولًا)
+
+| التاريخ | البند | الحالة | الدليل / المرجع |
+|---|---|---|---|
+| 2026-12-15 | الحالة الإجمالية | **`NOT_READY`** | ثغرات صور لا تزال blocking، ولا استثناءات معتمدة من المالك، ولم يُدفع أو يُدمج أي فرع |
+| 2026-12-15 | الوصول إلى GitHub | **BLOCKED** | push وفتح PR يرفضان بـ403: مؤسسة `vxxxvy` فعّلت OAuth App access restrictions. أُرسل طلب واحد للمالك في تقرير الإغلاق. الفروع مُسلّمة كـgit bundle/patches |
+| 2026-12-15 | 5.1/5.2 PR-B + PR-C (`fix/image-gate-sbom`، فوق #539) | **FIXED محليًا، UNVERIFIED في CI** | `app/image_inventory.py` (JSON/TOML/YAML بـparser، بلا استبعاد `tests`)، SBOM لكل صورة (syft) + `grype sbom:` + ربط digest، والصور النهائية الأربع تُبنى وتُفحص. 43 اختبار inventory + اختبارات binding |
+| 2026-12-15 | 5.8 PR-I (`fix/vuln-exceptions-strict`) | **FIXED محليًا، UNVERIFIED في CI** | 13 حقلًا إلزاميًا، target بـdigest كامل، scope، `approval_ref`، رفض الأهداف العامة. 9/9 mutations اكتُشفت. ملف الاستثناءات فارغ |
+| 2026-12-15 | 5.5 Vault (`fix/vault-2.2.2`) | **PARTIAL** | الـdigest القديم كان Vault **1.21.4** (156 blocking، 1 KEV). الجديد 2.2.2: 27 blocking (21 Alpine + 6 Go)، 0 KEV. Transit حقيقي: 129 passed/4 skipped. `docs/security/VAULT_FINDINGS.md`. ثغرات Go تبقى blockers |
+| 2026-12-15 | 5.6 pgvector | **`NOT_READY`** | لا manifest إنتاجي. مطلوب من المالك مصدر دليل إنتاجي واحد |
+| 2026-12-15 | فرق عدد الاختبارات CI/محلي | **مفسَّر (5366 من 5367)** | انظر 3.1 |
+| 2026-12-15 | Egress #541 | **غير مدموج** | stacked على #540، ولا صلاحية push/merge. دليل CI على `c3837afd` فقط |
+| 2026-12-15 | 5.3 / 5.7 | **NOT_REPRODUCED** | لا إصلاح مصطنع |
+| 2026-12-15 | gate محلي ببيانات حقيقية (DB 2026-12-15T06:25Z) | **FAIL** | 3129 blocking على 6 صور registry (playwright وحده 2770) |
+| 2026-12-15 | الاختبارات الكاملة محليًا على `07b8bc95` | 5182 passed / 51 skipped / 2 failed (بيئي) | الفشلان سببهما تشغيل pytest بمسار Python نسبي (`sys.executable` نسبي، والتطبيق يرفض الأوامر غير المطلقة عن قصد). إعادة التشغيل بمسار مطلق: 44/44 passed |
+
 ## 1. الهوية والنطاق
 
 | البند | القيمة |
@@ -36,7 +52,18 @@
 
 أسباب الـskips (محلي): Postgres/PostgREST غير متاح (20)، gitleaks غير متاح (11)، rclone/age غير متاح (11)، Vault حقيقي (4)، playwright (2)، Docker (2)، شبكة (3). أسباب الـ8 skips في CI: Docker E2E (1)، شبكة (3)، Vault حقيقي (4). **هذه skips ليست نجاحًا**: Vault الحقيقي وDocker E2E والشبكة `UNVERIFIED`.
 
-فرق العدد بين CI (5367 مجموع) والمحلي (5139): `UNVERIFIED`، على الأرجح اختبارات تُجمع شرطيًا حسب البيئة. يحتاج تحققًا في PR-E.
+### 3.1 فرق العدد بين CI والمحلي (محلَّل، 2026-12-15)
+
+مقارنة `pytest --collect-only` على #539 (`b30397db`):
+
+| الحالة | المجمَّع |
+|---|---|
+| محلي بلا متغيرات CI | 5129 |
+| + `AGOS_TEST_VAULT_ADDR/ROOT_TOKEN` (Vault حقيقي): parametrize إضافي في `test_key_authority.py` (+35) و`test_anchor.py` (+27) | 5191 |
+| + Postgres/PostgREST وplaywright متاحة (plugin جمع فقط يُوهم بوجودها): الملفات التي تتخطى على مستوى الـmodule تُجمع كاملة (`test_key_inventory_postgres` +90، `test_tg_state_postgres` +22، `test_memory_idempotency_postgres` +21، `test_memory_hybrid_postgres` +13، `test_run_effects_postgres` +11، `test_backup_restore_postgres` +8، `test_pg_stack_settle` +3، `browser/test_ui_smoke` +5، `integration/test_browser_sessions_live` +2) | 5366 |
+| CI run 49091957312 | 5367 (5359 + 8) |
+
+السبب: `pytest.skip(allow_module_level=True)` يحسب الملف كله skip واحدًا محليًا، بينما يُجمع كل اختباره في CI. الفرق المتبقي **1 اختبار `UNVERIFIED`**، لأن مخرجات `pytest -q` في CI لا تسرد الأسماء. التوصية: إضافة `--junitxml` كـartifact في CI لمقارنة الأسماء.
 
 غير منفذ محليًا: بناء صور Docker، فحص Grype/Syft، اختبارات Postgres وVault. لا يوجد Docker في بيئة الفحص.
 
