@@ -190,8 +190,8 @@ jobs:
           while read -r path vendor product; do
             n=$((n+1))
             out=$(docker run --rm --network none --entrypoint "$path" "$run_ref" --version < /dev/null)
-            ver=$(printf '%s\n' "$out" | grep -oE '[0-9]+(\.[0-9]+){3}' | head -n 1 || true)
-            if [ -z "$ver" ]; then echo "no version from $path in $run_ref: $out" >&2; exit 2; fi
+            if [[ "$out" =~ ([0-9]+(\.[0-9]+){3}) ]]; then ver="${BASH_REMATCH[1]}"
+            else echo "no version from $path in $run_ref: $out" >&2; exit 2; fi
             report="$sbom.component$n.json"
             grype "cpe:2.3:a:${vendor}:${product}:${ver}:*:*:*:*:*:*:*" -q -o json > "$report"
             echo "component of $gate_name: $path = ${vendor}:${product} ${ver}"
