@@ -12,10 +12,13 @@ Policy (VULN_POLICY.md section 2):
     scanner reports a fix (``fix.state == "fixed"``).
   * High without a fix in an upstream image, Medium, Low, Negligible and Unknown are
     reported (counts) and never block.
-  * A blocking finding is waived only by an ACTIVE exception: matching id + package
-    (+ version and target when given), a reason, an approver from
-    ``security/vuln-approvers.json``, an approval reference, created <= today <= expires,
-    and expires - created <= 90 days. Anything else is inactive and the finding blocks.
+  * A blocking finding is waived only by an ACTIVE exception (docs/readiness/BASELINE.md finding 5.8). Every field
+    is mandatory and exact: id, package, version, and target = the full scan-target name (an image with its
+    ``@sha256:`` digest, or ``source``); there is no wildcard, no "all images", no missing version. It also needs a
+    scope (environments), a reason, compensating controls, an owner, an approver from
+    ``security/vuln-approvers.json``, an approval reference ``owner/repo#N``, created <= review_by <= expires,
+    created <= today <= expires, today <= review_by, and expires - created <= 90 days. Anything else is inactive and
+    the finding blocks. The approval is a reviewed pull request (CODEOWNERS); it is not cryptographically signed.
 
 Image binding (docs/readiness/BASELINE.md finding 5.1): an image target is given as
 ``--image NAME=SBOM.syft.json=REPORT.grype.json[=DIRECT.grype.json]``. The verdict is taken from the report of the
@@ -41,7 +44,11 @@ from pathlib import Path
 SEVERITIES = ("Critical", "High", "Medium", "Low", "Negligible", "Unknown")
 MAX_EXCEPTION_DAYS = 90
 TARGET_KINDS = ("source", "image")
-REQUIRED_EXC_FIELDS = ("id", "package", "reason", "created", "expires", "approved_by", "approval_ref")
+REQUIRED_EXC_FIELDS = ("id", "package", "version", "target", "scope", "reason", "compensating_controls", "owner",
+                       "created", "review_by", "expires", "approved_by", "approval_ref")
+SCOPES = frozenset({"ci", "staging", "production"})
+APPROVAL_REF = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+#[1-9][0-9]*")
+IMAGE_TARGET = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
 
 
 class GateInputError(ValueError):
@@ -65,21 +72,35 @@ def load_approvers(path: Path) -> frozenset[str]:
     return frozenset(approvers)
 
 
+def validate_exception(exc: object, where: str) -> None:
+    """Structural check of one exception; malformed input is a GateInputError (exit 2, fail closed)."""
+    if not isinstance(exc, dict):
+        raise GateInputError(f"{where} is not an object")
+    missing = [f for f in REQUIRED_EXC_FIELDS if f not in exc]
+    if missing:
+        raise GateInputError(f"{where} lacks {missing}")
+    for f in ("created", "review_by", "expires"):
+        _date(exc[f], f)
+    for f in ("id", "package", "version", "reason", "compensating_controls", "owner", "approved_by",
+              "approval_ref"):
+        if not isinstance(exc[f], str):
+            raise GateInputError(f"{where} field {f!r} must be a string")
+    t = exc["target"]
+    if not isinstance(t, str) or not (t == "source" or IMAGE_TARGET.fullmatch(t)):
+        raise GateInputError(f"{where} target must be 'source' or one image with its @sha256: "
+                             f"digest, got {t!r} (a blanket exception is not allowed)")
+    sc = exc["scope"]
+    if not isinstance(sc, list) or not sc or not set(sc) <= SCOPES or len(set(sc)) != len(sc):
+        raise GateInputError(f"{where} scope must be a non-empty list from {sorted(SCOPES)}")
+
+
 def load_exceptions(path: Path) -> list[dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("exceptions"), list):
         raise GateInputError(f"{path}: expected an object with an 'exceptions' list")
     out = []
     for i, exc in enumerate(data["exceptions"]):
-        if not isinstance(exc, dict):
-            raise GateInputError(f"{path}: exception #{i} is not an object")
-        missing = [f for f in REQUIRED_EXC_FIELDS if f not in exc]
-        if missing:
-            raise GateInputError(f"{path}: exception #{i} lacks {missing}")
-        _date(exc["created"], "created")
-        _date(exc["expires"], "expires")
-        if exc.get("target") is not None and exc["target"] not in TARGET_KINDS and not str(exc["target"]).startswith("image:"):
-            raise GateInputError(f"{path}: exception #{i} has an unknown target {exc['target']!r}")
+        validate_exception(exc, f"{path}: exception #{i}")
         out.append(exc)
     return out
 
@@ -87,20 +108,34 @@ def load_exceptions(path: Path) -> list[dict]:
 def exception_status(exc: dict, approvers: frozenset[str], today: dt.date) -> str:
     """'active' or the reason it is inactive. Only 'active' waives a finding."""
     created, expires = _date(exc["created"], "created"), _date(exc["expires"], "expires")
+    review_by = _date(exc["review_by"], "review_by")
+    for f in ("id", "package", "version"):
+        if not str(exc.get(f, "")).strip():
+            return f"no-{f}"
     if not str(exc.get("reason", "")).strip():
         return "no-reason"
+    if not str(exc.get("compensating_controls", "")).strip():
+        return "no-compensating-controls"
+    if not str(exc.get("owner", "")).strip():
+        return "no-owner"
     if exc.get("approved_by") not in approvers:
         return "not-approved"
     if not str(exc.get("approval_ref", "")).strip():
         return "no-approval-ref"
+    if not APPROVAL_REF.fullmatch(str(exc["approval_ref"])):
+        return "bad-approval-ref"
     if expires < created:
         return "expires-before-created"
     if (expires - created).days > MAX_EXCEPTION_DAYS:
         return "longer-than-90-days"
+    if not created <= review_by <= expires:
+        return "review-outside-validity"
     if today < created:
         return "not-yet-valid"
     if today > expires:
         return "expired"
+    if today > review_by:
+        return "review-overdue"
     return "active"
 
 
@@ -135,14 +170,15 @@ def blocks(finding: dict, kind: str) -> bool:
     return False
 
 
-def _matches(exc: dict, f: dict, target_name: str, kind: str) -> bool:
-    if exc["id"] != f["id"] or exc["package"] != f["package"]:
+def _matches(exc: dict, f: dict, target_name: str, kind: str, scope: str) -> bool:
+    """Exact match only: id, package, version, the full target name (image digest included) and the scope."""
+    if exc["id"] != f["id"] or exc["package"] != f["package"] or exc["version"] != f["version"]:
         return False
-    if exc.get("version") not in (None, "", f["version"]):
+    if scope not in exc["scope"]:
         return False
-    t = exc.get("target")
-    return t in (None, "", kind, target_name)
-
+    if kind == "source":
+        return exc["target"] == "source"
+    return exc["target"] == target_name
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -222,8 +258,12 @@ def check_coverage(names: list[str], regs: set[str], built: set[str]) -> None:
 
 
 def evaluate(targets: list[tuple[str, str, dict]], exceptions: list[dict], approvers: frozenset[str],
-             today: dt.date) -> dict:
+             today: dt.date, scope: str = "ci") -> dict:
     """targets: (name, kind, grype_report). Returns the redacted summary; summary['pass'] is the verdict."""
+    if scope not in SCOPES:
+        raise GateInputError(f"scope must be one of {sorted(SCOPES)}, got {scope!r}")
+    for i, e in enumerate(exceptions):
+        validate_exception(e, f"exception #{i}")
     statuses = [exception_status(e, approvers, today) for e in exceptions]
     used: set[int] = set()
     result_targets = []
@@ -244,7 +284,7 @@ def evaluate(targets: list[tuple[str, str, dict]], exceptions: list[dict], appro
             if not blocks(f, kind):
                 continue
             hit = next((i for i, e in enumerate(exceptions)
-                        if statuses[i] == "active" and _matches(e, f, name, kind)), None)
+                        if statuses[i] == "active" and _matches(e, f, name, kind, scope)), None)
             entry = {k: f[k] for k in ("id", "severity", "package", "version", "fix_state", "fix_versions")}
             if hit is None:
                 blocking.append(entry)
@@ -265,6 +305,7 @@ def evaluate(targets: list[tuple[str, str, dict]], exceptions: list[dict], appro
     return {
         "policy": "docs/security/VULN_POLICY.md",
         "evaluated_on": today.isoformat(),
+        "scope": scope,
         "pass": total_blocking == 0,
         "blocking_total": total_blocking,
         "targets": result_targets,
@@ -307,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--require-targets", type=Path, help="security/scan-targets.json: every target must be given")
     p.add_argument("--exceptions", type=Path, default=Path("security/vuln-exceptions.json"))
     p.add_argument("--approvers", type=Path, default=Path("security/vuln-approvers.json"))
+    p.add_argument("--scope", default="ci", choices=sorted(SCOPES), help="environment the verdict is for")
     p.add_argument("--today", help="ISO date to evaluate expiry against (default: today, UTC)")
     p.add_argument("--summary-json", type=Path)
     p.add_argument("--summary-md", type=Path)
@@ -345,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
                              "binding": binding, "direct_checked": direct is not None}
         if args.require_targets:
             check_coverage(names, *required_targets(args.require_targets))
-        summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today)
+        summary = evaluate(targets, load_exceptions(args.exceptions), load_approvers(args.approvers), today, args.scope)
         summary["commit"] = args.commit or "UNVERIFIED"
         for t in summary["targets"]:
             t.update(reports[t["name"]])

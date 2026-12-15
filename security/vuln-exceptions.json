@@ -1,4 +1,4 @@
 {
-  "_doc": "Time-bound vulnerability exceptions. Policy: docs/security/VULN_POLICY.md section 4. An entry waives a blocking finding only if approved_by is listed in security/vuln-approvers.json, approval_ref points to the reviewed PR, and created <= today <= expires with at most 90 days between them. Adding an entry here is itself a reviewed change (CODEOWNERS).",
+  "_doc": "Time-bound vulnerability exceptions. Policy: docs/security/VULN_POLICY.md section 4. Each entry waives ONE finding (id + package + version) on ONE target (source, or one image with its @sha256: digest) in the listed scopes, and needs reason, compensating_controls, owner, review_by, an approver from security/vuln-approvers.json and approval_ref owner/repo#N, with created <= review_by <= expires, at most 90 days. Blanket entries are refused. Adding an entry is itself a reviewed change (CODEOWNERS).",
   "exceptions": []
 }

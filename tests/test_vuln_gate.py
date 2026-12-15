@@ -25,10 +25,14 @@ def report(*matches):
                                                      "db": {"status": {"built": "2026-12-12T00:00:00Z"}}}}
 
 
+IMG = "alpine:3.22@sha256:" + "3" * 64
+
+
 def exc(**kw):
-    base = {"id": "CVE-1", "package": "cryptography", "reason": "no fix compatible yet; not reachable",
-            "created": "2026-12-01", "expires": "2027-01-15", "approved_by": "reeveero-tech",
-            "approval_ref": "reeveero-tech/All-hand#999"}
+    base = {"id": "CVE-1", "package": "cryptography", "version": "44.0.0", "target": "source", "scope": ["ci"],
+            "reason": "no fix compatible yet; not reachable", "compensating_controls": "egress denied; no TLS server",
+            "owner": "reeveero-tech", "created": "2026-12-01", "review_by": "2027-01-01", "expires": "2027-01-15",
+            "approved_by": "reeveero-tech", "approval_ref": "reeveero-tech/All-hand#999"}
     base.update(kw)
     return base
 
@@ -86,6 +90,7 @@ def test_active_exception_waives_and_is_recorded():
     assert s["targets"][0]["waived"][0]["exception"] == "reeveero-tech/All-hand#999"
     assert s["exceptions"][0] == {"approval_ref": "reeveero-tech/All-hand#999", "id": "CVE-1",
                                   "package": "cryptography", "status": "active", "used": True}
+    assert s["scope"] == "ci"
 
 
 @pytest.mark.parametrize("override,status", [
@@ -93,11 +98,20 @@ def test_active_exception_waives_and_is_recorded():
     ({"approved_by": "someone-else"}, "not-approved"),
     ({"approved_by": "perplexity-bot"}, "not-approved"),
     ({"approval_ref": " "}, "no-approval-ref"),
+    ({"approval_ref": "looks fine"}, "bad-approval-ref"),
+    ({"approval_ref": "reeveero-tech/All-hand#0"}, "bad-approval-ref"),
     ({"reason": ""}, "no-reason"),
-    ({"created": "2026-10-01", "expires": "2026-12-12"}, "expired"),
-    ({"created": "2026-12-20", "expires": "2027-01-10"}, "not-yet-valid"),
+    ({"compensating_controls": " "}, "no-compensating-controls"),
+    ({"owner": ""}, "no-owner"),
+    ({"id": " "}, "no-id"),
+    ({"version": ""}, "no-version"),
+    ({"created": "2026-10-01", "review_by": "2026-11-01", "expires": "2026-12-12"}, "expired"),
+    ({"created": "2026-12-20", "review_by": "2026-12-30", "expires": "2027-01-10"}, "not-yet-valid"),
     ({"created": "2026-12-01", "expires": "2027-03-02"}, "longer-than-90-days"),
     ({"created": "2026-12-10", "expires": "2026-12-01"}, "expires-before-created"),
+    ({"review_by": "2027-02-01"}, "review-outside-validity"),
+    ({"review_by": "2026-11-30"}, "review-outside-validity"),
+    ({"review_by": "2026-12-12"}, "review-overdue"),
 ])
 def test_inactive_exception_does_not_waive(override, status):
     s = run([("t", "source", report(match("CVE-1", "High")))], [exc(**override)])
@@ -106,20 +120,58 @@ def test_inactive_exception_does_not_waive(override, status):
 
 
 def test_exactly_90_days_is_allowed_and_expiry_day_is_inclusive():
-    e = exc(created="2026-10-01", expires="2026-12-30")
+    e = exc(created="2026-10-01", review_by="2026-12-30", expires="2026-12-30")
     assert (dt.date(2026, 12, 30) - dt.date(2026, 10, 1)).days == 90
     assert run([("t", "source", report(match("CVE-1", "High")))], [e], today=dt.date(2026, 12, 30))["pass"]
     assert not run([("t", "source", report(match("CVE-1", "High")))], [e], today=dt.date(2026, 12, 31))["pass"]
 
 
-def test_exception_must_match_id_package_version_and_target():
+def test_exception_must_match_id_package_version_target_exactly():
     r = report(match("CVE-1", "High"))
+    assert run([("t", "source", r)], [exc()])["pass"]
     assert not run([("t", "source", r)], [exc(id="CVE-2")])["pass"]
     assert not run([("t", "source", r)], [exc(package="openssl")])["pass"]
     assert not run([("t", "source", r)], [exc(version="43.0.0")])["pass"]
-    assert run([("t", "source", r)], [exc(version="44.0.0")])["pass"]
-    assert not run([("t", "source", r)], [exc(target="image")])["pass"]
-    assert run([("img:x", "image", report(match("CVE-1", "Critical")))], [exc(target="img:x")])["pass"]
+    crit = report(match("CVE-1", "Critical"))
+    assert run([(IMG, "image", crit)], [exc(target=IMG)])["pass"]
+    assert not run([(IMG, "image", crit)], [exc(target="source")])["pass"]
+    other = "alpine:3.22@sha256:" + "4" * 64  # same image name, another digest
+    assert not run([(other, "image", crit)], [exc(target=IMG)])["pass"]
+    assert not run([("t", "source", r)], [exc(target=IMG)])["pass"]
+
+
+def test_one_image_exception_does_not_cover_other_images():
+    crit = report(match("CVE-1", "Critical"))
+    other = "python:3.12-slim@sha256:" + "5" * 64
+    s = run([(IMG, "image", crit), (other, "image", crit)], [exc(target=IMG)])
+    assert not s["pass"] and s["blocking_total"] == 1
+
+
+def test_exception_applies_only_in_its_scope():
+    r = report(match("CVE-1", "High"))
+    assert run([("t", "source", r)], [exc(scope=["ci"])])["pass"]
+    assert not vg.evaluate([("t", "source", r)], [exc(scope=["ci"])], APPROVERS, TODAY, "production")["pass"]
+    assert vg.evaluate([("t", "source", r)], [exc(scope=["ci", "production"])], APPROVERS, TODAY, "production")["pass"]
+    with pytest.raises(vg.GateInputError):
+        vg.evaluate([("t", "source", r)], [], APPROVERS, TODAY, "prod")
+
+
+@pytest.mark.parametrize("override", [
+    {"target": None}, {"target": ""}, {"target": "image"}, {"target": "*"}, {"target": "alpine:3.22"},
+    {"target": "image:alpine"}, {"target": "alpine:3.22@sha256:abc"}, {"scope": []}, {"scope": "ci"},
+    {"scope": ["ci", "ci"]}, {"scope": ["prod"]}, {"version": None}, {"review_by": "soon"},
+])
+def test_blanket_or_malformed_exception_is_an_input_error(override):
+    with pytest.raises(vg.GateInputError):
+        run([("t", "source", report(match("CVE-1", "High")))], [exc(**override)])
+
+
+@pytest.mark.parametrize("missing", vg.REQUIRED_EXC_FIELDS)
+def test_every_exception_field_is_mandatory(missing):
+    e = exc()
+    del e[missing]
+    with pytest.raises(vg.GateInputError, match="lacks"):
+        run([("t", "source", report(match("CVE-1", "High")))], [e])
 
 
 def test_one_exception_does_not_waive_other_findings():
@@ -143,6 +195,8 @@ def test_malformed_report_is_an_input_error():
     '{"exceptions": [{"id": "CVE-1"}]}',
     json.dumps({"exceptions": [exc(expires="next month")]}),
     json.dumps({"exceptions": [exc(target="prod")]}),
+    json.dumps({"exceptions": [exc(target="image")]}),
+    json.dumps({"exceptions": [{k: v for k, v in exc().items() if k != "compensating_controls"}]}),
 ])
 def test_malformed_exceptions_file_exits_2(tmp_path, content):
     rp = tmp_path / "r.json"
@@ -184,8 +238,7 @@ def test_committed_exceptions_and_approvers_are_valid():
     excs = vg.load_exceptions(ROOT / "security/vuln-exceptions.json")
     approvers = vg.load_approvers(ROOT / "security/vuln-approvers.json")
     assert approvers == {"reeveero-tech"}  # the owner only; an automation account must never approve
-    for e in excs:
-        assert vg.exception_status(e, approvers, dt.date.today()) in {"active", "expired"}
+    assert excs == []  # no exception is in force: only the owner can approve one (BASELINE 5.8)
 
 
 def test_ci_pins_the_scanners_by_checksum():

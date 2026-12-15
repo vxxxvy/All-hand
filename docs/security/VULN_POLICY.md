@@ -48,19 +48,31 @@ from the targets, a target used nowhere, declared consumers that differ from the
 is not a `base` target, or a built image without a Dockerfile. `vuln_gate --require-targets` then refuses a run in
 which any target was not scanned.
 
-## 4. Exceptions (time-bound, human-approved)
+## 4. Exceptions (time-bound, human-approved, one finding on one image)
 
-An entry in `security/vuln-exceptions.json` waives one finding only if **all** hold:
+An entry in `security/vuln-exceptions.json` waives one finding only if **all** hold (enforced by
+`app/vuln_gate.py`, `validate_exception` and `exception_status`; tests in `tests/test_vuln_gate.py`):
 
-- `id` and `package` match (and `version` / `target` if given);
-- `reason` is non-empty (why it is not exploitable here, or why no fix can be taken yet, and the mitigation);
+- every field is present: `id`, `package`, `version`, `target`, `scope`, `reason`, `compensating_controls`, `owner`,
+  `created`, `review_by`, `expires`, `approved_by`, `approval_ref` (a missing field is malformed input: exit 2);
+- `id`, `package` and `version` equal the finding's exactly;
+- `target` is `source` or **one image with its full `@sha256:` digest**, equal to the scan-target name. `null`, `""`,
+  `image`, a tag without digest or any wildcard is refused as malformed (exit 2): there is no blanket exception. A
+  built image is named by its local image id, so an exception for it lapses at the next rebuild;
+- `scope` lists the environments it applies to (`ci`, `staging`, `production`); the gate runs with `--scope`
+  (default `ci`) and an exception outside that scope does not apply;
+- `reason`, `compensating_controls` and `owner` are non-empty;
 - `approved_by` is a login listed in `security/vuln-approvers.json` (today: the owner `reeveero-tech` only;
-  an automation account must never be listed);
-- `approval_ref` names the reviewed PR that added the entry;
-- `created <= today <= expires` and `expires - created <= 90` days.
+  an automation account must never be listed), and `approval_ref` is `owner/repo#N`, the reviewed PR that added it;
+- `created <= review_by <= expires`, `expires - created <= 90` days, `created <= today <= expires`, and
+  `today <= review_by` (an overdue review deactivates it).
 
-Anything else is reported as inactive (`not-approved`, `expired`, `longer-than-90-days`, ...) and the finding blocks.
+Anything else is reported as inactive (`not-approved`, `expired`, `review-overdue`, ...) and the finding blocks.
 An expired exception is not renewed silently: a new entry with a new approval is required.
+
+The approval is a reviewed pull request protected by CODEOWNERS; it is **not** a cryptographic signature. Whether to
+require signed approvals (and with which key) is an owner decision (section 7). No exception exists today, and an
+automation account may propose one only in a pull request that leaves it inactive until the owner approves it.
 
 ## 5. Where the reports live
 
@@ -96,3 +108,4 @@ the distribution's security updates, or approve time-bound exceptions entry by e
 1. Add `supply-chain` to the required status checks of `main` once the image findings are resolved or excepted.
 2. Choose the remediation route for the base-image findings (section 6).
 3. Approve the private evidence workflow that archives the detailed reports.
+4. Decide whether exception approvals must be cryptographically signed (today: reviewed PR + CODEOWNERS only).
