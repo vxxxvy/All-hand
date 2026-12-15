@@ -30,7 +30,9 @@ RUN export SOURCE_DATE_EPOCH="$(stat -c %Y configure)" \
     && { ./configure --prefix=/usr/local --with-mpfr --with-readline > /build/configure.log 2>&1 \
          || { tail -50 /build/configure.log; exit 1; }; } \
     && { make -j"$(nproc)" > /build/make.log 2>&1 || { tail -80 /build/make.log; exit 1; }; }
-RUN (make check > /build/check.log 2>&1 || true) \
+# gawk's suite runs unprivileged: as root, gawk refuses persistent memory by design and test "pma" fails
+RUN chown -R nobody:nogroup . \
+    && (setpriv --reuid=nobody --regid=nogroup --clear-groups make check > /build/check.log 2>&1 || true) \
     && grep -qx 'ALL TESTS PASSED' /build/check.log \
     || { tail -80 /build/check.log; echo "gawk test suite failed" >&2; exit 1; }
 # installed stripped, without the duplicate gawk-X.Y.Z hard link, man and info pages (Debian slim drops those too)
