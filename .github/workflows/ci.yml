@@ -124,6 +124,13 @@ jobs:
       - name: the image loads the baked embedding model offline (vector memory)
         run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
+      # The real worker container (Chromium + Playwright from the base image) must pass the authorized-session
+      # end-to-end scenario: building the image alone proves nothing about the browser inside it.
+      - name: browser worker container end to end (tests/integration/test_browser_sessions_docker.py)
+        run: pytest -q -rs tests/integration/test_browser_sessions_docker.py
+        env:
+          AGOS_DOCKER_E2E: "1"
+          AGOS_BROWSER_IMAGE: agos-browser
       - run: docker build -t agos-sandbox sandbox_worker
 
   # Supply chain (docs/security/VULN_POLICY.md): CycloneDX SBOM + deterministic Critical/High gate, no model.
