@@ -154,7 +154,7 @@ def test_changed_digest_in_a_consumer_fails(repo):
     old = next(t["ref"] for t in _targets(repo)["registry_images"] if t["ref"].startswith("alpine:"))
     df.write_text(text.replace(old, old[:-1] + ("0" if old[-1] != "0" else "1")))
     errors = ii.check(repo)
-    assert any(e.startswith("missing: alpine:3.22@") for e in errors)
+    assert any(e.startswith("missing: alpine:3.25@") for e in errors)
 
 
 def test_new_consumer_must_be_declared(repo):
