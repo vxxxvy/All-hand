@@ -105,6 +105,9 @@ Without the personality call the code runs with ASLR on.
 | GNU 5.4.2 rebuilt non-PIE (`-fno-pie -no-pie`), local experiment only | yes (same stub) | works (3/3 runs) |
 | Debian 5.2.1 (`1:5.2.1-2+b1`, shipped before) | not called: 5.2.1 has no `os_disable_aslr` | works (local, ASLR on, `randomize_va_space=2`) |
 
+CI under Docker's real default profile (run 49675486103, artifact `pma-study.json`, as nobody, no network, no
+capabilities, read-only): shipped 5.4.2 `fail rc=139` (SIGSEGV), Debian 5.2.1 `pass`.
+
 So this is a behaviour change from 5.2.1, not a pre-existing limit: 5.2.1's PMA worked without the syscall, 5.4.2's
 crashes without it. The CI step "study: gawk persistent memory under Docker's default seccomp profile" measures both
 binaries under the real default profile on every run (`pma-study.json` in the evidence artifact). It never changes the

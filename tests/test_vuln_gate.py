@@ -281,9 +281,9 @@ def test_ci_pins_the_scanners_by_checksum():
     step = up[0].rsplit("- name:", 1)[1] + up[1].split("\n      - ", 1)[0]
     assert "if: always()" in step
     assert "name: supply-chain-evidence-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}" in step
-    for pat in ("/sc/*.json", "/sc/*.log", "if-no-files-found: error"):
+    for pat in ("path: ${{ runner.temp }}/sc/\n", "if-no-files-found: error"):
         assert pat in step
-    assert "run-manifest.json" in job and "not a signature" in job
+    assert "run-manifest.json" in job and "not a signature" in job and "pr_head_sha" in job
 
 
 # The weak check that lived here (only "", .py, .sh, .yml, .yaml; tests/ skipped) is replaced by

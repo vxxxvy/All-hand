@@ -361,6 +361,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/sc" 2>/dev/null || { echo "no evidence directory"; exit 0; }
+          export PR_HEAD_SHA="${{ github.event.pull_request.head.sha }}" EVENT_NAME="${{ github.event_name }}"
           ids=$(for n in all-hand agos-sandbox agos-browser agos-offsite; do
                   echo "$n $(docker image inspect --format '{{.Id}}' "$n" 2>/dev/null || echo missing)"; done)
           python - "$ids" <<'PY'
@@ -371,7 +372,9 @@ jobs:
                   files[f] = hashlib.sha256(open(f, "rb").read()).hexdigest()
           refs = open("images.txt").read().split() if os.path.exists("images.txt") else []
           json.dump({"schema": "agos.supply-chain-evidence/v1", "commit": os.environ["GITHUB_SHA"],
-                     "ref": os.environ.get("GITHUB_REF", ""), "run_id": os.environ["GITHUB_RUN_ID"],
+                     "ref": os.environ.get("GITHUB_REF", ""), "event": os.environ["EVENT_NAME"],
+                     # on a pull_request run, commit is GitHub's merge commit; this is the PR head it was made from
+                     "pr_head_sha": os.environ["PR_HEAD_SHA"] or None, "run_id": os.environ["GITHUB_RUN_ID"],
                      "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "workflow": os.environ["GITHUB_WORKFLOW"],
                      "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                      "syft": os.environ["SYFT_VERSION"], "grype": os.environ["GRYPE_VERSION"],
@@ -386,13 +389,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: supply-chain-evidence-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/sc/*.json
-            ${{ runner.temp }}/sc/*.md
-            ${{ runner.temp }}/sc/*.log
-            ${{ runner.temp }}/sc/*.gaps
-            ${{ runner.temp }}/sc/*.txt
-            ${{ runner.temp }}/sc/images.args
+          # the whole evidence directory, so every file run-manifest.json lists is in the artifact (the job has no secret)
+          path: ${{ runner.temp }}/sc/
           if-no-files-found: error
           retention-days: 90
           compression-level: 9
