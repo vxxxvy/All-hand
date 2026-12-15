@@ -16,7 +16,7 @@ jobs:
       POSTGREST_VERSION: "12.2.3"
       POSTGREST_SHA256: "9f71269e61ac3a940281e93ff415760f5957e430e475ba4c3889f3ede7d5527c"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0   # the secret scan reads the whole history, not only the last commit
       - name: install gitleaks (pinned version, checksum verified)
@@ -36,7 +36,7 @@ jobs:
         run: gitleaks git --redact --no-banner --exit-code 1 --log-opts="HEAD" .
       - name: secret scan, current files
         run: gitleaks dir --redact --no-banner --exit-code 1 .
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       # git-lfs: the mirror tests fetch and verify LFS objects (tests/test_oss_mirror.py); AGOS_REQUIRE_LFS below
@@ -46,7 +46,7 @@ jobs:
       # The v4 UI (docs/UI_VERIFICATION.md): the committed bundle web/v4 (what the image serves) must be exactly what
       # ui/ builds from its lockfile, and that bundle is driven in a real Chromium by tests/browser in `pytest -q`
       # below (AGOS_REQUIRE_BROWSER=1: a missing browser fails, never skips). A green vite build alone proves nothing.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
           cache: npm
@@ -82,7 +82,7 @@ jobs:
           sudo apt-get install -y -qq "postgresql-${v}-pgvector"
           ls "/usr/share/postgresql/${v}/extension/vector.control"
       - name: cache the embedding model
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/models
           key: fastembed-paraphrase-multilingual-MiniLM-L12-v2-0.9.1
@@ -142,8 +142,8 @@ jobs:
       GRYPE_VERSION: "0.122.1"
       GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: install syft and grype (pinned version, checksum verified)
