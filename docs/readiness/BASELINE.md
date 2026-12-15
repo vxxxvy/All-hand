@@ -6,6 +6,7 @@
 
 | التاريخ | البند | الحالة | الدليل / المرجع |
 |---|---|---|---|
+| 2026-12-15 | مراجعة المالك (REQUEST_CHANGES) | **`NOT_READY`** | عولجت النتائج في #551 و#559 و#560 و#561 دون دمج أو استثناءات. القسم 10 |
 | 2026-12-15 | الحالة الإجمالية (بعد PRs الصور #550–#557) | **`NOT_READY`** | `supply-chain` لا يزال FAIL على كل PR. انظر القسم 9. لم يُدمج أي PR من #550–#557 |
 | 2026-12-15 | Playwright + agos-browser (#551→#552→#553) | **FIXED في CI، غير مدموج** | playwright 2770 → 0، وagos-browser 2793 → 0 (run 49544017243، SHA `584f871d`). E2E بمتصفح Chromium 160 حقيقي داخل الحاوية: 2 passed |
 | 2026-12-15 | sftp / minio / offsite (#554→#555→#556) | **FIXED في CI، غير مدموج (offsite: 2 متبقية)** | sftp 112 → 0، وminio 106 → 0 (pgsty/silo)، وagos-offsite 103 → 2 (age يستخدم x/crypto v0.55.0). `offsite-backup` = pass |
@@ -207,3 +208,16 @@ Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600]
 ### 9.6 الصلاحيات
 
 لم يُدمج أي PR من #550–#557. #548 و#549 دُمجا قبل تفويض "لا دمج". لم تُغيَّر branch protection أو إعدادات المؤسسة أو OAuth، ولم يُنشأ `owner-approval.json`.
+
+## 10. معالجة ملاحظات مراجعة المالك (2026-12-15)
+
+| الملاحظة | PR | الحالة | الدليل في CI على SHA النهائي |
+|---|---|---|---|
+| ربط إصدار Chrome بالدليل (HIGH) | #551 `9b2b1b06` | **FIXED في CI، غير مدموج** | `--component NAME=PATH=EVIDENCE=REPORT`. الدليل يُقرأ من حاوية واحدة للصورة بلا شبكة، ويشمل imageID وsha256 للملف الثنائي ومخرجات `--version` الخام. البوابة ترفض: صورة أخرى، أو sha256 يخالف SBOM (Syft مع `SYFT_FILE_METADATA_SELECTION=all`)، أو إصدار CPE يخالف الإصدار الذي تستخرجه البوابة بنفسها. أُزيل كل شرط على حدة فانكشف (6 من 6 mutations). أول تشغيل في CI رفض الدليل لأن Docker يبلّغ index digest بينما يسجّل Syft config digest، فصارت البوابة تقبل digests الصورة المربوطة في SBOM فقط. #552 و#553 بعدها: `test` pass (5485) |
+| WebKit/FFmpeg غير متحقق منهما (HIGH) | #559 `1f85a471` | **FIXED في CI، غير مدموج** | agos-browser صار Chromium فقط فوق `ubuntu:noble@sha256:168a88cc…`، مع فحص في CI لغياب ffmpeg/MiniBrowser/firefox/headless-shell. agos-browser: 0 blocking، وHigh 0 (كانت 7)، وMedium 301 (كانت 2574). sha256 لـChrome مطابق لصورة Playwright (`eee6647f…`). E2E: 2 passed، و`test` pass (5485). **جديد:** `ubuntu:noble` هدف مستقل عليه 2 blocking (glibc CVE-2026-136270، الإصلاح 2.39-0ubuntu8.13 موجود في الأرشيف لا في الصورة). الصورة النهائية تحصل عليه عبر `apt-get upgrade` |
+| age / x/crypto (BLOCKER) | #560 `a173451a` | **FIXED في CI، غير مدموج** | age v1.4.0 من المصدر، مع x/crypto v0.61.0 وGo 1.27.5 (`golang:1.27.5-alpine3.25@sha256:116c17d8…`، 0 blocking). agos-offsite: 2 → **0**. `offsite-backup` pass. اختبارات age نفسها نجحت محليًا (11 حزمة) |
+| gawk (BLOCKER) | #561 `74decef6` | **`NOT_READY` (قرار المالك)** | توثيق فقط: `docs/security/SANDBOX_GAWK.md`، أربعة خيارات. لم يُحذف gawk ولم يُنشأ استثناء. agos-sandbox يبقى 33 |
+| pgvector (BLOCKER) | — | **`NOT_READY`** | لا يزال دليل digest الإنتاج مطلوبًا من المالك |
+| #558 | هذا PR | ينتظر CI | |
+
+ما يزال مانعًا في `supply-chain`: python-slim/all-hand 31، وagos-sandbox 33، وpgvector 44، وVault 27، وubuntu:noble 2. لم يُدمج أي PR.
