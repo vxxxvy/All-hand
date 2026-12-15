@@ -11,9 +11,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1
 # Security updates of the base first (glibc CVE-2026-136270 is fixed in the archive, not yet in the image).
+# libatomic1: needed by the Node.js driver bundled in the playwright wheel.
 RUN apt-get update \
  && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+ && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libatomic1 \
  && python3 -m venv /opt/venv \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /srv
