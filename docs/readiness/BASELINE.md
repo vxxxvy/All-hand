@@ -7,6 +7,7 @@
 | التاريخ | البند | الحالة | الدليل / المرجع |
 |---|---|---|---|
 | 2026-12-15 | مراجعة المالك (REQUEST_CHANGES) | **`NOT_READY`** | عولجت النتائج في #551 و#559 و#560 و#561 دون دمج أو استثناءات. القسم 10 |
+| 2026-12-15 | المراجعة الثانية: provenance في #551، وتصحيح عدد mutations، وسبب غياب supply-chain على #558 | **`NOT_READY`** | القسم 11. ubuntu:noble ينتظر upstream، وgawk ينتظر قرار المالك، وpgvector ينتظر دليل الإنتاج |
 | 2026-12-15 | الحالة الإجمالية (بعد PRs الصور #550–#557) | **`NOT_READY`** | `supply-chain` لا يزال FAIL على كل PR. انظر القسم 9. لم يُدمج أي PR من #550–#557 |
 | 2026-12-15 | Playwright + agos-browser (#551→#552→#553) | **FIXED في CI، غير مدموج** | playwright 2770 → 0، وagos-browser 2793 → 0 (run 49544017243، SHA `584f871d`). E2E بمتصفح Chromium 160 حقيقي داخل الحاوية: 2 passed |
 | 2026-12-15 | sftp / minio / offsite (#554→#555→#556) | **FIXED في CI، غير مدموج (offsite: 2 متبقية)** | sftp 112 → 0، وminio 106 → 0 (pgsty/silo)، وagos-offsite 103 → 2 (age يستخدم x/crypto v0.55.0). `offsite-backup` = pass |
@@ -197,7 +198,7 @@ a9f2a31570e66fc15cfc791b045958b689f8af23b8e55039ddcdee8dfd0ebbbe  sandbox_worker
 
 ### 9.4 فجوة Syft مع Chrome ≥153 (#551)
 
-Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600](https://github.com/anchore/syft/issues/5600)). بدون معالجة، كانت الصورة ستبدو نظيفة زورًا. لذلك تفشل البوابة (exit 2) عند وجود ثنائي متصفح غير مفهرس، إلا إذا مُرِّر `--component` بنتيجة `grype cpe:` للإصدار الفعلي المستخرج من الثنائي (`--version` مع `--network none`). في CI على #552 و#553 استُخرج `google:chrome 160.0.8195.19` لمسارَي chrome وchrome-headless-shell، وفُحص. اكتُشفت 4 من 4 mutations.
+Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600](https://github.com/anchore/syft/issues/5600)). بدون معالجة، كانت الصورة ستبدو نظيفة زورًا. لذلك تفشل البوابة (exit 2) عند وجود ثنائي متصفح غير مفهرس، إلا إذا مُرِّر `--component` بنتيجة `grype cpe:` للإصدار الفعلي المستخرج من الثنائي (`--version` مع `--network none`). في CI على #552 و#553 استُخرج `google:chrome 160.0.8195.19` لمسارَي chrome وchrome-headless-shell، وفُحص. اكتُشفت 4 من 4 mutations في هذه المرحلة. **المجموعة:** أول commit في #551 (`546da6b3`)، والاختبارات في `tests/test_vuln_gate.py`، والطفرات هي: تعطيل فحص الفجوة، وتعطيل كشف ثنائيات المتصفح، وتعطيل فحص المنتج في CPE، وإسقاط نتائج `--component`. هذه مجموعة مختلفة عن الـ6 في القسم 10 والـ10 في القسم 11، وليست عدًّا متعارضًا للمجموعة نفسها.
 
 ### 9.5 فشلات متقطعة سابقة (غير مرتبطة بهذه التغييرات، ولم تُخفَ)
 
@@ -213,11 +214,35 @@ Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600]
 
 | الملاحظة | PR | الحالة | الدليل في CI على SHA النهائي |
 |---|---|---|---|
-| ربط إصدار Chrome بالدليل (HIGH) | #551 `9b2b1b06` | **FIXED في CI، غير مدموج** | `--component NAME=PATH=EVIDENCE=REPORT`. الدليل يُقرأ من حاوية واحدة للصورة بلا شبكة، ويشمل imageID وsha256 للملف الثنائي ومخرجات `--version` الخام. البوابة ترفض: صورة أخرى، أو sha256 يخالف SBOM (Syft مع `SYFT_FILE_METADATA_SELECTION=all`)، أو إصدار CPE يخالف الإصدار الذي تستخرجه البوابة بنفسها. أُزيل كل شرط على حدة فانكشف (6 من 6 mutations). أول تشغيل في CI رفض الدليل لأن Docker يبلّغ index digest بينما يسجّل Syft config digest، فصارت البوابة تقبل digests الصورة المربوطة في SBOM فقط. #552 و#553 بعدها: `test` pass (5485) |
+| ربط إصدار Chrome بالدليل (HIGH) | #551 `9b2b1b06` | **FIXED في CI، غير مدموج** | `--component NAME=PATH=EVIDENCE=REPORT`. الدليل يُقرأ من حاوية واحدة للصورة بلا شبكة، ويشمل imageID وsha256 للملف الثنائي ومخرجات `--version` الخام. البوابة ترفض: صورة أخرى، أو sha256 يخالف SBOM (Syft مع `SYFT_FILE_METADATA_SELECTION=all`)، أو إصدار CPE يخالف الإصدار الذي تستخرجه البوابة بنفسها. أُزيل كل شرط على حدة فانكشف (6 من 6 mutations، كلها في `tests/test_vuln_gate.py`: 5 في commit `e7d20e7b`، وهي الإصدار وsha256 وimageID وغياب digest الملف والمسار، وواحدة في `9b2b1b06`، وهي عضوية image identity، وفشلت معها 3 اختبارات). أول تشغيل في CI رفض الدليل لأن Docker يبلّغ index digest بينما يسجّل Syft config digest، فصارت البوابة تقبل digests الصورة المربوطة في SBOM فقط. #552 و#553 بعدها: `test` pass (5485) |
 | WebKit/FFmpeg غير متحقق منهما (HIGH) | #559 `1f85a471` | **FIXED في CI، غير مدموج** | agos-browser صار Chromium فقط فوق `ubuntu:noble@sha256:168a88cc…`، مع فحص في CI لغياب ffmpeg/MiniBrowser/firefox/headless-shell. agos-browser: 0 blocking، وHigh 0 (كانت 7)، وMedium 301 (كانت 2574). sha256 لـChrome مطابق لصورة Playwright (`eee6647f…`). E2E: 2 passed، و`test` pass (5485). **جديد:** `ubuntu:noble` هدف مستقل عليه 2 blocking (glibc CVE-2026-136270، الإصلاح 2.39-0ubuntu8.13 موجود في الأرشيف لا في الصورة). الصورة النهائية تحصل عليه عبر `apt-get upgrade` |
 | age / x/crypto (BLOCKER) | #560 `a173451a` | **FIXED في CI، غير مدموج** | age v1.4.0 من المصدر، مع x/crypto v0.61.0 وGo 1.27.5 (`golang:1.27.5-alpine3.25@sha256:116c17d8…`، 0 blocking). agos-offsite: 2 → **0**. `offsite-backup` pass. اختبارات age نفسها نجحت محليًا (11 حزمة) |
 | gawk (BLOCKER) | #561 `74decef6` | **`NOT_READY` (قرار المالك)** | توثيق فقط: `docs/security/SANDBOX_GAWK.md`، أربعة خيارات. لم يُحذف gawk ولم يُنشأ استثناء. agos-sandbox يبقى 33 |
 | pgvector (BLOCKER) | — | **`NOT_READY`** | لا يزال دليل digest الإنتاج مطلوبًا من المالك |
-| #558 | هذا PR | ينتظر CI | |
+| #558 | هذا PR | `test` pass | انظر القسم 11 لسبب غياب `supply-chain` |
 
 ما يزال مانعًا في `supply-chain`: python-slim/all-hand 31، وagos-sandbox 33، وpgvector 44، وVault 27، وubuntu:noble 2. لم يُدمج أي PR.
+
+## 11. معالجة المراجعة الثانية للمالك (2026-12-15)
+
+| الملاحظة | PR | الحالة | الدليل |
+|---|---|---|---|
+| البوابة لا تتحقق من descriptor في Grype (HIGH) | #551 `635e7225` | **FIXED في CI، غير مدموج** | كل تقرير (source، وSBOM الصورة، والفحص المباشر، و`--component`) يجب أن يحمل `descriptor.name == grype` بالإصدار المثبت (`--scanner-version "$GRYPE_VERSION"`)، وقاعدة بيانات `valid` تطابق `schemaVersion` و`built` و`from` (الرابط مع checksum) من `grype db status -o json` لنفس الـjob (`--scanner-db`)، وإعدادات غير مُرشِّحة: `only-fixed` و`only-notfixed` false، و`ignore-wontfix` فارغ، بلا `exclude` ولا VEX، وقائمة `ignore` مطابقة (sha256 قانوني) للقائمة الافتراضية المقاسة لـ0.122.1 (`tests/fixtures/grype_0.122.1_default_ignore.json`، متطابقة في 33 تقريرًا محليًا). أُضيف `GRYPE_DB_AUTO_UPDATE=false` بعد `grype db update` واحد. الملخص (receipt) يربط تحت `commit`: الأمر المنفذ (`invocation`)، وبيانات الأداة، وsha256 لـdb-status، وsha256 لكل تقرير مع receipt لكل تقرير (نوع المصدر، والهدف، وtimestamp). **اختبار:** تقرير مصطنع بـCPE صحيح وmatches فارغة وبلا descriptor يُرفض (exit 2)، وكذلك DB قديمة. **Mutations:** أُزيل كل شرط من 10 على حدة (الاسم، والإصدار، وحقول DB، والإعدادات، وhash الـignore، والتطبيق على source/الصورة/المباشر/المكوّن، وإلزامية الوسيطين)، فانكشف كل واحد في `tests/test_vuln_gate.py` (10 من 10). أول تشغيل للطفرات كشف أن الطفرات الثلاث على source والصورة والفحص المباشر لم تُكتشف، فأُضيفت لها اختبارات CLI. **حدود:** هذا اتساق مع ماسح وقاعدة مثبتين في نفس الـjob، وليس توقيعًا تشفيريًا؛ من يستطيع تنفيذ كود داخل الـjob يستطيع التزوير. الحالة: `UNVERIFIED` كضمان ضد مهاجم داخل CI |
+| ubuntu:noble عليه 2 blocking (BLOCKER) | #559 | **`NOT_READY`، ينتظر upstream** | Docker Hub `library/ubuntu:noble` في 2026-12-15 ما زال `sha256:168a88cc…` (آخر تحديث 2026-12-03)، أي أنه لا يوجد digest أحدث. لم تُغيَّر الصورة. سيُعاد الفحص عند صدور digest يحمل glibc 2.39-0ubuntu8.13 |
+| gawk (BLOCKER) | #561 | **`NOT_READY`، قرار المالك** | لم يُحذف gawk، ولم يُستبدل بـmawk، ولم يُبنَ من المصدر. ينتظر قرارًا صريحًا من المالك |
+| تعارض عدد الـmutations في #558 (HIGH) | #558 | **FIXED** | 4/4 (القسم 9.4) و6/6 (القسم 10) و10/10 (هذا القسم) هي ثلاث مجموعات مختلفة. حُدد لكل منها الملف والـcommit وقائمة الطفرات |
+| غياب `supply-chain` على #558 | #558 | **مُفسَّر** | #558 base هو `main`، و`.github/workflows/ci.yml` في `main` فيه job واحد فقط هو `test`. job الـ`supply-chain` يأتي من سلسلة #545–#547 غير المدموجة، فلا يمكن أن يظهر على PR يستهدف `main` مباشرة. #558 توثيق فقط، ولا يغيّر صورًا |
+| pgvector (BLOCKER) | — | **`NOT_READY`** | لا يزال دليل digest الإنتاج مطلوبًا (manifest أو compose أو `docker inspect`). لم يُخمَّن من ملفات الاختبار |
+
+### 11.1 CI على SHA النهائية بعد إعادة التكديس
+
+| PR | SHA | run | `test` | E2E | `supply-chain` | agos-browser C/H/M/L/blocking |
+|---|---|---|---|---|---|---|
+| #551 | `635e7225` | 49581227794 | 5506 passed | 2 passed | FAIL، exit 1 | 667/2133/5723/445/2793 (Playwright 1.49.1، كما قبل) |
+| #552 | `d4aa45d2` | 49581252167 | 5506 passed | 2 passed | FAIL، exit 1 | 0/10/2577/53/3 |
+| #553 | `b6074e3b` | 49581261260 | 5506 passed | 2 passed | FAIL، exit 1 | 0/7/2574/52/0 |
+| #559 | `fb2886f3` | 49581265055 | 5506 passed | 2 passed | FAIL، exit 1 | 0/0/301/23/0 |
+
+في الأربعة كان exit 1، أي نتائج مانعة حقيقية، وليس exit 2 (مدخلات مرفوضة). معنى ذلك أن تحقق provenance قبِل كل تقارير Grype الحقيقية في CI، بما فيها تقارير `--component` لـChrome، ولم يغيّر أي عدد مقارنة بالتشغيلات السابقة. على #559: ubuntu:noble 0/2/80/7/2، وpython-slim/all-hand 31، وagos-sandbox 36 (هذا الفرع لا يحتوي #557)، وpgvector 44، وVault 27، وwaived = 0 في كل الأهداف.
+
+الحالة الإجمالية: **`NOT_READY`**. لم يُدمج أي PR.
