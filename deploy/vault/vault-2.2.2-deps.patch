@@ -1,0 +1,20 @@
+diff --git a/go.mod b/go.mod
+index 4254d76..48ae111 100644
+--- a/go.mod
++++ b/go.mod
+@@ -109 +109 @@ require (
+-	github.com/hashicorp/consul-template v0.42.2-0.20260928065529-0a3d8a62f7ab
++	github.com/hashicorp/consul-template v0.43.0
+@@ -308 +308 @@ require (
+-	github.com/apache/thrift v0.24.0 // indirect
++	github.com/apache/thrift v0.25.0 // indirect
+diff --git a/go.sum b/go.sum
+index bea7353..b69bd55 100644
+--- a/go.sum
++++ b/go.sum
+@@ -176,0 +177,2 @@ github.com/apache/thrift v0.24.0/go.mod h1:zPt6WxgvTOM6hF92y8C+MkEM5LMxZuk4JcQOi
++github.com/apache/thrift v0.25.0 h1:6LLlvoPjy8Cc/0b5TYRcTR3RZa2W0at3WQRcOkDwVGs=
++github.com/apache/thrift v0.25.0/go.mod h1:4lwyToijD9T70w7GlevFk7FnpY60Wv8I8krMkF6FkAo=
+@@ -660,0 +663,2 @@ github.com/hashicorp/consul-template v0.42.2-0.20260928065529-0a3d8a62f7ab/go.mo
++github.com/hashicorp/consul-template v0.43.0 h1:YS+bHJH/reyu9/ROta0fIVKV7LY0reUCSfsU+fnH3zw=
++github.com/hashicorp/consul-template v0.43.0/go.mod h1:s9mS3b+gE2URQ/3TZMSrBBdDJMh23NgL6t9IvtJEZJc=
