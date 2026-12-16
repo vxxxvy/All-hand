@@ -357,10 +357,12 @@ def test_compute_tool_call_error_is_failed(ledger, monkeypatch):
     monkeypatch.setitem(tools.TOOLS["calculate"], "fn", boom)
     reg.set_override("calculate", "owner", tier="approval")
     r = approvals.create("tool.call", "t", {"tool": "calculate", "args": {"program": "1+1"},
-                                            "side_effect": "compute"}, "run-1")
+                                            "side_effect": "compute", "spec_sha": reg.spec_sha(reg.get("calculate"))},
+                         "run-1")
     with pytest.raises(Exception) as e:
         run(admin.execute_request(r["id"], "owner"))
     assert e.value.status_code == 502 and approvals.get(r["id"])["status"] == "failed"
+    assert "RuntimeError" in json.dumps(approvals.get(r["id"]).get("result"), ensure_ascii=False)  # in the tool, not the spec check
     monkeypatch.setitem(tools.TOOLS["calculate"], "fn", real)
 
 

@@ -242,13 +242,14 @@ def test_memory_page_lists_edits_and_deletes(page, server):
 
 
 def test_owner_approves_a_tool_request_and_sees_tools(page, server):
-    from app import approvals
+    from app import approvals, tool_registry
     _login(page, server)
+    sha = tool_registry.spec_sha(tool_registry.get("calculate"))  # as file_request records it (#573)
     # the page lists the newest request first: the one approved below is created last
     approvals.create("tool.call", "طلب سيُرفض", {"tool": "calculate", "args": {"expression": "1+1"},
-                                                 "source": "browser-smoke", "side_effect": "none"})
+                                                 "source": "browser-smoke", "side_effect": "none", "spec_sha": sha})
     r = approvals.create("tool.call", "حساب تجريبي", {"tool": "calculate", "args": {"expression": "6*7"},
-                                                       "source": "browser-smoke", "side_effect": "none"})
+                                                       "source": "browser-smoke", "side_effect": "none", "spec_sha": sha})
     page.goto(server["url"] + "/#/owner/requests")
     expect(page.get_by_test_id("req-approve")).to_have_count(2)
     page.get_by_test_id("req-approve").first.click()
