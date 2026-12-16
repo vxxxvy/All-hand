@@ -5,7 +5,8 @@ image; switching it (or using either image anywhere else) is an owner decision. 
 **V2 is the primary path, V1 the fallback.** Background: [VAULT_FINDINGS.md](VAULT_FINDINGS.md) (27 blocking findings in
 the official image: 21 Alpine, 6 Go modules).
 
-Every statement below marked **UNVERIFIED** has no CI run or test output behind it yet. Section 8 lists the CI runs.
+Every statement below marked **UNVERIFIED** has no CI run or test output behind it. Section 8 lists the CI runs; the
+CI evidence below is from run 49739273118 (commit `3a2207fb`).
 
 | image | Dockerfile | what it is |
 |---|---|---|
@@ -74,21 +75,24 @@ Flags: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1`, `-trimpath -buildvcs=
 The Dockerfile builds the binary twice: the second time from a copy of the tree at another path
 (`/rebuild-at-another-path`) after `go clean -cache`. The build fails unless both sha256 match; the
 `reproducible-build:` line of the build log is printed by the CI step "vault: V2 binary built twice with the same
-sha256". Result: **UNVERIFIED until the CI run in section 8.** Limits: both builds run on the same runner with the same
+sha256". Result (run 49739273118): `build1 sha256=285ffb02d7b811444d0fa32f0d1dd5b5d875de52ca0dea845d1d2ee58e923782`
+= `build2`, and the functional test reports the same sha256 for `/bin/vault` in the final image. Not yet checked:
+a rebuild on another runner or day (**UNVERIFIED**). Limits: both builds run on the same runner with the same
 module cache and Go toolchain image; this proves path and cache independence, not independence from the builder.
 The image (not the binary) is not byte-reproducible: the `adduser` layer has build-time timestamps.
 
 ## 4. Findings: base vs final (Critical, or High with a fix = blocking)
 
-From the gate summary of the CI run in section 8 (same Grype DB for every row).
+From the gate summary of run 49739273118 (same Grype DB for every row). The gate stays red overall (453 blocking
+findings, most in pre-existing targets plus V1 and the official image); no exception was added.
 
 | target | blocking | of which OS (apk) | of which Go | notes |
 |---|---|---|---|---|
-| `golang:1.27.5-alpine3.25` (base of V2 build stage) | **UNVERIFIED** (owner input: 0) | | | not shipped |
-| `alpine:3.25` (runtime base of V1 and V2) | **UNVERIFIED** (owner input: 0) | | | |
-| `agos-vault-v2` (final) | **UNVERIFIED** | | | expected: 0 (thrift, consul-template fixed; Alpine 3.25 packages) |
-| `agos-vault-v1` (final) | **UNVERIFIED** | | | expected: 6 Go (thrift 0.24.0 ×5, consul-template ×1); OS 0 |
-| official `hashicorp/vault:2.2.2` | 27 (VAULT_FINDINGS.md) | 21 | 6 | |
+| `golang:1.27.5-alpine3.25` (base of V2 build stage) | 0 (High 9, none with a fix) | 0 | 0 | not shipped |
+| `alpine:3.25` (runtime base of V1 and V2) | 0 (High 9, none with a fix) | 0 | 0 | |
+| `agos-vault-v2` (final) | **0** (High 10, Medium 6, none with a fix) | 0 | 0 | thrift, consul-template fixed |
+| `agos-vault-v1` (final) | **6** (High 16, Medium 6) | 0 | 6 | thrift v0.24.0 ×5 (fix 0.25.0), consul-template ×1 (fix 0.43.0) |
+| official `hashicorp/vault:2.2.2` | 27 (High 28, Medium 19) | 21 | 6 | |
 
 V1 cannot be clean: it ships HashiCorp's binary unchanged, so the 6 Go findings stay until HashiCorp rebuilds. No
 exception is proposed (`security/vuln-exceptions.json` stays empty), so a V1 with Go findings keeps the gate red.
@@ -134,14 +138,15 @@ files, masked with `::add-mask::`, never echoed, never on a command line (curl r
 Local dry run (2026-12-16, no Docker here): the script was run against the signature-verified official 2.2.2 binary
 through a local stand-in for `docker`: **9 checks passed**, nothing secret in the output. Locally also:
 `AGOS_REQUIRE_KMS_IT=1 pytest tests/test_key_authority.py` against that binary in dev mode passed. Neither proves the
-images; the CI run does: **UNVERIFIED until section 8.**
+images; the CI run does. Run 49739273118: `RESULT [V2]: 9 checks passed`, `RESULT [V1]: 9 checks passed`,
+`RESULT [official]: 9 checks passed`; `tests/test_key_authority.py` against `agos-vault-v2`: 73 passed, 1 skipped.
 
 ## 7. V1 vs V2
 
 | | V1: signed release binary | V2: source build |
 |---|---|---|
 | security: provenance | strongest: HashiCorp's GPG signature on SHA256SUMS (primary key `C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F`, signing subkey `374E C75B 4859 1360 4A83 1CC7 C820 C6D5 CD27 AB87`) + pinned zip sha256 | pinned source archive sha256 + commit id; tag unsigned (lightweight); commit GitHub-verified; modules via go.sum + sum.golang.org |
-| security: known vulnerabilities | 6 blocking Go findings remain (needs HashiCorp) | the 6 fixed (expected 0, **UNVERIFIED**) |
+| security: known vulnerabilities | 6 blocking Go findings remain (needs HashiCorp) | the 6 fixed: 0 blocking (run 49739273118) |
 | security: who to trust | HashiCorp's build system | HashiCorp's source + Go toolchain image + our Dockerfile + the two upstream modules |
 | compatibility | identical binary to the official image | same source; two newer modules; consul-template v0.43.0 may lack one later commit (section 2); Agent/Proxy templates untested |
 | capabilities | everything incl. UI | no UI (section 5) |
@@ -150,7 +155,18 @@ images; the CI run does: **UNVERIFIED until section 8.**
 
 ## 8. CI evidence
 
-**UNVERIFIED**: filled in from the PR's CI runs (run id, gate summary, artifact `supply-chain-evidence-<sha>-run<id>-<attempt>`).
+| run | commit | result |
+|---|---|---|
+| 49736190779 | `136adc23` (superseded) | failed: gitleaks false positives, image inventory (full digest in this doc); fixed by amending |
+| 49736952605 | `7b49b285` | `test` green; V2 build failed at the archive commit-id check (busybox `tr`); official functional test passed |
+| 49739273118 | `3a2207fb` | `test` green; `supply-chain`: all steps green except the gate (red: 453 blocking, V2 0, V1 6, official 27) |
+
+Artifact of run 49739273118: `supply-chain-evidence-e9bc1237eaaa572a5070034c16400251343b9b6c-run49739273118-1`
+(SBOMs, scans, gate summary, evidence manifest). Image ids scanned: `agos-vault-v2@sha256:4093e7f9…`,
+`agos-vault-v1@sha256:8397728a…`.
+
+Still **UNVERIFIED**: Agent/Proxy templating with consul-template v0.43.0; the V2 build reproducing on another
+runner; the Web UI (not built in V2).
 
 ## 9. Licence (for the owner; not a legal conclusion)
 
