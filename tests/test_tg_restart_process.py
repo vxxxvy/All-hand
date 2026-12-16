@@ -188,6 +188,22 @@ def env(tmp_path):
     return e
 
 
+
+def _read_state_files(folder: str) -> bytes:
+    """Bytes of the state database and its WAL/SHM. The live process may checkpoint and remove the -wal between the
+    glob and the open (CI run 49743624815): a file that is gone holds no secret, so it is skipped, never ignored silently
+    for the main database."""
+    import glob
+    out = b""
+    for p in sorted(glob.glob(folder + "/telegram_state.sqlite3*")):
+        try:
+            with open(p, "rb") as f:
+                out += f.read()
+        except FileNotFoundError:
+            if p.endswith(".sqlite3"):
+                raise
+    return out
+
 def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     tg = FakeTelegram()
     a = App(env, tg).start()
@@ -215,8 +231,7 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     assert _wait(lambda: any(m == "deleteMessage" for m, _ in tg.calls[n_before:]))
     assert _wait(lambda: vault.read("SUPPLIER_PORTAL_KEY", "owner", "test") == value)  # stored in the vault, not started as a task
     assert "استلمتُ المهمة" not in tg.texts()
-    state = b"".join(open(p, "rb").read() for p in __import__("glob").glob(str(os.path.dirname(env["AGOS_VAULT_PATH"]))
-                                                                          + "/telegram_state.sqlite3*"))
+    state = _read_state_files(os.path.dirname(env["AGOS_VAULT_PATH"]))
     assert value.encode() not in state  # not in the state database or its WAL
     assert c.update(secret, 4, "/status").status_code == 200
     assert _wait(lambda: len([1 for m, _ in tg.calls if m == "sendMessage"]) > 0 and "AGOS" in tg.texts())
