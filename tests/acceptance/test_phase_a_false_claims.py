@@ -184,15 +184,16 @@ async def test_receipts_survive_restart_and_tampering_is_detected(real_workspace
     stored = json.loads(json.dumps(run.full()))["receipts"]  # what the store keeps, after a restart
     again = receipts.Ledger(run.id, stored)
     assert again.verify() == (True, None) and again.head == run._ledger.head
-    stored[2]["output"] = stored[2]["output"].replace("3 passed", "12 passed")  # someone edits the evidence
+    k = next(i for i, r in enumerate(stored) if "3 passed" in (r.get("output") or ""))  # the test run's receipt
+    stored[k]["output"] = stored[k]["output"].replace("3 passed", "12 passed")  # someone edits the evidence
     with pytest.raises(receipts.LedgerBroken):
         receipts.Ledger(run.id, stored)
     resumed = Run(goal=GOAL, llm_public={}, can_exec=True, clarify=False)
     orch = Orchestrator(resumed, ScriptedLLM(script(CALC_GOOD, TRUTH, pandas=False)), prior={"receipts": stored})
-    assert orch.ledger_broken == 3
+    assert orch.ledger_broken == stored[k]["seq"]
     await orch.execute()
     assert resumed.status in ("partial", "failed") and any("تالف" in i for i in resumed.verdict["issues"])
-    _RESULTS["tamper"] = {"edited_receipt_seq": 3, "detected_at": orch.ledger_broken, "resumed_status": resumed.status}
+    _RESULTS["tamper"] = {"edited_receipt_seq": stored[k]["seq"], "detected_at": orch.ledger_broken, "resumed_status": resumed.status}
 
 
 async def test_pre_tool_gate_refuses_escape_before_running(real_workspace):

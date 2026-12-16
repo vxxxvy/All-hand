@@ -39,8 +39,11 @@ def _ephemeral_tool_log(monkeypatch):
     # _test_run_ledger); tests/test_central_receipts.py unsets this to test the fail-closed rule itself
     monkeypatch.setenv(receipts.TEST_AUTO_LEDGER_ENV, "1")
     receipts._TEST_RUN_LEDGERS.clear()
-    ltok = receipts.LEDGER.set(None)  # no run ledger left over from an earlier test (it would be another run's)
+    from app import approvals
+    # no run ledger or run id left over from an earlier test (it would be another run's)
+    ltok, rtok = receipts.LEDGER.set(None), approvals.RUN_ID.set("")
     yield
+    approvals.RUN_ID.reset(rtok)
     receipts.LEDGER.reset(ltok)
     receipts._TEST_RUN_LEDGERS.clear()
 
