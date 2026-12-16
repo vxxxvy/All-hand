@@ -570,6 +570,16 @@ def spec_sha(spec) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _registered(spec):
+    """The registered spec (before the owner's overrides), as #573 binds approvals: one tool definition, one hash.
+    The effective tier and decision are recorded separately (policy). An unregistered spec (tests) is used as is."""
+    from . import tool_registry as reg  # noqa: PLC0415
+    try:
+        return reg.get(spec.name) or spec
+    except Exception:  # noqa: BLE001  the registry cannot be read: the spec as run
+        return spec
+
+
 NO_RECEIPT_TEXT = ("{err}: لم يُحفظ إيصال تنفيذ الأداة {tool} ({why})، فلا تُعدّ نتيجتها نجاحًا. {effect}"
                    "لا تدّعِ أنها نُفّذت ولا أنها لم تُنفَّذ، ولا تكررها؛ اذكر ذلك في إجابتك.")
 
@@ -590,7 +600,7 @@ async def run(spec, args, runner) -> str:
     # the central receipt of this call (F2): decided before anything runs; every exit below writes its end receipt
     effect_possible = not c.idempotent
     rcpt = {"call_id": secrets.token_hex(8), "run_id": run_id[:64], "agent_id": entry["agent"], "task": entry["task"],
-            "tool": spec.name, "source": spec.source, "spec_sha": spec_sha(spec), "contract_version": c.version,
+            "tool": spec.name, "source": spec.source, "spec_sha": spec_sha(_registered(spec)), "contract_version": c.version,
             "policy": {"decision": DECISION.get() or "unset", "tier": spec.tier, "side_effect": spec.side_effect},
             "caller": caller[:64], "started_at": entry["at"], "idempotent": c.idempotent}
     try:

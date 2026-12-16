@@ -375,3 +375,22 @@ def test_approved_call_is_recorded_in_the_system_ledger(env, monkeypatch):
     f = r["facts"]
     assert f["scope"] == "approved_call" and f["run_id"] == "run9" and f["policy"]["decision"] == "owner_approved"
     assert f["outcome"] == "success"
+
+
+def test_receipt_spec_sha_is_the_registered_specs_with_an_owner_override_active(env):
+    """Convergence with #573: approvals and receipts hash the same (registered) spec; the override is in policy."""
+    reg.set_override("calculate", "owner", tier="approval")
+    eff = reg.effective(reg.get("calculate"))
+    assert eff.tier == "approval" and reg.get("calculate").tier == "auto"
+    led = receipts.Ledger("run1")
+
+    async def go():
+        approvals.RUN_ID.set("run1")
+        receipts.LEDGER.set(led)
+        await tools.call_tool("calculate", {"program": "1+1"}, ALL)
+    asyncio.run(go())
+    [end] = calls_of(led, "end")
+    registry_sha = getattr(reg, "spec_sha", tc.spec_sha)  # tool_registry.spec_sha once #573 is merged
+    assert end["facts"]["spec_sha"] == registry_sha(reg.get("calculate"))
+    assert end["facts"]["spec_sha"] != tc.spec_sha(eff)
+    assert end["facts"]["policy"]["tier"] == "approval" and end["facts"]["policy"]["decision"] == "approval_required"
