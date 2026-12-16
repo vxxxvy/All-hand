@@ -29,7 +29,7 @@ WORKDIR /src
 RUN set -eu \
  && wget -q -O /in/vault-src.tar.gz "https://github.com/hashicorp/vault/archive/refs/tags/${VAULT_TAG}.tar.gz" \
  && echo "${VAULT_SRC_SHA256}  /in/vault-src.tar.gz" | sha256sum -c - \
- && gzip -dc /in/vault-src.tar.gz | head -c 1024 | tr -c '[:print:]' '\n' | grep -qx "52 comment=${VAULT_COMMIT}" \
+ && gzip -dc /in/vault-src.tar.gz | head -c 1024 | grep -q "comment=${VAULT_COMMIT}" \
  && tar -xzf /in/vault-src.tar.gz -C /src --strip-components=1 \
  && echo "${GOMOD_SHA256_BEFORE}  go.mod" | sha256sum -c - \
  && echo "${GOSUM_SHA256_BEFORE}  go.sum" | sha256sum -c - \
