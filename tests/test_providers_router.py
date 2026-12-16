@@ -165,6 +165,7 @@ def test_check_once_resumes_once_and_marks_the_prior(monkeypatch):
     monkeypatch.setattr(store, "claim_continuation", claim)
     monkeypatch.setattr(store, "list_paused", list_paused)
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     monkeypatch.setattr(store, "save", save)
     monkeypatch.setattr(store, "enabled", lambda: True)
     started = []
@@ -227,6 +228,7 @@ def test_check_once_skips_old_free_runs_while_quota_is_held_and_starts_one(monke
         return type("R", (), {"id": "run" + prior["id"][-9:]})()
     monkeypatch.setattr(store, "list_paused", list_paused)
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     monkeypatch.setattr(main, "_resumable", resumable)
     monkeypatch.setattr(main, "launch", launch)
     monkeypatch.setattr(resumer, "server_config", lambda llm: object())

@@ -1,0 +1,341 @@
+"""F4 durable run state: a run is recorded in the durable store or it does not run; it never finishes "done" on a
+state that was not saved; repeated save failures suspend it with an explicit reason; the service is not ready while
+runs cannot be recorded. Crash / restart / resume and continuation claims go through the real app/store.py code
+against an in-process PostgREST stand-in (httpx.MockTransport): no network, deterministic."""
+import asyncio
+import json
+import time
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main, store
+from app.llm import Usage, extract_json
+from app.orchestrator import Orchestrator, Run
+
+OWNER = "o" * 64
+A = {"X-Client-Key": "cli_" + "a" * 32}
+
+
+class FakeLLM:
+    def __init__(self, hang: float = 0.0):
+        self.usage, self.hang = Usage(), hang
+
+    async def chat(self, messages, *a, **k):
+        sys = messages[0]["content"]
+        if self.hang:
+            await asyncio.sleep(self.hang)
+        if sys.startswith("أنت المنسق الرئيسي"):
+            return json.dumps({"simple": True, "summary": "s", "tasks": [
+                {"id": "a", "title": "a", "role": "writer", "instructions": "x", "acceptance": "ok", "depends_on": []}]})
+        if sys.startswith("أنت مدقق"):
+            return json.dumps({"pass": True, "score": 9, "issues": []})
+        if sys.startswith("أنت المنسق. اجمع"):
+            return "جواب"
+        return json.dumps({"action": "final", "output": "ناتج"})
+
+    async def chat_json(self, messages, *a, **k):
+        return extract_json(await self.chat(messages))
+
+    async def close(self):
+        pass
+
+
+class PostgREST:
+    """The `runs` table as PostgREST serves it: upsert (POST), read by id / ping (GET), conditional PATCH.
+    `down`: connection refused; `write_status` / `read_status`: the HTTP answer of writes / reads."""
+
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+        self.down = False
+        self.write_status = 201
+        self.read_status = 200
+        self.writes: list[tuple[str, str]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("refused", request=request)
+        p = dict(request.url.params)
+        if request.method == "POST":
+            if self.write_status >= 300:
+                return httpx.Response(self.write_status, json={"message": "write refused"})
+            row = json.loads(request.content)
+            self.rows[row["id"]] = row
+            self.writes.append((row["id"], row["status"]))
+            return httpx.Response(201)
+        if request.method == "GET":
+            if self.read_status != 200:
+                return httpx.Response(self.read_status, json={"message": "read refused"})
+            if "id" in p:
+                rid = p["id"].removeprefix("eq.")
+                return httpx.Response(200, json=[{"data": self.rows[rid]["data"]}] if rid in self.rows else [])
+            return httpx.Response(200, json=[{"id": k} for k in list(self.rows)[:1]])
+        if request.method == "PATCH":
+            if self.write_status >= 300:
+                return httpx.Response(self.write_status, json={})
+            rid = p["id"].removeprefix("eq.")
+            row = self.rows.get(rid)
+            if not row or row["data"].get("resumed_by") is not None:
+                return httpx.Response(200, json=[])
+            row["data"] = json.loads(request.content)["data"]
+            return httpx.Response(200, json=[{"id": rid}])
+        return httpx.Response(405)
+
+
+@pytest.fixture
+def db(monkeypatch):
+    """A configured durable store (Supabase settings present) backed by the stand-in; ephemeral mode off."""
+    monkeypatch.delenv(store.EPHEMERAL_ENV, raising=False)
+    fake = PostgREST()
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(fake), **kw))
+    monkeypatch.setattr(store, "URL", "https://db.example")
+    monkeypatch.setattr(store, "KEY", "k")
+    main.RUNS.clear()
+    main.TASKS.clear()
+    yield fake
+    main.RUNS.clear()
+    main.TASKS.clear()
+
+
+def _why(run) -> str:
+    return (run.transitions or [{}])[-1].get("reason") or ""
+
+
+CFG = type("C", (), {"provider": "free", "owner": True, "public": lambda s: {"provider": "free"}})()
+
+
+async def _launch(llm=None, prior=None, **kw):
+    run = await main.launch(main.RunRequest(goal="هدف"), OWNER, CFG, prior=prior,
+                            llm_factory=lambda c: llm or FakeLLM(), **kw)
+    return run
+
+
+# --- mode and readiness -------------------------------------------------------------------------------------
+
+def test_mode_is_none_without_store_and_ephemeral_only_in_tests(monkeypatch):
+    monkeypatch.setattr(store, "URL", "")
+    assert store.mode() == "ephemeral"  # conftest flag + pytest + dev AGOS_ENV
+    monkeypatch.setenv("AGOS_ENV", "production")
+    assert store.mode() == "none" and not store.ephemeral_allowed()  # production can never be ephemeral
+    monkeypatch.setenv("AGOS_ENV", "dev")
+    monkeypatch.delenv(store.EPHEMERAL_ENV)
+    assert store.mode() == "none"
+
+
+async def test_save_without_store_fails_and_is_counted(monkeypatch):
+    monkeypatch.setattr(store, "URL", "")
+    assert await store.save({"id": "x", "goal": "g", "status": "running", "result": "", "agents_spawned": 0}) is False
+    assert store.STATE["consecutive_write_failures"] == 1 and store.STATE["last_write_error"] == "not_configured"
+
+
+def test_ready_endpoint_not_ready_without_durable_store(monkeypatch):
+    monkeypatch.delenv(store.EPHEMERAL_ENV)
+    monkeypatch.setattr(store, "URL", "")
+    with TestClient(main.app) as c:
+        r = c.get("/ready")
+    assert r.status_code == 503 and r.json() == {"status": "not_ready"}  # public: no reasons, no config
+
+
+def test_ready_endpoint_not_ready_in_ephemeral_mode(monkeypatch):
+    monkeypatch.setattr(store, "URL", "")
+    with TestClient(main.app) as c:
+        assert c.get("/ready").status_code == 503
+    r = asyncio.run(store.readiness())
+    assert r["backend"] == "ephemeral" and not r["durable"] and "ephemeral" in r["reasons"][0]
+
+
+def test_ready_endpoint_ready_with_reachable_store(db):
+    with TestClient(main.app) as c:
+        r = c.get("/ready")
+    assert r.status_code == 200 and r.json() == {"status": "ready"}
+
+
+async def test_readiness_read_failure(db):
+    db.read_status = 500
+    r = await store.readiness()
+    assert not r["ready"] and "read failed (http_500)" in r["reasons"][0]
+
+
+async def test_readiness_connection_failure(db):
+    db.down = True
+    r = await store.readiness()
+    assert not r["ready"] and "ConnectError" in r["reasons"][0]
+
+
+async def test_readiness_after_repeated_write_failures(db):
+    db.write_status = 503
+    row = {"id": "x", "goal": "g", "status": "running", "result": "", "agents_spawned": 0}
+    for _ in range(store.FAIL_LIMIT):
+        assert await store.save(row) is False
+    r = await store.readiness()
+    assert not r["ready"] and f"last {store.FAIL_LIMIT} run saves failed (http_503)" in r["reasons"]
+    db.write_status = 201
+    assert await store.save(row) is True  # one good write: the store accepts writes again
+    assert (await store.readiness())["ready"]
+
+
+def test_admin_health_reports_durability(db, monkeypatch):
+    monkeypatch.setattr(main.admin_api, "require_admin", lambda *a, **k: None)
+    with TestClient(main.app) as c:
+        d = c.get("/api/admin/health").json()["durability"]
+    assert d["backend"] == "supabase" and d["ready"] is True and "KEY" not in json.dumps(d) and "db.example" not in json.dumps(d)
+
+
+# --- a run is recorded or it does not run ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("failure", ["absent", "connection", "write"])
+async def test_run_refused_when_first_save_fails(db, monkeypatch, failure):
+    if failure == "absent":
+        monkeypatch.setattr(store, "URL", "")
+    elif failure == "connection":
+        db.down = True
+    else:
+        db.write_status = 500
+    started = []
+    monkeypatch.setattr(main.Orchestrator, "execute", lambda self: started.append(1))
+    run = await _launch()
+    t = main.TASKS.get(run.id)
+    if t:
+        await t
+    assert not started  # nothing executed
+    assert run.status == "failed" and run.saved is False and run.error == "durable_store_unavailable"
+    assert "nothing was executed" in _why(run)
+    types = [e["type"] for e in run.events]
+    assert types[-2:] == ["run_refused", "run_finished"] and run.events[-1]["saved"] is False
+    assert store.STATE["consecutive_write_failures"] == store.FAIL_LIMIT  # retried before refusing
+
+
+async def test_run_saved_at_start_heartbeat_and_end(db, monkeypatch):
+    monkeypatch.setattr(store, "HEARTBEAT", 0.01)
+    run = await _launch(llm=FakeLLM(hang=0.02))
+    await main.TASKS[run.id]
+    assert run.status == "done" and run.saved is True
+    statuses = [s for rid, s in db.writes if rid == run.id]
+    assert statuses[0] == "running" and statuses[-1] == "done"
+    stored = db.rows[run.id]["data"]
+    assert stored["status"] == "done" and stored["result"] and stored["receipts"] == run.full()["receipts"]
+    assert stored["heartbeat_at"] and stored["owner"] == OWNER
+
+
+async def test_heartbeat_keeps_a_live_run_from_reading_as_interrupted(db, monkeypatch):
+    monkeypatch.setattr(store, "HEARTBEAT", 0.01)
+    monkeypatch.setattr(store, "STALE", 0.2)
+    run = await _launch(llm=FakeLLM(hang=0.15))
+    await asyncio.sleep(0.3)  # longer than STALE: only heartbeats keep the stored row fresh
+    beat = db.rows[run.id]["data"]["heartbeat_at"]
+    assert store.effective_status({"status": "running", "heartbeat_at": beat}, live=False) == "running"
+    main.TASKS[run.id].cancel()
+    await asyncio.gather(*[t for t in [main.TASKS.get(run.id)] if t], return_exceptions=True)
+
+
+# --- no "done" on an unsaved state ------------------------------------------------------------------------------
+
+async def test_final_save_failure_downgrades_done_to_partial():
+    r = Run(goal="سؤال", llm_public={})
+
+    async def persist(final=False):
+        return not final  # every progress save works; the final one fails (write failure)
+    await Orchestrator(r, FakeLLM(), persist=persist).execute()
+    assert r.status == "partial" and r.saved is False
+    assert r.verdict["persisted"] is False and r.verdict["pass"] is False
+    assert "المخزن الدائم" in r.verdict["issues"][0] and "could not be saved" in _why(r)
+    assert r.events[-1]["type"] == "run_finished" and r.events[-1]["status"] == "partial"
+
+
+async def test_final_save_failure_through_launch_is_not_done(db, monkeypatch):
+    real_save = store.save
+
+    async def save(data):  # the store stops accepting writes just before the end: every final save fails
+        return False if data["status"] != "running" else await real_save(data)
+    monkeypatch.setattr(store, "save", save)
+    run = await _launch()
+    await main.TASKS[run.id]
+    assert run.status != "done" and run.saved is False
+    assert db.rows[run.id]["data"]["status"] == "running"  # what is stored never claims done
+
+
+# --- repeated save failure suspends the run -----------------------------------------------------------------
+
+async def test_repeated_heartbeat_failures_suspend_the_run(db, monkeypatch):
+    monkeypatch.setattr(store, "HEARTBEAT", 0.01)
+    run = await _launch(llm=FakeLLM(hang=5))
+    await asyncio.sleep(0.05)
+    db.down = True  # connection failure mid-run
+    await asyncio.wait_for(main.TASKS[run.id], 3)
+    assert run.status == "interrupted" and "consecutive saves failed" in _why(run) and "ConnectError" in _why(run)
+    sus = [e for e in run.events if e["type"] == "run_suspended"]
+    assert sus and sus[0]["failures"] == store.FAIL_LIMIT
+    assert not any(e["type"] == "run_cancelled" for e in run.events)  # not a user cancel
+    assert run.saved is False and run.events[-1]["type"] == "run_finished"
+    assert db.rows[run.id]["data"]["status"] == "running"  # stored row goes stale -> read as interrupted
+
+
+# --- read failure ---------------------------------------------------------------------------------------------
+
+def test_unreadable_store_is_503_not_404(db):
+    db.read_status = 500
+    with TestClient(main.app) as c:
+        r = c.get("/api/runs/abcabcabcabc", headers=A)
+        r2 = c.post("/api/runs", json={"goal": "x", "resume_from": "abcabcabcabc"}, headers=A)
+    assert r.status_code == 503 and r2.status_code == 503
+
+
+def test_missing_run_is_still_404(db):
+    with TestClient(main.app) as c:
+        assert c.get("/api/runs/abcabcabcabc", headers=A).status_code == 404
+
+
+# --- crash / restart / resume ------------------------------------------------------------------------------------
+
+async def test_crash_restart_resume_from_store(db, monkeypatch):
+    """Process 1 starts a run and dies without any final save (crash). Process 2 (fresh memory) reads the stored
+    row, sees it interrupted, claims the continuation once, resumes, and the continuation ends done and stored."""
+    monkeypatch.setattr(store, "HEARTBEAT", 0.01)
+    first = await _launch(llm=FakeLLM(hang=5))
+    await asyncio.sleep(0.05)
+    assert db.rows[first.id]["data"]["status"] == "running"
+    task = main.TASKS[first.id]
+    db.down = True  # crash: from here nothing of process 1 reaches the store (no final save, no shutdown save)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    main.RUNS.clear()
+    main.TASKS.clear()
+    db.down = False
+    assert db.rows[first.id]["data"]["status"] == "running"  # the last durable write before the crash
+    db.rows[first.id]["data"]["heartbeat_at"] = time.time() - store.STALE - 1  # ...and time passes
+
+    # process 2
+    prior = await store.load_checked(first.id)
+    assert prior and store.effective_status(prior, live=False) == "interrupted"
+    prior = {**prior, "status": "interrupted"}
+    second = await _launch(prior=prior)
+    await main.TASKS[second.id]
+    assert second.status == "done" and second.saved is True and second.resumed_from == first.id
+    assert db.rows[second.id]["data"]["status"] == "done"
+    assert db.rows[first.id]["data"]["resumed_by"] == second.id  # claim recorded durably
+    with pytest.raises(main.ContinuationTaken):  # a second process cannot continue it again
+        await _launch(prior=prior)
+
+
+async def test_claim_continuation_is_exclusive_and_fails_closed(db):
+    db.rows["p1"] = {"id": "p1", "data": {"id": "p1", "status": "interrupted", "resumed_by": None}}
+    assert await store.claim_continuation("p1", "n1") is True
+    assert await store.claim_continuation("p1", "n2") is False  # taken
+    assert await store.claim_continuation("p1", "n1") is True  # relaunch of the same continuation
+    db.rows["p2"] = {"id": "p2", "data": {"id": "p2", "status": "interrupted", "resumed_by": None}}
+    db.write_status = 500
+    assert await store.claim_continuation("p2", "n3") is False  # unrecorded claim is no claim
+    db.write_status, db.down = 201, True
+    assert await store.claim_continuation("p2", "n3") is False  # store unreachable: no claim
+    db.down = False
+    assert db.rows["p2"]["data"]["resumed_by"] is None
+
+
+async def test_shutdown_saves_interrupted_runs(db):
+    run = await _launch(llm=FakeLLM(hang=5))
+    await asyncio.sleep(0.05)
+    await main.shutdown_runs(wait=2)
+    assert run.status == "interrupted" and run.saved is True
+    assert db.rows[run.id]["data"]["status"] == "interrupted"

@@ -242,13 +242,22 @@ RESUMABLE = {"interrupted", "failed", "partial", "cancelled", "paused_quota", "p
 CONTEXT_CHARS = 8000  # how much of the previous answer a follow-up carries
 
 
+async def _stored(run_id: str) -> dict | None:
+    """A stored run, or None if there is no such run. A store that cannot be read is a 503, never a 404: "unknown"
+    must not look like "missing" (a missing run may be started again; an unreadable one may not)."""
+    try:
+        return await store.load_checked(run_id)
+    except store.Unreachable:
+        raise HTTPException(503, "سجل المهام غير متاح الآن؛ تعذرت قراءة المهمة. حاول بعد قليل.") from None
+
+
 async def _own_run(run_id: str, owner: str) -> dict:
     """Data of one of the caller's runs, live or stored. Same 404 for missing and foreign runs."""
     if run_id in RUNS:
         return _live(run_id, owner).full()
     if not _RUN_ID.fullmatch(run_id):
         raise HTTPException(404, "غير موجود")
-    data = await store.load(run_id)
+    data = await _stored(run_id)
     if not data or not _owns(data.get("owner"), owner):
         raise HTTPException(404, "غير موجود")
     return {**data, "status": store.effective_status(data, live=False)}
@@ -317,6 +326,15 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/ready")
+async def ready():
+    """Public readiness (deploy gate, load balancer): 200 only when runs can be recorded durably now
+    (store.readiness: a configured durable store that answers and whose writes are not failing). 503 otherwise.
+    Liveness stays /health. The minimum, like /health: the reasons are owner diagnostics (/api/admin/health)."""
+    r = await store.readiness()
+    return JSONResponse({"status": "ready" if r["ready"] else "not_ready"}, status_code=200 if r["ready"] else 503)
+
+
 def build_info() -> dict:
     """The commit this image was built from (Dockerfile ARG AGOS_BUILD_COMMIT; audit B-3: the deployed version must
     be verifiable by content, not assumed)."""
@@ -336,6 +354,7 @@ async def health_details(request: Request, x_admin_code: str | None = Header(def
 async def _health_details() -> dict:
     return {"status": "ok", "build": build_info(), "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
+            "durability": await store.readiness(),  # run store: backend, ready, reasons, write/read failure counts
             "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets
             "memory": await _memory_status(),  # hybrid memory: backend, embedder, graph/vector on, counters; no content
             "search": {k: v for k, v in tools.STATS.items()},  # counters and the last provider error (no secrets)
@@ -483,12 +502,44 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
             break
         RUNS.pop(old_id)
 
+    # Durability (audit F4): every run is saved, or it does not run. Only the test suite's explicit ephemeral mode
+    # (store.ephemeral_allowed) runs without a store: saves are still attempted (tests observe them) but their
+    # failure is tolerated there, as before; the run's `saved` stays None (not recorded), never True.
+    durable = store.mode() != "ephemeral"
+    fails = [0]  # consecutive failed saves of this run
+
     async def persist(final: bool = False) -> bool:
         if llm_ref and hasattr(getattr(llm_ref[0], "usage", None), "as_dict"):
             run.usage = llm_ref[0].usage.as_dict()  # every save carries the consumption so far, not only the last one
             if isinstance(llm_ref[0], providers.RouterLLM) and llm_ref[0].chain is not None:
                 run.llm_public = {**llm_ref[0].router.public(), "active": llm_ref[0].router.model}
-        return await store.save({**run.full(), "owner": run.owner, "heartbeat_at": time.time()})
+        try:
+            ok = await store.save({**run.full(), "owner": run.owner, "heartbeat_at": time.time()})
+        except Exception:  # noqa: BLE001  a save that raised is a failed save, never a silent success
+            ok = False
+        fails[0] = 0 if ok else fails[0] + 1
+        if durable and not ok and not final and fails[0] >= store.FAIL_LIMIT and run.status == "running":
+            await suspend()
+        return ok
+
+    async def suspend():
+        """FAIL_LIMIT saves in a row failed: the run stops (resumable from its last saved checkpoint) instead of
+        working on a state nobody can recover. Explicit reason; never shown as finished."""
+        why = (f"durable store unavailable: {fails[0]} consecutive saves failed "
+               f"({store.STATE.get('last_write_error') or 'unknown'}); suspended, resumable from the last saved state")
+        run.set_status("interrupted", why)
+        await run.emit("run_suspended", {"reason": "persistence_failed", "failures": fails[0],
+                                         "error": store.STATE.get("last_write_error") or ""})
+        t = TASKS.get(run.id)
+        if t is not None and not t.done():
+            t.cancel()  # the orchestrator stops at its next step and records "interrupted" (not cancelled)
+
+    async def first_save() -> bool:
+        for attempt in range(store.FAIL_LIMIT):
+            if await persist(final=True):  # final=True: retried here, not a reason to suspend
+                return True
+            await asyncio.sleep(store.RETRY_DELAY * (attempt + 1))
+        return False
 
     async def heartbeat():
         while run.status == "running":
@@ -534,7 +585,19 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
             llm.usage.load(prior.get("usage"))
         beat = None
         try:
-            saved = await persist()  # visible in history (and detectable as interrupted) from the first second
+            saved = await first_save() if durable else await persist()  # in history (detectable as interrupted) at once
+            if durable and not saved:  # fail closed: a run that cannot be recorded does not execute anything
+                run.saved = False
+                run.error = "durable_store_unavailable"
+                run.finished_at = time.time()
+                run.set_status("failed", "not started: the run could not be saved to the durable run store "
+                               f"({store.STATE.get('last_write_error') or 'unknown'}); nothing was executed")
+                await run.emit("run_refused", {"reason": "persistence_failed",
+                                               "error": store.STATE.get("last_write_error") or ""})
+                await run.emit("run_finished", {"status": run.status, "usage": run.usage,
+                                                "agents_spawned": run.agents_spawned, "saved": False})
+                await run_ended(run)
+                return
             if on_start is not None:  # the caller records "executing" durably first; if it cannot, nothing executes
                 try:
                     go_on = await on_start(run, saved)
@@ -544,9 +607,8 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
                     if RUNS.get(run.id) is run:
                         RUNS.pop(run.id)
                     return
-            beat = asyncio.create_task(heartbeat()) if store.enabled() else None
-            await Orchestrator(run, llm, persist=persist if store.enabled() else None,
-                               prior=prior).execute()
+            beat = asyncio.create_task(heartbeat()) if durable else None
+            await Orchestrator(run, llm, persist=persist if durable else None, prior=prior).execute()
             await run_ended(run)
         finally:
             if beat:
@@ -605,7 +667,7 @@ async def get_run(run_id: str, x_client_key: str | None = Header(default=None)):
         return _live(run_id, owner).full()
     if not _RUN_ID.fullmatch(run_id):
         raise HTTPException(404, "غير موجود")
-    data = await store.load(run_id)
+    data = await _stored(run_id)
     if not data or not _owns(data.get("owner"), owner):  # rows saved before ownership have no owner: private
         raise HTTPException(404, "غير موجود")
     data.pop("owner", None)

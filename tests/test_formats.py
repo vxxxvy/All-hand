@@ -95,6 +95,7 @@ def test_export_endpoint_serves_each_format(monkeypatch):
                 "files": [], "deliverable": "", "tasks": {}, "events": []}
 
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     monkeypatch.setattr(main.store, "load", load)
     c = TestClient(main.app)
     h = {"x-client-key": "k" * 30}

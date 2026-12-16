@@ -102,6 +102,7 @@ LAUNCH = ("import os, sys, uvicorn\n"
           "from app.main import app\n"
           "if os.environ.get('AGOS_TEST_STUB_LLM'):\n"  # tests only: a model that fails at once (no network)
           "    from app import main\n"
+          "    main.store.ephemeral_allowed = lambda: True\n"  # tests only: no run store here (F4: labelled ephemeral)
           "    class L:\n"
           "        usage = type('U', (), {'as_dict': lambda s: {}, 'last_error': None})()\n"
           "        async def chat(self, *a, **k):\n"
