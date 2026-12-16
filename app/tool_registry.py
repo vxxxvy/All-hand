@@ -902,7 +902,10 @@ def file_request(spec: ToolSpec, args) -> str:
         r = approvals.create("tool.call", f"تشغيل {spec.name}", {"tool": spec.name, "args": a,
                                                                   "workspace": sandbox.WORKSPACE.get(),
                                                                   "source": spec.source,
-                                                                  "side_effect": spec.side_effect},
+                                                                  "side_effect": spec.side_effect,
+                                                                  # the registered spec, not the owner-tiered view:
+                                                                  # execute_approved re-hashes get(name)
+                                                                  "spec_sha": spec_sha(get(spec.name) or spec)},
                              approvals.RUN_ID.get())
     except approvals.ApprovalError as e:
         return f"خطأ: {approvals.ERR_AR.get(str(e), str(e))}. لم يُنفَّذ شيء."
@@ -1057,6 +1060,9 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     if approvals.args_sha(args) != p.get("args_sha"):
         audit("approval_failed", name, req.get("decided_by", ""), "args_mismatch", args, run_id=req.get("run_id", ""))
         return False, {"error": "المدخلات المخزنة لا تطابق بصمتها؛ لم يُنفَّذ شيء."}
+    if p.get("spec_sha") != spec_sha(spec):  # the owner approved another definition of this tool (or an unbound one)
+        audit("approval_failed", name, req.get("decided_by", ""), "spec_changed", args, run_id=req.get("run_id", ""))
+        return False, {"error": "تعريف الأداة تغيّر منذ الطلب (أو الطلب بلا بصمة)؛ لم يُنفَّذ شيء. أعد الطلب."}
     eff = effective(spec)
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, req.get("decided_by", ""), "at_approval", args, run_id=req.get("run_id", ""))

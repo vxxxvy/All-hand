@@ -859,11 +859,13 @@ class Orchestrator:
             r.usage = self.llm.usage.as_dict()
             r.finished_at = time.time()
             # Save BEFORE announcing the end, so "finished" is never shown for a run that was not stored.
-            if self.persist:
-                r.saved = await self._persist_final()
-            await r.emit("run_finished", {"status": r.status, "usage": r.usage, "agents_spawned": r.agents_spawned,
-                                          "saved": r.saved})
-            tool_registry.RUN_TOOLS.reset(tools_tok)
+            try:
+                if self.persist:
+                    r.saved = await self._persist_final()
+                await r.emit("run_finished", {"status": r.status, "usage": r.usage,
+                                              "agents_spawned": r.agents_spawned, "saved": r.saved})
+            finally:  # a failed save or emit must not leave this run's frozen tool set on the context
+                tool_registry.RUN_TOOLS.reset(tools_tok)
 
     async def deliver(self, status: str) -> str:
         """Create the final file, store it with the run, and check it really exists before calling the run done.

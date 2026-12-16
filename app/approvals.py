@@ -178,7 +178,8 @@ def validate_tool_call(payload: dict) -> dict:
     if size > MAX_TOOL_ARGS:
         raise ApprovalError("args_too_large")
     return {"tool": tool, "args": args, "args_sha": args_sha(args), "workspace": str(payload.get("workspace") or "")[:64],
-            "source": str(payload.get("source") or "")[:80], "side_effect": str(payload.get("side_effect") or "")[:20]}
+            "source": str(payload.get("source") or "")[:80], "side_effect": str(payload.get("side_effect") or "")[:20],
+            "spec_sha": str(payload.get("spec_sha") or "")[:64]}
 
 
 def validate_effect_review(payload: dict) -> dict:

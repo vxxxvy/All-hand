@@ -294,7 +294,7 @@ def _msg_request(monkeypatch, world):
     monkeypatch.setattr(reg, "effective", lambda spec, ov=None: spec)
     monkeypatch.setattr(reg, "execute", world)
     return approvals.create("tool.call", "t", {"tool": MSG.name, "args": {"to": "a@b.example", "text": "hi"},
-                                               "side_effect": "message"}, "run-1")
+                                               "side_effect": "message", "spec_sha": reg.spec_sha(MSG)}, "run-1")
 
 
 def test_guarded_tool_call_runs_once_under_the_request_slot(ledger, monkeypatch):

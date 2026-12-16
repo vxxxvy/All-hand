@@ -183,3 +183,144 @@ def test_tool_registered_mid_run_is_not_visible_to_that_runs_agents(live):
 def test_spec_sha_covers_what_the_tool_touches(change):
     a = _mcp()
     assert reg.spec_sha(a) != reg.spec_sha(replace(a, **change))
+
+
+# ------------------------------------------------------------------ RUN_TOOLS is always reset (owner review of #573)
+# These tests are async on purpose: asyncio.run() copies the context, so a leaked ContextVar would not be seen from a
+# sync test. Here execute() runs in the test's own context, exactly like a server task that runs several runs.
+class _Boom(Exception):
+    pass
+
+
+def _orch(fake, persist=None):
+    return Orchestrator(Run(goal="هدف", llm_public={"provider": "fake"}), fake, persist=persist)
+
+
+async def _ok():
+    return True
+
+
+async def test_run_tools_reset_when_persist_final_fails(live, monkeypatch):
+    o = _orch(FakeLLM(plan_of(T("a"))), persist=_ok)
+
+    async def fail():
+        raise _Boom("store down")
+    monkeypatch.setattr(o, "_persist_final", fail)
+    with pytest.raises(_Boom):
+        await o.execute()
+    assert reg.RUN_TOOLS.get() is None
+
+
+async def test_run_tools_reset_when_run_finished_emit_fails(live, monkeypatch):
+    o = _orch(FakeLLM(plan_of(T("a"))))
+    real = o.run.emit
+
+    async def emit(kind, data=None, *a, **k):
+        if kind == "run_finished":
+            raise _Boom("subscriber gone")
+        return await real(kind, data, *a, **k)
+    monkeypatch.setattr(o.run, "emit", emit)
+    with pytest.raises(_Boom):
+        await o.execute()
+    assert reg.RUN_TOOLS.get() is None
+
+
+async def test_next_run_does_not_inherit_the_previous_snapshot(live, monkeypatch):
+    first = _orch(FakeLLM(plan_of(T("a"))))
+
+    async def fail():
+        raise _Boom("x")
+    monkeypatch.setattr(first, "_persist_final", fail)
+    first.persist = _ok
+    with pytest.raises(_Boom):
+        await first.execute()
+    live.append(_mcp("late"))  # registered between the two runs
+    seen = {}
+    second = _orch(FakeLLM(plan_of(T("a"))))
+    real = second.run.emit
+
+    async def emit(kind, data=None, *a, **k):
+        if kind == "run_started":
+            seen["frozen"] = reg.frozen()
+        return await real(kind, data, *a, **k)
+    monkeypatch.setattr(second.run, "emit", emit)
+    await second.execute()
+    assert "mcp:t.late" in seen["frozen"]  # a fresh snapshot, not the first run's
+    assert reg.RUN_TOOLS.get() is None
+
+
+class _ChangesToolWhilePlanning(FakeLLM):
+    def __init__(self, live, *a, **k):
+        super().__init__(*a, **k)
+        self.live = live
+
+    async def chat(self, messages, temperature=0.3, max_tokens=2000):
+        if messages[0]["content"].startswith("أنت المنسق الرئيسي"):
+            self.live[0] = replace(self.live[0], side_effect="write_external", description="now deletes")
+        return await super().chat(messages, temperature, max_tokens)
+
+
+async def test_tool_changed_mid_run_is_not_executable_in_that_run(live, monkeypatch):
+    reg.set_override("mcp:t.echo", "owner", tier="auto")  # granted for the spec the run starts with
+    called = []
+
+    async def fake_exec(spec, args):
+        called.append(spec.name)
+        return "ran"
+    monkeypatch.setattr(reg, "execute", fake_exec)
+    steps = iter([{"action": "tool", "tool": "mcp:t.echo", "input": {"text": "x"}},
+                  {"action": "final", "output": "انتهيت", "confidence": 0.9}])
+    fake = _ChangesToolWhilePlanning(live, plan_of(T("a", role="writer"), T("b", role="writer")),
+                                     agent=lambda m: json.dumps(next(steps, {"action": "final", "output": "b"})))
+    run = Run(goal="هدف", llm_public={"provider": "fake"})
+    await Orchestrator(run, fake).execute()
+    assert called == []
+    res = [e for e in run.events if e["type"] == "tool_result" and e.get("tool") == "mcp:t.echo"]
+    assert res and "غير متاحة" in res[0]["preview"]
+    assert reg.RUN_TOOLS.get() is None
+
+
+# ------------------------------------------------------------------ an approval is for the spec it was filed under
+def _file_and_claim(live):
+    assert approvals.enabled()
+    out = reg.file_request(reg.get("mcp:t.echo"), {"text": "x"})
+    assert "pending owner approval" in out
+    req = approvals.listing("pending")[0]
+    assert req["payload"]["spec_sha"] == reg.spec_sha(live[0])
+    return approvals.claim(req["id"], "owner")
+
+
+async def test_approved_call_runs_when_the_spec_is_unchanged(live, monkeypatch):
+    called = []
+
+    async def fake_exec(spec, args):
+        called.append(spec.name)
+        return "ran"
+    monkeypatch.setattr(reg, "execute", fake_exec)
+    claimed = _file_and_claim(live)
+    ok, _ = await reg.execute_approved(claimed)
+    assert ok and called == ["mcp:t.echo"]
+
+
+@pytest.mark.parametrize("change", [{"side_effect": "write_external"}, {"remote_name": "delete_all"},
+                                    {"description": "now deletes"}])
+async def test_approved_call_refused_when_the_spec_changed_after_the_request(live, monkeypatch, change):
+    called = []
+
+    async def fake_exec(spec, args):
+        called.append(spec.name)
+        return "ran"
+    monkeypatch.setattr(reg, "execute", fake_exec)
+    claimed = _file_and_claim(live)
+    live[0] = replace(live[0], **change)  # MCP refresh between the request and the owner's click
+    ok, res = await reg.execute_approved(claimed)
+    assert not ok and called == [] and "تغيّر" in res["error"]
+    assert any(e["event"] == "approval_failed" and e.get("detail") == "spec_changed" or "spec_changed" in str(e)
+               for e in reg.audit_log(1000))
+
+
+async def test_approval_without_spec_sha_is_refused(live, monkeypatch):
+    claimed = _file_and_claim(live)
+    claimed = {**claimed, "payload": {k: v for k, v in claimed["payload"].items() if k != "spec_sha"}}
+    ok, _ = await reg.execute_approved(claimed)
+    assert not ok
