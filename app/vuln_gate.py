@@ -529,15 +529,28 @@ def render_markdown(summary: dict) -> str:
     lines = [f"## Vulnerability gate: {'PASS' if summary['pass'] else 'FAIL'}",
              f"policy `{summary['policy']}`, evaluated {summary['evaluated_on']}, "
              f"blocking findings: **{summary['blocking_total']}**", "",
-             "| target | kind | Critical | High | Medium | Low | blocking | waived |",
-             "|---|---|---|---|---|---|---|---|"]
+             "| target | kind | Critical | High | Medium | Low | blocking | waived | counted |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for t in summary["targets"]:
         c = t["counts"]
+        counted = "yes" if t.get("counted", True) else "**no: build-only base (section 3a)**"
         lines.append(f"| `{t['name']}` | {t['kind']} | {c['Critical']} | {c['High']} | {c['Medium']} | {c['Low']} "
-                     f"| {len(t['blocking'])} | {len(t['waived'])} |")
+                     f"| {len(t['blocking'])} | {len(t['waived'])} | {counted} |")
+    if "base_policy" in summary:
+        lines += ["", f"### base images ({summary['base_policy']}), uncounted blocking: "
+                      f"{summary['blocking_uncounted_base']}"]
+        for t in summary["targets"]:
+            cl = t.get("classification") or {}
+            if cl.get("role", "runtime") == "runtime":
+                continue
+            lines.append(f"- `{t['name']}`: {cl['role']}; counted: {'yes' if cl['counted'] else 'no'}")
+            lines += [f"  - {r}" for r in cl["reasons"][:20]]
+            lines += [f"  - final `{f['name']}`: blocking {f['blocking']}, waived {f['waived']}, affected packages "
+                      f"present {f['affected_present']}" for f in cl["proof"]["finals"]]
     for t in summary["targets"]:
         if t["blocking"]:
-            lines += ["", f"### blocking in `{t['name']}`"]
+            tag = "" if t.get("counted", True) else " (NOT counted: build-only base, still reported)"
+            lines += ["", f"### blocking in `{t['name']}`{tag}"]
             for b in t["blocking"][:50]:
                 fix = ",".join(b["fix_versions"]) or b["fix_state"]
                 lines.append(f"- {b['severity']} {b['id']} {b['package']} {b['version']} (fix: {fix})")
@@ -568,6 +581,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--parse-version", nargs=2, metavar=("VENDOR:PRODUCT", "EVIDENCE.json"),
                    help="print the version the gate parses from the evidence's version_output, then exit (2 if none)")
     p.add_argument("--require-targets", type=Path, help="security/scan-targets.json: every target must be given")
+    p.add_argument("--base-policy", type=Path, metavar="REPO_ROOT",
+                   help="apply the base-image classification (VULN_POLICY.md section 3a, app/base_policy.py) using the "
+                        "repository at REPO_ROOT; needs --require-targets. Without it every blocking finding counts")
     p.add_argument("--scanner-version", help="pinned Grype version every report must come from (required)")
     p.add_argument("--scanner-db", type=Path, metavar="DB_STATUS.json",
                    help="'grype db status -o json' of the DB used in this job (required)")
@@ -712,6 +728,11 @@ def main(argv: list[str] | None = None) -> int:
         summary["invocation"] = ["python", "-m", "app.vuln_gate", *(sys.argv[1:] if argv is None else argv)]
         for t in summary["targets"]:
             t.update(reports[t["name"]])
+        if args.base_policy:
+            if not args.require_targets:
+                raise GateInputError("--base-policy needs --require-targets (every target scanned in this run)")
+            from . import base_policy  # noqa: PLC0415
+            base_policy.apply(summary, args.base_policy.resolve(), sboms)
     except (GateInputError, OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"vuln_gate: invalid input, failing closed: {exc}", file=sys.stderr)
         return 2
