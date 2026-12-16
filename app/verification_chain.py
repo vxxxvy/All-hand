@@ -468,7 +468,11 @@ def inspect_run(status: str, tasks: dict, verdict: dict, ledger_summary: dict) -
             continue
         last = next((a.get("verdict") for a in reversed(t.get("attempts") or []) if a.get("verdict")), None) or {}
         ch = last.get("chain")
-        if ch and not ((ch.get("chief_auditor") or {}).get("pass") and (ch.get("inspector_general") or {}).get("pass")):
+        if not ch:
+            if t.get("decompose"):  # delegated: its own sub-tasks are in `tasks` and each is checked here
+                continue
+            reasons.append(f"المهمة {tid} انتهت دون سلسلة تحقق (لا مدقق رئيسي ولا مفتش عام)")
+        elif not ((ch.get("chief_auditor") or {}).get("pass") and (ch.get("inspector_general") or {}).get("pass")):
             reasons.append(f"المهمة {tid} لم تجتز المدقق الرئيسي أو المفتش العام")
     ch = verdict.get("chain") or {}
     if ch and not (ch.get("chief_auditor") or {}).get("pass", True):

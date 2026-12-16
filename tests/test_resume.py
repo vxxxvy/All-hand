@@ -34,10 +34,15 @@ class CountingLLM:
         return extract_json(await self.chat(messages))
 
 
+# what a task that really passed stores: every level of the chain (verification_chain.inspect_run checks it)
+VERIFIED = {"pass": True, "score": 9, "issues": [], "chain": {"chief_auditor": {"pass": True}, "inspector_general": {"pass": True}}}
+
+
 def _task(tid, status, output="", deps=()):
     return {"id": tid, "title": tid, "role": "writer", "instructions": {"t1": "مهمة-١", "t2": "مهمة-٢", "t3": "مهمة-٣"}[tid],
             "acceptance": "ok", "depends_on": list(deps), "decompose": False, "status": status, "output": output,
-            "attempts": [], "depth": 0, "parent": None}
+            "attempts": [{"agent": "writer#1", "output": output, "verdict": VERIFIED}] if status == "done" else [],
+            "depth": 0, "parent": None}
 
 
 def _prior(owner):

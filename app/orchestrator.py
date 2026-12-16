@@ -542,6 +542,12 @@ def _total_line_after(rows: list[list[str]], after: list[str]) -> list[dict]:
     return out
 
 
+# Simple one-task plans skip the LLM Supervisor (cost), never the deterministic levels. This stands in for the
+# Supervisor and says so: apply_audit, the Chief Auditor and the Inspector General still decide (VERIFICATION_CHAIN.md).
+SIMPLE_SUPERVISOR = {"pass": True, "score": None, "issues": [], "supervisor": "skipped_simple_plan",
+                     "deterministic_only": True}
+
+
 def apply_audit(v: dict, output: str) -> dict:
     """Arithmetic errors found by the exact audit fail the output whatever the model-verifier said."""
     errs, seen = [], set()
@@ -1395,19 +1401,20 @@ class Orchestrator:
             self.step = f"review:{t['id']}:{attempt}"
             try:
                 with llm_phase("review"):
-                    v = await self.review(t, t["output"], self.anchored(), read, ev_text) if verify_it else {"pass": True, "score": None, "issues": []}
+                    v = await self.review(t, t["output"], self.anchored(), read, ev_text) if verify_it else dict(SIMPLE_SUPERVISOR)
             except ModelPaused:
                 t["status"] = "pending"
                 t["unreviewed"] = {"agent": agent_id, "output": t["output"], "steps": res["steps"], "confidence": res["confidence"],
                                    "sources": res["sources"], "read": res.get("read") or [], "attempt": attempt}
                 raise
-            if verify_it:
-                v = apply_audit(v, t["output"])
-                v = quality.apply_rejected(v, self.reused_rejected(t["output"] + "\n" + "\n".join(calls)))
-                v = self.apply_stale(v, t["output"])
-                if fin:
-                    v = finmodel.verdict(v, fin)
-                v = await self.chain_review(t, v, t["output"], read, agent_id, role)
+            # The deterministic levels run on every path, the simple one included: only the LLM Supervisor is
+            # skipped there, and its place is held by SIMPLE_SUPERVISOR, which these levels can still veto.
+            v = apply_audit(v, t["output"])
+            v = quality.apply_rejected(v, self.reused_rejected(t["output"] + "\n" + "\n".join(calls)))
+            v = self.apply_stale(v, t["output"])
+            if fin:
+                v = finmodel.verdict(v, fin)
+            v = await self.chain_review(t, v, t["output"], read, agent_id, role)
             t["attempts"].append({"agent": agent_id, "steps": res["steps"], "confidence": res["confidence"],
                                   "sources": res["sources"], "read": res.get("read") or [], "verdict": v,
                                   "output": t["output"]})
