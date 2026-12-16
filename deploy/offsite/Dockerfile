@@ -28,19 +28,19 @@ RUN dir=$(go mod download -json "filippo.io/age@${AGE_VERSION}" | sed -n 's/^\t"
 FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS rclone
 # Not RCLONE_*-prefixed names rclone would read: rclone maps every RCLONE_<FLAG> environment variable to a flag, and
 # build ARGs are in the RUN environment (RCLONE_VERSION=v1.76.0 broke `rclone version` in run 49801214614).
-ARG RCLONE_SRC_TAG=v1.76.0
-ARG RCLONE_SRC_XNET=v0.64.0
+ARG SRC_RCLONE_TAG=v1.76.0
+ARG SRC_RCLONE_XNET=v0.64.0
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-trimpath GOSUMDB=sum.golang.org
 WORKDIR /src
-RUN dir=$(go mod download -json "github.com/rclone/rclone@${RCLONE_SRC_TAG}" | sed -n 's/^\t"Dir": "\(.*\)",$/\1/p') \
+RUN dir=$(go mod download -json "github.com/rclone/rclone@${SRC_RCLONE_TAG}" | sed -n 's/^\t"Dir": "\(.*\)",$/\1/p') \
  && test -n "$dir" && cp -r "$dir" /src/rclone && chmod -R u+w /src/rclone \
  && cd /src/rclone \
- && go get "golang.org/x/net@${RCLONE_SRC_XNET}" \
+ && go get "golang.org/x/net@${SRC_RCLONE_XNET}" \
  && go build -ldflags "-s -w -X github.com/rclone/rclone/fs.VersionSuffix=" -o /out/rclone . \
  && go version /out/rclone | grep -F ": go1.27.5" \
- && go version -m /out/rclone | grep -E "golang.org/x/net[[:space:]]+${RCLONE_SRC_XNET}[[:space:]]" \
+ && go version -m /out/rclone | grep -E "golang.org/x/net[[:space:]]+${SRC_RCLONE_XNET}[[:space:]]" \
  && go version -m /out/rclone | grep -E "^[[:space:]]+path[[:space:]]+github.com/rclone/rclone$" \
- && /out/rclone version | head -n 1 | grep -Fx "rclone ${RCLONE_SRC_TAG}"
+ && /out/rclone version | head -n 1 | grep -Fx "rclone ${SRC_RCLONE_TAG}"
 
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # The test sandbox cannot reach https package mirrors through its proxy; apk verifies package signatures either way.
