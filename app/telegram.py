@@ -88,6 +88,9 @@ PROTECTED = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "TELEGRAM_LINK", "
 _WAITERS: dict = {}  # question id -> asyncio future of the agent waiting in this process (not the question itself)
 _WATCH: dict = {}  # run id -> watcher task (its durable side is the "watch" row)
 UPDATE: contextvars.ContextVar = contextvars.ContextVar("telegram_update", default=None)  # inbox key being processed
+# The private chat of the inbound message being handled (_on_message): the only non-owner chat a reply may go to
+# (the fixed "this bot is private" answer to someone who pressed Start). Never set outside _on_message.
+INBOUND_CHAT: contextvars.ContextVar = contextvars.ContextVar("telegram_inbound_chat", default=None)
 _BASE: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_base", default=None)  # what replies derive from
 _SEQ: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_seq", default=None)  # position of the reply in it
 INSTANCE = secrets.token_hex(6)  # this process. Another id on a lease does NOT mean a dead process: only an expired
@@ -176,13 +179,33 @@ async def send(chat_id: int, text: str, buttons: list | None = None, idem: str |
     if it cannot be stored: then nothing is sent."""
     from . import vault as _vault
     text = _vault.redact(text)  # a secret value the vault handled never leaves in a message
+    lk0 = link() if enabled() else None
+    if not _recipient_ok(chat_id, lk0):  # F3: the owner's channel only; nothing is stored or sent
+        STATS["refused_recipient"] = STATS.get("refused_recipient", 0) + 1
+        LOG.warning("telegram send refused: recipient is not the owner's chat")
+        return {"ok": False, "description": "recipient_not_owner"}
     if not idem:
         STATS["unkeyed_messages"] += 1  # durable and retried, but not de-duplicated against a caller's retry
         idem = "x:" + secrets.token_hex(8)
-    lk = link() if enabled() else None
+    lk = lk0
     await tg_state.enqueue(idem, (lk or {}).get("owner") or "", chat_id, run_id, "sendMessage",
                            {"text": text, "buttons": buttons})
     return await _send_out(tg_state.okey(idem), retry=retry) or {"ok": None}
+
+
+def _recipient_ok(chat_id, lk: dict | None) -> bool:
+    """F3 classification of Telegram as the owner's own channel (like ask_owner): a message goes only to the linked
+    owner chat, to the configured owner id (login codes, before the chat is linked), or as a reply to the private
+    chat whose inbound message is being handled right now (INBOUND_CHAT). Any other recipient is refused."""
+    if chat_id is None:
+        return False
+    if lk and chat_id == lk.get("chat_id"):
+        return True
+    if INBOUND_CHAT.get() is not None and chat_id == INBOUND_CHAT.get():
+        return True
+    from . import auth  # noqa: PLC0415
+    oid = auth.owner_id()
+    return bool(oid) and str(chat_id) == oid
 
 
 async def notify_owner(text: str, buttons: list | None = None, idem: str | None = None) -> bool:
@@ -589,6 +612,10 @@ async def _send_leased(key: str, it: dict, retry: bool, cur: dict) -> dict | Non
     c = it["content"] or {}
     rev = it["rev"]
     try:
+        if not _recipient_ok(it.get("chat_id"), link() if enabled() else None):  # F3: the last check before Telegram
+            STATS["refused_recipient"] = STATS.get("refused_recipient", 0) + 1
+            await tg_state.out_cancel(key, rev, "recipient_not_owner")
+            return {"ok": False, "description": "recipient_not_owner"}
         if it["method"] == "sendDocument":
             r = await _send_doc(it["chat_id"], c)
         else:
@@ -652,6 +679,14 @@ async def _on_message(m: dict) -> None:
     chat, user, text = m.get("chat") or {}, m.get("from") or {}, (m.get("text") or "").strip()
     if chat.get("type") != "private":
         return
+    tok = INBOUND_CHAT.set(chat.get("id"))
+    try:
+        await _on_private_message(m, chat, user, text)
+    finally:
+        INBOUND_CHAT.reset(tok)
+
+
+async def _on_private_message(m: dict, chat: dict, user: dict, text: str) -> None:
     lk = link()
     if not _is_owner(lk, chat, user):
         from . import auth

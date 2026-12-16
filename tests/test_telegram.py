@@ -131,6 +131,41 @@ def test_only_the_paired_owner_is_served(bot):
     assert telegram.STATS["rejected"] >= 1
 
 
+def test_messages_go_only_to_the_owners_channel(bot, monkeypatch):
+    """F3: Telegram is the owner's own channel. A send to any chat other than the linked owner chat, the configured
+    owner id, or the private chat whose inbound message is being answered is refused: nothing is stored or sent."""
+    from app import tg_state
+    c = TestClient(app)
+    secret = _setup(c, bot)
+    _pair(c, secret, 1)
+    n = len(bot.sent())
+    stored = []
+    real = tg_state.enqueue
+
+    async def enqueue(*a, **kw):
+        stored.append(a[2])
+        return await real(*a, **kw)
+    monkeypatch.setattr(tg_state, "enqueue", enqueue)
+    monkeypatch.delenv("AGOS_OWNER_TELEGRAM_ID", raising=False)
+    r = asyncio.run(telegram.send(4242, "to a third party", idem="f3:third"))
+    assert r == {"ok": False, "description": "recipient_not_owner"} and stored == [] and len(bot.sent()) == n
+    assert telegram.STATS["refused_recipient"] >= 1
+    assert asyncio.run(telegram.notify_owner("to the owner", idem="f3:owner")) is True
+    assert stored == [555] and bot.sent()[-1]["chat_id"] == 555
+    tok = telegram.INBOUND_CHAT.set(4242)  # a reply to the chat being answered (the "private bot" notice)
+    try:
+        assert asyncio.run(telegram.send(4242, "reply", idem="f3:reply")).get("ok") is True
+    finally:
+        telegram.INBOUND_CHAT.reset(tok)
+    assert telegram.INBOUND_CHAT.get() is None
+    # a row stored for another chat by any other path is cancelled at the outbox, never sent
+    monkeypatch.setattr(tg_state, "enqueue", real)
+    m, refused = len(bot.sent()), telegram.STATS["refused_recipient"]
+    asyncio.run(tg_state.enqueue("f3:row", telegram.link()["owner"], 4243, None, "sendMessage", {"text": "x"}))
+    asyncio.run(telegram.flush_outbox())
+    assert all(b.get("chat_id") != 4243 for b in bot.sent()[m:]) and telegram.STATS["refused_recipient"] == refused + 1
+
+
 def test_owner_message_starts_a_run_with_free_router(bot, monkeypatch):
     c = TestClient(app)
     secret = _setup(c, bot)

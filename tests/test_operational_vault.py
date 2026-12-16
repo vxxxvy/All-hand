@@ -114,6 +114,7 @@ def test_values_masked_in_receipts_telegram_model_and_tool_output(env, monkeypat
         return {"ok": True}
     monkeypatch.setattr(tg_state, "enqueue", enqueue)
     monkeypatch.setattr(telegram, "_send_out", send_out)
+    monkeypatch.setenv("AGOS_OWNER_TELEGRAM_ID", "1")  # F3: a Telegram message goes to the owner's chat only
     asyncio.run(telegram.send(1, f"leaked? {VALUE}"))
     assert sent and all(VALUE not in x for x in sent) and "[vault:SUPPLIER_API_KEY]" in sent[0]
 
