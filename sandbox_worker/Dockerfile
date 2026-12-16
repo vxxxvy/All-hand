@@ -7,12 +7,15 @@
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS gawk
 ARG GAWK_VERSION=5.4.2
 ARG GAWK_SHA256=b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a
+# One local patch, pinned by SHA-256 (docs/security/SANDBOX_GAWK.md, "PMA fails closed"): when ASLR cannot be
+# disabled, gawk refuses GAWK_PERSIST_FILE with a clear error instead of exec'ing anyway and crashing later.
+ARG GAWK_PMA_PATCH_SHA256=e131305015d2d4c9624ecdc45b2200d20d0a3ac427c76e43039e0e6867194cae
 COPY --chmod=0755 deb_pin.sh /usr/local/sbin/deb_pin
 RUN deb_pin sources trixie 20261215T000000Z \
     && apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev make xz-utils libgmp-dev libmpfr-dev \
-        libreadline-dev locales \
-    && deb_pin require libgmp-dev=2:6.3.0+dfsg-3 libmpfr-dev=4.2.2-1 libreadline-dev=8.2-6 \
+        libreadline-dev locales patch \
+    && deb_pin require libgmp-dev=2:6.3.0+dfsg-3 libmpfr-dev=4.2.2-1 libreadline-dev=8.2-6 patch=2.8-2+deb13u1 \
     && rm -rf /var/lib/apt/lists/* \
     && localedef -i en_US -f UTF-8 en_US.UTF-8 && localedef -i el_GR -f UTF-8 el_GR.UTF-8 \
     && localedef -i el_GR -f ISO-8859-7 el_GR.iso88597 && localedef -i fr_FR -f UTF-8 fr_FR.UTF-8 \
@@ -25,6 +28,10 @@ sys.exit(f'gawk-{v}.tar.xz sha256 {got} != {want}') if got != want else open('ga
         "$GAWK_VERSION" "$GAWK_SHA256" \
     && tar -xJf gawk.tar.xz && rm gawk.tar.xz
 WORKDIR /build/gawk-${GAWK_VERSION}
+COPY gawk_patches/0001-pma-fail-closed.patch /build/
+RUN echo "${GAWK_PMA_PATCH_SHA256}  /build/0001-pma-fail-closed.patch" | sha256sum -c - \
+    && patch -p1 --forward --no-backup-if-mismatch < /build/0001-pma-fail-closed.patch \
+    && grep -q 'is not available here' posix/gawkmisc.c
 # SOURCE_DATE_EPOCH: the mtime of the release's own configure script, so nothing depends on when the build ran
 RUN export SOURCE_DATE_EPOCH="$(stat -c %Y configure)" \
     && { ./configure --prefix=/usr/local --with-mpfr --with-readline > /build/configure.log 2>&1 \

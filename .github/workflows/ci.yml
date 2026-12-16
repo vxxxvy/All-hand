@@ -292,18 +292,16 @@ jobs:
       # gawk's test "pma" is left out of the build's make check (Docker's default seccomp profile denies the
       # personality(ADDR_NO_RANDOMIZE) call gawk's persistent memory needs) and runs here on the shipped binary:
       # seccomp unconfined for this one test container only, no network, no capabilities, read-only root, as nobody.
-      # The result under the default profile is recorded too (it is what a sandbox job gets).
+      # Under the DEFAULT profile (what a sandbox job gets) persistent memory is not offered (owner decision): the
+      # shipped binary must refuse GAWK_PERSIST_FILE with exit 2 and a clear message on every path a job can use,
+      # never crash, and keep the rest of gawk working (gawk_compat/pma_refusal_check.sh). Both are gating here.
       - name: "agos-sandbox: gawk persistent memory (gawk's test pma) on the shipped binary"
         run: |
           set -euo pipefail
           opts=(--rm --network none --cap-drop ALL --read-only --tmpfs /tmp --user 65534:65534
-                -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat/pma_check.sh:/pma_check.sh:ro" --entrypoint sh)
-          docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk
-          if docker run "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk; then
-            echo "default seccomp profile: gawk persistent memory works"
-          else
-            echo "default seccomp profile: gawk persistent memory unavailable (personality denied)"
-          fi
+                -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat:/gawk_compat:ro" --entrypoint sh)
+          docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /gawk_compat/pma_check.sh /usr/local/bin/gawk
+          docker run "${opts[@]}" agos-sandbox /gawk_compat/pma_refusal_check.sh
       - name: deterministic Critical/High gate (python -m app.vuln_gate)
         run: |
           set -euo pipefail
@@ -339,7 +337,7 @@ jobs:
                 -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat/pma_check.sh:/pma_check.sh:ro" --entrypoint sh)
           # the PMA outcome is the measurement (recorded, not a failure); a setup error above still fails the step
           if docker run "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk > pma.gawk542.default.log 2>&1
-          then a=pass; else a="fail rc=$?"; fi
+          then a=pass; else a="refused-or-failed rc=$?"; fi
           if docker run "${opts[@]}" pma-ref-gawk521 /pma_check.sh /usr/bin/gawk > pma.gawk521.default.log 2>&1
           then b=pass; else b="fail rc=$?"; fi
           python - "$a" "$b" <<'PY'
