@@ -9,7 +9,9 @@
 # rclone is built from source for the same reason: Alpine 3.25's rclone 1.76.0-r0 is built with go1.27.4 and
 # golang.org/x/net v0.62.0 (GO-2026-7037/7038/7051/7052, fixed in Go 1.27.5 and x/net v0.64.0), and no rclone release
 # carries x/net v0.64.0 yet (v1.76.1 still requires v0.62.0). Same rclone v1.76.0 source as the apk, built with the
-# pinned Go 1.27.5 toolchain; only x/net (and the x/ modules it requires) raised, verified exactly like age.
+# pinned Go 1.27.5 toolchain; only x/net (and the x/ modules it requires) raised, verified exactly like age. Built
+# in the module's own tree, so `go version -m` reports the main module as (devel); the release identity is checked
+# via `rclone version` (fs.VersionTag of the downloaded v1.76.0 module, empty VersionSuffix as in release builds).
 FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS age
 ARG AGE_VERSION=v1.4.0
 ARG AGE_XCRYPTO=v0.61.0
@@ -32,11 +34,11 @@ RUN dir=$(go mod download -json "github.com/rclone/rclone@${RCLONE_VERSION}" | s
  && test -n "$dir" && cp -r "$dir" /src/rclone && chmod -R u+w /src/rclone \
  && cd /src/rclone \
  && go get "golang.org/x/net@${RCLONE_XNET}" \
- && go build -ldflags "-s -w" -o /out/rclone . \
+ && go build -ldflags "-s -w -X github.com/rclone/rclone/fs.VersionSuffix=" -o /out/rclone . \
  && go version /out/rclone | grep -F ": go1.27.5" \
  && go version -m /out/rclone | grep -E "golang.org/x/net[[:space:]]+${RCLONE_XNET}[[:space:]]" \
- && go version -m /out/rclone | grep -E "^[[:space:]]+mod[[:space:]]+github.com/rclone/rclone[[:space:]]+${RCLONE_VERSION}([[:space:]]|$)" \
- && /out/rclone version | head -n 1 | grep -F "rclone ${RCLONE_VERSION}"
+ && go version -m /out/rclone | grep -E "^[[:space:]]+path[[:space:]]+github.com/rclone/rclone$" \
+ && /out/rclone version | head -n 1 | grep -Fx "rclone ${RCLONE_VERSION}"
 
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # The test sandbox cannot reach https package mirrors through its proxy; apk verifies package signatures either way.
