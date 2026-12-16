@@ -52,6 +52,8 @@ class PostgREST:
         self.write_status = 201
         self.read_status = 200
         self.writes: list[tuple[str, str]] = []
+        self.drop_writes = False  # answers 2xx to a write but does not store it (lost write)
+        self.posts = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -61,6 +63,9 @@ class PostgREST:
             if self.write_status >= 300:
                 return httpx.Response(self.write_status, json={"message": "write refused"})
             row = json.loads(request.content)
+            self.posts += 1
+            if self.drop_writes:
+                return httpx.Response(201)
             self.rows[row["id"]] = row
             self.writes.append((row["id"], row["status"]))
             return httpx.Response(201)
@@ -176,6 +181,50 @@ async def test_readiness_after_repeated_write_failures(db):
     assert (await store.readiness())["ready"]
 
 
+# --- /ready requires a real durable write + read-back -----------------------------------------------------------
+
+def test_ready_is_503_when_store_reads_but_refuses_writes(db):
+    """Owner rule: a read/connect alone is not evidence. Reads answer 200, writes are refused: not ready."""
+    db.write_status = 403  # e.g. a read-only key or a permission change
+    assert asyncio.run(store.ping()) is True  # the read side is healthy
+    with TestClient(main.app) as c:
+        r = c.get("/ready")
+    assert r.status_code == 503 and r.json() == {"status": "not_ready"}
+    d = asyncio.run(store.readiness())
+    assert d["reasons"] == ["run store write probe failed (write http_403)"] and d["probe_ok"] is False
+
+
+def test_ready_is_503_when_write_is_acknowledged_but_not_stored(db):
+    db.drop_writes = True  # 2xx on write, nothing stored: only the read-back catches it
+    with TestClient(main.app) as c:
+        assert c.get("/ready").status_code == 503
+    assert "read-back mismatch" in asyncio.run(store.readiness())["reasons"][0]
+
+
+async def test_ready_probe_writes_and_reads_back_a_fresh_nonce(db):
+    assert (await store.readiness())["ready"]
+    first = db.rows[store.PROBE_ID]["data"]["nonce"]
+    assert (await store.readiness())["ready"]
+    second = db.rows[store.PROBE_ID]["data"]
+    assert second["nonce"] != first and db.posts == 2  # a new write each time (PROBE_TTL 0 in tests)
+    assert second["status"] == store.PROBE_STATUS and "owner" not in second  # never in any history, never resumed
+    assert not main._RUN_ID.fullmatch(store.PROBE_ID)  # not reachable as a run through the API
+
+
+async def test_ready_probe_outcome_is_reused_within_ttl(db, monkeypatch):
+    monkeypatch.setattr(store, "PROBE_TTL", 60)
+    assert (await store.readiness())["ready"] and db.posts == 1
+    assert (await store.readiness())["ready"] and db.posts == 1  # no write per poll
+    await asyncio.gather(*[store.readiness() for _ in range(5)])
+    assert db.posts == 1
+
+
+async def test_ready_probe_success_clears_stale_run_save_failures(db):
+    """A drained instance gets no runs: a successful probe write is the evidence that lets it become ready again."""
+    store.STATE["consecutive_write_failures"] = store.FAIL_LIMIT
+    assert (await store.readiness())["ready"] and store.STATE["consecutive_write_failures"] == 0
+
+
 def test_admin_health_reports_durability(db, monkeypatch):
     monkeypatch.setattr(main.admin_api, "require_admin", lambda *a, **k: None)
     with TestClient(main.app) as c:
@@ -205,6 +254,24 @@ async def test_run_refused_when_first_save_fails(db, monkeypatch, failure):
     types = [e["type"] for e in run.events]
     assert types[-2:] == ["run_refused", "run_finished"] and run.events[-1]["saved"] is False
     assert store.STATE["consecutive_write_failures"] == store.FAIL_LIMIT  # retried before refusing
+
+
+async def test_run_refused_when_store_reads_but_write_fails_at_start(db, monkeypatch):
+    """Owner rule: the run store answers reads, but the first write of a new run fails: refuse to start."""
+    db.rows["abcabcabcabc"] = {"id": "abcabcabcabc", "data": {"id": "abcabcabcabc", "owner": OWNER, "status": "done"}}
+    db.write_status = 500
+    assert await store.ping() is True and (await store.load_checked("abcabcabcabc"))["status"] == "done"
+    started = []
+    monkeypatch.setattr(main.Orchestrator, "execute", lambda self: started.append(1))
+    run = await _launch()
+    t = main.TASKS.get(run.id)
+    if t:
+        await t
+    assert not started  # fail closed: nothing executed
+    assert run.status == "failed" and run.saved is False and run.error == "durable_store_unavailable"
+    assert "http_500" in _why(run) and "nothing was executed" in _why(run)
+    assert [e["type"] for e in run.events][-2:] == ["run_refused", "run_finished"]
+    assert run.id not in db.rows and store.STATE["reads_failed"] == 0  # reads never failed; the write did
 
 
 async def test_run_saved_at_start_heartbeat_and_end(db, monkeypatch):
