@@ -29,9 +29,19 @@ durable receipt also carries `mac` (see Integrity below).
      cut the journal back to its last complete line, and write an `incident` receipt to the system ledger.
   5. Verify the stored chain, every record's mac, and the head record (below).
   6. Write the line and fsync it. When the file was just created, also fsync the directory.
-  7. Write the new head record (atomically) and, when the anchor is on, advance the anchor.
-  8. Only then does the receipt exist. If the write is short or the head cannot be written, the journal is cut
-     back to its previous length and `ReceiptNotPersisted` is raised: nothing counts.
+  7. Write the new head record (atomically). Once it has replaced the old one the receipt is committed.
+  8. When the anchor is on, advance it.
+  9. Failures, by step (review 581-H4):
+     - A short write, or a head record that could not be written (before its rename): the journal is cut back to
+       its previous length and `ReceiptNotPersisted` is raised; nothing counts.
+     - After the head's rename the line is **never** cut back, since the head already names it:
+       - a failed directory fsync is counted (`head_dir_fsync_failed`); a crash then leaves the old head, one
+         receipt behind the fsync'd line, which is the designed roll-forward state;
+       - an unreachable anchor (`anchor_unavailable`, `anchor_bad_response`) is counted (`anchor_advance_failed`):
+         the anchor stays one step behind and the next check repairs exactly that step; while it is still
+         unreachable, the next append fails closed at its check;
+       - any other anchor refusal (conflict, rollback, denied) raises `ReceiptNotPersisted`, with the journal and
+         its head still consistent; the anchor's next check decides.
 - A run's ledger (`receipts.run_ledger`) writes every receipt to its journal before it is added to the ledger in
   memory. This gives three guarantees:
   - A non-idempotent tool runs only once its start receipt is on disk.

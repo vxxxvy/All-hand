@@ -336,10 +336,10 @@ def test_a_failed_head_write_removes_the_line_again(data, monkeypatch):
     before = open(led.journal.path, "rb").read()
     real = receipts._write_atomic
 
-    def fail(p, b):
+    def fail(p, b, *a):
         if p.endswith(".head.json"):
-            raise OSError("disk full")
-        return real(p, b)
+            raise OSError("disk full")  # before the replace: the old head stays, so the line is cut back
+        return real(p, b, *a)
     monkeypatch.setattr(receipts, "_write_atomic", fail)
     with pytest.raises(receipts.ReceiptNotPersisted):
         led.add("note", None, True)
@@ -482,3 +482,96 @@ def test_copying_a_journal_with_its_head_to_another_run_is_refused(data):
     _fresh()
     with pytest.raises(receipts.LedgerBroken, match="head record of rr-"):
         receipts.RunJournal("runB").load()  # the head is sealed for runA's stream
+
+
+# ------------------------------------------------------------------ 581-H4: a failure AFTER the head record is in place
+# The head file has replaced the old one, so it names the new receipt: the line must never be cut back, or every
+# later append and load is refused (head n+1, file n) and an enabled anchor is advanced to a receipt that is gone.
+def _consistent(path, hp, n):
+    assert len(_lines(path)) == n and json.load(open(hp))["count"] == n
+
+
+def _anchor_down_during_advance(monkeypatch, kv, times=1):
+    real, left = anchor.advance, [times]
+
+    def adv(*a):
+        if left[0] > 0:
+            left[0] -= 1
+            kv.down = True
+            try:
+                return real(*a)
+            finally:
+                kv.down = False
+        return real(*a)
+    monkeypatch.setattr(anchor, "advance", adv)
+
+
+def test_system_ledger_anchor_outage_after_the_head_write_commits_and_recovers(kv, monkeypatch):
+    path, hp = receipts.system_path(), receipts.head_path(receipts.system_path())
+    _sys().add("note", None, True)
+    _anchor_down_during_advance(monkeypatch, kv)
+    assert _sys().add("note", None, True)["seq"] == 2  # committed: the head names it and the line is kept
+    _consistent(path, hp, 2)
+    assert receipts.STATE.get("anchor_advance_failed", 0) >= 1
+    _fresh()
+    assert _sys().add("note", None, True)["seq"] == 3  # the outage is over: the next check repairs the one step
+    assert _sys().verify() == (True, None)
+    _consistent(path, hp, 3)
+    seal = json.load(open(hp))["seal"]
+    assert anchor.check(receipts.SYSTEM_STREAM, seal, seal["digest"]) == "fresh"  # anchor = head, never ahead
+
+
+def test_run_journal_anchor_outage_after_the_head_write_commits_and_recovers(kv, monkeypatch):
+    led = receipts.run_ledger("runH4")
+    led.add("note", None, True)
+    _anchor_down_during_advance(monkeypatch, kv)
+    led.add("note", None, True)
+    _consistent(led.journal.path, led.journal.head_path, 2)
+    _fresh()
+    assert [r["seq"] for r in receipts.RunJournal("runH4").load()] == [1, 2]
+    led2 = receipts.run_ledger("runH4")
+    led2.add("note", None, True)
+    _consistent(led.journal.path, led.journal.head_path, 3)
+    seal = json.load(open(led.journal.head_path))["seal"]
+    assert anchor.check(receipts.run_stream("runH4"), seal, seal["digest"]) == "fresh"
+
+
+def test_anchor_off_a_failed_directory_fsync_after_the_head_replace_commits(data, monkeypatch):
+    path, hp = receipts.system_path(), receipts.head_path(receipts.system_path())
+    _sys().add("note", None, True)
+    real = receipts._fsync_dir
+
+    def fail(p):
+        if p.endswith(".head.json"):
+            raise OSError("EIO")
+        return real(p)
+    monkeypatch.setattr(receipts, "_fsync_dir", fail)
+    assert _sys().add("note", None, True)["seq"] == 2
+    _consistent(path, hp, 2)
+    assert receipts.STATE.get("head_dir_fsync_failed", 0) >= 1
+    monkeypatch.setattr(receipts, "_fsync_dir", real)
+    _fresh()
+    assert _sys().add("note", None, True)["seq"] == 3 and _sys().verify() == (True, None)
+
+
+def test_a_crash_that_loses_the_replaced_head_rolls_forward_once(data):
+    """The directory fsync failed and the machine crashed: the OLD head is back, one behind the fsync'd line."""
+    path, hp = receipts.system_path(), receipts.head_path(receipts.system_path())
+    _sys().add("note", None, True)
+    old = open(hp, "rb").read()
+    _sys().add("note", None, True)
+    open(hp, "wb").write(old)
+    _fresh()
+    assert _sys().add("note", None, True)["seq"] == 3 and _sys().verify() == (True, None)
+
+
+def test_a_non_transient_anchor_refusal_after_the_head_write_fails_closed_without_cutting_back(kv, monkeypatch):
+    path, hp = receipts.system_path(), receipts.head_path(receipts.system_path())
+    _sys().add("note", None, True)
+
+    def refuse(*a):
+        raise anchor.AnchorError("conflict")
+    monkeypatch.setattr(anchor, "advance", refuse)
+    with pytest.raises(receipts.ReceiptNotPersisted, match="conflict"):
+        _sys().add("note", None, True)
+    _consistent(path, hp, 2)  # head and file agree: not bricked by the agent; the anchor decides next

@@ -483,13 +483,31 @@ def read_head(stream: str, hp: str) -> dict | None:
     return {"count": count, "last": last, "seal": seal}
 
 
-def _write_head(stream: str, hp: str, count: int, last: str, prev_seal: dict | None) -> dict:
+# Anchor errors after the head record is in place that are transient: the head is committed, the anchor stays one
+# step behind and the next check() repairs exactly that step (app/anchor.py). Any other refusal is raised.
+ANCHOR_TRANSIENT = ("anchor_unavailable", "anchor_bad_response")
+
+
+def _write_head(stream: str, hp: str, count: int, last: str, prev_seal: dict | None, cs: dict | None = None) -> dict:
+    """Write the head record, then advance the anchor. Review 581-H4: once the new head file has replaced the old
+    one (`cs["replaced"]`), the receipt it names is committed and must never be cut back (that left a head one
+    receipt ahead of the file: a permanent LedgerBroken, and an anchor advanced to a receipt that does not exist).
+    So after the replace: a failed directory fsync is counted (a crash then leaves the OLD head, one behind the
+    fsync'd line: the designed roll-forward state); an unreachable anchor is counted (the next check repairs one
+    step); any other anchor refusal is raised, with the file and head still consistent."""
     from . import anchor  # noqa: PLC0415
     dg = _head_digest(count, last)
     seal = _new_head_seal(stream, dg, prev_seal)
+    cs = cs if cs is not None else {}
     _write_atomic(hp, json.dumps({"schema": HEAD_SCHEMA, "stream": stream, "count": int(count), "last": last,
-                                  "seal": seal}).encode("utf-8"))
-    _anchored(anchor.advance, stream, seal)  # off: nothing; unreachable: raises, the next check repairs one step
+                                  "seal": seal}).encode("utf-8"), cs)
+    try:
+        anchor.advance(stream, seal)  # off: nothing
+    except anchor.AnchorError as e:
+        if str(e) not in ANCHOR_TRANSIENT:
+            raise LedgerBroken(f"receipt head refused by the anchor: {e}") from e
+        STATE["anchor_advance_failed"] = STATE.get("anchor_advance_failed", 0) + 1
+        STATE["last_error"] = f"anchor advance {stream}: {e}"[:200]
     return {"count": int(count), "last": last, "seal": seal}
 
 
@@ -569,7 +587,8 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
     (several processes share the data volume) a torn tail is quarantined, `make()` verifies the stored chain and
     its head record and builds the receipt, the line is written and fsync'd (file and, when created, its
     directory), then `commit(rec)` writes the new head record. Only then does the receipt exist. A short write, or
-    a failure before the head record is written, cuts the file back to where it was (nothing half-written stays).
+    a failure before the head record replaced the old one, cuts the file back to where it was (nothing
+    half-written stays); after that replace the receipt is committed and never cut back (review 581-H4).
     `after(rec)` (rotation) runs still under the lock; its failure does not undo a committed receipt (counted).
     Any failure before the commit raises ReceiptNotPersisted and nothing counts."""
     import fcntl  # noqa: PLC0415
@@ -596,6 +615,7 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
                 rec = make()
                 data = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
                 at = os.fstat(fd).st_size
+                cs: dict = {}
                 try:
                     if os.write(fd, data) != len(data):
                         raise OSError("short write")
@@ -603,9 +623,11 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
                     if created:
                         _fsync_dir(path)
                     if commit is not None:
-                        commit(rec)
+                        commit(rec, cs)
                 except BaseException:
                     _MAC_OK.pop(path, None)
+                    if cs.get("replaced"):  # the head already names this receipt: never cut back (581-H4)
+                        raise
                     try:  # not committed: the line (or the part of it written) is removed again
                         os.ftruncate(fd, at)
                         os.fsync(fd)
@@ -628,8 +650,10 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
     return rec
 
 
-def _write_atomic(path: str, data: bytes) -> None:
-    """tmp file, fsync, rename over, fsync the directory: the file is either the old or the new one, never half."""
+def _write_atomic(path: str, data: bytes, cs: dict | None = None) -> None:
+    """tmp file, fsync, rename over, fsync the directory: the file is either the old or the new one, never half.
+    With `cs` (a head record): `cs["replaced"]` is set once the rename happened, and a failure of the directory
+    fsync after it is counted rather than raised (see _write_head)."""
     import os  # noqa: PLC0415
     tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -640,7 +664,15 @@ def _write_atomic(path: str, data: bytes) -> None:
     finally:
         os.close(fd)
     os.replace(tmp, path)
-    _fsync_dir(path)
+    if cs is None:
+        _fsync_dir(path)
+        return
+    cs["replaced"] = True
+    try:
+        _fsync_dir(path)
+    except OSError as e:
+        STATE["head_dir_fsync_failed"] = STATE.get("head_dir_fsync_failed", 0) + 1
+        STATE["last_error"] = f"head dir fsync: {e}"[:200]
 
 
 # ------------------------------------------------------------------ the system ledger, in segments
@@ -799,8 +831,8 @@ class SystemLedger:
             rec["mac"] = sg.mac(_rec_msg(SYSTEM_RUN_ID, rec["hash"]))
             return rec
 
-        def commit(rec):
-            _write_head(self.stream, self.head_path, rec["seq"], rec["hash"], box["hd"]["seal"])
+        def commit(rec, cs):
+            _write_head(self.stream, self.head_path, rec["seq"], rec["hash"], box["hd"]["seal"], cs)
 
         def after(rec):
             if box["count"] >= segment_records():
@@ -950,8 +982,8 @@ class RunJournal:
                 raise LedgerBroken(f"receipt seq {rec.get('seq')} is not signed by the integrity authority")
             return dict(rec)
 
-        def commit(r):
-            _write_head(self.stream, self.head_path, r["seq"], r["hash"], box["hd"]["seal"])
+        def commit(r, cs):
+            _write_head(self.stream, self.head_path, r["seq"], r["hash"], box["hd"]["seal"], cs)
         _durable_append(self.path, make, lock=_RUN_LOCK, commit=commit)
 
     def seed(self, stored: list) -> None:
