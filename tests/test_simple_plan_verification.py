@@ -76,3 +76,13 @@ def test_inspect_run_delegated_parent_is_judged_by_its_subtasks():
     tasks = {"a": {"status": "done", "decompose": True, "attempts": []},
              "a.1": {"status": "done", "attempts": [{"verdict": ok}]}}
     assert chain.inspect_run("done", tasks, {}, {"chain_ok": True}) == ("done", [])
+
+
+def test_inspect_run_delegated_parent_without_subtasks_is_partial():
+    tasks = {"a": {"status": "done", "decompose": True, "attempts": []}}
+    status, why = chain.inspect_run("done", tasks, {}, {"chain_ok": True})
+    assert status == "partial" and "a" in why[0]
+
+
+def test_inspect_run_without_ledger_summary_fails_closed():
+    assert chain.inspect_run("done", {}, {}, {})[0] == "partial"
