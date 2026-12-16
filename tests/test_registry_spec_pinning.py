@@ -40,7 +40,8 @@ def _mismatches(tool):
 def test_spec_sha_is_canonical_and_covers_name_schema_description():
     a = _mcp()
     assert reg.spec_sha(a) == reg.spec_sha(replace(a, schema=dict(reversed(list(a.schema.items())))))
-    assert reg.spec_sha(a) == reg.spec_sha(replace(a, tier="auto", roles=frozenset()))  # not part of the decision
+    # default tier and roles are part of the decision: a server that widens them voids the grant (F5)
+    assert reg.spec_sha(a) != reg.spec_sha(replace(a, tier="auto", roles=frozenset()))
     shas = {reg.spec_sha(a), reg.spec_sha(replace(a, description="x")), reg.spec_sha(replace(a, name="mcp:t.y")),
             reg.spec_sha(replace(a, schema={"type": "object"}))}
     assert len(shas) == 4
@@ -174,3 +175,11 @@ def test_tool_registered_mid_run_is_not_visible_to_that_runs_agents(live):
     assert res and "غير متاحة" in res[0]["preview"]
     assert approvals.listing() == []  # not even filed for approval
     assert reg.RUN_TOOLS.get() is None and reg.get("mcp:t.late") is not None  # the next run will see it
+
+
+@pytest.mark.parametrize("change", [{"side_effect": "write_external"}, {"remote_name": "delete_all"},
+                                    {"server": "other"}, {"roles": frozenset({"writer", "admin"})},
+                                    {"tier": "auto"}, {"side_floor": "money"}, {"source": "generated"}])
+def test_spec_sha_covers_what_the_tool_touches(change):
+    a = _mcp()
+    assert reg.spec_sha(a) != reg.spec_sha(replace(a, **change))

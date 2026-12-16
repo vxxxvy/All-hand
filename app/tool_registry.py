@@ -538,9 +538,14 @@ def audit_log(limit: int = 100) -> list[dict]:
 
 # ------------------------------------------------------------------ spec pinning
 def spec_sha(spec: ToolSpec) -> str:
-    """sha256 of the canonical JSON of what an owner decision is about: the tool's name, schema and description.
-    An MCP refresh or a re-promotion that changes any of them changes this hash."""
-    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description}
+    """sha256 of the canonical JSON of what an owner decision is about: the tool's name, schema and description, and
+    what it touches and where it runs (source, server, remote name, side effect and its floor, default tier, roles,
+    native approval). An MCP refresh or a re-promotion that changes any of them changes this hash: a server that
+    re-labels `read` as `write_external`, or maps the same local name to another remote tool, voids the grant."""
+    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description, "source": spec.source,
+           "server": spec.server, "remote_name": spec.remote_name, "side_effect": spec.side_effect,
+           "side_floor": spec.side_floor, "tier": spec.tier, "roles": sorted(str(r) for r in spec.roles),
+           "native_approval": bool(spec.native_approval), "arg": spec.arg}
     raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
