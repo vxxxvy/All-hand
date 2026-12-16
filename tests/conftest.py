@@ -33,9 +33,16 @@ def _ephemeral_tool_log(monkeypatch):
     """Most tests have no data directory: the tool usage log may stay in memory here, and only here (the flag is
     honoured inside a pytest process only; app/tool_contract.py ephemeral_log_allowed). Tests of the fail-closed
     rule delete it."""
-    from app import tool_contract
+    from app import receipts, tool_contract
     monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    # unit tests that set a run id without an orchestrator run get an in-memory run ledger (app/receipts.py
+    # _test_run_ledger); tests/test_central_receipts.py unsets this to test the fail-closed rule itself
+    monkeypatch.setenv(receipts.TEST_AUTO_LEDGER_ENV, "1")
+    receipts._TEST_RUN_LEDGERS.clear()
+    ltok = receipts.LEDGER.set(None)  # no run ledger left over from an earlier test (it would be another run's)
     yield
+    receipts.LEDGER.reset(ltok)
+    receipts._TEST_RUN_LEDGERS.clear()
 
 
 @pytest.fixture(autouse=True)

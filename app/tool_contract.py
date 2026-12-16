@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -46,6 +47,10 @@ LAST_STATUS: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_las
 # Recorded on the usage line; per-run limits are counted per caller so the manager's own budget and the agents'
 # contract limit stay separate (as before), while every call of both is checked, limited and logged here.
 CALLER: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_caller", default="agent")
+# The registry's policy decision for the call it admits (tool_registry.call / call_data / execute_approved /
+# run_owner_action): "allow" (auto tier), "approval_required" (an approval request is filed instead), "native_approval",
+# "owner_approved", "owner_action". Recorded on the call's receipt.
+DECISION: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_decision", default="")
 # Set only by the registry while it runs a tool it has admitted (tool_registry.execute / call_data). The builtin
 # implementations refuse to run without it: there is no path to a tool that skips the registry and this contract.
 
@@ -546,6 +551,29 @@ def backoff_scale() -> float:
         return 1.0
 
 
+def spec_sha(spec) -> str:
+    """sha256 of the canonical JSON of the tool spec as it runs, recorded on every receipt.
+
+    Converges with PR #573 (`tool_registry.spec_sha`, not on main yet): when the registry has it, it is used; this local
+    fallback hashes the same document (name, schema, description, source, server, remote name, side effect and its
+    floor, tier, roles, native approval, arg). Remove the fallback once #573 is merged."""
+    from . import tool_registry as reg  # noqa: PLC0415
+    f = getattr(reg, "spec_sha", None)
+    if callable(f):
+        return f(spec)
+    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description, "source": spec.source,
+           "server": getattr(spec, "server", ""), "remote_name": getattr(spec, "remote_name", ""),
+           "side_effect": spec.side_effect, "side_floor": getattr(spec, "side_floor", ""), "tier": spec.tier,
+           "roles": sorted(str(r) for r in (spec.roles or ())), "native_approval": bool(getattr(spec, "native_approval", False)),
+           "arg": getattr(spec, "arg", "")}
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+NO_RECEIPT_TEXT = ("{err}: لم يُحفظ إيصال تنفيذ الأداة {tool} ({why})، فلا تُعدّ نتيجتها نجاحًا. {effect}"
+                   "لا تدّعِ أنها نُفّذت ولا أنها لم تُنفَّذ، ولا تكررها؛ اذكر ذلك في إجابتك.")
+
+
 async def run(spec, args, runner) -> str:
     """Validate, limit, run with timeout and retry, verify, log. `runner(spec, args)` is the tier decision already
     made by the registry (execute or file an approval)."""
@@ -559,10 +587,55 @@ async def run(spec, args, runner) -> str:
     if caller != "agent":
         entry["caller"] = caller[:64]
     t0 = time.monotonic()
+    # the central receipt of this call (F2): decided before anything runs; every exit below writes its end receipt
+    effect_possible = not c.idempotent
+    rcpt = {"call_id": secrets.token_hex(8), "run_id": run_id[:64], "agent_id": entry["agent"], "task": entry["task"],
+            "tool": spec.name, "source": spec.source, "spec_sha": spec_sha(spec), "contract_version": c.version,
+            "policy": {"decision": DECISION.get() or "unset", "tier": spec.tier, "side_effect": spec.side_effect},
+            "caller": caller[:64], "started_at": entry["at"], "idempotent": c.idempotent}
+    try:
+        rled, rscope = receipts.ledger_for_call(run_id)
+        rcpt["scope"] = rscope
+    except receipts.ReceiptUnavailable as e:
+        rled, rwhy = None, str(e)[:200]
+    state: dict = {"started": False, "effect": ""}
+
+    def receipt_end(status: str, text: str) -> str | None:
+        """Write the end receipt. None when kept; else why it could not be (the caller then claims no success)."""
+        if rled is None:
+            return rwhy
+        rs = "cancelled" if state.get("cancelled") else ("in_doubt" if state.get("ambiguous") else status)
+        outcome = receipts.outcome_of(rs, effect_possible=effect_possible and state["started"])
+        extra: dict = {}
+        if outcome == "success":  # the deterministic post-tool check (non-zero exit, no write confirmation...)
+            from . import gates  # noqa: PLC0415
+            try:
+                post = gates.post_tool(spec.name, args, text)
+            except Exception:  # noqa: BLE001  a verifier that cannot decide is not a success
+                post = {"ok": False}
+            extra["verified"] = bool(post.get("ok"))
+            if not extra["verified"]:
+                outcome = "failure"
+        try:
+            receipts.write_call(rled, "end", spec.name, outcome == "success", args, text, {
+                **rcpt, "outcome": outcome, "status": status, "ended_at": round(time.time(), 3),
+                "attempts": entry.get("attempts", 0), "effect_key": state["effect"], **extra})
+        except receipts.ReceiptNotPersisted as e:
+            return str(e)[:200] or "not persisted"
+        return None
 
     def done(status, text, **kw):
         from . import vault  # noqa: PLC0415  what reaches the model never carries a vault value
         text = vault.redact(text)
+        why = receipt_end(status, text)
+        if why is not None and status in ("ok", "replayed", "pending"):  # no receipt, no claim
+            unknown = state["started"] and effect_possible
+            kw = {**kw, "receipt_error": why}
+            text = NO_RECEIPT_TEXT.format(err=ERROR_MARK, tool=spec.name, why=why,
+                                          effect="قد يكون أثرها حدث (النتيجة غير مؤكدة). " if unknown else "")
+            status = "in_doubt" if unknown else "error"
+        elif why is not None:
+            kw = {**kw, "receipt_error": why}
         entry.update(status=status, ms=int((time.monotonic() - t0) * 1000), out_sha=_sha(text), out_chars=len(text), **kw)
         log_usage(entry)
         LAST_STATUS.set(status)
@@ -585,6 +658,17 @@ async def run(spec, args, runner) -> str:
         USAGE_STATE["last_error"] = why
         return done("refused", f"{ERROR_MARK}: سجل استخدام الأدوات غير قابل للكتابة الآن ({why})، فلم تُنفَّذ الأداة "
                     f"{spec.name} (لا تنفيذ دون سجل). أكمل دونها واذكر ذلك.", error=f"usage log: {why}")
+    if rled is None:  # no ledger can take this call's receipt: it does not run (fail closed)
+        USAGE_STATE["refused_no_log"] += 1
+        try:  # the refusal itself is kept in the system ledger when that one is writable
+            receipts.write_call(receipts.system_ledger(), "end", spec.name, False, args, "", {
+                **rcpt, "scope": "missing_run_ledger", "outcome": "denial", "status": "refused",
+                "ended_at": round(time.time(), 3), "attempts": 0, "effect_key": "", "reason": rwhy})
+        except (receipts.ReceiptNotPersisted, receipts.ReceiptUnavailable):
+            pass
+        return done("refused", f"{ERROR_MARK}: لا يوجد سجل إيصالات يحفظ تنفيذ الأداة {spec.name} ({rwhy})، فلم تُنفَّذ "
+                    "(لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipts: {rwhy}")
+
     from . import effects  # noqa: PLC0415
     led = None
     if effects.guarded(spec):  # an external action inside a run chain: at most once across resumes (app/effects.py)
@@ -611,12 +695,28 @@ async def run(spec, args, runner) -> str:
                         held_by=led["row"]["key"][:16])
     attempts = max(1, c.retry.attempts if c.idempotent else 1)
     text, status, facts = "", "error", {}
+    state["effect"] = led["key"][:16] if led else ""
+    if effect_possible:  # the intent receipt: a tool that may act runs only once its start is on record
+        try:
+            receipts.write_call(rled, "start", spec.name, False, args, "", {**rcpt, "effect_key": state["effect"]})
+        except receipts.ReceiptNotPersisted as e:
+            if led:  # nothing ran: the recorded intent is released as a definite failure (it may run again)
+                try:
+                    await effects.finish(led["key"], "error", "")  # "failed": definite, nothing ran
+                except Exception:  # noqa: BLE001  stays "started": later treated as unknown (never repeats)
+                    effects.STATE["errors"] += 1
+            return done("refused", f"{ERROR_MARK}: تعذّر حفظ إيصال بدء الأداة {spec.name} ({e})، فلم تُنفَّذ "
+                        "(لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipt start: {e}"[:240])
+        state["started"] = True
+    else:
+        state["started"] = True  # idempotent: re-running it is harmless, its end receipt is its record
     active = effects.ACTIVE.set((led["key"], spec.name) if led else None)  # the recorded slot, for this call only
     try:
         text, status, facts = await _attempts(spec, c, args, runner, entry, attempts)
     except asyncio.CancelledError:
         if led:  # stopped mid-call: whether it happened is unknown
             await asyncio.shield(effects.finish(led["key"], "cancelled", ""))
+        state["cancelled"] = True
         done("error", "", error="cancelled")
         raise
     finally:
@@ -627,6 +727,8 @@ async def run(spec, args, runner) -> str:
             await effects.finish(led["key"], "unknown" if ambiguous else status, text)
         except Exception:  # noqa: BLE001  the row stays "started": a later attempt treats it as unknown (never repeats)
             effects.STATE["errors"] += 1
+    if status == "error" and effect_possible and (bool(facts.get("exception")) or spec.is_mcp):
+        state["ambiguous"] = True  # a tool that may act failed ambiguously: its receipt says in_doubt
     return done(status, text, **({"facts": facts} if facts else {}),
                 **({"error": text[:240]} if status not in ("ok", "pending") else {}))
 

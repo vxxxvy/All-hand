@@ -773,11 +773,15 @@ async def call(name: str, args, allowed) -> str:
             return file_request(s, a)
     else:
         runner = execute
+    decision = ("approval_required" if eff.tier == "approval" and not spec.native_approval
+                else "native_approval" if eff.tier == "approval" else "allow")
+    dtok = tool_contract.DECISION.set(decision)  # recorded on the call's central receipt (app/receipts.py)
     etok = tool_contract.ENTRY.set(eff.name)  # the registry admits this call: name, role and tier are decided above
     try:
         return await tool_contract.run(eff, args, runner)
     finally:
         tool_contract.ENTRY.reset(etok)
+        tool_contract.DECISION.reset(dtok)
 
 
 def _as_args(spec: ToolSpec, args) -> dict:
@@ -882,11 +886,16 @@ def run_owner_action(eff: ToolSpec, args):
         if cur.tier == "forbidden":
             audit("refused_forbidden", cur.name, "owner", "", None)
             return f"{tool_contract.ERROR_MARK}: الأداة '{cur.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
+        from . import receipts
+        # out of any run: the receipt goes to the durable system ledger (app/receipts.py SCOPE)
+        toks = (tool_contract.DECISION.set("owner_action"), receipts.SCOPE.set("owner_action"))
         etok = tool_contract.ENTRY.set(cur.name)
         try:
             return await tool_contract.run(cur, args, execute)
         finally:
             tool_contract.ENTRY.reset(etok)
+            for var, t in zip((tool_contract.DECISION, receipts.SCOPE), toks):
+                var.reset(t)
 
     return _owner_entry()
 
@@ -933,11 +942,13 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
         return text
 
     ctok = tool_contract.CALLER.set(caller)
+    dtok = tool_contract.DECISION.set("allow")
     etok = tool_contract.ENTRY.set(eff.name)  # name, role and the `auto` tier are decided above
     try:
         text = await tool_contract.run(eff, args, runner)
     finally:
         tool_contract.ENTRY.reset(etok)
+        tool_contract.DECISION.reset(dtok)
         tool_contract.CALLER.reset(ctok)
     return text, box.get("data"), tool_contract.LAST_STATUS.get()
 
@@ -965,7 +976,8 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     chain = approved_call_chain(req.get("id", ""))
     toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
-            tool_contract.LAST_STATUS.set(""))
+            tool_contract.LAST_STATUS.set(""), tool_contract.DECISION.set("owner_approved"),
+            receipts.SCOPE.set("approved_call"))  # out of the run: its receipt goes to the system ledger
     etok = tool_contract.ENTRY.set(eff.name)  # the owner approved this exact call; the tier was re-checked above
     try:
         out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
@@ -973,7 +985,7 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     finally:
         tool_contract.ENTRY.reset(etok)
         for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
-                           tool_contract.LAST_STATUS), toks):
+                           tool_contract.LAST_STATUS, tool_contract.DECISION, receipts.SCOPE), toks):
             var.reset(t)
     ok = status in ("ok", "replayed", "pending") and not out.startswith("خطأ")
     k = approved_call_effect_key(req.get("id", ""), name) if effects.GUARDED and eff.side_effect in effects.GUARDED else ""
