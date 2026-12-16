@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "sandbox_worker" / "deb_pin.sh"
-DOCKERFILES = [ROOT / "Dockerfile", ROOT / "sandbox_worker" / "Dockerfile"]
+DOCKERFILES = [ROOT / "Dockerfile", ROOT / "sandbox_worker" / "Dockerfile", ROOT / "toolsmith_runtime" / "Dockerfile"]
 SECURITY_SET = {"libc6", "libc-bin", "libssl3t64", "openssl", "openssl-provider-legacy"}
 
 
@@ -171,5 +171,6 @@ def test_dockerfile_uses_snapshot_and_requires_security_set(path):
 
 
 def test_dockerfiles_agree():
-    a, b = (dockerfile_stages(p)[-1][1][0] for p in DOCKERFILES)
-    assert {k: a[k] for k in SECURITY_SET} == {k: b[k] for k in SECURITY_SET}
+    sets = [dockerfile_stages(p)[-1][1][0] for p in DOCKERFILES]
+    assert len(sets) == 3
+    assert all({k: s[k] for k in SECURITY_SET} == {k: sets[0][k] for k in SECURITY_SET} for s in sets)

@@ -142,6 +142,38 @@ jobs:
           AGOS_BROWSER_IMAGE: agos-browser
       - run: docker build -t agos-sandbox sandbox_worker
 
+  # agos-toolsmith (toolsmith_runtime/Dockerfile, docs/security/TOOLSMITH_RUNTIME.md): the snapshot-pinned image
+  # proposed to replace python:3.12-slim in app/toolsmith.py. Built here and tested with the toolsmith's own docker
+  # flags against the image run today (same interpreter, ABI, imports; network none, limits, timeout, cleanup).
+  # It is NOT the production default: DEFAULT_IMAGE is unchanged until the owner approves the switch.
+  toolsmith-runtime:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: docker pull -q python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+      - name: build agos-toolsmith (context = repository root)
+        run: |
+          set -euo pipefail
+          docker build --progress=plain -t agos-toolsmith -f toolsmith_runtime/Dockerfile . > toolsmith.build.log 2>&1 \
+            || { tail -n 100 toolsmith.build.log; exit 1; }
+          docker image inspect --format 'agos-toolsmith image id {{.Id}}' agos-toolsmith
+      - name: runtime tests on agos-toolsmith, through app/toolsmith.py's docker command line
+        env:
+          AGOS_TOOLSMITH_RUNTIME_IMAGE: agos-toolsmith
+          AGOS_REQUIRE_TOOLSMITH_RUNTIME: "1"
+        run: pytest -q -rs tests/test_toolsmith_runtime.py
+      - name: the toolsmith's existing real-isolation test, on agos-toolsmith instead of python:3.12-slim
+        env:
+          AGOS_TOOLSMITH_IMAGE: agos-toolsmith
+          AGOS_REQUIRE_DOCKER_IT: "1"
+        run: pytest -q -rs "tests/test_operational_toolsmith.py::test_real_docker_isolation"
+
   # Supply chain (docs/security/VULN_POLICY.md): CycloneDX SBOM + deterministic Critical/High gate, no model.
   # Separate job so the existing required check `test` is unchanged until the owner adds this one to the rules.
   # Only the REDACTED summary leaves this job (job summary). Detailed SBOMs and scanner reports are never uploaded

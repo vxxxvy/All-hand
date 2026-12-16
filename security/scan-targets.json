@@ -5,8 +5,8 @@
     {
       "ref": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
       "roles": ["base", "direct"],
-      "consumers": [".github/workflows/ci.yml", "Dockerfile", "app/toolsmith.py", "sandbox_worker/Dockerfile"],
-      "why": "base of all-hand and agos-sandbox; run directly by the toolsmith sandbox (app/toolsmith.py DEFAULT_IMAGE) and pulled in CI"
+      "consumers": [".github/workflows/ci.yml", "Dockerfile", "app/toolsmith.py", "sandbox_worker/Dockerfile", "toolsmith_runtime/Dockerfile"],
+      "why": "base of all-hand, agos-sandbox and agos-toolsmith; run directly by the toolsmith sandbox (app/toolsmith.py DEFAULT_IMAGE) and pulled in CI"
     },
     {
       "ref": "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
@@ -55,7 +55,8 @@
     {"name": "all-hand", "context": ".", "dockerfile": "Dockerfile", "build_args": ["AGOS_BUILD_COMMIT"]},
     {"name": "agos-sandbox", "context": "sandbox_worker", "dockerfile": "Dockerfile", "build_args": []},
     {"name": "agos-browser", "context": "browser_worker", "dockerfile": "Dockerfile", "build_args": []},
-    {"name": "agos-offsite", "context": "deploy", "dockerfile": "offsite/Dockerfile", "build_args": []}
+    {"name": "agos-offsite", "context": "deploy", "dockerfile": "offsite/Dockerfile", "build_args": []},
+    {"name": "agos-toolsmith", "context": ".", "dockerfile": "toolsmith_runtime/Dockerfile", "build_args": []}
   ],
   "reference_scan": {
     "_doc": "Files searched for image references: all Git-tracked and untracked-not-ignored files. Each exclusion must say why it cannot hold a used image.",
