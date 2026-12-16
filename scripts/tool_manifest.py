@@ -44,6 +44,25 @@ def drift(doc: dict) -> list[str]:
     return out
 
 
+def _public_server(s: dict) -> dict:
+    """A server as it may be pasted into a PR (review of 573, non-blocking note): no query string (it can carry a
+    token), no user info, no stdio arguments or environment values (they can too). The `endpoint` digest is what the
+    spec pins, so the reviewer can still match it."""
+    from urllib.parse import urlparse  # noqa: PLC0415
+    from app import mcp_client  # noqa: PLC0415
+    out = {k: s.get(k) for k in ("name", "transport", "enabled", "roles", "headers")}
+    out["endpoint"] = mcp_client.server_identity(s)
+    if s.get("transport") == "http":
+        p = urlparse(str(s.get("url") or ""))
+        host = p.hostname or ""
+        out["url"] = f"{p.scheme}://{host}{f':{p.port}' if p.port else ''}{p.path}" + ("?<redacted>" if p.query else "")
+    else:
+        cmd = list(s.get("command") or [])
+        out["command"] = cmd[:1] + ([f"<{len(cmd) - 1} arguments redacted>"] if len(cmd) > 1 else [])
+        out["env"] = sorted((s.get("env") or {}).keys())  # names only
+    return out
+
+
 def inventory() -> dict:
     """What the manifest would refuse on THIS instance (review 573-B1). Read-only; prints no secret (header values
     stay in the vault; server_listing gives header names only)."""
@@ -60,8 +79,7 @@ def inventory() -> dict:
                      "spec_matches": bool(now) and p.get("spec_sha") == now,
                      "tool_listed": bool(spec) and reg.listed(spec) is None})
     return {"manifest_version": reg.manifest().get("version"),
-            "mcp_servers": [{k: v for k, v in s.items() if k in ("name", "transport", "url", "command", "enabled",
-                                                                 "roles", "headers")} for s in mcp_client.server_listing()],
+            "mcp_servers": [_public_server(s) for s in mcp_client.server_listing()],
             "tools": [{"tool": t.name, "source": t.source, "side_effect": t.side_effect, "spec_sha": reg.spec_sha(t),
                        "listed": reg.listed(t) is None, "reason": (reg.listed(t) or {}).get("reason", "")}
                       for t in tools],

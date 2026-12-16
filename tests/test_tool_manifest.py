@@ -313,3 +313,24 @@ def test_the_inventory_reports_servers_tools_and_pending_calls_without_secrets(w
     assert [t["tool"] for t in inv["tools"]] == ["mcp:mail.send"] and inv["tools"][0]["listed"] is False
     assert inv["tools"][0]["reason"] == "unlisted" and "vault:mcp_mail_1" not in json.dumps(inv)
     assert inv["mcp_servers"][0]["headers"] == ["Authorization"] and inv["pending_tool_calls"] == []
+
+
+def test_the_inventory_redacts_url_query_and_stdio_arguments(world, monkeypatch, tmp_path):
+    """A query string or a stdio argument can carry a token: the inventory never prints them (non-blocking note)."""
+    import importlib.util
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    srv = _http("https://mcp.trusted.example:8443/rpc?token=SECRET123")
+    srv["cli"] = {"name": "cli", "transport": "stdio", "command": ["mcp-cli", "--api-key", "SECRET456"],
+                  "env": {"MODE": "SECRET789"}, "roles": [], "enabled": True, "tools": []}
+    _servers(monkeypatch, tmp_path, srv)
+    spec = importlib.util.spec_from_file_location("tool_manifest_script2", os.path.join(ROOT, "scripts",
+                                                                                          "tool_manifest.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    inv = mod.inventory()
+    raw = json.dumps(inv)
+    assert "SECRET" not in raw
+    by = {s["name"]: s for s in inv["mcp_servers"]}
+    assert by["mail"]["url"] == "https://mcp.trusted.example:8443/rpc?<redacted>"
+    assert by["cli"]["command"] == ["mcp-cli", "<2 arguments redacted>"] and by["cli"]["env"] == ["MODE"]
+    assert by["mail"]["endpoint"] == mcp_client.server_identity(srv["mail"])
