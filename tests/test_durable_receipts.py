@@ -109,13 +109,13 @@ def test_success_is_reported_only_after_the_end_receipt_is_on_disk(data, monkeyp
     led = receipts.run_ledger("runB")
     real = receipts._durable_append
 
-    def end_fails(path, run_id, make, *, lock):
-        def m(items):
-            rec = make(items)
+    def end_fails(path, make, **kw):
+        def m():
+            rec = make()
             if rec.get("kind") == receipts.CALL_KIND and rec["facts"].get("phase") == "end":
                 raise OSError("disk full")
             return rec
-        return real(path, run_id, m, lock=lock)
+        return real(path, m, **kw)
     monkeypatch.setattr(receipts, "_durable_append", end_fails)
     remote = Remote()
     out = _launch(led, [(SEND, {"to": "x@y"})], remote)
@@ -156,13 +156,13 @@ def test_start_not_persisted_the_tool_does_not_run(data, monkeypatch):
     led = receipts.run_ledger("runE")
     real = receipts._durable_append
 
-    def start_fails(path, run_id, make, *, lock):
-        def m(items):
-            rec = make(items)
+    def start_fails(path, make, **kw):
+        def m():
+            rec = make()
             if rec.get("kind") == receipts.CALL_KIND and rec["facts"].get("phase") == "start":
                 raise OSError("fsync failed")
             return rec
-        return real(path, run_id, m, lock=lock)
+        return real(path, m, **kw)
     monkeypatch.setattr(receipts, "_durable_append", start_fails)
     remote = Remote()
     out = _launch(led, [(SEND, {"to": "x@y"})], remote)

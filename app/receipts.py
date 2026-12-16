@@ -218,27 +218,95 @@ def system_path() -> str:
     return os.path.join(tool_registry._dir(), SYSTEM_FILE)
 
 
-def _read_chain(path: str, run_id: str) -> list[dict]:
+def _parse_lines(path: str, seq0: int = 1) -> tuple[list[dict], bytes]:
+    """The receipts of one JSONL file and its raw bytes. A line that is not a JSON object raises LedgerBroken."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    items: list[dict] = []
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as e:
+            raise LedgerBroken(f"receipt chain broken at seq {seq0 + len(items)}") from e
+        if not isinstance(rec, dict):
+            raise LedgerBroken(f"receipt chain broken at seq {seq0 + len(items)}")
+        items.append(rec)
+    return items, raw
+
+
+def _check_links(items: list[dict], prev: str, seq0: int) -> None:
+    """Every receipt links to the one before (prev hash), has the next seq and hashes to its stored hash; else
+    LedgerBroken at the first receipt that does not. The same rule as Ledger.verify, from any anchor."""
+    for k, rec in enumerate(items):
+        seq = seq0 + k
+        if rec.get("seq") != seq or rec.get("prev") != prev or digest(rec) != rec.get("hash"):
+            raise LedgerBroken(f"receipt chain broken at seq {seq}")
+        prev = rec["hash"]
+
+
+# Verified-checkpoint cache, per process: path -> (file signature, what was verified). A signature is (device, inode,
+# size, mtime_ns, ctime_ns): any write, truncate, rename-over or utime() changes the ctime, so a file whose signature
+# is unchanged since this process verified (or wrote and verified) it holds the same bytes. A changed signature means
+# full re-verification before the next append. The cache never replaces the check; it only skips re-reading bytes
+# that provably did not change (docs/architecture/RECEIPTS_STORAGE.md).
+# Timestamps are coarse (ext4 takes them from a clock that ticks every few ms; NFS may round to 1 s): an edit made
+# within the same tick as the write this process verified could keep the whole signature. So, as git does with its
+# index ("racily clean"), a signature is trusted only when its ctime is at least RACY_NS older than the moment it was
+# recorded; a racy entry is verified in full again. An edit made later always gets a later ctime.
+_VERIFIED: dict[str, tuple[tuple, dict, int]] = {}
+VERIFY_STATS: dict = {"records_last_append": 0, "bytes_last_append": 0}
+RACY_NS = 2_000_000_000
+
+
+def _remember(path: str, info: dict, sig=None) -> None:
+    sig = sig if sig is not None else _sig(path)
+    if sig is not None:
+        _VERIFIED[path] = (sig, info, time.time_ns())
+
+
+def _trusted(path: str, sig) -> dict | None:
+    """What this process verified about `path`, if the file provably did not change since (see above)."""
+    hit = _VERIFIED.get(path)
+    if not hit or sig is None or hit[0] != sig or hit[2] - sig[4] < RACY_NS:
+        return None
+    return hit[1]
+
+
+def _sig(path: str):
+    import os  # noqa: PLC0415
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _count(n_records: int, n_bytes: int) -> None:
+    VERIFY_STATS["records_last_append"] += n_records
+    VERIFY_STATS["bytes_last_append"] += n_bytes
+
+
+def _read_chain(path: str, run_id: str = "", *, prev: str = GENESIS, seq0: int = 1) -> list[dict]:
     """Every receipt of a JSONL ledger file, the FULL chain verified (seq, prev link and hash of every line, not only
     the last one). An unreadable line or any broken link raises LedgerBroken: an older record edited in place is
     found here, before anything is appended after it."""
     import os  # noqa: PLC0415
     if not os.path.exists(path):
         return []
-    items: list[dict] = []
-    with open(path, "rb") as f:
-        for n, raw in enumerate(f, 1):
-            if not raw.strip():
-                continue
-            try:
-                rec = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as e:
-                raise LedgerBroken(f"receipt chain broken at seq {len(items) + 1}") from e
-            if not isinstance(rec, dict):
-                raise LedgerBroken(f"receipt chain broken at seq {len(items) + 1}")
-            items.append(rec)
-    Ledger(run_id, items)  # raises LedgerBroken at the first receipt that does not verify
+    items, raw = _parse_lines(path, seq0)
+    _count(len(items), len(raw))
+    _check_links(items, prev, seq0)
     return items
+
+
+def _journal_head(path: str) -> tuple[str, int]:
+    """(head hash, last seq) of a run journal, its FULL chain verified on every append. A run journal is bounded by
+    its run (agents, steps, budget), so this cost does not grow with the history of the system; and every append
+    writes the file, so a checkpoint would always be racy (above) and could not skip the read safely anyway."""
+    items = _read_chain(path)
+    return (items[-1]["hash"], int(items[-1]["seq"])) if items else (GENESIS, 0)
 
 
 def _fsync_dir(path: str) -> None:
@@ -250,63 +318,212 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
-def _durable_append(path: str, run_id: str, make, *, lock) -> dict:
-    """Append one receipt to the JSONL ledger at `path`, durably: under the process lock and an exclusive file lock
-    (several processes share the data volume), the full stored chain is verified first, then `make(items)` builds the
-    receipt from the verified chain, the line is written and fsync'd (file and, when created, its directory). Only
-    then does the receipt exist. Any failure raises ReceiptNotPersisted and nothing counts."""
+def _durable_append(path: str, make, *, lock, after=None) -> dict:
+    """Append one receipt to the JSONL file at `path`, durably: under the process lock and an exclusive file lock
+    (several processes share the data volume) `make()` verifies the stored chain and builds the receipt, the line is
+    written and fsync'd (file and, when created, its directory); `after(rec)` runs still under the lock (checkpoint,
+    rotation). Only then does the receipt exist. Any failure raises ReceiptNotPersisted and nothing counts."""
     import fcntl  # noqa: PLC0415
     import os  # noqa: PLC0415
+    VERIFY_STATS.update(records_last_append=0, bytes_last_append=0)
     try:
         with lock:
-            created = not os.path.exists(path)
-            fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
+            for _ in range(50):
+                created = not os.path.exists(path)
+                fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                items = _read_chain(path, run_id)  # the whole chain, every time: tampering stops the append
-                rec = make(items)
+                cur = _sig(path)
+                if cur is not None and (cur[0], cur[1]) == (os.fstat(fd).st_dev, os.fstat(fd).st_ino):
+                    break  # the file locked is still the one at `path` (not a segment sealed meanwhile)
+                os.close(fd)
+            else:
+                raise OSError("the receipt file keeps being replaced")
+            try:
+                rec = make()
                 data = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
                 if os.write(fd, data) != len(data):
                     raise OSError("short write")
                 os.fsync(fd)
+                if created:
+                    _fsync_dir(path)
+                if after is not None:
+                    after(rec)
             finally:
                 os.close(fd)
-            if created:
-                _fsync_dir(path)
     except Exception as e:  # noqa: BLE001  unwritable, full, broken chain: the receipt does not exist
+        _VERIFIED.pop(path, None)
         raise ReceiptNotPersisted(f"{type(e).__name__}: {e}"[:200]) from e
     return rec
 
 
+def _write_atomic(path: str, data: bytes) -> None:
+    """tmp file, fsync, rename over, fsync the directory: the file is either the old or the new one, never half."""
+    import os  # noqa: PLC0415
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("short write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    _fsync_dir(path)
+
+
+# ------------------------------------------------------------------ the system ledger, in segments
+# receipts_system.jsonl is the ACTIVE segment. When it holds SEGMENT_RECORDS receipts it is sealed: renamed to
+# receipts_system.<NNNNNN>.jsonl (dir fsync'd), and a seal receipts_system.<NNNNNN>.seal.json is written next to it
+# (atomic): {segment, first_seq, last_seq, count, prev_head, head, size, sha256, seal_hash}. The chain runs across
+# segments unchanged: the first receipt of segment k+1 links to the head of segment k (seq continues), so the
+# segments together are exactly one chain. Before every append:
+#   - every seal is read and checked (its own hash, contiguous seq, prev_head = head of the previous seal), and every
+#     sealed segment is verified in full against its seal (bytes, sha256, every link) once per process ("at open") and
+#     again whenever its file signature changes; a missing, extra or edited segment stops the append;
+#   - the active segment is verified in full, anchored to the last seal's head (at most SEGMENT_RECORDS receipts).
+# So an append costs O(active segment + number of seals), independent of the total history.
+SEGMENT_ENV = "AGOS_RECEIPTS_SEGMENT_RECORDS"
+DEFAULT_SEGMENT_RECORDS = 5000
+
+
+def segment_records() -> int:
+    import os  # noqa: PLC0415
+    try:
+        return max(2, int(os.environ.get(SEGMENT_ENV) or DEFAULT_SEGMENT_RECORDS))
+    except ValueError:
+        return DEFAULT_SEGMENT_RECORDS
+
+
+def _seal_body(seal: dict) -> dict:
+    return {k: seal.get(k) for k in ("v", "segment", "first_seq", "last_seq", "count", "prev_head", "head", "size",
+                                     "sha256")}
+
+
 class SystemLedger:
-    """The durable ledger of tool calls outside a run: one JSON line per receipt, the same hash chain as Ledger.
-    Every append verifies the FULL stored chain first (an older record edited in place stops it), re-reads the head
-    under an exclusive file lock, so the chain never forks, and fsyncs the line before the receipt counts. Any
-    failure raises ReceiptNotPersisted."""
+    """The durable ledger of tool calls outside a run: JSON lines, the same hash chain as Ledger, in sealed segments
+    (above). Appends run under an exclusive file lock, re-reading the head each time, so the chain never forks; the
+    line is fsync'd before the receipt counts. Any failure, a broken chain or segment included, raises
+    ReceiptNotPersisted."""
 
     run_id = SYSTEM_RUN_ID
 
     def __init__(self, path: str):
         self.path = path
+        self.base = path[:-len(".jsonl")] if path.endswith(".jsonl") else path
+
+    def segment_path(self, k: int) -> str:
+        return f"{self.base}.{k:06d}.jsonl"
+
+    def seal_path(self, k: int) -> str:
+        return f"{self.base}.{k:06d}.seal.json"
+
+    def _sealed(self) -> list[int]:
+        import os  # noqa: PLC0415
+        import re  # noqa: PLC0415
+        d, name = os.path.split(self.base)
+        pat = re.compile(re.escape(name) + r"\.(\d{6})\.jsonl$")
+        try:
+            names = os.listdir(d or ".")
+        except FileNotFoundError:
+            return []
+        return sorted(int(m.group(1)) for n in names if (m := pat.match(n)))
+
+    def _seal_of(self, k: int, items: list[dict], raw: bytes, prev_head: str) -> dict:
+        import hashlib as _h  # noqa: PLC0415
+        seal = {"v": 1, "segment": k, "first_seq": int(items[0]["seq"]), "last_seq": int(items[-1]["seq"]),
+                "count": len(items), "prev_head": prev_head, "head": items[-1]["hash"], "size": len(raw),
+                "sha256": _h.sha256(raw).hexdigest()}
+        seal["seal_hash"] = _sha(_canon(_seal_body(seal)))
+        return seal
+
+    def _anchor(self, *, use_cache: bool = True) -> tuple[str, int, int]:
+        """(head, last seq, segments) of the sealed segments, every seal and segment checked (see above)."""
+        import os  # noqa: PLC0415
+        ks = self._sealed()
+        if ks and ks != list(range(1, len(ks) + 1)):
+            raise LedgerBroken(f"system receipt segments missing or out of order: {ks[:8]}")
+        head, seq = GENESIS, 0
+        for k in ks:
+            seg, sp = self.segment_path(k), self.seal_path(k)
+            if not os.path.exists(sp):
+                if k != ks[-1]:
+                    raise LedgerBroken(f"system receipt segment {k} has no seal")
+                items, raw = _parse_lines(seg, seq + 1)  # crash between the rename and the seal: seal it now
+                _count(len(items), len(raw))
+                if not items:
+                    raise LedgerBroken(f"system receipt segment {k} is empty")
+                _check_links(items, head, seq + 1)
+                _write_atomic(sp, json.dumps(self._seal_of(k, items, raw, head)).encode("utf-8"))
+            with open(sp, encoding="utf-8") as f:
+                seal = json.load(f)
+            if (seal.get("seal_hash") != _sha(_canon(_seal_body(seal))) or seal.get("segment") != k
+                    or seal.get("prev_head") != head or seal.get("first_seq") != seq + 1
+                    or seal.get("last_seq") != seq + seal.get("count", -1)):
+                raise LedgerBroken(f"system receipt chain broken at seq {seq + 1} (seal of segment {k})")
+            sig = _sig(seg)
+            hit = _trusted(seg, sig) if use_cache else None
+            if not (hit and hit.get("seal_hash") == seal["seal_hash"]):
+                if sig is None:
+                    raise LedgerBroken(f"system receipt segment {k} is missing")
+                items, raw = _parse_lines(seg, seq + 1)
+                _count(len(items), len(raw))
+                _check_links(items, head, seq + 1)
+                if not items or self._seal_of(k, items, raw, head)["seal_hash"] != seal["seal_hash"]:
+                    raise LedgerBroken(f"system receipt chain broken at seq {seq + 1} (segment {k} differs from its seal)")
+                _remember(seg, {"seal_hash": seal["seal_hash"]}, sig)
+            head, seq = seal["head"], seal["last_seq"]
+        return head, seq, len(ks)
 
     def add(self, kind, tool, ok, input=None, output=None, facts=None, task=None, agent=None, *, excerpt=True):
-        def make(items):
-            seq, prev = (int(items[-1]["seq"]) + 1, items[-1]["hash"]) if items else (1, GENESIS)
-            return build(seq, SYSTEM_RUN_ID, prev, kind, tool, ok, input, output, facts, task, agent, excerpt=excerpt)
-        return MappingProxyType(dict(_durable_append(self.path, SYSTEM_RUN_ID, make, lock=_SYS_LOCK)))
+        box: dict = {}
+
+        def make():
+            head, seq, n = self._anchor()
+            active = _read_chain(self.path, prev=head, seq0=seq + 1)  # the active segment, in full
+            if active:
+                head, seq = active[-1]["hash"], int(active[-1]["seq"])
+            box.update(n=n, count=len(active) + 1, prev=head)
+            return build(seq + 1, SYSTEM_RUN_ID, head, kind, tool, ok, input, output, facts, task, agent,
+                         excerpt=excerpt)
+
+        def after(rec):
+            if box["count"] >= segment_records():
+                self._rotate(box["n"] + 1)
+        return MappingProxyType(dict(_durable_append(self.path, make, lock=_SYS_LOCK, after=after)))
+
+    def _rotate(self, k: int) -> None:
+        """Seal the full active segment as segment k (under the append lock): rename, dir fsync, then its seal."""
+        import os  # noqa: PLC0415
+        head, seq, _n = self._anchor()
+        items, raw = _parse_lines(self.path, seq + 1)
+        _check_links(items, head, seq + 1)
+        seg = self.segment_path(k)
+        if os.path.exists(seg):
+            raise LedgerBroken(f"system receipt segment {k} already exists")
+        os.rename(self.path, seg)
+        _fsync_dir(seg)
+        _write_atomic(self.seal_path(k), json.dumps(self._seal_of(k, items, raw, head)).encode("utf-8"))
+        _remember(seg, {"seal_hash": self._seal_of(k, items, raw, head)["seal_hash"]})
 
     def all(self) -> list[dict]:
         import os  # noqa: PLC0415
-        if not os.path.exists(self.path):
-            return []
-        with open(self.path, encoding="utf-8") as f:
-            return [json.loads(x) for x in f if x.strip()]
+        out: list[dict] = []
+        for p in [self.segment_path(k) for k in self._sealed()] + [self.path]:
+            if os.path.exists(p):
+                with open(p, encoding="utf-8") as f:
+                    out += [json.loads(x) for x in f if x.strip()]
+        return out
 
     def verify(self) -> tuple[bool, int | None]:
+        """The whole history, every segment and seal, read and checked now (no cache)."""
         try:
-            _read_chain(self.path, SYSTEM_RUN_ID)
+            head, seq, _n = self._anchor(use_cache=False)
+            _read_chain(self.path, prev=head, seq0=seq + 1)
         except LedgerBroken as e:
-            return False, int(str(e).rsplit(" ", 1)[-1]) if str(e)[-1:].isdigit() else 1
+            m = __import__("re").search(r"seq (\d+)", str(e))
+            return False, int(m.group(1)) if m else 1
+        except (OSError, ValueError):
+            return False, 1
         return True, None
 
 
@@ -339,23 +556,110 @@ class RunJournal:
         self.path = path or run_journal_path(run_id)
 
     def load(self) -> list[dict]:
-        return _read_chain(self.path, self.run_id)
+        return _read_chain(self.path)
 
     def append(self, rec: dict) -> None:
         import os  # noqa: PLC0415
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
 
-        def make(items):
-            head, seq = (items[-1]["hash"], int(items[-1]["seq"])) if items else (GENESIS, 0)
+        def make():
+            head, seq = _journal_head(self.path)  # full chain, unless provably unchanged since verified
             if rec.get("prev") != head or rec.get("seq") != seq + 1:
                 raise LedgerBroken(f"receipt journal head is seq {seq}, not the run ledger's (seq {rec.get('seq')})")
             return dict(rec)
-        _durable_append(self.path, self.run_id, make, lock=_RUN_LOCK)
+        _durable_append(self.path, make, lock=_RUN_LOCK)
 
     def seed(self, stored: list) -> None:
         """A run stored before its journal existed: its verified receipts are written to the journal first."""
         for rec in stored or []:
             self.append(dict(rec))
+
+
+# ------------------------------------------------------------------ retention of run journals
+# A run journal is the durable copy of its receipts while the run can still continue. It is deleted only when ALL
+# hold (never by default for a young, live, resumable or unknown run):
+#   - retention is on (AGOS_RECEIPTS_RUN_RETENTION_DAYS > 0; default 365 days) and the journal is older than that;
+#   - the run is not live in this process and its stored status is terminal (DELETABLE_STATUSES: "done"; every other
+#     status can be resumed, app/main.py RESUMABLE, and a resume reads the journal);
+#   - the run's stored copy (runs.data.receipts) holds the same chain, receipt for receipt (nothing is lost);
+#   - the journal still verifies, and a `retention` receipt naming it (count, head, sha256) is persisted in the system
+#     ledger first. No receipt, no deletion.
+RETENTION_ENV = "AGOS_RECEIPTS_RUN_RETENTION_DAYS"
+DEFAULT_RETENTION_DAYS = 365
+DELETABLE_STATUSES = frozenset({"done"})
+
+
+def retention_days() -> float:
+    import os  # noqa: PLC0415
+    try:
+        return float(os.environ.get(RETENTION_ENV) or DEFAULT_RETENTION_DAYS)
+    except ValueError:
+        return float(DEFAULT_RETENTION_DAYS)
+
+
+async def prune_run_journals(status_of, *, live=(), now: float | None = None, days: float | None = None) -> dict:
+    """Apply the retention policy above once. status_of(run_id) -> awaitable of (status, stored receipts) or None
+    when unknown (store unreachable, no such run): unknown is kept. Returns what was kept and deleted, and why."""
+    import fcntl  # noqa: PLC0415
+    import hashlib as _h  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    from . import tool_registry  # noqa: PLC0415
+    days = retention_days() if days is None else float(days)
+    now = time.time() if now is None else now
+    out: dict = {"deleted": [], "kept": {}, "errors": []}
+    d = os.path.join(tool_registry._dir(), RUNS_DIR)
+    if days <= 0 or not os.path.isdir(d):
+        return out
+    live = set(live)
+    for name in sorted(os.listdir(d)):
+        m = re.fullmatch(r"([A-Za-z0-9_-]{1,64})\.jsonl", name)
+        if not m or name.startswith("h_"):
+            continue
+        rid, path = m.group(1), os.path.join(d, name)
+
+        def keep(why, _r=rid):
+            out["kept"][_r] = why
+        try:
+            age = (now - os.stat(path).st_mtime) / 86400
+            if age < days:
+                keep("young")
+                continue
+            if rid in live:
+                keep("live")
+                continue
+            info = await status_of(rid)
+            if not info:
+                keep("unknown")
+                continue
+            status, stored = info
+            if status not in DELETABLE_STATUSES:
+                keep(f"status:{status}")
+                continue
+            with _RUN_LOCK:
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)  # no append can run meanwhile
+                    items = _read_chain(path)
+                    if [r.get("hash") for r in items] != [r.get("hash") for r in (stored or [])]:
+                        keep("stored_copy_differs")
+                        continue
+                    with open(path, "rb") as f:
+                        sha = _h.sha256(f.read()).hexdigest()
+                    system_ledger().add("retention", None, True, {"run_id": rid}, "", {  # receipted first
+                        "v": RECEIPT_VERSION, "action": "delete_run_journal", "run_id": rid, "count": len(items),
+                        "head": items[-1]["hash"] if items else GENESIS, "sha256": sha, "status": status,
+                        "age_days": round(age, 2), "policy_days": days}, excerpt=False)
+                    os.unlink(path)
+                    _fsync_dir(path)
+                    _VERIFIED.pop(path, None)
+                    out["deleted"].append(rid)
+                finally:
+                    os.close(fd)
+        except (LedgerBroken, ReceiptNotPersisted, ReceiptUnavailable, OSError) as e:
+            keep(f"error:{type(e).__name__}")
+            out["errors"].append(f"{rid}: {type(e).__name__}: {str(e)[:120]}")
+    return out
 
 
 def _unavailable_sink(why: str):

@@ -55,6 +55,7 @@ async def lifespan(_app):
     rev = asyncio.create_task(_effect_reviews_loop())
     ops = asyncio.create_task(_operations_loop())
     rqs = asyncio.create_task(_requests_recovery_loop())
+    ret = asyncio.create_task(_receipts_retention_loop())
     # the image: load the baked model off the event loop, at once
     warm = asyncio.create_task(_warm_embedder()) if os.environ.get("AGOS_EMBED_WARM") == "1" else None
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
@@ -63,7 +64,7 @@ async def lifespan(_app):
     except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
         print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
     yield
-    for t in (mon, res, tgr, rev, ops, rqs, warm):
+    for t in (mon, res, tgr, rev, ops, rqs, ret, warm):
         if t:
             t.cancel()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
@@ -88,6 +89,32 @@ async def _effect_reviews_loop(every: float = 600):
                 print(f"effects: filed {n} owner review request(s) left unfiled", flush=True)
         except Exception as e:  # noqa: BLE001  ledger unavailable: the marks hold the slots; try again later
             print(f"effects review sweep failed: {type(e).__name__}", flush=True)
+        await asyncio.sleep(every)
+
+
+async def _run_journal_status(run_id: str):
+    """(effective status, stored receipts) of a stored run for the receipts retention policy; None when unknown."""
+    try:
+        data = await store.load_checked(run_id)
+    except Exception:  # noqa: BLE001  store unreachable: unknown, kept
+        return None
+    if not data:
+        return None
+    return store.effective_status(data, live=run_id in RUNS), data.get("receipts") or []
+
+
+async def _receipts_retention_loop(every: float = 6 * 3600):
+    """Run receipt journals past retention, of finished runs whose stored copy holds the same chain
+    (app/receipts.py prune_run_journals). Never touches a live, resumable or unknown run; every deletion is receipted."""
+    from . import receipts
+    while True:
+        try:
+            if store.enabled():  # without the store, the journal is the only copy of a run's receipts: kept
+                r = await receipts.prune_run_journals(_run_journal_status, live=set(RUNS))
+                if r["deleted"] or r["errors"]:
+                    print(f"receipts retention: deleted {len(r['deleted'])}, errors {r['errors'][:3]}", flush=True)
+        except Exception as e:  # noqa: BLE001  the next round tries again
+            print(f"receipts retention failed: {type(e).__name__}", flush=True)
         await asyncio.sleep(every)
 
 
