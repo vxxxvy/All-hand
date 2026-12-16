@@ -77,6 +77,18 @@ def _final_names(data: dict, dockerfiles: list[str]) -> list[str]:
                   if (Path(b["context"]) / b["dockerfile"]).as_posix() in set(dockerfiles))
 
 
+def _bound(name: str, binding: dict | None) -> bool:
+    """The digest in ``name`` is the image the SBOM describes, by the same rule as vuln_gate.bind_image: the SBOM's
+    imageID (config digest) or one of its repoDigests (with Docker's containerd image store, ``docker image inspect
+    .Id`` of a local build is the manifest digest, which Syft records as ``<name>@sha256:...`` in repoDigests)."""
+    m = re.fullmatch(r"[^@]+@(sha256:[0-9a-f]{64})", name)
+    if not m or not isinstance(binding, dict):
+        return False
+    ids = {binding.get("imageID")} | {d.rsplit("@", 1)[-1] for d in binding.get("repoDigests") or []
+                                      if isinstance(d, str)}
+    return m.group(1) in ids
+
+
 def classify(ref: str, roles: list[str], use: dict, finals: list[str], base_target: dict,
              targets: dict[str, dict], sboms: dict[str, dict]) -> dict:
     """Pure decision for one base target. ``targets``: gate result per target name (with ``blocking``/``waived``);
@@ -96,8 +108,7 @@ def classify(ref: str, roles: list[str], use: dict, finals: list[str], base_targ
             continue
         name = hits[0]
         t = targets[name]
-        if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", name) or (t.get("binding") or {}).get("imageID") != \
-                name.rsplit("@", 1)[1]:
+        if not _bound(name, t.get("binding")):
             reasons.append(f"final image {name} is not bound to its image id (digest)")
         if t.get("blocking"):
             reasons.append(f"final image {name} has {len(t['blocking'])} blocking finding(s)")

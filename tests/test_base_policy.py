@@ -164,6 +164,18 @@ def test_final_image_not_bound_to_its_digest(tmp_path):
                                                  for x in base_of(s)["classification"]["reasons"])
 
 
+def test_final_bound_through_repo_digest_counts_as_bound(tmp_path):
+    """containerd image store: the built image's id is its manifest digest, recorded by Syft in repoDigests
+    (measured in CI run 49758843733). Same acceptance as vuln_gate.bind_image."""
+    s = summary(final_id=D + "9" * 64)
+    s["targets"][1]["binding"]["repoDigests"] = [FINAL]
+    s = bp.apply(s, make_repo(tmp_path), sboms())
+    assert base_of(s)["counted"] is False
+    s = summary(final_id=D + "9" * 64)
+    s["targets"][1]["binding"]["repoDigests"] = ["final@" + D + "8" * 64]  # another image
+    assert base_of(bp.apply(s, make_repo(tmp_path / "2"), sboms()))["counted"] is True
+
+
 def test_final_image_with_blocking_findings(tmp_path):
     s = bp.apply(summary(final_blocking=[blocking("libbar", "2.0", "CVE-2026-0002")]), make_repo(tmp_path), sboms())
     assert base_of(s)["counted"] is True and s["blocking_total"] == 2
