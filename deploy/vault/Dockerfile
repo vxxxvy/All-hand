@@ -1,5 +1,6 @@
-# agos-vault-v2: HashiCorp Vault 2.2.2 (Community Edition) built here from the official source tag, with ONLY two Go
-# modules bumped to their fixed releases (apache/thrift 0.24.0 -> 0.25.0, consul-template -> 0.43.0). Evidence, the
+# agos-vault-v2: HashiCorp Vault 2.2.2 (Community Edition) built here from the official source tag, with ONLY these Go
+# modules bumped to their fixed releases: apache/thrift 0.24.0 -> 0.25.0, consul-template -> 0.43.0, golang.org/x/net
+# 0.62.0 -> 0.64.0 (GO-2026-7051/7052) and the golang.org/x modules x/net 0.64.0 requires (`go get`). Evidence, the
 # capability differences from the official image and the licence note: docs/security/VAULT_V2.md.
 #
 # Every input is pinned:
@@ -17,9 +18,9 @@ ARG VAULT_COMMIT=c56e7e670bd8c79104c27b6c10138226538a6db2
 ARG VAULT_SRC_SHA256=ba50caa0697675ae2e68eb62eef162c782a72e8de6c756ac339d3def1579eee1
 ARG GOMOD_SHA256_BEFORE=5e8d11edaba5dcc1853e12c2ef046cc0613dfd764df108fa9814a62aaad9b262
 ARG GOSUM_SHA256_BEFORE=02f97d2186dcf0b7033ede28996e7e3a611f19c60fc4797733c6c7e495c99276
-ARG PATCH_SHA256=8aa757246d5fac22dfd2ae14dbec9e865b720d23feb4851c27950d3df37027c1
-ARG GOMOD_SHA256_AFTER=ccb8b81744bd4dabb4ba0b553153f874141d6360b8b890fbf3742e13afa120aa
-ARG GOSUM_SHA256_AFTER=7f1ddea3b08b7fc6d4d3fe889fc995ac6eb3e62b5280dd1d2666c518b87835f8
+ARG PATCH_SHA256=bc4c144d1fb22b62ae67b09bbd3249a128e084d26d01716c6f9d6a7a23a6e33d
+ARG GOMOD_SHA256_AFTER=1459c25d371c789ddeb629de3c4aefe1d89a51c89f1f15dce1e8e2bd17a9220d
+ARG GOSUM_SHA256_AFTER=4ba9ad00cad3726cc402621ac28ec372e01fcfc2f7f83faf4fb66166f8c08c07
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
     GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GONOSUMDB= GONOSUMCHECK= GOPRIVATE= GOINSECURE= GONOPROXY=
 # git is used only to apply the zero-context dependency patch (git apply --unidiff-zero) in this throwaway stage.
@@ -51,9 +52,10 @@ RUN set -eu \
  && a=$(sha256sum /out/vault-1 | cut -d' ' -f1) && b=$(sha256sum /out/vault-2 | cut -d' ' -f1) \
  && echo "reproducible-build: build1 sha256=$a build2 sha256=$b" \
  && test "$a" = "$b" \
- && go version -m /out/vault-1 | grep -E "^\s+(build|dep\s+github.com/(apache/thrift|hashicorp/consul-template))\s" \
+ && go version -m /out/vault-1 | grep -E "^\s+(build|dep\s+(github.com/(apache/thrift|hashicorp/consul-template)|golang.org/x/net))\s" \
  && go version -m /out/vault-1 | grep -qE "dep\s+github.com/apache/thrift\s+v0.25.0\s" \
  && go version -m /out/vault-1 | grep -qE "dep\s+github.com/hashicorp/consul-template\s+v0.43.0\s" \
+ && go version -m /out/vault-1 | grep -qE "dep\s+golang.org/x/net\s+v0.64.0\s" \
  && echo "${GOMOD_SHA256_AFTER}  go.mod" | sha256sum -c - && echo "${GOSUM_SHA256_AFTER}  go.sum" | sha256sum -c - \
  && mv /out/vault-1 /out/vault && rm -f /out/vault-2 && rm -rf /rebuild-at-another-path && go clean -cache \
  && /out/vault version | grep -F "Vault v2.2.2 (${VAULT_COMMIT})"

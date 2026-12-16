@@ -50,10 +50,15 @@ are pinned, so a misapplied hunk fails the build.
 |---|---|---|---|
 | github.com/apache/thrift (indirect) | v0.24.0 | v0.25.0 (tag commit `27e8a425…`, 2026-09-24) | `6LLlvoPjy8Cc/0b5TYRcTR3RZa2W0at3WQRcOkDwVGs=` |
 | github.com/hashicorp/consul-template | v0.42.2-0.20260928065529-0a3d8a62f7ab | v0.43.0 (tag commit `47984bdf…`, 2026-09-10) | `YS+bHJH/reyu9/ROta0fIVKV7LY0reUCSfsU+fnH3zw=` |
+| golang.org/x/net | v0.62.0 | v0.64.0 (tag commit `65c284c7…`, 2026-12-08; GO-2026-7051/7052) | see patch |
+| golang.org/x/crypto, x/sys, x/term, x/text, x/sync, x/tools, x/mod, x/telemetry | v0.58.0, v0.49.0, v0.47.0, v0.43.0, v0.24.0, v0.51.0, v0.41.0, 2026-09-24 | v0.60.0, v0.50.0, v0.48.0, v0.44.0, v0.25.0, v0.52.0, v0.42.0, 2026-10-09 (required by x/net v0.64.0 / MVS) | see patch |
 
 Produced with `go get github.com/apache/thrift@v0.25.0 github.com/hashicorp/consul-template@v0.43.0` (Go 1.27.5,
-GOPROXY=proxy.golang.org, GOSUMDB=sum.golang.org). Minimal version selection changed no other module. Patched go.mod /
-go.sum sha256: `ccb8b817…20aa` / `7f1ddea3…35f8`, checked after the patch, after `go mod download` and after the build.
+GOPROXY=proxy.golang.org, GOSUMDB=sum.golang.org). Minimal version selection changed no other module. Then
+`go get golang.org/x/net@v0.64.0` (GO-2026-7051/7052 in the V2 scan of run 49770237985), which raised only the
+golang.org/x modules listed above. Patched go.mod / go.sum sha256: `1459c25d…220d` / `4ba9ad00…8c07` (patch
+`bc4c144d…3e6d`), checked after the patch, after `go mod download` and after the build. Locally `go mod verify` passed and
+`go list -deps .` resolved every package with `-mod=readonly`; the full compile was left to CI (disk limit).
 
 Note on consul-template: the pinned pseudo-version is a commit of 2026-09-28, later than the v0.43.0 tag (2026-09-10).
 v0.43.0 is higher in semver, so Go accepts it, but it may not contain that later commit. Locally, `go list -deps .`
