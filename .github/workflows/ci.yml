@@ -150,6 +150,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # what evidence-attest needs to fetch and check exactly the artifact this job uploaded
+    outputs:
+      evidence-id: ${{ steps.evidence.outputs.artifact-id }}
+      evidence-digest: ${{ steps.evidence.outputs.artifact-digest }}
     env:
       # pinned scanners: one version, one SHA-256 each (<tool>_<version>_linux_amd64.tar.gz in the release's
       # <tool>_<version>_checksums.txt from github.com/anchore/<tool>/releases)
@@ -385,6 +389,7 @@ jobs:
           print(len(files), "files")
           PY
       - name: keep the evidence (downloadable artifact)
+        id: evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -394,3 +399,52 @@ jobs:
           if-no-files-found: error
           retention-days: 90
           compression-level: 9
+
+  # Provenance for the evidence (directive 2.6). A separate job, so the privilege to sign is not held by the job that
+  # builds images and runs scanners and repository code: supply-chain keeps contents: read and no OIDC token; this job
+  # runs no repository code (no checkout), only pinned actions and the shell below. It fetches the artifact
+  # supply-chain uploaded, checks its digest and every file against run-manifest.json, checks the manifest names this
+  # run and commit, then signs build provenance for each file with GitHub's OIDC identity (Sigstore; public repository:
+  # the public Rekor transparency log). It proves which workflow run, commit and job produced the files. It does not
+  # prove the files are true: a writer of this repository can change the workflow, so it is not independent of
+  # repository writers. Fork pull requests get no OIDC token, so the job is skipped there.
+  evidence-attest:
+    needs: supply-chain
+    if: >-
+      always() && needs.supply-chain.outputs.evidence-digest != '' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: fetch the evidence artifact and re-verify digest, manifest and binding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVIDENCE_ID: ${{ needs.supply-chain.outputs.evidence-id }}
+          EVIDENCE_DIGEST: ${{ needs.supply-chain.outputs.evidence-digest }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${EVIDENCE_ID}/zip" > evidence.zip
+          echo "${EVIDENCE_DIGEST}  evidence.zip" | sha256sum -c -
+          mkdir ev
+          unzip -q evidence.zip -d ev
+          python3 - <<'PY'
+          import hashlib, json, os
+          os.chdir("ev")
+          m = json.load(open("run-manifest.json"))
+          assert m["schema"] == "agos.supply-chain-evidence/v1"
+          assert (m["commit"], m["run_id"], m["run_attempt"]) == (
+              os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]), "not this run"
+          have = sorted(f for f in os.listdir(".") if f != "run-manifest.json")
+          assert have == sorted(m["files_sha256"]), "files differ from the manifest"
+          for f in have:
+              assert hashlib.sha256(open(f, "rb").read()).hexdigest() == m["files_sha256"][f], f
+          print(len(have), "files match run-manifest.json")
+          PY
+      - name: sign build provenance for every evidence file (Sigstore, GitHub OIDC)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/ev/*
