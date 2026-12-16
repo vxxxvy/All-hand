@@ -44,3 +44,10 @@ The existing `tests/test_operational_toolsmith.py::test_real_docker_isolation` a
 1. Publish `agos-toolsmith` to a registry and pin `DEFAULT_IMAGE` to that `@sha256:` digest (a local image id is
    not reproducible across hosts), with that registry ref added as a scan target.
 2. Approval of the switch after reviewing the runs above. Until then this file's status stays PROPOSED.
+
+## Finding fixed on the way (isolation cleanup, independent of the image)
+
+CI run 49757589561 (head `2d579c5`), `test_timeout_reports_and_leaves_no_container`: after the toolsmith reported a
+timeout, the tool's container was **still running** 20 s later. `_run_docker` killed only the docker client
+(`app/toolsmith.py` `p.kill()`), which does not stop the container. Now each run is named `agos-tool-<random>` and a
+timeout ends with `docker rm -f` of that name. The same test on the next head is the evidence.

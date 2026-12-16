@@ -139,13 +139,24 @@ def isolation() -> str:
     return ""
 
 
-def docker_cmd() -> list[str]:
+def docker_cmd(name: str | None = None) -> list[str]:
     image = os.environ.get("AGOS_TOOLSMITH_IMAGE", DEFAULT_IMAGE)
-    return ["docker", "run", *DOCKER_FLAGS, image, "python", "-I", "-"]
+    named = ["--name", name] if name else []
+    return ["docker", "run", *DOCKER_FLAGS, *named, image, "python", "-I", "-"]
+
+
+async def _docker_rm(name: str) -> None:
+    """Remove the container itself. Killing the docker client does not stop the container it started: measured in CI
+    run 49757589561 (a timed-out `while True` tool was still running 20 s after the timeout)."""
+    p = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL,
+                                             stderr=asyncio.subprocess.DEVNULL,
+                                             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+    await p.wait()
 
 
 async def _run_docker(program: str) -> dict:
-    p = await asyncio.create_subprocess_exec(*docker_cmd(), stdin=asyncio.subprocess.PIPE,
+    name = "agos-tool-" + secrets.token_hex(8)
+    p = await asyncio.create_subprocess_exec(*docker_cmd(name), stdin=asyncio.subprocess.PIPE,
                                              stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
     try:
@@ -153,6 +164,7 @@ async def _run_docker(program: str) -> dict:
     except asyncio.TimeoutError:
         p.kill()
         await p.wait()
+        await _docker_rm(name)
         return {"exit": -1, "stdout": "", "stderr": "timeout", "timed_out": True}
     return {"exit": p.returncode, "stdout": out.decode("utf-8", "replace")[-60_000:],
             "stderr": err.decode("utf-8", "replace")[-4_000:], "timed_out": False}

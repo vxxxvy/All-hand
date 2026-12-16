@@ -71,6 +71,7 @@ def _run(image: str, program: str, monkeypatch, timeout_s: int | None = None) ->
     if timeout_s is not None:
         monkeypatch.setattr(toolsmith, "TIMEOUT_S", timeout_s)
     assert toolsmith.docker_cmd()[-4:] == [image, "python", "-I", "-"]
+    assert toolsmith.docker_cmd("n")[-6:] == ["--name", "n", image, "python", "-I", "-"]
     return asyncio.run(toolsmith._run_docker(program))
 
 
@@ -200,7 +201,7 @@ def test_timeout_reports_and_leaves_no_container(monkeypatch):
     t0 = time.monotonic()
     raw = _run(IMAGE, "while True:\n    pass\n", monkeypatch, timeout_s=5)
     assert raw["timed_out"] is True and raw["exit"] == -1 and time.monotonic() - t0 < 30
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 20  # docker rm -f has returned already; this only tolerates daemon lag
     while _running(IMAGE) and time.monotonic() < deadline:
         time.sleep(1)
     assert _running(IMAGE) == [], "a timed-out tool container is still running"
