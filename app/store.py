@@ -30,10 +30,15 @@ FAIL_LIMIT = 3  # consecutive failed saves (of one run, or of the store as a who
 RETRY_DELAY = 0.5  # seconds, times the attempt number, between retries of a start/final save
 EPHEMERAL_ENV = "AGOS_RUNS_EPHEMERAL"
 PROD_ENVS = ("prod", "production")
-# Readiness write probe: one fixed row, upserted with a fresh nonce, read back, then deleted. Its id cannot match a
-# run id (main._RUN_ID: 12 hex), it has no owner (never in an owner's history) and its status is not resumable (never
-# picked by the auto-resumer). PROBE_TTL bounds how often a public /ready can cause a write (load balancers poll it).
-PROBE_ID = "_agos_ready_probe"
+# Readiness write probe: one row PER INSTANCE (process), upserted with a fresh nonce, read back, then deleted. With a
+# single fixed id two instances overwrote and deleted each other's row, so one of them read back the other's nonce (or
+# nothing) and reported a false NOT READY (review 580-M1). The id is PROBE_PREFIX + this process's INSTANCE_ID, so an
+# instance only ever writes, reads and deletes its own row. It cannot match a run id (main._RUN_ID: 12 hex), it has no
+# owner (never in an owner's history) and its status is not resumable (never picked by the auto-resumer). PROBE_TTL
+# bounds how often a public /ready can cause a write (load balancers poll it).
+INSTANCE_ID = secrets.token_hex(8)  # random per process: no host name, address or other identifying content
+PROBE_PREFIX = "_agos_ready_probe"
+PROBE_ID = f"{PROBE_PREFIX}_{INSTANCE_ID}"
 PROBE_STATUS = "probe"
 PROBE_TTL = 10.0  # seconds a probe outcome (success or failure) is reused
 _PROBE_LOCK: tuple = (None, None)  # (event loop, lock): concurrent /ready calls in one loop share one probe
@@ -47,7 +52,8 @@ def _probe_lock() -> asyncio.Lock:
     return _PROBE_LOCK[1]
 STATE: dict = {"writes_ok": 0, "writes_failed": 0, "consecutive_write_failures": 0, "last_write_ok_at": None,
                "last_write_error": "", "reads_failed": 0, "last_read_error": "",
-               "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0, "probe_cleanup_error": ""}
+               "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0, "probe_cleanup_error": "",
+               "write_conflicts": 0, "last_conflict": ""}
 SUMMARY = ("id", "goal", "status", "agents_spawned", "created_at", "finished_at", "heartbeat_at",
            "tasks_total", "tasks_done", "tasks_failed", "thread_id", "follow_up_of")
 
@@ -84,29 +90,153 @@ def _read_failed(error: str) -> None:
     STATE.update(reads_failed=STATE["reads_failed"] + 1, last_read_error=error)
 
 
+def is_probe_id(run_id) -> bool:
+    """Any instance's readiness probe row (and the pre-instance fixed id): never a run."""
+    return isinstance(run_id, str) and run_id.startswith(PROBE_PREFIX)
+
+
+# Optimistic concurrency (review 580-M2). Every stored run carries data.rev, a counter this module increments on every
+# write. A writer only overwrites the row if the stored rev is still the one it last wrote (conditional PATCH on
+# data->>rev); otherwise the write is refused as a conflict: another writer (another instance, or a newer launch of the
+# same run id) has written since, and the stale writer must stop instead of silently erasing that state.
+# _REVS: the rev this process last wrote for each run id it writes. _UNSAVED: run ids whose latest save failed.
+# _CONFLICTED: run ids this process lost to another writer (it must not act for them any more).
+_REVS: dict[str, int] = {}
+_UNSAVED: set[str] = set()
+_CONFLICTED: set[str] = set()
+_SAVE_LOCKS: dict[str, tuple] = {}  # run id -> (event loop, lock): saves of one run by this process are sequential
+
+
+def begin_writer(run_id: str) -> None:
+    """A new launch of `run_id` in this process: it must read the stored rev again before its first write."""
+    _REVS.pop(run_id, None)
+    _UNSAVED.discard(run_id)
+    _CONFLICTED.discard(run_id)
+
+
+def reset_writers() -> None:
+    """Forget every per-run writer state of this process (tests; a fresh process starts like this)."""
+    _REVS.clear()
+    _UNSAVED.clear()
+    _CONFLICTED.clear()
+    _SAVE_LOCKS.clear()
+
+
+def mark_unsaved(run_id: str) -> None:
+    _UNSAVED.add(run_id)
+
+
+def conflicted() -> frozenset:
+    return frozenset(_CONFLICTED)
+
+
+def effects_blocked(run_id: str) -> str:
+    """Why an external side effect of this run must not run now, or "" (review 580-M3): its latest save failed, or
+    another writer took the run over. Fail closed: the action would happen on a state nobody can recover.
+    The test-only ephemeral mode (no store by construction, ephemeral_allowed) tolerates failed saves, as before."""
+    if mode() == "ephemeral":
+        return ""
+    if run_id in _CONFLICTED:
+        return "another writer took over this run (stale writer)"
+    if run_id in _UNSAVED:
+        return "the run's latest state could not be saved to the durable store"
+    return ""
+
+
+def _save_lock(run_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    cur = _SAVE_LOCKS.get(run_id)
+    if cur is None or cur[0] is not loop:
+        cur = (loop, asyncio.Lock())
+        _SAVE_LOCKS[run_id] = cur
+    return cur[1]
+
+
+def _conflict(run_id: str, why: str) -> bool:
+    _CONFLICTED.add(run_id)
+    STATE.update(write_conflicts=STATE["write_conflicts"] + 1, last_conflict=why)
+    return _wrote(False, f"conflict: {why}")
+
+
+def _rev_of(data) -> int:
+    try:
+        return int((data or {}).get("rev") or 0)
+    except (TypeError, ValueError):
+        return -1  # unreadable rev: never matches, so the write is refused rather than guessed
+
+
 def _h() -> dict:
     return {"apikey": KEY, "Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
             "Prefer": "resolution=merge-duplicates,return=minimal"}
 
 
 async def save(run: dict) -> bool:
-    """One upsert of the whole run (state, result, receipts and events in one row). True only on a 2xx answer."""
+    """One write of the whole run (state, result, receipts and events in one row), conditional on the stored rev.
+    True only when the database confirms this exact write. A conflict (another writer wrote since) is a failed save
+    and marks the run conflicted: this process must not act for it any more."""
+    rid = run["id"]
+    ok = await _save(run)
+    if ok:
+        _UNSAVED.discard(rid)
+    else:
+        _UNSAVED.add(rid)
+    return ok
+
+
+async def _save(run: dict) -> bool:
     if not enabled():
         return _wrote(False, "not_configured")
-    row = {"id": run["id"], "goal": run["goal"], "status": run["status"], "result": run["result"],
-           "data": run, "agents_spawned": run["agents_spawned"]}
-    try:
-        async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.post(f"{URL}/rest/v1/{TABLE}", headers=_h(), json=row)
-        return _wrote(r.status_code < 300, "" if r.status_code < 300 else f"http_{r.status_code}")
-    except httpx.HTTPError as e:
-        return _wrote(False, f"connection: {type(e).__name__}")
-    except (TypeError, ValueError) as e:  # a run that cannot be encoded is a failed write, not a crash
-        return _wrote(False, f"encode: {type(e).__name__}")
+    rid = run["id"]
+    if rid in _CONFLICTED:  # lost to another writer: never write over its state again
+        return _wrote(False, "conflict: this process lost the run to another writer")
+    async with _save_lock(rid):
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                expected = _REVS.get(rid)
+                if expected is None:  # first write of this launch: read the stored rev (or learn there is no row)
+                    g = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(),
+                                    params={"id": f"eq.{rid}", "select": "rev:data->rev"})
+                    if g.status_code != 200:
+                        return _wrote(False, f"rev read http_{g.status_code}")
+                    rows = g.json()
+                    if not rows:  # a new run: plain INSERT, a concurrent insert of the same id gets 409
+                        row = _row(run, 1)
+                        w = await c.post(f"{URL}/rest/v1/{TABLE}", json=row,
+                                         headers={**_h(), "Prefer": "return=minimal"})
+                        if w.status_code == 409:
+                            return _conflict(rid, "the run row was created by another writer first")
+                        if w.status_code >= 300:
+                            return _wrote(False, f"http_{w.status_code}")
+                        _REVS[rid] = 1
+                        return _wrote(True)
+                    expected = _rev_of(rows[0])
+                    if expected < 0:
+                        return _wrote(False, "stored rev is not a number")
+                row = _row(run, expected + 1)
+                # a row written before revs existed has no data.rev (this module never writes rev 0): is.null
+                cond = {"id": f"eq.{rid}", "select": "id", "data->>rev": f"eq.{expected}" if expected else "is.null"}
+                w = await c.patch(f"{URL}/rest/v1/{TABLE}", params=cond, json=row,
+                                  headers={**_h(), "Prefer": "return=representation"})
+                if w.status_code >= 300:
+                    return _wrote(False, f"http_{w.status_code}")
+                if not w.json():  # nothing matched: the stored rev moved on, another writer wrote in between
+                    return _conflict(rid, f"stored rev is no longer {expected}")
+                _REVS[rid] = expected + 1
+                return _wrote(True)
+        except httpx.HTTPError as e:
+            return _wrote(False, f"connection: {type(e).__name__}")
+        except (TypeError, ValueError, KeyError) as e:  # a run that cannot be encoded is a failed write, not a crash
+            return _wrote(False, f"encode: {type(e).__name__}")
+
+
+def _row(run: dict, rev: int) -> dict:
+    data = {**run, "rev": rev}
+    return {"id": run["id"], "goal": run["goal"], "status": run["status"], "result": run["result"],
+            "data": data, "agents_spawned": run["agents_spawned"]}
 
 
 async def load(run_id: str) -> dict | None:
-    if not enabled() or run_id == PROBE_ID:  # the readiness probe row is never a run
+    if not enabled() or is_probe_id(run_id):  # a readiness probe row is never a run
         return None
     try:
         async with httpx.AsyncClient(timeout=15) as c:
@@ -127,7 +257,7 @@ class Unreachable(Exception):
 async def load_checked(run_id: str) -> dict | None:
     """Like load(), but a store that cannot be read raises Unreachable instead of looking like a missing run.
     Recovery decisions (start a run again or not) must never be taken on a guess."""
-    if not enabled() or run_id == PROBE_ID:  # the readiness probe row is never a run
+    if not enabled() or is_probe_id(run_id):  # a readiness probe row is never a run
         return None
     try:
         async with httpx.AsyncClient(timeout=15) as c:
@@ -203,12 +333,17 @@ async def claim_continuation(prior_id: str, new_id: str) -> bool:
     tr = list(data.get("transitions") or [])
     tr.append({"at": round(time.time(), 3), "from": data.get("status"), "to": data.get("status"),
                "reason": f"continued by {new_id}"})
-    data = {**data, "resumed_by": new_id, "transitions": tr[-200:]}
+    rev = _rev_of(data)
+    if rev < 0:
+        return False
+    data = {**data, "resumed_by": new_id, "transitions": tr[-200:], "rev": rev + 1}
+    params = {"id": f"eq.{prior_id}", "select": "id", "data->>resumed_by": "is.null"}
+    # also conditional on the rev read above: a write in between makes this claim fail, never overwritten
+    params["data->>rev"] = f"eq.{rev}" if rev else "is.null"
     try:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.patch(f"{URL}/rest/v1/{TABLE}", headers={**_h(), "Prefer": "return=representation"},
-                              params={"id": f"eq.{prior_id}", "select": "id", "data->>resumed_by": "is.null"},
-                              json={"data": data})
+                              params=params, json={"data": data})
         return r.status_code == 200 and bool(r.json())
     except (httpx.HTTPError, ValueError):
         return False
@@ -323,4 +458,6 @@ async def readiness() -> dict:
     return {"ready": not reasons, "backend": m, "durable": m == "supabase", "reasons": reasons,
             **{k: STATE[k] for k in ("writes_ok", "writes_failed", "consecutive_write_failures", "last_write_ok_at",
                                      "last_write_error", "reads_failed", "last_read_error", "probe_ok", "probe_at",
-                                     "probe_error", "probe_failures", "probe_cleanup_error")}}
+                                     "probe_error", "probe_failures", "probe_cleanup_error", "write_conflicts",
+                                     "last_conflict")},
+            "instance": INSTANCE_ID}

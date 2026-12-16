@@ -78,16 +78,33 @@ class PostgREST:
                 return httpx.Response(self.read_status, json={"message": "read refused"})
             if "id" in p:
                 rid = p["id"].removeprefix("eq.")
-                return httpx.Response(200, json=[{"data": self.rows[rid]["data"]}] if rid in self.rows else [])
+                if rid not in self.rows:
+                    return httpx.Response(200, json=[])
+                if p.get("select", "").startswith("rev:"):  # store.save reads the stored rev first
+                    return httpx.Response(200, json=[{"rev": self.rows[rid]["data"].get("rev")}])
+                return httpx.Response(200, json=[{"data": self.rows[rid]["data"]}])
             return httpx.Response(200, json=[{"id": k} for k in list(self.rows)[:1]])
         if request.method == "PATCH":
             if self.write_status >= 300:
                 return httpx.Response(self.write_status, json={})
             rid = p["id"].removeprefix("eq.")
             row = self.rows.get(rid)
-            if not row or row["data"].get("resumed_by") is not None:
+            if not row:
                 return httpx.Response(200, json=[])
-            row["data"] = json.loads(request.content)["data"]
+            if "data->>resumed_by" in p and row["data"].get("resumed_by") is not None:
+                return httpx.Response(200, json=[])
+            stored = row["data"].get("rev")  # PostgREST's data->>rev filter, as text
+            want = p.get("data->>rev")
+            if want == "is.null" and stored is not None:
+                return httpx.Response(200, json=[])
+            if want and want != "is.null" and str(stored) != want.removeprefix("eq."):
+                return httpx.Response(200, json=[])
+            body = json.loads(request.content)
+            if "goal" in body:  # a whole-row conditional write (store.save)
+                self.rows[rid] = body
+                self.writes.append((rid, body["status"]))
+            else:
+                row["data"] = body["data"]
             return httpx.Response(200, json=[{"id": rid}])
         if request.method == "DELETE":
             if self.delete_status >= 300:
@@ -359,6 +376,23 @@ async def test_repeated_heartbeat_failures_suspend_the_run(db, monkeypatch):
     assert db.rows[run.id]["data"]["status"] == "running"  # stored row goes stale -> read as interrupted
 
 
+
+async def test_a_conflicting_save_suspends_the_run_at_once_without_overwriting(db, monkeypatch):
+    """580-M2: another writer moved the stored rev on; the very next save of this run is refused (one conflict, not
+    FAIL_LIMIT failures), the run stops as interrupted with an explicit stale-writer reason, and the newer stored
+    state is never overwritten by this process."""
+    monkeypatch.setattr(store, "HEARTBEAT", 0.01)
+    run = await _launch(llm=FakeLLM(hang=5))
+    await asyncio.sleep(0.05)
+    db.rows[run.id]["data"]["rev"] = 10_000
+    db.rows[run.id]["data"]["note"] = "newer"
+    await asyncio.wait_for(main.TASKS[run.id], 3)
+    assert run.status == "interrupted" and "stale writer" in _why(run)
+    sus = [e for e in run.events if e["type"] == "run_suspended"]
+    assert sus and sus[0]["failures"] == 1  # the first conflict stops it, not FAIL_LIMIT failed saves
+    assert db.rows[run.id]["data"]["note"] == "newer" and db.rows[run.id]["data"]["rev"] == 10_000
+    assert store.STATE["write_conflicts"] >= 1 and run.id in store.conflicted()
+
 # --- read failure ---------------------------------------------------------------------------------------------
 
 def test_unreadable_store_is_503_not_404(db):
@@ -426,3 +460,101 @@ async def test_shutdown_saves_interrupted_runs(db):
     await main.shutdown_runs(wait=2)
     assert run.status == "interrupted" and run.saved is True
     assert db.rows[run.id]["data"]["status"] == "interrupted"
+
+
+# --- 580-M3: no external side effect between a failed save and the next good one ----------------------------------
+
+def _spec(side):
+    from app import tool_registry as reg
+    return reg.ToolSpec(f"mcp:f4.{side}", "f4", {"type": "object", "properties": {"x": {"type": "string"}}},
+                        "mcp:f4", "auto", side, frozenset({"researcher"}), server="f4", remote_name=side)
+
+
+def _call(spec, run_id):
+    from app import approvals, tool_contract
+    calls = []
+
+    async def runner(s, a):
+        calls.append(s.name)
+        return "ok"
+
+    async def go():
+        tok = approvals.RUN_ID.set(run_id)
+        try:
+            return await tool_contract.run(spec, {"x": "y"}, runner), tool_contract.LAST_STATUS.get()
+        finally:
+            approvals.RUN_ID.reset(tok)
+    return asyncio.run(go()), calls
+
+
+@pytest.fixture
+def tools_dir(tmp_path, monkeypatch):
+    from app import tool_contract
+    monkeypatch.setenv("AGOS_TOOLS_DIR", str(tmp_path))
+    tool_contract.reset_counts()
+    yield
+    tool_contract.reset_counts()
+
+
+@pytest.mark.parametrize("side", ["write_external", "message", "money"])
+def test_external_effect_refused_while_the_run_state_is_unsaved(side, db, tools_dir):
+    rid = "f4m3unsaved1"
+    store.begin_writer(rid)
+    store.mark_unsaved(rid)
+    (text, status), calls = _call(_spec(side), rid)
+    assert calls == [] and status == "refused" and "غير محفوظة" in text  # the runner never ran
+    store.begin_writer(rid)  # cleared (as by a good save): the same call now reaches the runner
+    (text, status), calls = _call(_spec(side), rid)
+    assert calls == [f"mcp:f4.{side}"]
+
+
+@pytest.mark.parametrize("side", ["read", "compute"])
+def test_read_and_compute_tools_are_not_blocked_by_an_unsaved_state(side, db, tools_dir):
+    rid = "f4m3unsaved2"
+    store.begin_writer(rid)
+    store.mark_unsaved(rid)
+    (_, status), calls = _call(_spec(side), rid)
+    assert calls == [f"mcp:f4.{side}"] and status != "refused"
+    store.begin_writer(rid)
+
+
+def test_a_failed_save_blocks_effects_at_once_and_a_good_save_unblocks(db, tools_dir):
+    rid = "f4m3saves001"
+    row = {"id": rid, "goal": "g", "status": "running", "result": "", "agents_spawned": 0}
+    store.begin_writer(rid)
+    assert asyncio.run(store.save(row)) is True and store.effects_blocked(rid) == ""
+    db.write_status = 503
+    assert asyncio.run(store.save(row)) is False
+    assert store.effects_blocked(rid)  # the FIRST failed save blocks: not after FAIL_LIMIT
+    (_, status), calls = _call(_spec("message"), rid)
+    assert calls == [] and status == "refused"
+    db.write_status = 201
+    assert asyncio.run(store.save(row)) is True and store.effects_blocked(rid) == ""
+    (_, status), calls = _call(_spec("message"), rid)
+    assert calls == ["mcp:f4.message"]
+
+
+def test_a_conflicted_run_stays_blocked_and_never_writes_again(db, tools_dir):
+    rid = "f4m3confl001"
+    row = {"id": rid, "goal": "g", "status": "running", "result": "", "agents_spawned": 0}
+    store.begin_writer(rid)
+    assert asyncio.run(store.save(row)) is True
+    db.rows[rid]["data"]["rev"] = 99  # another writer moved the stored rev on
+    assert asyncio.run(store.save(row)) is False and rid in store.conflicted()
+    n = len(db.writes)
+    assert asyncio.run(store.save(row)) is False and len(db.writes) == n  # no request overwrites the newer state
+    assert "another writer" in store.effects_blocked(rid)
+    (_, status), calls = _call(_spec("write_external"), rid)
+    assert calls == [] and status == "refused"
+    store.begin_writer(rid)
+
+
+def test_ephemeral_test_mode_is_not_blocked_and_production_cannot_reach_it(monkeypatch):
+    """The test-only ephemeral mode (no store) tolerates failed saves as before; with a store configured it never
+    applies, so an unsaved durable run is always blocked."""
+    rid = "f4m3ephem001"
+    store.mark_unsaved(rid)
+    if store.mode() == "ephemeral":
+        assert store.effects_blocked(rid) == ""
+    monkeypatch.setattr(store, "enabled", lambda: True)
+    assert store.mode() == "supabase" and store.effects_blocked(rid)

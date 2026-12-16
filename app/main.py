@@ -517,9 +517,13 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
         try:
             ok = await store.save({**run.full(), "owner": run.owner, "heartbeat_at": time.time()})
         except Exception:  # noqa: BLE001  a save that raised is a failed save, never a silent success
+            store.mark_unsaved(run.id)
             ok = False
         fails[0] = 0 if ok else fails[0] + 1
-        if durable and not ok and not final and fails[0] >= store.FAIL_LIMIT and run.status == "running":
+        # Between a failed save and the next good one, external side effects of this run are refused at the tool
+        # contract (store.effects_blocked, review 580-M3); a run that lost its row to another writer stops at once.
+        if durable and not ok and not final and run.status == "running" and (
+                fails[0] >= store.FAIL_LIMIT or run.id in store.conflicted()):
             await suspend()
         return ok
 
@@ -528,6 +532,9 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
         working on a state nobody can recover. Explicit reason; never shown as finished."""
         why = (f"durable store unavailable: {fails[0]} consecutive saves failed "
                f"({store.STATE.get('last_write_error') or 'unknown'}); suspended, resumable from the last saved state")
+        if run.id in store.conflicted():
+            why = ("stale writer: another writer saved this run since this process last did "
+                   f"({store.STATE.get('last_conflict') or 'unknown'}); stopped here without overwriting it")
         run.set_status("interrupted", why)
         await run.emit("run_suspended", {"reason": "persistence_failed", "failures": fails[0],
                                          "error": store.STATE.get("last_write_error") or ""})
@@ -586,6 +593,7 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
             llm.usage.load(prior.get("usage"))
         beat = None
         try:
+            store.begin_writer(run.id)  # this launch reads the stored rev before its first write (580-M2)
             saved = await first_save() if durable else await persist()  # in history (detectable as interrupted) at once
             if durable and not saved:  # fail closed: a run that cannot be recorded does not execute anything
                 run.saved = False

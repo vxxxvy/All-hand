@@ -70,9 +70,11 @@ def _own_run_effects(tmp_path, monkeypatch):
     monkeypatch.setenv("AGOS_EFFECTS_PATH", str(tmp_path / "effects" / "run_effects.sqlite3"))
     effects.reset()
     store._CLAIMS.clear()
+    store.reset_writers()
     yield
     effects.reset()
     store._CLAIMS.clear()
+    store.reset_writers()
 
 
 @pytest.fixture(autouse=True)

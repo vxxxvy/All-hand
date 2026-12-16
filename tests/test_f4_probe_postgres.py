@@ -154,7 +154,8 @@ def test_probe_row_holds_exactly_the_documented_non_sensitive_fields(use_pg):
     assert len(rows) == 1
     row = rows[0]
     assert sorted(row) == sorted(PROBE_COLS)  # every column of public.runs, nothing else exists
-    assert row["id"] == "_agos_ready_probe" and row["goal"] == "readiness probe" and row["status"] == "probe"
+    assert re.fullmatch(r"_agos_ready_probe_[0-9a-f]{16}", row["id"]) and row["id"] == store.PROBE_ID  # per instance
+    assert row["goal"] == "readiness probe" and row["status"] == "probe"
     assert row["result"] == "" and row["agents_spawned"] == 0 and row["created_at"]
     data = row["data"]
     assert sorted(data) == sorted(store.PROBE_DATA_KEYS) == ["at", "id", "nonce", "status"]

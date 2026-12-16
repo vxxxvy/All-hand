@@ -585,7 +585,12 @@ async def run(spec, args, runner) -> str:
         USAGE_STATE["last_error"] = why
         return done("refused", f"{ERROR_MARK}: سجل استخدام الأدوات غير قابل للكتابة الآن ({why})، فلم تُنفَّذ الأداة "
                     f"{spec.name} (لا تنفيذ دون سجل). أكمل دونها واذكر ذلك.", error=f"usage log: {why}")
-    from . import effects  # noqa: PLC0415
+    from . import effects, store  # noqa: PLC0415
+    blocked = store.effects_blocked(run_id) if getattr(spec, "side_effect", "") in effects.GUARDED else ""
+    if blocked:  # review 580-M3: no external action on a run state that is not durably saved (fail closed)
+        return done("refused", f"{ERROR_MARK}: لم يُنفَّذ الإجراء الخارجي {spec.name}: حالة المهمة غير محفوظة في المخزن الدائم الآن "
+                    f"({blocked})، ولا يُنفَّذ أثر خارجي على حالة لا يمكن استعادتها. أكمل دونه واذكر ذلك.",
+                    error=f"run state: {blocked}")
     led = None
     if effects.guarded(spec):  # an external action inside a run chain: at most once across resumes (app/effects.py)
         try:
