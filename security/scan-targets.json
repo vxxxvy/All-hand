@@ -12,7 +12,7 @@
       "ref": "golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
       "roles": ["base"],
       "consumers": ["deploy/offsite/Dockerfile"],
-      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto; only the age binaries are copied"
+      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied"
     },
     {
       "ref": "alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
@@ -39,7 +39,7 @@
       "why": "CI-only sandbox KMS (dev mode) for the key-authority tests"
     },
     {
-      "ref": "pgsty/silo:RELEASE.2026-12-07T07-00-00Z-distroless@sha256:f9785ef1b41589d4fb2363e4d2a1923c4349006b1cdcc842365374d64fdbfb3a",
+      "ref": "pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb",
       "roles": ["direct"],
       "consumers": ["tests/integration/offsite_roundtrip.sh"],
       "why": "S3 endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan (BASELINE 5.1)"

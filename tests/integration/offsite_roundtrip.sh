@@ -11,7 +11,7 @@ DOCKER="${DOCKER:-docker}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
-MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-07T07-00-00Z-distroless@sha256:f9785ef1b41589d4fb2363e4d2a1923c4349006b1cdcc842365374d64fdbfb3a}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
+MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
 PG_IMAGE=pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
