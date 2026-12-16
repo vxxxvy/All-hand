@@ -780,6 +780,11 @@ async def call(name: str, args, allowed) -> str:
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
                                  "detail": "unknown" if spec is None else "role", "attempts": 0})
         return _refused(name, allowed)
+    if name in OWNER_ACTION_TOOLS:  # the owner's actions run only through run_owner_action, whatever `allowed` says
+        audit("refused_owner_action", name, "agent", "via_call", None)
+        tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
+                                 "detail": "owner_action", "attempts": 0})
+        return _refused(name, allowed)
     eff = effective(spec)
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, "agent", "", args if isinstance(args, (dict, str)) else None)
@@ -970,6 +975,10 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     if not spec:
         audit("approval_failed", name, req.get("decided_by", ""), "tool_gone", args, run_id=req.get("run_id", ""))
         return False, {"error": "الأداة لم تعد مسجّلة."}
+    if name in OWNER_ACTION_TOOLS:  # never as a tool.call: the owner's actions run only through run_owner_action
+        audit("refused_owner_action", name, req.get("decided_by", ""), "via_tool_call", None,
+              run_id=req.get("run_id", ""))
+        return False, {"error": "هذه الأداة إجراء مالك ولا تُشغَّل كطلب تشغيل أداة؛ لم يُنفَّذ شيء."}
     if approvals.args_sha(args) != p.get("args_sha"):
         audit("approval_failed", name, req.get("decided_by", ""), "args_mismatch", args, run_id=req.get("run_id", ""))
         return False, {"error": "المدخلات المخزنة لا تطابق بصمتها؛ لم يُنفَّذ شيء."}

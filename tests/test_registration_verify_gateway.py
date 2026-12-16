@@ -59,6 +59,11 @@ def test_the_builtin_and_its_entries_refuse_outside_the_registry(env):  # noqa: 
     assert run(tools.call_builtin(TOOL, args)).startswith(tool_contract.ERROR_MARK)  # no gateway admission
     assert run(reg.execute(reg.get(TOOL), args)).startswith(tool_contract.ERROR_MARK)  # no contract run
     assert run(reg.run_owner_action(reg.get(TOOL), args)).startswith(tool_contract.ERROR_MARK)  # not app/admin.py
+    out = run(reg.call(TOOL, args, allowed=set(reg.all_tools())))  # even "allowed": no role path executes it
+    assert not out.startswith("{") and out.startswith("خطأ")
+    ok, res = run(reg.execute_approved({"id": "req_abcdef12", "decided_by": "owner", "payload": {
+        "tool": TOOL, "args": args, "args_sha": __import__("app.approvals").approvals.args_sha(args)}}))
+    assert ok is False and "لم يُنفَّذ شيء" in res["error"]  # never as an approved tool.call either
     assert len(w.renders) == n and operations.get(op["id"])["status"] == "owner_reported"
     assert int(operations.get(op["id"])["data"].get("verify_attempts") or 0) == 0
 
