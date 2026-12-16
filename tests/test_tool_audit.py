@@ -16,7 +16,8 @@ run = asyncio.run
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Builtins no role has: owner-only actions run by the owner's own authenticated request (app/admin.py), through
 # tool_contract.run with tool_registry.execute and the effects ledger. Each must have that caller.
-OWNER_INTERNAL = {"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail"}
+OWNER_INTERNAL = {"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+                  "approved_session_read", "approved_account_register", "approved_tool_promote", "approved_whatsapp_send"}
 
 
 def _mcp(side="read", tier="approval"):
@@ -54,8 +55,10 @@ def test_every_role_tool_is_registered_and_every_tool_is_reachable():
     unreachable = {n for n, s in b.items() if not s.roles}
     assert unreachable == OWNER_INTERNAL
     admin = (ROOT / "app" / "admin.py").read_text(encoding="utf-8")
-    for n in OWNER_INTERNAL:
-        assert f'"{n}"' in admin and "tool_registry.execute" in admin
+    from app import approvals
+    for n in OWNER_INTERNAL:  # the approved-request builtins are named by their kind (approvals.GATEWAY_TOOLS)
+        assert (f'"{n}"' in admin or n in approvals.GATEWAY_TOOLS.values()) and "tool_registry.execute" in admin
+    assert "approvals.GATEWAY_TOOLS" in admin and "run_owner_action" in admin
 
 
 # ------------------------------------------------------------------ schema
@@ -180,7 +183,9 @@ def test_mcp_tools_with_effects_are_ledgered_too():
 IMPL_REFS = {"fetch_raw", "fetch_raw_httpx", "read_url", "search_results", "world_bank", "web_search", "fetch_url",
              "research_sources", "call_builtin", "run_python", "run_shell", "calculate", "write_file", "read_file",
              "ask_owner", "request_email", "read_with_session", "_browser_handoff", "_account_register", "_toolsmith",
-             "_owner_mail_self_test", "_approved_mail_send", "_monitor_alert_mail"}
+             "_owner_mail_self_test", "_approved_mail_send", "_monitor_alert_mail", "_approved_request",
+             "_approved_session_read", "_approved_account_register", "_approved_tool_promote",
+             "_approved_whatsapp_send"}
 TOOL_MODULES = {"app/tools.py", "app/tool_registry.py"}
 
 

@@ -1087,6 +1087,29 @@ async def _monitor_alert_mail(spec) -> str:
     return await admin.monitor_alert_mail(spec if isinstance(spec, dict) else {})
 
 
+async def _approved_request(kind: str, spec) -> str:
+    """Builtins behind the approved AGOS Requests of app/admin.py _gateway_run (only it reaches them, through the
+    registry, the contract and the effects ledger). Returns the receipt as JSON text, or an error text."""
+    from . import admin
+    return await admin.approved_request_effect(kind, spec if isinstance(spec, dict) else {})
+
+
+async def _approved_session_read(spec) -> str:
+    return await _approved_request("browser.session_read", spec)
+
+
+async def _approved_account_register(spec) -> str:
+    return await _approved_request("account.register", spec)
+
+
+async def _approved_tool_promote(spec) -> str:
+    return await _approved_request("tool.promote", spec)
+
+
+async def _approved_whatsapp_send(spec) -> str:
+    return await _approved_request("whatsapp.send", spec)
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1124,6 +1147,14 @@ TOOLS = {
                            "desc": "إرسال بريد وافق عليه المالك في «طلبات AGOS»، عبر سجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "monitor_alert_mail": {"fn": _monitor_alert_mail, "arg": "spec",
                            "desc": "تنبيه المراقبة بالبريد إلى حساب المالك نفسه، عبر سجل الآثار. داخلي؛ لا يُعرض على الوكلاء."},
+    "approved_session_read": {"fn": _approved_session_read, "arg": "spec",
+                              "desc": "قراءة بجلسة متصفح وافق عليها المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "approved_account_register": {"fn": _approved_account_register, "arg": "spec",
+                                  "desc": "تنفيذ تسجيل حساب وافق عليه المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "approved_tool_promote": {"fn": _approved_tool_promote, "arg": "spec",
+                              "desc": "ترقية أداة مولّدة وافق عليها المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "approved_whatsapp_send": {"fn": _approved_whatsapp_send, "arg": "spec",
+                               "desc": "إرسال رسالة واتساب وافق عليها المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1399,7 +1430,8 @@ async def call_builtin(name: str, args) -> str:
     if name == "request_email":
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
     if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send",
-                "monitor_alert_mail"):
+                "monitor_alert_mail", "approved_session_read", "approved_account_register", "approved_tool_promote",
+                "approved_whatsapp_send"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:

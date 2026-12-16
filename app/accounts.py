@@ -875,8 +875,10 @@ async def execute_registration(req: dict, actor: str) -> dict:
     - AccountError: evidence that nothing (more) was done: the policy changed, the operation is failed/revoked, the
       hand-off was refused (its account record and password are revoked) → the request is failed;
     - RegistrationInDoubt: a step started before and its effect is unknown, or a step stopped with an unexpected
-      error → the operation and the request are in_doubt, nothing is repeated."""
-    from . import browser_sessions as bs, operations  # noqa: PLC0415
+      error → the operation and the request are in_doubt, nothing is repeated.
+    Only inside its gateway builtin (approvals.require_gateway): called directly it refuses and does nothing."""
+    from . import approvals, browser_sessions as bs, operations  # noqa: PLC0415
+    approvals.require_gateway("account.register")
     op = _reg((req.get("payload") or {}).get("op_id", ""))
     if op["status"] != "pending":  # executed before (a restored requests file, a second request): report its state
         outcome, ev = registration_outcome(op["id"])

@@ -43,6 +43,10 @@
 | owner_mail_self_test | approval (أصلي) | message | — (المالك) | 40 | لا / 1 | 3/1000/4000 | text_not_error | نعم | Gmail API |
 | approved_mail_send | approval (أصلي) | message | — (المالك) | 140 | لا / 1 | 3/1000/8000 | text_not_error | نعم | Gmail API |
 | monitor_alert_mail | approval (أصلي) | message | — (المالك) | 40 | لا / 1 | 3/6000/4000 | text_not_error | نعم | Gmail API |
+| approved_session_read | approval (أصلي) | read | — (المالك) | 180 | لا / 1 | 3/1000/8000 | text_not_error | — (قراءة) | browser.session_read عبر admin._gateway_run |
+| approved_account_register | approval (أصلي) | write_external | — (المالك) | 180 | لا / 1 | 3/1000/8000 | text_not_error | نعم | account.register عبر admin._gateway_run |
+| approved_tool_promote | approval (أصلي) | write_external | — (المالك) | 60 | لا / 1 | 3/1000/8000 | text_not_error | نعم | tool.promote عبر admin._gateway_run |
+| approved_whatsapp_send | approval (أصلي) | message | — (المالك) | 60 | لا / 1 | 3/1000/8000 | text_not_error | نعم | whatsapp.send عبر admin._gateway_run |
 | mcp:‹server›.‹tool› | approval افتراضيًا؛ message/money لا تصبح auto | حسب الخادم مع حد أدنى بالاسم | حسب سياسة المالك | TIMEOUT_S+15 | لا / 1 | 20/100000/20000 | text_not_error (نص خارجي غير موثوق) | للأثر الخارجي | خادم خارجي |
 | gen:‹name› | بعد موافقة المالك على البصمة | compute | حسب الاعتماد | 90 | لا / 1 | 20/50000/20000 | text_not_error | — | عزل Docker، وتُعاد مقارنة sha256 مع كل تشغيل |
 

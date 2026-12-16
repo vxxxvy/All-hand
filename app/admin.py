@@ -921,6 +921,11 @@ EXEC_LEASE_MARGIN = 60.0
 def exec_budget(r: dict) -> float:
     """Seconds a claimed request may execute. tool.call: its contract's whole run (every attempt, the backoffs, and a
     margin) so the contract's own timeout (which records the ledger slot first) always fires before this one."""
+    if r.get("kind") in approvals.GATEWAY_TOOLS:  # the builtin's contract timeout (recorded in the ledger) fires first
+        from . import tool_contract, tool_registry
+        spec = tool_registry.get(approvals.GATEWAY_TOOLS[r["kind"]])
+        if spec is not None:
+            return float(tool_contract.contract_of(spec).timeout_s) + 30.0
     if r.get("kind") == "tool.call":
         from . import tool_contract, tool_registry
         spec = tool_registry.get(r["payload"].get("tool", ""))
@@ -985,10 +990,11 @@ IN_DOUBT_ACTION_AR = ("لا يُعرف إن كان الإجراء قد نُفّ�
 
 
 async def _run_kind(r: dict, actor: str) -> dict:
+    """Every executing kind runs through the tool registry, its contract and the effects ledger; none has a direct
+    path: tool.call → tool_registry.execute_approved; the kinds of approvals.GATEWAY_TOOLS → _gateway_run (their
+    owner-action builtin through tool_registry.run_owner_action). mail.send never reaches here (_execute_mail_request,
+    approved_mail_send)."""
     kind = r["kind"]
-    if kind == "browser.session_read":  # one read-only render with the owner's authorized session
-        from . import browser_sessions
-        return await browser_sessions.execute_request(r, actor)
     if kind == "tool.call":  # the stored arguments, once (claim() is the once), through the contract and ledger
         from . import tool_registry
         ok, out = await tool_registry.execute_approved(r)
@@ -996,31 +1002,152 @@ async def _run_kind(r: dict, actor: str) -> dict:
             return out
         extra = {k: out[k] for k in ("tool", "status", "effect_key") if out.get(k)}
         raise _Outcome(out.get("error") or "تعذّر التنفيذ.", out.get("outcome") == "in_doubt", **extra)
-    if kind == "account.register":  # owner-assisted signup: account record + hand-off, never auto-filled
-        from . import accounts
-        try:
-            return await accounts.execute_registration(r, actor)
-        except accounts.RegistrationInDoubt as e:  # the operation is in_doubt too: the same story in both records
-            raise _Outcome(accounts.ERR_AR.get(str(e), str(e)), True, unclear_answer=str(e),
-                           op_id=(r.get("payload") or {}).get("op_id", "")) from None
-        except accounts.AccountError as e:
-            raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
-    if kind == "tool.promote":  # sha256 re-checked; any change cancels the approval
-        from . import toolsmith
-        try:
-            return toolsmith.promote(r, actor)
-        except toolsmith.ToolsmithError as e:
-            raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
-                                if str(e) == "hash_mismatch" else str(e)) from e
-    if kind == "whatsapp.send":
-        from . import whatsapp
-        try:
-            return await whatsapp.execute(r)
-        except whatsapp.WhatsAppUnclear as e:  # it may have been sent: never "failed", never resent
-            raise _Outcome(str(e), True, unclear_answer=str(e)[:200], sent="unknown") from None
-        except whatsapp.WhatsAppError as e:
-            raise _Outcome(whatsapp.ERR_AR.get(str(e), str(e)), False, sent=False) from None
+    if kind in approvals.GATEWAY_TOOLS:
+        return await _gateway_run(r, actor)
     raise HTTPException(400, "نوع طلب غير مدعوم.")  # pragma: no cover - KINDS is closed
+
+
+# ------------------------------------------------------------------ the approved-request gateway
+# browser.session_read, account.register, tool.promote and whatsapp.send: each executes only as its owner-action
+# builtin (approvals.GATEWAY_TOOLS) through tool_registry.run_owner_action → tool_contract.run (schema, per-run
+# limit, durable usage line, timeout) → the effects ledger under gateway_effect_key(request id, kind). A guarded
+# builtin (message / write_external) records its intent before acting: a request restored and approved again, or a
+# retry after a stop, is replayed from the ledger (done) or held for the owner (started / unknown), never repeated.
+GATEWAY_TASK = "approved_request"
+# The detail of the outcome of one gateway execution (the contract reduces an exception to a generic text).
+GATEWAY_OUTCOME: contextvars.ContextVar[dict | None] = contextvars.ContextVar("agos_gateway_outcome", default=None)
+
+
+def gateway_chain(req_id: str, kind: str) -> str:
+    """The effects-ledger chain of an approved request: from its kind and id only (never the attempt)."""
+    return "approved-request:" + hashlib.sha256(f"agos-approved-request-v1|{kind}|{req_id}".encode()).hexdigest()[:40]
+
+
+def gateway_effect_key(req_id: str, kind: str) -> str:
+    from . import effects
+    return effects.key(gateway_chain(req_id, kind), GATEWAY_TASK, approvals.GATEWAY_TOOLS[kind], 1)
+
+
+async def _gateway_run(r: dict, actor: str) -> dict:
+    """One claimed, executing request of a GATEWAY_TOOLS kind, through its builtin. Raises like the executors did:
+    HTTPException (a definite refusal: failed), _Outcome (failed or in_doubt with its detail)."""
+    from . import effects, receipts, tool_contract, tool_registry
+    req_id, kind = r["id"], r["kind"]
+    tool = approvals.GATEWAY_TOOLS[kind]
+    spec = tool_registry.get(tool)
+    eff = tool_registry.effective(spec) if spec else None
+    if eff is None or eff.tier == "forbidden":  # decided before anything ran
+        raise HTTPException(409, f"أداة تنفيذ هذا الطلب ({tool}) محظورة بقرار المالك؛ لم يُنفَّذ شيء.")
+    chain, k = gateway_chain(req_id, kind), gateway_effect_key(req_id, kind)
+    box: dict = {"actor": actor}
+    toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(GATEWAY_TASK),
+            approvals.RUN_ID.set(chain), tool_contract.LAST_STATUS.set(""), GATEWAY_OUTCOME.set(box))
+    try:
+        text = await tool_registry.run_owner_action(eff, {"request_id": req_id,
+                                                          "payload_sha": approvals.args_sha(r.get("payload"))})
+        status = tool_contract.LAST_STATUS.get()
+    finally:
+        for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS,
+                           GATEWAY_OUTCOME), toks):
+            var.reset(t)
+    tool_registry.audit("approved_request", tool, actor, status or "error", run_id=chain)
+    guarded = eff.side_effect in effects.GUARDED
+    if status in ("ok", "replayed"):
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict) or rec.get("request_id") != req_id or rec.get("kind") != kind:
+            raise _Outcome("the recorded receipt is not this request's", True, effect_key=k, status=status)
+        out = rec.get("result") if isinstance(rec.get("result"), dict) else {"result": rec.get("result")}
+        return {**out, "effect_key": k, **({"replayed": True} if status == "replayed" else {})}
+    if status in ("refused", "invalid_input", "limit"):  # the contract never ran the builtin: nothing was done
+        raise _Outcome(text[:300], False, 503 if status == "refused" else 502, status=status, executed=False)
+    exc = box.get("raise")
+    if status == "error" and isinstance(exc, (HTTPException, _Outcome)):  # the executor's own answer
+        if isinstance(exc, _Outcome) and exc.unknown:
+            exc.extra.setdefault("effect_key", k)
+        raise exc
+    # timeout, in_doubt, held, replay_conflict or an unexpected error: whatever the executor did is not known
+    if guarded or approvals.crash_effect(r) == "possible":
+        raise _Outcome(f"ledger: {status or 'error'}", True, effect_key=k, status=status or "error",
+                       unclear_answer=status or "error")
+    raise _Outcome(f"{status or 'error'} (read-only: nothing outside AGOS changed)", False, status=status or "error",
+                   external_effect=False)
+
+
+async def _exec_session_read(r: dict, actor: str) -> dict:  # one read-only render with the owner's session
+    from . import browser_sessions
+    return await browser_sessions.execute_request(r, actor)
+
+
+async def _exec_account_register(r: dict, actor: str) -> dict:  # account record + hand-off, never auto-filled
+    from . import accounts
+    try:
+        return await accounts.execute_registration(r, actor)
+    except accounts.RegistrationInDoubt as e:  # the operation is in_doubt too: the same story in both records
+        raise _Outcome(accounts.ERR_AR.get(str(e), str(e)), True, unclear_answer=str(e),
+                       op_id=(r.get("payload") or {}).get("op_id", "")) from None
+    except accounts.AccountError as e:
+        raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
+
+
+async def _exec_tool_promote(r: dict, actor: str) -> dict:  # sha256 re-checked; any change cancels the approval
+    from . import toolsmith
+    try:
+        return toolsmith.promote(r, actor)
+    except toolsmith.ToolsmithError as e:
+        raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
+                            if str(e) == "hash_mismatch" else str(e)) from e
+
+
+async def _exec_whatsapp_send(r: dict, actor: str) -> dict:
+    from . import whatsapp
+    try:
+        return await whatsapp.execute(r)
+    except whatsapp.WhatsAppUnclear as e:  # it may have been sent: never "failed", never resent
+        raise _Outcome(str(e), True, unclear_answer=str(e)[:200], sent="unknown") from None
+    except whatsapp.WhatsAppError as e:
+        raise _Outcome(whatsapp.ERR_AR.get(str(e), str(e)), False, sent=False) from None
+
+
+_GATEWAY_EXEC = {"browser.session_read": _exec_session_read, "account.register": _exec_account_register,
+                 "tool.promote": _exec_tool_promote, "whatsapp.send": _exec_whatsapp_send}
+
+
+async def approved_request_effect(kind: str, spec: dict) -> str:
+    """The builtins of approvals.GATEWAY_TOOLS (app/tools.py): reached only from _gateway_run, through tool_registry
+    and tool_contract.run, i.e. after the effects ledger recorded the intent of a guarded kind. Runs the STORED
+    payload of the executing request `spec.request_id` once (its executor checks approvals.require_gateway) and
+    returns a receipt (JSON). An error text: evidence that nothing was done (wrong request/state/hash, a definite
+    refusal). Raises (contract: unknown → in_doubt) when the executor's effect is unknown."""
+    from . import effects
+    box = GATEWAY_OUTCOME.get()
+    box = box if box is not None else {}
+    req_id, want = str(spec.get("request_id") or ""), str(spec.get("payload_sha") or "")
+
+    def failed(err: str) -> str:
+        return f"خطأ: {err} لم يُنفَّذ شيء."
+    r = approvals.get(req_id)
+    if not r or r.get("kind") != kind or r.get("status") != "executing" or kind not in _GATEWAY_EXEC:
+        box["raise"] = HTTPException(409, "الطلب ليس قيد التنفيذ؛ لم يُنفَّذ شيء.")
+        return failed("الطلب ليس قيد التنفيذ.")
+    if approvals.args_sha(r.get("payload")) != want:
+        box["raise"] = HTTPException(409, "محتوى الطلب تغيّر بعد الموافقة؛ لم يُنفَّذ شيء.")
+        return failed("محتوى الطلب تغيّر بعد الموافقة.")
+    try:
+        out = await _GATEWAY_EXEC[kind](r, box.get("actor") or r.get("decided_by") or "owner")
+    except HTTPException as e:  # the executor's definite refusal (checked before it acted)
+        box["raise"] = e
+        return failed(str(e.detail)[:300])
+    except _Outcome as o:
+        box["raise"] = o
+        if o.unknown:  # the contract records the ledger slot as unknown: never repeated
+            raise
+        return failed(o.why[:300])
+    act = effects.ACTIVE.get() or ("", "")
+    return json.dumps({"schema": "agos-approved-request-v1", "request_id": req_id, "kind": kind, "effect_key": act[0],
+                       "result": out}, ensure_ascii=False, sort_keys=True, default=str)
 
 
 def request_message_id(req_id: str) -> str:

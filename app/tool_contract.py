@@ -224,6 +224,18 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  auth={"kind": "owner_standing", "names": ["Google account in the vault (self-addressed only)"]},
                  output={"type": "text", "verifier": "text_not_error",
                          "note": "receipt: alert_id, effect_key, Message-ID, accepted or confirmed"})),
+    # the approved AGOS Requests run by app/admin.py _gateway_run (browser.session_read, account.register,
+    # tool.promote, whatsapp.send): the stored payload of one executing request, by id and payload hash, through the
+    # effects ledger under a key derived from the request id; never retried, never offered to an agent
+    **{name: ({"type": "object", "required": ["request_id", "payload_sha"], "properties": {
+        "request_id": {"type": "string", "pattern": r"^[A-Za-z0-9_.-]{6,120}$"},
+        "payload_sha": {"type": "string", "pattern": r"^[0-9a-f]{64}$"}}},
+        Contract("1", timeout_s=t, idempotent=False, limits=Limits(1_000, 8_000, 3),
+                 auth={"kind": "owner_approval", "names": ["owner approval (AGOS Requests)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: request_id, kind, effect_key, the executor's result"}))
+       for name, t in (("approved_session_read", 180), ("approved_account_register", 180),
+                       ("approved_tool_promote", 60), ("approved_whatsapp_send", 60))},
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},

@@ -316,14 +316,23 @@ BUILTIN_POLICY = {
     # the owner's standing decision when he connected it (native), no role has it; runs only through
     # tool_contract.run and the effects ledger under a key derived from the alert id
     "monitor_alert_mail": ("message", "approval"),
+    # the approved AGOS Requests other than mail.send / tool.call (app/admin.py _gateway_run): the owner's approval is
+    # the approval (native), no role has them; each runs only through tool_contract.run and the effects ledger under
+    # a key derived from the request id, and its executor refuses outside this builtin (approvals.require_gateway)
+    "approved_session_read": ("read", "approval"),
+    "approved_account_register": ("write_external", "approval"),
+    "approved_tool_promote": ("write_external", "approval"),
+    "approved_whatsapp_send": ("message", "approval"),
 }
 # Declared external effects that do NOT yet go through the effects ledger. Listed in the tools page/manifest and every
 # use is audited (event unledgered_send); admin.gmail_send refuses any send that is neither in a ledger slot nor here.
 UNLEDGERED_EFFECTS: dict[str, dict] = {}  # empty since roadmap 1.7: monitor alerts run through the ledger
+APPROVED_REQUEST_TOOLS = ("approved_session_read", "approved_account_register", "approved_tool_promote",
+                          "approved_whatsapp_send")
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
-                   "approved_mail_send", "monitor_alert_mail")
+                   "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS)
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
-                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS,
     "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days",
     "slugify", "word_count", "reverse_string", "palindrome_check", "anagram_check", "base64_encode", "base64_decode", "hex_encode", "hex_decode", "url_encode", "url_decode", "json_validate", "json_pretty", "csv_to_table", "md5_hash", "sha1_hash", "sha256_hash", "uuid_generate", "luhn_check", "isbn_check", "password_strength", "case_convert", "truncate_text", "extract_urls", "extract_emails", "levenshtein", "rot13", "caesar_cipher", "morse_encode", "morse_decode", "binary_encode", "binary_decode",
     'amount_in_words',
@@ -843,7 +852,8 @@ async def execute(spec: ToolSpec, args) -> str:
 
 # The owner's own admin actions (app/admin.py): builtins no role has, run by the owner's authenticated request through the
 # contract and the effects ledger. The only tools run_owner_action accepts, and only for app/admin.py.
-OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail"})
+OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+                                *APPROVED_REQUEST_TOOLS})
 
 
 async def _refuse_text(msg: str) -> str:

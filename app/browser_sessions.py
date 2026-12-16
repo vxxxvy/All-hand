@@ -466,7 +466,10 @@ def validate_request(payload: dict) -> dict:
 
 
 async def execute_request(r: dict, actor: str) -> dict:
-    """Called by admin.requests_approve: performs exactly the stored read, stores the text encrypted for the run."""
+    """Called by admin.requests_approve: performs exactly the stored read, stores the text encrypted for the run.
+    Only inside its gateway builtin (approvals.require_gateway): called directly it refuses and reads nothing."""
+    from . import approvals
+    approvals.require_gateway("browser.session_read")
     p = r["payload"]
     res = await use(p["session_id"], p["url"], run_id=r.get("run_id") or "", request_id=r["id"], actor=actor)
     if not res.ok:
