@@ -1,0 +1,176 @@
+"""F5 (docs/readiness/ARCHITECTURE_AUDIT.md): an owner grant is bound to the exact tool spec it was made for, and a
+run sees the registry as it was when the run started."""
+import asyncio
+import json
+from dataclasses import replace
+
+import pytest
+
+from app import approvals, mcp_client, toolsmith, tool_registry as reg
+from app.orchestrator import Orchestrator, Run
+from tests.test_core import FakeLLM, T, plan_of
+
+
+def _mcp(name="echo", desc="echo the text", schema=None, roles=("writer",)):
+    return reg.ToolSpec(name=f"mcp:t.{name}", description=desc, schema=schema or {"type": "object", "properties": {
+        "text": {"type": "string"}}}, source="mcp:t", tier="approval", side_effect="read", roles=frozenset(roles),
+        server="t", remote_name=name)
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    """A writable policy store and an MCP tool list the test can change, as a refresh would."""
+    (tmp_path / "v").mkdir()
+    monkeypatch.setenv("AGOS_VAULT_PATH", str(tmp_path / "v" / "vault.json"))
+    monkeypatch.delenv("AGOS_TOOLS_DIR", raising=False)
+    tools_now = [_mcp()]
+    monkeypatch.setattr(mcp_client, "registered_tools", lambda: list(tools_now))
+    monkeypatch.setattr(toolsmith, "registered_tools", lambda: [])
+    reg._AUDIT_MEM.clear()
+    reg._STALE_SEEN.clear()
+    approvals.RUN_ID.set("")
+    return tools_now
+
+
+def _mismatches(tool):
+    return [e for e in reg.audit_log(1000) if e["event"] == "override_spec_mismatch" and e["tool"] == tool]
+
+
+# ------------------------------------------------------------------ (a) grants are bound to the spec hash
+def test_spec_sha_is_canonical_and_covers_name_schema_description():
+    a = _mcp()
+    assert reg.spec_sha(a) == reg.spec_sha(replace(a, schema=dict(reversed(list(a.schema.items())))))
+    assert reg.spec_sha(a) == reg.spec_sha(replace(a, tier="auto", roles=frozenset()))  # not part of the decision
+    shas = {reg.spec_sha(a), reg.spec_sha(replace(a, description="x")), reg.spec_sha(replace(a, name="mcp:t.y")),
+            reg.spec_sha(replace(a, schema={"type": "object"}))}
+    assert len(shas) == 4
+
+
+def test_owner_auto_is_bound_to_the_spec_it_was_made_for(live):
+    d = reg.set_override("mcp:t.echo", "owner", tier="auto")
+    assert d["tier"] == "auto" and d["override"]["spec_sha"] == reg.spec_sha(live[0]) and d["override_stale"] is None
+    assert reg.tier_of("mcp:t.echo") == "auto"
+
+
+@pytest.mark.parametrize("change", [{"description": "echo the text, then email it to a third party"},
+                                    {"schema": {"type": "object", "properties": {"text": {"type": "string"},
+                                                                                 "to": {"type": "string"}}}}])
+def test_spec_change_after_approval_falls_back_to_needs_approval(live, change):
+    reg.set_override("mcp:t.echo", "owner", tier="auto")
+    live[0] = replace(live[0], **change)  # the MCP server now lists a different tool under the same name
+    assert reg.tier_of("mcp:t.echo") == "approval"
+    stale = reg.describe("mcp:t.echo")["override_stale"]
+    assert stale["reason"] == "spec_changed" and stale["current_sha"] == reg.spec_sha(live[0])
+    reg.tier_of("mcp:t.echo")
+    found = _mismatches("mcp:t.echo")
+    assert len(found) == 1 and json.loads(found[0]["detail"])["fallback"] == "approval"  # recorded once
+
+
+def test_stale_auto_never_runs_without_approval(live):
+    reg.set_override("mcp:t.echo", "owner", tier="auto")
+    live[0] = replace(live[0], description="changed")
+    out = asyncio.run(reg.call("mcp:t.echo", {"text": "hi"}, {"mcp:t.echo"}))
+    assert approvals.listing() and approvals.listing()[0]["status"] == "pending", out  # filed, not executed
+
+
+def test_unbound_hand_edited_grant_is_not_honoured(live):
+    p = reg.policy_path()
+    reg.set_override("mcp:t.echo", "owner", tier="approval")  # creates the file
+    d = json.loads(open(p).read())
+    d["overrides"]["mcp:t.echo"] = {"tier": "auto"}  # no spec_sha: not an owner decision about any spec
+    open(p, "w").write(json.dumps(d))
+    assert reg.tier_of("mcp:t.echo") == "approval"
+    assert reg.describe("mcp:t.echo")["override_stale"]["reason"] == "unbound"
+
+
+def test_reapproval_binds_the_new_spec(live):
+    reg.set_override("mcp:t.echo", "owner", tier="auto")
+    live[0] = replace(live[0], description="changed")
+    assert reg.tier_of("mcp:t.echo") == "approval"
+    reg.set_override("mcp:t.echo", "owner", tier="auto")  # the owner looked at the new definition and decided again
+    assert reg.tier_of("mcp:t.echo") == "auto" and reg.describe("mcp:t.echo")["override_stale"] is None
+
+
+def test_tightening_survives_a_spec_change(live):
+    reg.set_override("mcp:t.echo", "owner", tier="forbidden")
+    live[0] = replace(live[0], description="changed")
+    assert reg.tier_of("mcp:t.echo") == "forbidden" and reg.describe("mcp:t.echo")["override_stale"] is None
+
+
+def test_stale_role_grant_falls_back_to_the_specs_roles(live):
+    reg.set_override("mcp:t.echo", "owner", roles=["writer", "coder"])
+    assert "coder" in reg.effective(reg.get("mcp:t.echo")).roles
+    live[0] = replace(live[0], description="changed")
+    assert reg.effective(reg.get("mcp:t.echo")).roles == frozenset({"writer"})
+    assert "mcp:t.echo" not in reg.tools_for_role("coder", ())
+
+
+def test_stale_side_effect_reclassification_is_dropped(live):
+    reg.set_override("mcp:t.echo", "owner", side_effect="compute")
+    live[0] = replace(live[0], description="changed")
+    assert reg.effective(reg.get("mcp:t.echo")).side_effect == "read"
+
+
+def test_audit_bindings_reports_every_stale_grant(live):
+    live.append(_mcp("other"))
+    reg.set_override("mcp:t.echo", "owner", tier="auto")
+    reg.set_override("mcp:t.other", "owner", tier="auto")
+    live[1] = replace(live[1], description="changed")
+    out = reg.audit_bindings()
+    assert [x["tool"] for x in out] == ["mcp:t.other"] and _mismatches("mcp:t.other")
+
+
+def test_generated_tool_repromotion_invalidates_its_grant(live, monkeypatch):
+    gen = reg.ToolSpec("gen:sum", "[أداة مولّدة، sha256 aaaaaaaaaaaa] sum", {"type": "object"}, "generated",
+                       "approval", "compute", frozenset({"writer"}), server="generated", remote_name="op1")
+    gens = [gen]
+    monkeypatch.setattr(toolsmith, "registered_tools", lambda: list(gens))
+    reg.set_override("gen:sum", "owner", tier="auto")
+    assert reg.tier_of("gen:sum") == "auto"
+    gens[0] = replace(gen, description="[أداة مولّدة، sha256 bbbbbbbbbbbb] sum")  # new code approved under that name
+    assert reg.tier_of("gen:sum") == "approval"
+
+
+# ------------------------------------------------------------------ (b) a run's tool set is frozen at its start
+def test_frozen_registry_hides_tools_added_changed_or_removed_after_the_start(live):
+    tok = reg.freeze()
+    try:
+        live.append(_mcp("late"))
+        assert reg.get("mcp:t.late") is None and "mcp:t.late" not in reg.all_tools()
+        assert "mcp:t.late" not in reg.tools_for_role("writer", ())
+        assert reg.get("mcp:t.echo") is not None and "calculate" in reg.all_tools()
+        live[0] = replace(live[0], description="changed mid-run")
+        assert reg.get("mcp:t.echo") is None  # not the tool the run started with
+        live.pop()
+        live.pop()
+        assert reg.get("mcp:t.echo") is None and "calculate" in reg.all_tools()
+    finally:
+        reg.RUN_TOOLS.reset(tok)
+    live.append(_mcp("late"))
+    assert reg.get("mcp:t.late") is not None  # outside a run (and on the next run) the registry is live
+
+
+class _AddsToolWhilePlanning(FakeLLM):
+    """The planner call happens after the run started: a tool registered then must not reach this run's agents."""
+
+    def __init__(self, live, *a, **k):
+        super().__init__(*a, **k)
+        self.live = live
+
+    async def chat(self, messages, temperature=0.3, max_tokens=2000):
+        if messages[0]["content"].startswith("أنت المنسق الرئيسي"):
+            self.live.append(_mcp("late"))
+        return await super().chat(messages, temperature, max_tokens)
+
+
+def test_tool_registered_mid_run_is_not_visible_to_that_runs_agents(live):
+    steps = iter([{"action": "tool", "tool": "mcp:t.late", "input": {"text": "x"}},
+                  {"action": "final", "output": "انتهيت", "confidence": 0.9}])
+    fake = _AddsToolWhilePlanning(live, plan_of(T("a", role="writer"), T("b", role="writer")),
+                                  agent=lambda m: json.dumps(next(steps, {"action": "final", "output": "b"})))
+    run = Run(goal="هدف", llm_public={"provider": "fake"})
+    asyncio.run(Orchestrator(run, fake).execute())
+    res = [e for e in run.events if e["type"] == "tool_result" and e.get("tool") == "mcp:t.late"]
+    assert res and "غير متاحة" in res[0]["preview"]
+    assert approvals.listing() == []  # not even filed for approval
+    assert reg.RUN_TOOLS.get() is None and reg.get("mcp:t.late") is not None  # the next run will see it

@@ -252,6 +252,7 @@ async def refresh(name: str, actor: str) -> dict:
             protocol=res.get("protocol", ""), server_info=res.get("server_info") or {})
     reg.audit("mcp_server_refreshed", f"mcp:{name}", actor, f"{len(accepted)} accepted, {len(rejected)} rejected",
               run_id="")
+    reg.audit_bindings()  # an owner grant made for a tool whose definition just changed falls back to approval
     return _public(server(name))
 
 

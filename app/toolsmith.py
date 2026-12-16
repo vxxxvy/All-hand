@@ -324,6 +324,7 @@ def promote(req: dict, actor: str) -> dict:
                                     "tested": d["results"], "request": req.get("id", "")})
     from . import tool_registry  # noqa: PLC0415
     tool_registry.audit("generated_promoted", PREFIX + d["name"], actor, now_sha[:16], run_id="")
+    tool_registry.audit_bindings()
     return {"tool": PREFIX + d["name"], "sha256": now_sha}
 
 

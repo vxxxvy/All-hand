@@ -16,7 +16,7 @@ from .research import evidence
 from .research import manager as research_manager
 from .research import quality_gate
 from .research import relevance as research_relevance
-from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts, store
+from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts, store, tool_registry
 from . import verification_chain as chain
 from . import report as report_mod
 from .agents import ROLES, run_agent
@@ -750,6 +750,7 @@ class Orchestrator:
     async def execute(self):
         r = self.run
         receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
+        tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later addition
         if self.ledger_broken is not None:
             await r.emit("receipts_broken", {"at": self.ledger_broken})
         try:
@@ -862,6 +863,7 @@ class Orchestrator:
                 r.saved = await self._persist_final()
             await r.emit("run_finished", {"status": r.status, "usage": r.usage, "agents_spawned": r.agents_spawned,
                                           "saved": r.saved})
+            tool_registry.RUN_TOOLS.reset(tools_tok)
 
     async def deliver(self, status: str) -> str:
         """Create the final file, store it with the run, and check it really exists before calling the run done.

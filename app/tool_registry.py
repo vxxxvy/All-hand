@@ -20,6 +20,8 @@ runs it directly under tier `approval` (`native_approval`).
 """
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import os
 import re
@@ -534,8 +536,99 @@ def audit_log(limit: int = 100) -> list[dict]:
     return list(reversed(log[-limit:]))
 
 
+# ------------------------------------------------------------------ spec pinning
+def spec_sha(spec: ToolSpec) -> str:
+    """sha256 of the canonical JSON of what an owner decision is about: the tool's name, schema and description.
+    An MCP refresh or a re-promotion that changes any of them changes this hash."""
+    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description}
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _grants(spec: ToolSpec, ov: dict) -> bool:
+    """Does this override loosen anything? A lower tier than the default (any explicit tier on an external tool,
+    whose auto needs an explicit owner decision), roles beyond the spec's, or a reclassified side effect.
+    Tightening (forbidden, a stricter tier, fewer roles) needs no binding: it is always safe to keep."""
+    tier = ov.get("tier")
+    if tier in TIERS and (TIER_RANK[tier] < TIER_RANK.get(spec.tier, 1) or (spec.is_external and tier == "auto")):
+        return True
+    if isinstance(ov.get("roles"), list) and not set(str(r) for r in ov["roles"]) <= set(spec.roles):
+        return True
+    return spec.is_mcp and ov.get("side_effect") in SIDE_EFFECTS and ov["side_effect"] != spec.side_effect
+
+
+def binding(spec: ToolSpec, ov: dict | None) -> dict | None:
+    """None when the override is bound to this exact spec (or grants nothing). Otherwise why it is not."""
+    ov = ov if isinstance(ov, dict) else {}
+    if not ov or not _grants(spec, ov):
+        return None
+    now = spec_sha(spec)
+    bound = ov.get("spec_sha")
+    if bound == now:
+        return None
+    return {"reason": "spec_changed" if bound else "unbound", "bound_sha": str(bound or "")[:64], "current_sha": now}
+
+
+_STALE_SEEN: set = set()  # (tool, current sha): each stale binding is audited once, not on every lookup
+
+
+def _note_stale(spec: ToolSpec, why: dict) -> None:
+    key = (spec.name, why["current_sha"], why["bound_sha"])
+    if key in _STALE_SEEN:
+        return
+    _STALE_SEEN.add(key)
+    audit("override_spec_mismatch", spec.name, "system",
+          json.dumps({"reason": why["reason"], "bound": why["bound_sha"][:16], "current": why["current_sha"][:16],
+                      "fallback": "approval"}), run_id="")
+
+
+def _tightened(spec: ToolSpec, ov: dict) -> dict:
+    """What survives of a stale override: only what tightens. Its grants fall back to needs-approval."""
+    out = {}
+    tier = ov.get("tier")
+    floor = spec.tier if TIER_RANK.get(spec.tier, 1) >= TIER_RANK["approval"] else "approval"
+    out["tier"] = tier if tier in TIERS and TIER_RANK[tier] > TIER_RANK[floor] else floor
+    if isinstance(ov.get("roles"), list):
+        out["roles"] = sorted(set(str(r) for r in ov["roles"]) & set(spec.roles))
+    return out
+
+
+def audit_bindings() -> list[dict]:
+    """Record every override whose grant no longer matches its tool's spec (after an MCP refresh or a promotion)."""
+    ovs, out = overrides(), []
+    for name, spec in _live_tools().items():
+        why = binding(spec, ovs.get(name))
+        if why:
+            _note_stale(spec, why)
+            out.append({"tool": name, **why})
+    return out
+
+
+# ------------------------------------------------------------------ the run's frozen tool set
+# {name: spec_sha} taken when a run starts (app/orchestrator.py). Inside a run, a tool registered after that moment
+# is not visible, and a tool whose spec changed since is not either: it appears on the next run.
+RUN_TOOLS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("agos_run_tools", default=None)
+
+
+def freeze() -> contextvars.Token:
+    return RUN_TOOLS.set({n: spec_sha(s) for n, s in _live_tools().items()})
+
+
+def frozen() -> dict | None:
+    snap = RUN_TOOLS.get()
+    return dict(snap) if snap is not None else None
+
+
 # ------------------------------------------------------------------ the registry
 def all_tools() -> dict[str, ToolSpec]:
+    live = _live_tools()
+    snap = RUN_TOOLS.get()
+    if snap is None:
+        return live
+    return {n: s for n, s in live.items() if n in snap and (not s.is_external or snap[n] == spec_sha(s))}
+
+
+def _live_tools() -> dict[str, ToolSpec]:
     out = builtins()
     from . import mcp_client, toolsmith
     for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools()]:
@@ -577,6 +670,10 @@ def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
     """The spec with the owner's override applied, and the hard rules re-checked."""
     ov = overrides().get(spec.name) if ov is None else ov
     ov = ov if isinstance(ov, dict) else {}
+    why = binding(spec, ov)
+    if why:  # the grant was made for another spec (or for none recorded): fail closed to needs-approval
+        _note_stale(spec, why)
+        ov = _tightened(spec, ov)
     tier = ov.get("tier") if ov.get("tier") in TIERS else spec.tier
     side = spec.side_effect
     if spec.is_mcp and ov.get("side_effect") in SIDE_EFFECTS and _side_ok(spec, ov["side_effect"]):
@@ -632,7 +729,7 @@ def set_override(name: str, actor: str, tier: str | None = None, side_effect: st
         raise ToolPolicyError("auto_blocked")
     if not writable():
         raise ToolPolicyError("store_unavailable")
-    cur.update(by=actor[:20], at=int(time.time()))
+    cur.update(by=actor[:20], at=int(time.time()), spec_sha=spec_sha(spec))  # the decision is about this exact spec
     with _LOCK:
         d = read_json(policy_path(), {"overrides": {}})
         d.setdefault("overrides", {})[name] = cur
@@ -679,7 +776,8 @@ def describe(name: str, spec: ToolSpec | None = None, ovs: dict | None = None) -
     return {"name": spec.name, "description": spec.description[:1000], "source": spec.source, "schema": spec.schema,
             "default_tier": spec.tier, "tier": eff.tier, "side_effect": eff.side_effect,
             "default_side_effect": spec.side_effect, "roles": sorted(eff.roles), "default_roles": sorted(spec.roles),
-            "override": ovs.get(spec.name), "allowed_tiers": allowed_tiers(spec), "native_approval": spec.native_approval,
+            "override": ovs.get(spec.name), "override_stale": binding(spec, ovs.get(spec.name)),
+            "spec_sha": spec_sha(spec), "allowed_tiers": allowed_tiers(spec), "native_approval": spec.native_approval,
             "side_effect_locked": (not spec.is_mcp) or spec.side_floor in NEVER_AUTO,
             "risk": risk_of(spec, eff), "contract": _contract_summary(spec)}
 
