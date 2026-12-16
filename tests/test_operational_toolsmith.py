@@ -11,6 +11,8 @@ from app import approvals, operations, tool_registry, toolsmith
 from app.main import app
 from ops_env import H, local_sandbox, run, setup
 
+pytestmark = pytest.mark.usefixtures("manifest_lists_external_tools")  # see tests/conftest.py
+
 SRC = '''import math
 
 

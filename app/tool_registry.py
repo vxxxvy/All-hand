@@ -634,15 +634,95 @@ def all_tools() -> dict[str, ToolSpec]:
 
 
 def _live_tools() -> dict[str, ToolSpec]:
-    out = builtins()
+    out = admitted(builtins())
     from . import mcp_client, toolsmith
     for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools()]:
         try:
             _check_new(out, spec)
         except ToolPolicyError:
             continue  # never shadows anything; skipped
-        out[spec.name] = spec
+        if admit(spec):
+            out[spec.name] = spec
     return out
+
+
+# ------------------------------------------------------------------ the permanent manifest (review 573-H1)
+# Rule 5 (a permanent tool registry): a tool exists only when the reviewed, versioned manifest in the repository
+# (app/tool_manifest.json, changed only by a pull request; CODEOWNERS review) names it with the exact spec_sha it
+# runs with. An MCP refresh or a toolsmith promotion can only PROPOSE a tool: until a reviewed PR lists it, it is
+# refused (`unlisted`), and a listed tool whose definition changed (`spec_changed`) is refused too. A missing or
+# malformed manifest admits nothing (fail closed). `scripts/tool_manifest.py` prints the entry to add.
+MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tool_manifest.json")
+MANIFEST_SCHEMA = "agos-tool-manifest-v1"
+_MANIFEST: dict = {}
+_UNLISTED: dict[str, dict] = {}  # name -> why it was refused (the newest observation), for the owner's view
+_UNLISTED_SEEN: set = set()
+
+
+def manifest() -> dict:
+    """{"version": int, "tools": {name: {"source", "spec_sha", "side_effect"}}}; empty tools when unreadable."""
+    try:
+        st = os.stat(MANIFEST_PATH)
+        key = (MANIFEST_PATH, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {"version": 0, "tools": {}, "error": "missing"}
+    if _MANIFEST.get("key") != key:
+        try:
+            with open(MANIFEST_PATH, encoding="utf-8") as f:
+                d = json.load(f)
+            ok = (isinstance(d, dict) and d.get("schema") == MANIFEST_SCHEMA and isinstance(d.get("version"), int)
+                  and isinstance(d.get("tools"), dict)
+                  and all(isinstance(v, dict) and re.fullmatch(r"[0-9a-f]{64}", str(v.get("spec_sha", "")))
+                          for v in d["tools"].values()))
+            m = {"version": d["version"], "tools": d["tools"]} if ok else {"version": 0, "tools": {}, "error": "malformed"}
+        except (OSError, ValueError):
+            m = {"version": 0, "tools": {}, "error": "malformed"}
+        _MANIFEST.clear()
+        _MANIFEST.update(key=key, m=m)
+    return _MANIFEST["m"]
+
+
+def listed(spec: ToolSpec) -> dict | None:
+    """None when the manifest lists this exact spec; otherwise why not (`unlisted` / `spec_changed` / `manifest`)."""
+    m = manifest()
+    now = spec_sha(spec)
+    if m.get("error"):
+        return {"reason": "manifest_" + m["error"], "current_sha": now}
+    e = m["tools"].get(spec.name)
+    if not isinstance(e, dict):
+        return {"reason": "unlisted", "current_sha": now}
+    if e.get("spec_sha") != now or e.get("source") != spec.source:
+        return {"reason": "spec_changed", "current_sha": now, "listed_sha": str(e.get("spec_sha", ""))[:64]}
+    return None
+
+
+def admit(spec: ToolSpec) -> bool:
+    why = listed(spec)
+    if why is None:
+        _UNLISTED.pop(spec.name, None)
+        return True
+    _UNLISTED[spec.name] = {"tool": spec.name, "source": spec.source, "side_effect": spec.side_effect, **why}
+    key = (spec.name, why["reason"], why["current_sha"])
+    if key not in _UNLISTED_SEEN:  # audited once per definition, not on every lookup
+        _UNLISTED_SEEN.add(key)
+        audit("tool_not_in_manifest", spec.name, "system", json.dumps(
+            {"reason": why["reason"], "current": why["current_sha"][:16], "manifest_version": manifest()["version"]}),
+            run_id="")
+    return False
+
+
+def admitted(specs: dict[str, ToolSpec]) -> dict[str, ToolSpec]:
+    return {n: s for n, s in specs.items() if admit(s)}
+
+
+def unlisted() -> list[dict]:
+    """The tools refused because the manifest does not list them as they are (owner view; entries for a PR)."""
+    _live_tools()
+    return [dict(v) for _, v in sorted(_UNLISTED.items())]
+
+
+def manifest_entry(spec: ToolSpec) -> dict:
+    return {"source": spec.source, "spec_sha": spec_sha(spec), "side_effect": spec.side_effect}
 
 
 def _check_new(existing: dict, spec: ToolSpec) -> None:
@@ -668,7 +748,10 @@ def get(name: str) -> ToolSpec | None:
         return None
     if name.startswith((MCP_PREFIX, GEN_PREFIX)):
         return all_tools().get(name)
-    return builtins().get(name)
+    spec = builtins().get(name)
+    if spec is None or not admit(spec):
+        return None  # a builtin the manifest does not list as it is: refused like an unknown tool
+    return spec
 
 
 def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
@@ -862,8 +945,13 @@ async def call(name: str, args, allowed) -> str:
     from . import tool_contract
     spec = get(name) if isinstance(name, str) else None
     if spec is None or name not in allowed:
+        why = _UNLISTED.get(name) if spec is None and isinstance(name, str) else None
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
-                                 "detail": "unknown" if spec is None else "role", "attempts": 0})
+                                 "detail": ("not_in_manifest:" + why["reason"]) if why else
+                                 ("unknown" if spec is None else "role"), "attempts": 0})
+        if why:
+            return (f"خطأ: الأداة '{name}' غير مسجّلة في سجل الأدوات الدائم (app/tool_manifest.json) بتعريفها الحالي؛ "
+                    "لم يُنفَّذ شيء. تسجيلها يتم بمراجعة المالك عبر طلب دمج.")
         return _refused(name, allowed)
     eff = effective(spec)
     if eff.tier == "forbidden":

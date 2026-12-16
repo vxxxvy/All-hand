@@ -112,3 +112,13 @@ def _tool_contract_isolated(monkeypatch):
     tool_contract.reset_counts()
     yield
     tool_contract.reset_counts()
+
+
+@pytest.fixture
+def manifest_lists_external_tools(monkeypatch):
+    """For tests of the layers AFTER registration (MCP protocol, grant binding, toolsmith lifecycle): their MCP and
+    generated tools count as listed in app/tool_manifest.json, as if a reviewed PR had added them. Builtins are still
+    checked against the real manifest. The manifest itself is tested without this, in tests/test_tool_manifest.py."""
+    from app import tool_registry as reg
+    orig = reg.listed
+    monkeypatch.setattr(reg, "listed", lambda spec: None if spec.is_external else orig(spec))

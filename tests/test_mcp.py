@@ -21,6 +21,8 @@ from app.main import app  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sandbox_worker"))
 import mcp_stdio  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("manifest_lists_external_tools")  # see tests/conftest.py
+
 CODE = "test-admin-code-0123456789"
 H = {"x-admin-code": CODE}
 SERVER = os.path.join(os.path.dirname(__file__), "mcp_fixtures", "server.py")

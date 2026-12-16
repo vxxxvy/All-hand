@@ -72,6 +72,26 @@ removed, or which fields changed) is written to the tool audit log (`contract_ad
 A test fails if a builtin has no contract, if any manifest entry misses one of the required fields, or if a
 non-idempotent tool is retried.
 
+## Permanent registration: the tool manifest (review 573-H1)
+
+A tool exists only if `app/tool_manifest.json` lists it with the exact `spec_sha` it runs with
+(`tool_registry.spec_sha`, which hashes name, schema, description, source, server, remote name, side effect and
+its floor, default tier, roles, native approval and arg).
+
+- **What it is.** The manifest is a versioned file in the repository (`{"schema": "agos-tool-manifest-v1", "version": N, "tools": {...}}`) and ships in the image. It changes only through a pull request, reviewed by the Code Owner.
+- **What runtime sources can do.** An MCP refresh (`mcp_client.registered_tools`) or a toolsmith promotion (`toolsmith.registered_tools`) can only propose a tool.
+- **Where the check runs.** `tool_registry._live_tools`, `get`, `all_tools` and `freeze` admit a spec only when the manifest lists it as it is. Every path goes through `get`: an agent call (`call`), a data call (`call_data`), an approved call (`execute_approved`) and a run's frozen tool set.
+- **Refusal reasons.** A tool is refused as:
+  - `unlisted`: the manifest does not name it.
+  - `spec_changed`: the manifest names it, but its definition or source has changed since review.
+  - `manifest_missing` / `manifest_malformed`: the manifest is absent or broken. Nothing is admitted, builtins included (fail closed).
+- **Audit and owner view.** Each refusal is audited once per definition (`tool_not_in_manifest`). The agent gets a message that names the manifest, and no approval is filed. `tool_registry.unlisted()` and `python scripts/tool_manifest.py --unlisted` list the refused tools with their current `spec_sha`, so they can be added in a PR.
+- **Builtins.** Builtins are listed too. `python scripts/tool_manifest.py --check` (also run by `tests/test_tool_manifest.py`) fails when a builtin's definition differs from its entry. Changing a builtin therefore requires `--write-builtins` (which bumps the version) in the same PR.
+- **Owner overrides.** An owner override (tier, roles) applies only to a registered tool. It cannot admit an unlisted one.
+- **Generated tools.** A generated tool's hashed spec carries the full sha256 of its approved code (review 573-L1), so a manifest entry pins the exact code. Execution also re-checks that sha (`toolsmith.execute`).
+- **Limitation (573-L2).** The hash covers the tool's declared metadata, not the remote server's identity or behaviour. A server that keeps the same declaration but behaves differently is not detected by the manifest.
+- **Deployment.** An existing deployment with MCP servers or promoted tools will see them refused until a reviewed PR lists them. This is intended: tools are permanent and reviewed, not added on demand.
+
 ## Owner overrides
 
 Stored in `tool_policy.json` next to the vault (`AGOS_TOOLS_DIR`, default `dirname(AGOS_VAULT_PATH)` = `/data/vault`),

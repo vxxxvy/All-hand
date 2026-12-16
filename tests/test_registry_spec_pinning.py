@@ -10,6 +10,8 @@ from app import approvals, mcp_client, toolsmith, tool_registry as reg
 from app.orchestrator import Orchestrator, Run
 from tests.test_core import FakeLLM, T, plan_of
 
+pytestmark = pytest.mark.usefixtures("manifest_lists_external_tools")  # see tests/conftest.py
+
 
 def _mcp(name="echo", desc="echo the text", schema=None, roles=("writer",)):
     return reg.ToolSpec(name=f"mcp:t.{name}", description=desc, schema=schema or {"type": "object", "properties": {
