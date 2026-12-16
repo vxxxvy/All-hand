@@ -189,20 +189,36 @@ def env(tmp_path):
 
 
 
-def _read_state_files(folder: str) -> bytes:
-    """Bytes of the state database and its WAL/SHM. The live process may checkpoint and remove the -wal between the
-    glob and the open (CI run 49743624815): a file that is gone holds no secret, so it is skipped, never ignored silently
-    for the main database."""
-    import glob
-    out = b""
-    for p in sorted(glob.glob(folder + "/telegram_state.sqlite3*")):
+def _state_snapshot(db: str) -> bytes:
+    """A consistent view of the state database for a leak check, never a glob-then-open of live files.
+
+    A connection holds a read transaction for the whole scan. While it is open SQLite neither deletes the -wal (only
+    the last connection's close does) nor resets it past this reader's mark, so a concurrent checkpoint can only copy
+    frames into the main file. Whatever the checkpoint has or has not moved yet, the secret's bytes are then in the raw
+    main file, in the raw -wal, or in the page-by-page backup of the committed state. All three are returned. A
+    missing main database raises, and a vanished -wal is never taken to mean "no secret"."""
+    import sqlite3
+    if not os.path.exists(db):
+        raise FileNotFoundError(db)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, isolation_level=None)
+    try:
+        con.execute("BEGIN")
+        con.execute("SELECT count(*) FROM sqlite_master").fetchone()  # takes the WAL read lock
+        raw = b""
+        for p in (db, db + "-wal"):
+            if os.path.exists(p):  # -wal exists while this reader is open if the database is in WAL mode
+                with open(p, "rb") as f:
+                    raw += f.read()
+        dst = sqlite3.connect(":memory:")
         try:
-            with open(p, "rb") as f:
-                out += f.read()
-        except FileNotFoundError:
-            if p.endswith(".sqlite3"):
-                raise
-    return out
+            con.backup(dst)
+            image = dst.serialize()
+        finally:
+            dst.close()
+        con.execute("COMMIT")
+    finally:
+        con.close()
+    return raw + image
 
 def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     tg = FakeTelegram()
@@ -231,7 +247,7 @@ def test_state_survives_kill_9_of_the_app_process(env, monkeypatch):
     assert _wait(lambda: any(m == "deleteMessage" for m, _ in tg.calls[n_before:]))
     assert _wait(lambda: vault.read("SUPPLIER_PORTAL_KEY", "owner", "test") == value)  # stored in the vault, not started as a task
     assert "استلمتُ المهمة" not in tg.texts()
-    state = _read_state_files(os.path.dirname(env["AGOS_VAULT_PATH"]))
+    state = _state_snapshot(os.path.join(os.path.dirname(env["AGOS_VAULT_PATH"]), "telegram_state.sqlite3"))
     assert value.encode() not in state  # not in the state database or its WAL
     assert c.update(secret, 4, "/status").status_code == 200
     assert _wait(lambda: len([1 for m, _ in tg.calls if m == "sendMessage"]) > 0 and "AGOS" in tg.texts())
@@ -503,3 +519,81 @@ def test_kill9_after_a_part_was_accepted_before_it_was_recorded_repeats_only_tha
     [o] = [r for r in _state(env, "outbox") if r["key"] == "out:long-msg"]
     assert json.loads(o["payload"])["parts_done"] == 2
     tg_state.reset()
+
+
+# ------------------------------------------------------------------ the leak check itself is checked
+def _wal_db(tmp_path, value: bytes | None):
+    import sqlite3
+    db = str(tmp_path / "telegram_state.sqlite3")
+    w = sqlite3.connect(db, isolation_level=None)
+    w.execute("PRAGMA journal_mode=WAL")
+    w.execute("PRAGMA wal_autocheckpoint=0")  # frames stay in the -wal until the test checkpoints
+    w.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v BLOB)")
+    for n in range(200):
+        w.execute("INSERT INTO kv VALUES (?, ?)", (f"k{n}", os.urandom(64)))
+    if value is not None:
+        w.execute("INSERT INTO kv VALUES ('canary', ?)", (value,))
+    return db, w
+
+
+def _checkpointing(db, stop):
+    import sqlite3
+    c = sqlite3.connect(db, isolation_level=None)
+    try:
+        while not stop.is_set():
+            for mode in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+                try:
+                    c.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+                except sqlite3.OperationalError:
+                    pass
+    finally:
+        c.close()
+
+
+def test_snapshot_finds_a_value_while_a_checkpoint_runs(tmp_path):
+    import threading
+    canary = b"canary-" + os.urandom(12).hex().encode()
+    db, w = _wal_db(tmp_path, canary)
+    assert os.path.getsize(db + "-wal") > 0  # the value starts in the -wal only
+    stop = threading.Event()
+    t = threading.Thread(target=_checkpointing, args=(db, stop), daemon=True)
+    t.start()
+    try:
+        for _ in range(60):
+            assert canary in _state_snapshot(db)  # wherever the checkpoint has moved it, it is seen
+    finally:
+        stop.set()
+        t.join(5)
+        w.close()
+    assert canary in _state_snapshot(db)  # after the last close removed the -wal: now in the main file
+
+
+def test_snapshot_has_no_value_that_was_never_written(tmp_path):
+    import threading
+    db, w = _wal_db(tmp_path, None)
+    stop = threading.Event()
+    t = threading.Thread(target=_checkpointing, args=(db, stop), daemon=True)
+    t.start()
+    try:
+        for _ in range(20):
+            assert b"canary-" not in _state_snapshot(db)
+    finally:
+        stop.set()
+        t.join(5)
+        w.close()
+
+
+def test_snapshot_refuses_a_missing_database(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        _state_snapshot(str(tmp_path / "nope.sqlite3"))
+
+
+def test_snapshot_still_sees_a_deleted_value_left_in_stale_wal_frames(tmp_path):
+    canary = b"canary-" + os.urandom(12).hex().encode()
+    db, w = _wal_db(tmp_path, canary)
+    w.execute("PRAGMA secure_delete=ON")  # the committed pages are zeroed: only stale -wal frames keep the bytes
+    w.execute("DELETE FROM kv WHERE k = 'canary'")
+    try:
+        assert canary in _state_snapshot(db)  # the leak check stays as strict as "not in the database or its WAL"
+    finally:
+        w.close()
