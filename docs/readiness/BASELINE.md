@@ -417,3 +417,55 @@ docker image inspect "$(docker inspect agos-db-1 --format '{{.Image}}')" \
 - **ما لم أفعله:** لم أغيّر أي إعداد حماية.
 
 الحالة الإجمالية: **`NOT_READY`**.
+
+## 14. التوجيه التنفيذي المستمر (2026-12-16، الجولة الرابعة)
+
+### 14.1 إعادة التحقق
+
+- main لا يزال `32c94377`، وهو نفسه في 13.1.
+- الحماية: `test` فقط (app 15368، strict، enforce_admins). عدد Rulesets = 0. لم يُدمج أي PR.
+- أسماء الـcheck-runs الفعلية هي `test` و`supply-chain` و`offsite` و`evidence-attest`، وكلها app 15368.
+
+### 14.2 gawk PMA يفشل بأمان (#567، قرار المالك 2.1)
+
+- **الرقعة:** `sandbox_worker/gawk_patches/0001-pma-fail-closed.patch`، sha256 مثبت في Dockerfile، وتغيّر `os_disable_aslr()` فقط.
+- **السلوك:** إذا رُفض `personality(ADDR_NO_RANDOMIZE)` أو فشل الـre-exec، يطبع gawk `fatal: persistent memory (GAWK_PERSIST_FILE) is not available here` ويخرج بـexit 2. الـreincarnation المزوّرة تُرفض عبر `personality(0xffffffff)`.
+- **CI (run 49734013184، merge `a5e43ae0` على #562):**
+  - unconfined: `pma_check: PASS`.
+  - الملف الافتراضي: `pma_refusal_check: PASS`، كل الحالات rc=2، وملف الـheap لم يُلمس، وplain و`-M` و`--csv` تعمل.
+  - الدراسة: 5.4.2 = `rc=2` (كانت 139). 5.2.1 = pass.
+  - `test` 5551 passed / 8 skipped. البوابة 104 كما كانت.
+- **محليًا:** النسخة غير المرقّعة تفشل في السكربت نفسه (rc 139). وmake check للمرقّعة ومعه pma: ALL TESTS PASSED.
+- **لم يتغير:** seccomp وPMA وPIE. لا mawk.
+
+### 14.3 أصالة الأدلة (#568، التوجيه 2.6)
+
+- **job منفصل `evidence-attest`:**
+  - الصلاحيات: `actions: read` و`id-token: write` و`attestations: write`.
+  - بلا checkout وبلا كود من المستودع.
+  - يعيد التحقق من digest الـartifact ومن كل ملف مقابل الـmanifest والـrun، ثم يوقّع SLSA provenance v1.
+- **`supply-chain`:** بقي `contents: read` فقط.
+- **run 49734423088:** attestation فيه 83 subject، وRekor logIndex 4432148231.
+- **تحقق مستقل:** `cosign verify-blob-attestation` = `Verified OK`. ملف عُدّل ببايت واحد = رُفض.
+- **لا يثبت:** صدق التقارير، ولا الاستقلال عن كتّاب المستودع.
+- **مراجعة البيانات الحساسة لـartifact run 49678184244:** لا tokens ولا مفاتيح ولا hosts داخلية.
+
+### 14.4 توصية الحوكمة (قرار المالك وحده)
+
+- **الوضع:**
+  - main الحالي لا يحتوي job باسم `supply-chain`، فهو يصل مع #539.
+  - `offsite` مقيد بالمسارات، فلا يصلح فحصًا مطلوبًا: PRs لا تلمسه ستبقى معلّقة.
+  - `evidence-attest` يُتخطى لـPRs الـfork، فلا يصلح فحصًا مطلوبًا كذلك.
+- **التوصية:** بعد وصول #539 إلى main، يضيف المالك يدويًا context `supply-chain` (app 15368، GitHub Actions) إلى الفحوص المطلوبة بجانب `test`. ولا يُطلب `offsite` ولا `evidence-attest`.
+- **قبل ذلك:** إضافته الآن تعلّق كل PR يستند إلى main القديم حتى يُعاد بناؤه على #539.
+
+### 14.5 نتائج جديدة غير CVE
+
+| # | الخطورة | الموقع | المشكلة | الحالة |
+|---|---|---|---|---|
+| F-A1 | BLOCKER | `app/orchestrator.py:1068-1070, 1303, 1398`؛ `app/verification_chain.py:470-476` | مسار الخطة "simple" يتخطى كل تحقق، فينتهي بـ`done` و`{"pass": True}` حتى مع ادعاء كاذب (probe لـarchitecture audit) | إصلاح جارٍ: `fix/simple-plan-verification` |
+| F-A2 | HIGH | `app/agents.py:329,354`؛ `research/manager.py:431` | الإيصالات يكتبها المستدعي لا الـregistry. بعض الاستدعاءات بلا run receipt | مفتوح |
+| F-A3 | HIGH | `app/admin.py:987-1019` | أنواع موافَق عليها تُنفَّذ خارج الـregistry والعقد وledger | مفتوح |
+| F-A4 | HIGH | `app/main.py:547-548` | حالة الـrun في الذاكرة فقط بدون Supabase، وليس fail-closed | مفتوح |
+| F-A5 | HIGH | toolsmith / MCP refresh | أدوات تُضاف للـregistry أثناء run، ولا يُثبَّت hash للتعريف | مفتوح |
+| F-CI1 | MEDIUM | `.github/workflows/offsite-backup.yml:17`، `ci.yml:44` | `apt-get update` يعتمد على مستودع packages.microsoft.com في صورة ubuntu-26.04. الـ403 العابر أفشل offsite (run 49734013212)، ونجح عند إعادة التشغيل | مفتوح، مُراقَب |
