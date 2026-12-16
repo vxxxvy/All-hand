@@ -1,6 +1,76 @@
-# Security-sensitive paths: changes need the owner's review once "Require review from Code Owners" is enabled on main
-# (docs/security/VULN_POLICY.md section 4).
-/security/                @reeveero-tech
-/app/vuln_gate.py         @reeveero-tech
-/.github/                 @reeveero-tech
-/docs/security/           @reeveero-tech
+# AGOS code owners.
+#
+# Owner confirmed by the repository owner on 2026-12-16: @xuuux-voox (admin, independent reviewer).
+# @reeveero-tech is intentionally NOT listed: it is the account automation/agents push from, and a PR
+# author cannot approve their own PR, so it cannot provide the non-author code-owner review required by
+# docs/security/VULN_POLICY.md section 4 and the #539 review (finding R1).
+#
+# Enforcement needs "Require review from Code Owners" on main (branch protection, owner action).
+# GitHub applies the LAST matching pattern, so specific paths below the default rule all resolve to the
+# same owner; keep them explicit so coverage of critical areas is auditable and survives a future split.
+
+# Default: everything in the repository.
+*                               @xuuux-voox
+
+# Ownership rules themselves, CI and workflows.
+/.github/                       @xuuux-voox
+/.github/CODEOWNERS             @xuuux-voox
+/.github/workflows/             @xuuux-voox
+
+# Security policy, vulnerability gate, exceptions and approvers.
+/security/                      @xuuux-voox
+/docs/security/                 @xuuux-voox
+/app/vuln_gate.py               @xuuux-voox
+
+# Orchestration and agents.
+/app/orchestrator.py            @xuuux-voox
+/app/agents.py                  @xuuux-voox
+/app/resumer.py                 @xuuux-voox
+/app/gates.py                   @xuuux-voox
+/app/final_review.py            @xuuux-voox
+/app/verification_chain.py      @xuuux-voox
+
+# Tool registry, contracts, side-effect gateway and approvals.
+/app/tool_registry.py           @xuuux-voox
+/app/tool_contract.py           @xuuux-voox
+/app/tool_admin.py              @xuuux-voox
+/app/tools.py                   @xuuux-voox
+/app/toolsmith.py               @xuuux-voox
+/app/effects.py                 @xuuux-voox
+/app/approvals.py               @xuuux-voox
+/app/mcp_client.py              @xuuux-voox
+
+# Receipts, durable state and evidence.
+/app/receipts.py                @xuuux-voox
+/app/store.py                   @xuuux-voox
+/app/anchor.py                  @xuuux-voox
+
+# Memory (hybrid graph + vector).
+/app/memory.py                  @xuuux-voox
+/app/memory_hybrid.py           @xuuux-voox
+
+# Secrets, keys, auth, owner channels and sandboxing.
+/app/vault.py                   @xuuux-voox
+/app/auth.py                    @xuuux-voox
+/app/key_authority.py           @xuuux-voox
+/app/key_migration.py           @xuuux-voox
+/app/sensitive.py               @xuuux-voox
+/app/exec_guard.py              @xuuux-voox
+/app/sandbox.py                 @xuuux-voox
+/app/accounts.py                @xuuux-voox
+/app/admin.py                   @xuuux-voox
+/app/browser_sessions.py        @xuuux-voox
+/app/mail_otp.py                @xuuux-voox
+/app/telegram.py                @xuuux-voox
+/app/tg_state.py                @xuuux-voox
+/app/whatsapp.py                @xuuux-voox
+
+# Workers, images, dependencies, deployment and database migrations.
+/sandbox_worker/                @xuuux-voox
+/browser_worker/                @xuuux-voox
+/Dockerfile                     @xuuux-voox
+/requirements.txt               @xuuux-voox
+/requirements-dev.txt           @xuuux-voox
+/deploy/                        @xuuux-voox
+/migrations/                    @xuuux-voox
+/manifests/                     @xuuux-voox
