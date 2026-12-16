@@ -853,6 +853,20 @@ class Orchestrator:
                     with llm_phase("memory"):
                         await self.remember(existing)  # before status flips, so clients see saved memory with the result
             r.set_status(status, f"finished: {status}" + (f" ({'; '.join(map(str, why[:3]))[:200]})" if why else ""))
+        except receipts.ReceiptNotPersisted as e:
+            # a receipt (agent evidence, deliverable, tool call) could not be kept durably: what it would prove is not
+            # proven, so nothing of this run is reported as a success (fail closed); the reason is shown and saved
+            issue = f"لم يُحفظ إيصال في سجل الإيصالات الدائم ({str(e)[:160]})، فلا تُعدّ نتيجة هذا التشغيل ناجحة ولم يُسلَّم ملف."
+            for t in r.tasks.values():
+                if t.get("status") in ("running", "pending"):
+                    t["status"] = "failed"
+                    t.setdefault("attempts", []).append({"error": issue})
+            r.files, r.deliverable = [f for f in r.files if not f.get("verified")], ""
+            r.verdict = {**(r.verdict or {}), "pass": False, "receipts_not_persisted": str(e)[:200],
+                         "issues": [issue] + list((r.verdict or {}).get("issues") or [])}
+            r.error = issue
+            r.set_status("failed", f"receipt not persisted: {str(e)[:160]}")
+            await r.emit("receipts_not_persisted", {"error": str(e)[:200]})
         except ModelPaused as e:
             await self._paused(e)
         except asyncio.CancelledError:
