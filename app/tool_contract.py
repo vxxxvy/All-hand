@@ -552,22 +552,10 @@ def backoff_scale() -> float:
 
 
 def spec_sha(spec) -> str:
-    """sha256 of the canonical JSON of the tool spec as it runs, recorded on every receipt.
-
-    Converges with PR #573 (`tool_registry.spec_sha`, not on main yet): when the registry has it, it is used; this local
-    fallback hashes the same document (name, schema, description, source, server, remote name, side effect and its
-    floor, tier, roles, native approval, arg). Remove the fallback once #573 is merged."""
+    """sha256 of the canonical JSON of the tool spec as it runs, recorded on every receipt: one definition,
+    `tool_registry.spec_sha` (the same function #573 binds approvals to; review 581-L1)."""
     from . import tool_registry as reg  # noqa: PLC0415
-    f = getattr(reg, "spec_sha", None)
-    if callable(f):
-        return f(spec)
-    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description, "source": spec.source,
-           "server": getattr(spec, "server", ""), "remote_name": getattr(spec, "remote_name", ""),
-           "side_effect": spec.side_effect, "side_floor": getattr(spec, "side_floor", ""), "tier": spec.tier,
-           "roles": sorted(str(r) for r in (spec.roles or ())), "native_approval": bool(getattr(spec, "native_approval", False)),
-           "arg": getattr(spec, "arg", "")}
-    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return reg.spec_sha(spec)
 
 
 def _registered(spec):

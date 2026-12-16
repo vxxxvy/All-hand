@@ -103,12 +103,15 @@ def test_rotation_seals_segments_and_keeps_one_chain(data):
     assert led.verify() == (True, None)
 
 
-def test_a_crash_between_the_rename_and_the_seal_is_sealed_at_open(data):
+def test_a_sealed_segment_whose_seal_is_missing_is_refused_not_resealed(data):
+    """Review 581-H2: the seal is written BEFORE the rename (tests/test_receipts_integrity.py covers that crash), so
+    a segment without its seal is never a crash state: it is refused, and the seal is never re-created."""
     led = fill(5)
-    os.unlink(led.seal_path(1))  # the process died after renaming the segment, before writing its seal
+    os.unlink(led.seal_path(1))
     receipts._VERIFIED.clear()
-    led.add("note", None, True)
-    assert os.path.exists(led.seal_path(1)) and led.verify() == (True, None) and len(led.all()) == 6
+    with pytest.raises(receipts.ReceiptNotPersisted, match="segment 1 has no seal"):
+        led.add("note", None, True)
+    assert not os.path.exists(led.seal_path(1)) and led.verify()[0] is False and len(led.all()) == 5
 
 
 # ------------------------------------------------------------------ cross-segment tampering

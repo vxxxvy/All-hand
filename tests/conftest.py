@@ -1,3 +1,4 @@
+import os
 import pytest
 
 from app import tools
@@ -35,6 +36,11 @@ def _ephemeral_tool_log(monkeypatch):
     rule delete it."""
     from app import receipts, tool_contract
     monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    # durable receipts are keyed (review 581-H2): without an integrity key none is written (fail closed). Tests that
+    # do not configure a key sign with a fixed test key (app/receipts.py _test_signer: honoured only together with
+    # tool_contract.ephemeral_log_allowed()); tests of a missing key unset this.
+    monkeypatch.setenv(receipts.TEST_KEY_ENV, "1")
+    receipts._MAC_OK.clear()
     # unit tests that set a run id without an orchestrator run get an in-memory run ledger (app/receipts.py
     # _test_run_ledger); tests/test_central_receipts.py unsets this to test the fail-closed rule itself
     monkeypatch.setenv(receipts.TEST_AUTO_LEDGER_ENV, "1")

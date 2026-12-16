@@ -396,3 +396,10 @@ def test_receipt_spec_sha_is_the_registered_specs_with_an_owner_override_active(
     assert end["facts"]["spec_sha"] == registry_sha(reg.get("calculate"))
     assert end["facts"]["spec_sha"] != tc.spec_sha(eff)
     assert end["facts"]["policy"]["tier"] == "approval" and end["facts"]["policy"]["decision"] == "approval_required"
+
+
+def test_the_receipt_spec_sha_has_one_definition_the_registrys():
+    """Review 581-L1: no local copy in tool_contract that could drift from the hash #573 binds approvals to."""
+    import inspect
+    assert tc.spec_sha(SEND) == reg.spec_sha(SEND)
+    assert "json.dumps" not in inspect.getsource(tc.spec_sha)

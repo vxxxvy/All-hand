@@ -33,6 +33,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -254,11 +255,15 @@ def check_app(d: str, procs: int, each: int) -> tuple[str, str, dict]:
     if not os.path.isdir(os.path.join(root, "app")):
         return "WARN", "app/ not found next to scripts/: run from the repository", {}
     p = os.path.join(d, "receipts_system.jsonl")
-    env = {**os.environ, "AGOS_RECEIPTS_SEGMENT_RECORDS": "7", "PYTHONPATH": root}
+    # A throwaway ledger in the probe's own directory: signed with a random probe key in legacy mode and never
+    # anchored, so the probe can neither touch nor be confused with the production key authority or anchor.
+    probe_env = {"AGOS_KEY_AUTHORITY": "legacy-kek", "AGOS_BYOK_KEK": secrets.token_hex(32), "AGOS_ANCHOR": "off"}
+    env = {**os.environ, "AGOS_RECEIPTS_SEGMENT_RECORDS": "7", "PYTHONPATH": root, **probe_env}
     ps = [subprocess.Popen([sys.executable, "-c", APP, p, str(each), root], env=env, cwd=root) for _ in range(procs)]
     codes = [x.wait(600) for x in ps]
     sys.path.insert(0, root)
     os.environ["AGOS_RECEIPTS_SEGMENT_RECORDS"] = "7"
+    os.environ.update(probe_env)
     from app import receipts  # noqa: PLC0415
     led = receipts.SystemLedger(p)
     ok_chain, at = led.verify()

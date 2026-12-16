@@ -86,7 +86,8 @@ def world(tmp_path):
     svc = Service()
     env = {**os.environ, "AGOS_VAULT_PATH": str(tmp_path / "data" / "vault.json"),
            "AGOS_EFFECTS_PATH": str(tmp_path / "data" / "run_effects.sqlite3"), "SUPABASE_URL": "",
-           "SUPABASE_SERVICE_KEY": "", "PYTHONPATH": ROOT}
+           "SUPABASE_SERVICE_KEY": "", "PYTHONPATH": ROOT,
+           "AGOS_BYOK_KEK": "r" * 48}  # every restarted process signs its receipts with the same key (581-H2)
     (tmp_path / "data").mkdir()
     yield svc, env, tmp_path
     svc.close()

@@ -34,6 +34,7 @@ def data(tmp_path, monkeypatch):
     d.mkdir()
     monkeypatch.setenv("AGOS_VAULT_PATH", str(d / "vault.json"))
     monkeypatch.setenv("AGOS_EFFECTS_PATH", str(d / "run_effects.sqlite3"))
+    monkeypatch.setenv("AGOS_BYOK_KEK", "k" * 48)  # parent and child processes sign receipts with the same key
     monkeypatch.setattr(store, "URL", "")
     monkeypatch.setattr(store, "KEY", "")
     monkeypatch.delenv(receipts.TEST_AUTO_LEDGER_ENV, raising=False)

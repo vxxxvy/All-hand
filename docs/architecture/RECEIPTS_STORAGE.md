@@ -12,18 +12,26 @@ The data directory is `AGOS_TOOLS_DIR`, or by default the directory of `AGOS_VAU
 | `receipts_runs/<run>.jsonl` | The durable journal of one run's receipts (`RunJournal`). |
 | `receipts_system.jsonl` | The active segment of the system ledger: tool calls outside a run, and retention receipts. |
 | `receipts_system.<NNNNNN>.jsonl` | A sealed segment of the system ledger. |
-| `receipts_system.<NNNNNN>.seal.json` | The seal of segment N. |
+| `receipts_system.<NNNNNN>.seal.json` | The seal of segment N (keyed). |
+| `<journal>.head.json` | The keyed head record of a journal: how many receipts it holds and the last hash. |
+| `<journal>.torn.<ns>.json` | A quarantined torn tail (incomplete last line after a crash), keyed, kept as evidence. |
 
-Each line is one receipt. All receipts use the same hash chain: `hash = sha256(prev + canonical body)`.
+Each line is one receipt. All receipts use the same hash chain: `hash = sha256(prev + canonical body)`, and every
+durable receipt also carries `mac` (see Integrity below).
 
 ## Durability rules
 
 - Every append goes through `_durable_append`:
   1. Take a process lock and an exclusive `flock`.
   2. Re-check that the locked inode is still the one at the path, in case a rotation renamed it meanwhile.
-  3. Verify the stored chain.
-  4. Write the line and fsync it. When the file was just created, also fsync the directory.
-  5. Only then does the receipt exist. If any step fails, `ReceiptNotPersisted` is raised and nothing counts.
+  3. Resolve the signing key first: no key, no file is opened (`ReceiptUnavailable`).
+  4. If the last line is incomplete (a crash mid-write), quarantine it to a keyed `.torn.<ns>.json` incident file,
+     cut the journal back to its last complete line, and write an `incident` receipt to the system ledger.
+  5. Verify the stored chain, every record's mac, and the head record (below).
+  6. Write the line and fsync it. When the file was just created, also fsync the directory.
+  7. Write the new head record (atomically) and, when the anchor is on, advance the anchor.
+  8. Only then does the receipt exist. If the write is short or the head cannot be written, the journal is cut
+     back to its previous length and `ReceiptNotPersisted` is raised: nothing counts.
 - A run's ledger (`receipts.run_ledger`) writes every receipt to its journal before it is added to the ledger in
   memory. This gives three guarantees:
   - A non-idempotent tool runs only once its start receipt is on disk.
@@ -45,11 +53,14 @@ does not grow with the system's history.
 The system ledger grows without bound, so it is split into segments:
 
 - **Rotation.** The active segment is sealed when it holds `AGOS_RECEIPTS_SEGMENT_RECORDS` receipts (default 5000):
-  1. It is renamed to `receipts_system.<N>.jsonl`, and the directory is fsync'd.
-  2. Its seal is written atomically (tmp file, fsync, rename, directory fsync).
-  3. The chain continues across segments unchanged: the first receipt of segment N+1 links to the head of segment N,
+  1. Its keyed seal is written atomically first (tmp file, fsync, rename, directory fsync).
+  2. Then the segment is renamed to `receipts_system.<N>.jsonl`, and the directory is fsync'd. A crash between the
+     two leaves a seal whose segment is still the active file: the next append (under the lock) completes the rename.
+  3. A sealed segment without its seal is therefore never a crash state. It is refused (`LedgerBroken`), and the
+     seal is never re-created from the segment, which would launder an edit.
+  4. The chain continues across segments unchanged: the first receipt of segment N+1 links to the head of segment N,
      and the seq numbers continue.
-- **Seal contents.** `{segment, first_seq, last_seq, count, prev_head, head, size, sha256, seal_hash}`.
+- **Seal contents.** `{segment, first_seq, last_seq, count, prev_head, head, size, sha256, seal_hash, mac}`.
 - **Before each append:**
   - Every seal is read and checked: its own hash, contiguous seq numbers, and `prev_head` equal to the previous
     seal's head.
@@ -68,6 +79,33 @@ The system ledger grows without bound, so it is split into segments:
 - **Crash recovery.** A crash between the rename and the seal leaves a sealed segment without a seal. On the next
   open, that segment is verified in full and its seal is written. A missing segment, a segment out of order, an extra
   active chain, or an edited seal stops every append.
+
+## Integrity (review 581-H2)
+
+What is protected, and by what, stated exactly:
+
+| threat | detected by | limit |
+|---|---|---|
+| edited record, re-chained journal, forged record | `mac` = HMAC-SHA256(key, run_id \| hash) on every record | an attacker holding the key |
+| record copied from another run's journal | the mac binds the record's own `run_id` | |
+| forged or recomputed seal | the seal's `mac` | |
+| truncation of the journal's tail | the keyed head record names more receipts than are on disk | |
+| journal and head record deleted, or rolled back together to an older valid pair | the external anchor (`app/anchor.py`) | only when `AGOS_ANCHOR=vault-kv`; **off by default: then NOT detected** |
+| crash mid-write | torn-tail quarantine; a head that is one record ahead or behind is rolled forward once | |
+
+- **Key.** `key_authority.integrity("agos-receipts-hmac-v1")`: derived from `AGOS_BYOK_KEK` in legacy mode,
+  Vault/OpenBao Transit in external mode. It is never stored with the receipts. Without a key there is no durable
+  journal: a tool that needs a receipt is refused (fail closed).
+- **Not a signature.** This is a MAC: anyone holding the key can produce valid records. AGOS makes no claim of
+  cryptographic authenticity to third parties (no asymmetric signatures, no key transparency).
+- **Legacy records.** Unkeyed records already stored in `runs.data.receipts` are verified by their chain, then
+  signed once, and a `migration` receipt in the system ledger records that. A stored copy that is ahead of an
+  existing journal is refused.
+- **Retention and the anchor.** Pruning a journal also deletes its head record. With the anchor on, the anchor's
+  stream for that run is not removed by pruning; its records are the audit trail of the deletion.
+- **Test key.** The suite signs with a fixed test key only when `AGOS_RECEIPTS_TEST_KEY` is set and the ephemeral
+  test mode is allowed (`tests/conftest.py`); a real process never gets it. Child processes in tests use a real KEK.
+- Tests: `tests/test_receipts_integrity.py`.
 
 ## Retention of run journals
 

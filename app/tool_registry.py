@@ -20,6 +20,7 @@ runs it directly under tier `approval` (`native_approval`).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -571,6 +572,20 @@ def get(name: str) -> ToolSpec | None:
     if name.startswith((MCP_PREFIX, GEN_PREFIX)):
         return all_tools().get(name)
     return builtins().get(name)
+
+
+def spec_sha(spec: ToolSpec) -> str:
+    """sha256 of the canonical JSON of what an owner decision is about: the tool's name, schema and description, and
+    what it touches and where it runs (source, server, remote name, side effect and its floor, default tier, roles,
+    native approval). An MCP refresh or a re-promotion that changes any of them changes this hash: a server that
+    re-labels `read` as `write_external`, or maps the same local name to another remote tool, voids the grant.
+    The same definition as PR #573's (review 581-L1: one hash, used by receipts here and by grants there)."""
+    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description, "source": spec.source,
+           "server": spec.server, "remote_name": spec.remote_name, "side_effect": spec.side_effect,
+           "side_floor": spec.side_floor, "tier": spec.tier, "roles": sorted(str(r) for r in spec.roles),
+           "native_approval": bool(spec.native_approval), "arg": spec.arg}
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
