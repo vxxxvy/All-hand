@@ -463,7 +463,7 @@ docker image inspect "$(docker inspect agos-db-1 --format '{{.Image}}')" \
 
 | # | الخطورة | الموقع | المشكلة | الحالة |
 |---|---|---|---|---|
-| F-A1 | BLOCKER | `app/orchestrator.py:1068-1070, 1303, 1398`؛ `app/verification_chain.py:470-476` | مسار الخطة "simple" يتخطى كل تحقق، فينتهي بـ`done` و`{"pass": True}` حتى مع ادعاء كاذب (probe لـarchitecture audit) | إصلاح جارٍ: `fix/simple-plan-verification` |
+| F-A1 | BLOCKER | `app/orchestrator.py:1068-1070, 1303, 1398`؛ `app/verification_chain.py:470-476` | مسار الخطة "simple" يتخطى كل تحقق، فينتهي بـ`done` و`{"pass": True}` حتى مع ادعاء كاذب (probe لـarchitecture audit) | إصلاح في #572 (`9c54ee06`، CI 49738264030 success، 5 من 7 اختبارات جديدة تفشل على main) — بانتظار مراجعة المالك. التفاصيل الكاملة للـ12 finding في #569 |
 | F-A2 | HIGH | `app/agents.py:329,354`؛ `research/manager.py:431` | الإيصالات يكتبها المستدعي لا الـregistry. بعض الاستدعاءات بلا run receipt | مفتوح |
 | F-A3 | HIGH | `app/admin.py:987-1019` | أنواع موافَق عليها تُنفَّذ خارج الـregistry والعقد وledger | مفتوح |
 | F-A4 | HIGH | `app/main.py:547-548` | حالة الـrun في الذاكرة فقط بدون Supabase، وليس fail-closed | مفتوح |
