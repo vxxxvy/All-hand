@@ -324,3 +324,82 @@ async def test_approval_without_spec_sha_is_refused(live, monkeypatch):
     claimed = {**claimed, "payload": {k: v for k, v in claimed["payload"].items() if k != "spec_sha"}}
     ok, _ = await reg.execute_approved(claimed)
     assert not ok
+
+
+# ------------------------------------------------------------------ every run context variable is reset (owner, 2026-12-16)
+def _broken_ledger(o):
+    o.ledger_broken = 1  # as if a stored receipt chain was found broken at load
+
+
+async def test_context_reset_when_receipts_broken_emit_fails(live, monkeypatch):
+    from app import receipts
+    o = _orch(FakeLLM(plan_of(T("a"))))
+    _broken_ledger(o)
+    real = o.run.emit
+    seen = []
+
+    async def emit(kind, data=None, *a, **k):
+        seen.append(kind)
+        if kind == "receipts_broken":
+            raise _Boom("subscriber gone")
+        return await real(kind, data, *a, **k)
+    monkeypatch.setattr(o.run, "emit", emit)
+    await o.execute()  # the failed emit is a run error, not a leak: the run ends failed and is announced
+    assert o.run.status == "failed" and "run_finished" in seen
+    assert reg.RUN_TOOLS.get() is None
+    assert receipts.LEDGER.get() is None
+
+
+async def test_context_reset_when_receipts_broken_and_final_emit_both_fail(live, monkeypatch):
+    from app import receipts
+    o = _orch(FakeLLM(plan_of(T("a"))))
+    _broken_ledger(o)
+
+    async def emit(kind, data=None, *a, **k):
+        raise _Boom("every subscriber gone")
+    monkeypatch.setattr(o.run, "emit", emit)
+    with pytest.raises(_Boom):
+        await o.execute()
+    assert reg.RUN_TOOLS.get() is None
+    assert receipts.LEDGER.get() is None
+
+
+async def test_ledger_reset_when_persist_final_fails(live, monkeypatch):
+    from app import receipts
+    o = _orch(FakeLLM(plan_of(T("a"))), persist=_ok)
+
+    async def fail():
+        raise _Boom("store down")
+    monkeypatch.setattr(o, "_persist_final", fail)
+    with pytest.raises(_Boom):
+        await o.execute()
+    assert receipts.LEDGER.get() is None
+    assert receipts.TASK.get() is None and receipts.AGENT.get() is None
+
+
+async def test_next_run_inherits_neither_tools_nor_ledger_after_receipts_broken_failure(live, monkeypatch):
+    from app import receipts
+    first = _orch(FakeLLM(plan_of(T("a"))))
+    _broken_ledger(first)
+
+    async def emit(kind, data=None, *a, **k):
+        raise _Boom("x")
+    monkeypatch.setattr(first.run, "emit", emit)
+    with pytest.raises(_Boom):
+        await first.execute()
+    live.append(_mcp("late"))  # registered between the two runs
+    second = _orch(FakeLLM(plan_of(T("a"))))
+    seen = {}
+    real = second.run.emit
+
+    async def emit2(kind, data=None, *a, **k):
+        if kind == "run_started":
+            seen["frozen"] = reg.frozen()
+            seen["ledger"] = receipts.LEDGER.get()
+        return await real(kind, data, *a, **k)
+    monkeypatch.setattr(second.run, "emit", emit2)
+    await second.execute()
+    assert "mcp:t.late" in seen["frozen"]  # a fresh snapshot, not the first run's
+    assert seen["ledger"] is second.ledger and seen["ledger"] is not first.ledger
+    assert reg.RUN_TOOLS.get() is None and receipts.LEDGER.get() is None
+

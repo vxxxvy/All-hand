@@ -749,11 +749,23 @@ class Orchestrator:
 
     async def execute(self):
         r = self.run
-        receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
-        tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later addition
-        if self.ledger_broken is not None:
-            await r.emit("receipts_broken", {"at": self.ledger_broken})
+        # Every context variable this run sets is reset with its token on every exit path (return, error,
+        # cancellation, a failed save or emit), so a later run in the same context never inherits this run's
+        # receipt ledger or frozen tool set.
+        ledger_tok = receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
         try:
+            tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later one
+            try:
+                await self._execute(r)
+            finally:
+                tool_registry.RUN_TOOLS.reset(tools_tok)
+        finally:
+            receipts.LEDGER.reset(ledger_tok)
+
+    async def _execute(self, r: "Run"):
+        try:
+            if self.ledger_broken is not None:  # inside the try: a failed emit fails the run, and the run is saved
+                await r.emit("receipts_broken", {"at": self.ledger_broken})
             await r.emit("run_started", {"goal": r.goal, "llm": r.llm_public, "max_agents": r.max_agents,
                                          "memory": bool(r.memory_space)})
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
@@ -859,13 +871,11 @@ class Orchestrator:
             r.usage = self.llm.usage.as_dict()
             r.finished_at = time.time()
             # Save BEFORE announcing the end, so "finished" is never shown for a run that was not stored.
-            try:
-                if self.persist:
-                    r.saved = await self._persist_final()
-                await r.emit("run_finished", {"status": r.status, "usage": r.usage,
-                                              "agents_spawned": r.agents_spawned, "saved": r.saved})
-            finally:  # a failed save or emit must not leave this run's frozen tool set on the context
-                tool_registry.RUN_TOOLS.reset(tools_tok)
+            # A failed save or emit propagates; execute() resets this run's context variables either way.
+            if self.persist:
+                r.saved = await self._persist_final()
+            await r.emit("run_finished", {"status": r.status, "usage": r.usage,
+                                          "agents_spawned": r.agents_spawned, "saved": r.saved})
 
     async def deliver(self, status: str) -> str:
         """Create the final file, store it with the run, and check it really exists before calling the run done.
@@ -1491,8 +1501,8 @@ class Orchestrator:
             async def hook(name, args, allowed, _t=t["id"]):
                 return await self.rm.agent_tool(name, args, allowed, _t)
         self.step = f"agent:{t['id']}:{attempt}"
-        receipts.TASK.set(t["id"])  # every receipt written during this agent's tool calls belongs to this task
-        receipts.AGENT.set(agent_id)
+        task_tok = receipts.TASK.set(t["id"])  # every receipt written during this agent's tool calls is this task's
+        agent_tok = receipts.AGENT.set(agent_id)
         try:
             with llm_phase("analysis"):
                 res = await run_agent(self.llm, role, instr, ctx, emit, r.can_exec, tool=hook)
@@ -1503,6 +1513,9 @@ class Orchestrator:
             t["attempts"].append({"agent": agent_id, "error": str(e)})
             await r.emit("agent_error", {"task": t["id"], "agent": agent_id, "error": str(e)})
             return None
+        finally:  # later receipts in this context are never attributed to a finished agent or task
+            receipts.AGENT.reset(agent_tok)
+            receipts.TASK.reset(task_tok)
         t["output"] = self.rm.link_ids(res["output"]) if self.rm is not None else res["output"]
         return {**res, "_agent": agent_id, "_calls": calls}
 
