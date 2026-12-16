@@ -48,7 +48,7 @@ async def runner(spec, a):
 async def go():
     effects.start(chain)
     approvals.RUN_ID.set("run-%d" % os.getpid())
-    receipts.LEDGER.set(receipts.Ledger(approvals.RUN_ID.get()))  # a run records into its ledger (F2)
+    receipts.LEDGER.set(receipts.run_ledger(approvals.RUN_ID.get()))  # a run records into its durable ledger (F2)
     receipts.TASK.set(task)
     for _ in range(skip):  # this launch's earlier calls of the tool: its call is slot skip+1
         effects.next_slot(task, spec.name)

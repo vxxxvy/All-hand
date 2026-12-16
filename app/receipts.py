@@ -105,6 +105,8 @@ class Ledger:
             mac_key = LocalIntegrity(bytes(mac_key))
         self._mac_key = mac_key
         self._sink = sink  # None: kept in memory and stored with the run (runs.data.receipts); else sink(rec) persists
+        self.durable = sink is not None  # every receipt reaches the durable store before it is part of the ledger
+        self.journal = None  # the RunJournal behind the sink (run_ledger)
         self._items: list[dict] = []
         for rec in stored or []:
             self._items.append(dict(rec))
@@ -216,29 +218,71 @@ def system_path() -> str:
     return os.path.join(tool_registry._dir(), SYSTEM_FILE)
 
 
-def _last_line(path: str) -> dict | None:
+def _read_chain(path: str, run_id: str) -> list[dict]:
+    """Every receipt of a JSONL ledger file, the FULL chain verified (seq, prev link and hash of every line, not only
+    the last one). An unreadable line or any broken link raises LedgerBroken: an older record edited in place is
+    found here, before anything is appended after it."""
     import os  # noqa: PLC0415
     if not os.path.exists(path):
-        return None
+        return []
+    items: list[dict] = []
     with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        end = f.tell()
-        pos, buf = end, b""
-        while pos > 0:
-            step = min(4096, pos)
-            pos -= step
-            f.seek(pos)
-            buf = f.read(step) + buf
-            lines = [x for x in buf.split(b"\n") if x.strip()]
-            if len(lines) > 1 or (pos == 0 and lines):
-                return json.loads(lines[-1].decode("utf-8"))
-    return None
+        for n, raw in enumerate(f, 1):
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as e:
+                raise LedgerBroken(f"receipt chain broken at seq {len(items) + 1}") from e
+            if not isinstance(rec, dict):
+                raise LedgerBroken(f"receipt chain broken at seq {len(items) + 1}")
+            items.append(rec)
+    Ledger(run_id, items)  # raises LedgerBroken at the first receipt that does not verify
+    return items
+
+
+def _fsync_dir(path: str) -> None:
+    import os  # noqa: PLC0415
+    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _durable_append(path: str, run_id: str, make, *, lock) -> dict:
+    """Append one receipt to the JSONL ledger at `path`, durably: under the process lock and an exclusive file lock
+    (several processes share the data volume), the full stored chain is verified first, then `make(items)` builds the
+    receipt from the verified chain, the line is written and fsync'd (file and, when created, its directory). Only
+    then does the receipt exist. Any failure raises ReceiptNotPersisted and nothing counts."""
+    import fcntl  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    try:
+        with lock:
+            created = not os.path.exists(path)
+            fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                items = _read_chain(path, run_id)  # the whole chain, every time: tampering stops the append
+                rec = make(items)
+                data = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+                if os.write(fd, data) != len(data):
+                    raise OSError("short write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if created:
+                _fsync_dir(path)
+    except Exception as e:  # noqa: BLE001  unwritable, full, broken chain: the receipt does not exist
+        raise ReceiptNotPersisted(f"{type(e).__name__}: {e}"[:200]) from e
+    return rec
 
 
 class SystemLedger:
     """The durable ledger of tool calls outside a run: one JSON line per receipt, the same hash chain as Ledger.
-    Append under an exclusive file lock (several processes share the data volume), re-reading the head each time, so
-    the chain never forks; the line is fsync'd before the receipt counts. Any failure raises ReceiptNotPersisted."""
+    Every append verifies the FULL stored chain first (an older record edited in place stops it), re-reads the head
+    under an exclusive file lock, so the chain never forks, and fsyncs the line before the receipt counts. Any
+    failure raises ReceiptNotPersisted."""
 
     run_id = SYSTEM_RUN_ID
 
@@ -246,26 +290,10 @@ class SystemLedger:
         self.path = path
 
     def add(self, kind, tool, ok, input=None, output=None, facts=None, task=None, agent=None, *, excerpt=True):
-        import fcntl  # noqa: PLC0415
-        import os  # noqa: PLC0415
-        try:
-            with _SYS_LOCK:
-                fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                    last = _last_line(self.path)
-                    if last is not None and digest(last) != last.get("hash"):
-                        raise LedgerBroken(f"system receipt chain broken at seq {last.get('seq')}")
-                    seq, prev = (int(last["seq"]) + 1, last["hash"]) if last else (1, GENESIS)
-                    rec = build(seq, SYSTEM_RUN_ID, prev, kind, tool, ok, input, output, facts, task, agent,
-                                excerpt=excerpt)
-                    os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        except Exception as e:  # noqa: BLE001  unwritable, full, broken chain: the receipt does not exist
-            raise ReceiptNotPersisted(f"{type(e).__name__}: {e}"[:200]) from e
-        return MappingProxyType(dict(rec))
+        def make(items):
+            seq, prev = (int(items[-1]["seq"]) + 1, items[-1]["hash"]) if items else (1, GENESIS)
+            return build(seq, SYSTEM_RUN_ID, prev, kind, tool, ok, input, output, facts, task, agent, excerpt=excerpt)
+        return MappingProxyType(dict(_durable_append(self.path, SYSTEM_RUN_ID, make, lock=_SYS_LOCK)))
 
     def all(self) -> list[dict]:
         import os  # noqa: PLC0415
@@ -276,10 +304,103 @@ class SystemLedger:
 
     def verify(self) -> tuple[bool, int | None]:
         try:
-            Ledger(SYSTEM_RUN_ID, self.all())
+            _read_chain(self.path, SYSTEM_RUN_ID)
         except LedgerBroken as e:
             return False, int(str(e).rsplit(" ", 1)[-1]) if str(e)[-1:].isdigit() else 1
         return True, None
+
+
+# ------------------------------------------------------------------ the durable journal of a run's receipts
+# A run's ledger (runs.data.receipts) is stored with the run only at checkpoints. Its receipts are made durable as
+# they are written: every receipt of the run is appended to receipts_runs/<run>.jsonl on the data directory (fsync'd,
+# full chain verified first) BEFORE it is part of the ledger in memory (Ledger sink). So the start receipt of a
+# non-idempotent call is on disk before the tool runs, and its end receipt is on disk before success is reported;
+# both survive a kill -9 and are what a restarted process reads back (Orchestrator: journal first).
+RUNS_DIR = "receipts_runs"
+_RUN_LOCK = __import__("threading").Lock()
+
+
+def run_journal_path(run_id: str) -> str:
+    import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    from . import tool_registry  # noqa: PLC0415
+    rid = str(run_id)
+    name = rid if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", rid) else "h_" + _sha(rid)[:40]
+    return os.path.join(tool_registry._dir(), RUNS_DIR, name + ".jsonl")
+
+
+class RunJournal:
+    """The durable store of one run's receipts. append(rec) is the Ledger sink: it accepts the receipt only if the
+    stored chain verifies in full and `rec` extends exactly its head (same seq + 1, same prev), so what is on disk and
+    what the run holds in memory can never diverge silently."""
+
+    def __init__(self, run_id: str, path: str | None = None):
+        self.run_id = run_id
+        self.path = path or run_journal_path(run_id)
+
+    def load(self) -> list[dict]:
+        return _read_chain(self.path, self.run_id)
+
+    def append(self, rec: dict) -> None:
+        import os  # noqa: PLC0415
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+
+        def make(items):
+            head, seq = (items[-1]["hash"], int(items[-1]["seq"])) if items else (GENESIS, 0)
+            if rec.get("prev") != head or rec.get("seq") != seq + 1:
+                raise LedgerBroken(f"receipt journal head is seq {seq}, not the run ledger's (seq {rec.get('seq')})")
+            return dict(rec)
+        _durable_append(self.path, self.run_id, make, lock=_RUN_LOCK)
+
+    def seed(self, stored: list) -> None:
+        """A run stored before its journal existed: its verified receipts are written to the journal first."""
+        for rec in stored or []:
+            self.append(dict(rec))
+
+
+def _unavailable_sink(why: str):
+    def sink(rec):
+        raise ReceiptUnavailable(why)
+    return sink
+
+
+def run_ledger(run_id: str, stored: list | None = None, *, carried_from: str | None = None) -> Ledger:
+    """The run's ledger, durable: backed by its RunJournal on the data directory. The journal is the source of truth
+    after a restart (it holds what a kill -9 left; runs.data.receipts may be older); a stored copy longer than the
+    journal (a run from before the journal) is seeded into it. Raises LedgerBroken when the journal or the stored
+    copy does not verify, or when they disagree. With no writable data directory: in memory in the test suite's
+    ephemeral mode only; otherwise a ledger whose every append fails (fail closed: no tool that may act runs)."""
+    from . import tool_contract, tool_registry  # noqa: PLC0415
+    stored = [dict(r) for r in stored or []]
+    if not tool_registry.writable():
+        if tool_contract.ephemeral_log_allowed():
+            return Ledger(run_id, stored)
+        led = Ledger(run_id, stored, sink=_unavailable_sink("run receipt journal unavailable: data directory missing "
+                                                            "or read-only"))
+        led.durable = False
+        return led
+    j = RunJournal(run_id)
+    items = j.load()
+    if carried_from and carried_from != run_id and not items:
+        # a resumed run continues the chain of the run it resumes: that run's journal holds what its process wrote
+        # before it stopped (runs.data.receipts may lack the last receipts of a kill -9)
+        prior = RunJournal(carried_from).load()
+        k = min(len(prior), len(stored))
+        if [r.get("hash") for r in prior[:k]] != [r.get("hash") for r in stored[:k]]:
+            raise LedgerBroken(f"prior run journal and stored receipts disagree at seq {k}")
+        if len(prior) > len(stored):
+            stored = prior
+    Ledger(run_id, stored)  # the stored copy verifies too
+    n = min(len(items), len(stored))
+    if [r.get("hash") for r in items[:n]] != [r.get("hash") for r in stored[:n]]:
+        raise LedgerBroken(f"receipt journal and stored receipts disagree at seq {next((k for k in range(n) if items[k].get('hash') != stored[k].get('hash')), n) + 1}")
+    if len(stored) > len(items):
+        for rec in stored[len(items):]:
+            j.append(rec)
+        items = stored
+    led = Ledger(run_id, items, sink=j.append)
+    led.journal = j
+    return led
 
 
 def system_ledger():
@@ -318,6 +439,10 @@ def ledger_for_call(run_id: str):
     if scope:  # the registry's out-of-run entries (approved call, owner action): never a run's ledger left in context
         return system_ledger(), scope
     if led is not None:
+        from . import tool_contract  # noqa: PLC0415
+        if not getattr(led, "durable", False) and not tool_contract.ephemeral_log_allowed():
+            STATE["refused_no_ledger"] += 1  # a ledger only in process memory is no proof: a kill -9 loses it
+            raise ReceiptUnavailable("the run's receipt ledger is not durable")
         if run_id and led.run_id != run_id:  # a ledger left over from another run (orchestrator sets, never resets)
             STATE["refused_no_ledger"] += 1
             raise ReceiptUnavailable(f"run {run_id[:24]} is not the run of the active receipt ledger")

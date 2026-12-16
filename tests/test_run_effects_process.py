@@ -73,7 +73,7 @@ async def runner(spec, args):
 async def go():
     effects.start(chain)
     approvals.RUN_ID.set(run_id)
-    receipts.LEDGER.set(receipts.Ledger(approvals.RUN_ID.get()))  # a run records into its ledger (F2)
+    receipts.LEDGER.set(receipts.run_ledger(approvals.RUN_ID.get()))  # a run records into its durable ledger (F2)
     receipts.TASK.set("t1")
     out = await tc.run(spec, {"to": to}, runner)
     print(json.dumps({"out": out, "status": tc.usage(limit=1)[0]["status"]}), flush=True)
