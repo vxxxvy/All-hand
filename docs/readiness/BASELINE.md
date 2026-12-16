@@ -6,6 +6,7 @@
 
 | التاريخ | البند | الحالة | الدليل / المرجع |
 |---|---|---|---|
+| 2026-12-16 | التوجيه التنفيذي الشامل: الاحتفاظ بالأدلة، ودراسة PMA، والبدائل، والسجل لكل finding | **`NOT_READY`** | القسم 13. artifact الأدلة يعمل (run 49678184244). PMA 5.4.2 ينهار تحت seccomp الافتراضي، بينما 5.2.1 يعمل. 104 blocking، كلها في صور registry |
 | 2026-12-16 | المراجعة الثالثة: gawk 5.4.2 من المصدر، snapshot، وإعادة التكديس | **`NOT_READY`** (agos-sandbox: `PARTIALLY_READY`) | القسم 12. كل الصور المبنية هنا 0 blocking في قياس #562 (run 49643118683). المتبقي 104 في صور registry لا يوجد لها digest أحدث. pgvector ما زال `UNVERIFIED` |
 | 2026-12-15 | مراجعة المالك (REQUEST_CHANGES) | **`NOT_READY`** | عولجت النتائج في #551 و#559 و#560 و#561 دون دمج أو استثناءات. القسم 10 |
 | 2026-12-15 | المراجعة الثانية: provenance في #551، وتصحيح عدد mutations، وسبب غياب supply-chain على #558 | **`NOT_READY`** | القسم 11. ubuntu:noble ينتظر upstream، وgawk ينتظر قرار المالك، وpgvector ينتظر دليل الإنتاج |
@@ -34,13 +35,13 @@
 |---|---|
 | المستودع | `reeveero-tech/All-hand` (يُعاد توجيهه حاليًا إلى `vxxxvy/All-hand`، عام) |
 | الفرع الأساسي | `main` |
-| HEAD المفحوص | `a485a69a8ddac02391108e0685c84612d66e7845` (Merge #538، 2026-12-13) |
+| HEAD المفحوص | `a485a69a8ddac02391108e0685c84612d66e7845` (Merge #538، 2026-12-13). HEAD الحالي لـmain هو `32c94377b722e849b065df12f5f3333a4dc51529` (انظر 13.1) |
 | تاريخ الفحص | 2026-12-15 |
 | working tree | نظيف (`git status --short` فارغ) |
 | عدد الفروع البعيدة | 506 |
 | owner-approval.json | غير موجود في أي ref مفحوص (يُشار إلى مساره فقط في `app/env_readiness.py` على #542) |
 
-## 2. الـPRs المفتوحة (لم يُدمج أو يُغلق أي منها)
+## 2. الـPRs المفتوحة وقت الـBaseline الأول (2026-12-15؛ للحالة الحية انظر 13.1. لاحقًا دُمج #549 وأُغلق #563)
 
 | PR | head SHA | base | CI على head | ملاحظة |
 |---|---|---|---|---|
@@ -259,7 +260,7 @@ Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600]
 | إعادة تكديس السلسلة الحقيقية، مع إبقاء #562 للقياس فقط | #557 و#561 و#564 و#565 | **تم** | سلسلة sandbox أُعيد بناؤها (rebase) فوق سلسلة browser: main ← … ← #559 ← #557 ← #561 ← #564 ← #565، وصار base #557 هو `fix/browser-chromium-only`. لم تقع تعارضات، ومحليًا 5260 passed. #562 مسودة قياس لا تُدمج |
 | gawk 5.4.x مع اختبارات MinRX، دون حذفه أو استبداله بـmawk | #565 | **`PARTIALLY_READY`** | انظر 12.2 |
 | فصل pgvector وطلب الدليل من المالك | — | **`UNVERIFIED`** | الخادم غير متاح: `[مضيف SSH محجوب]` يعيد Cloudflare 1033/530 (النفق متوقف)، وأعيدت المحاولة في 2026-12-15 بنفس النتيجة. لم يُستنتج أي digest من CI أو من ملفات الاختبار |
-| Vault وUbuntu وPython بالتوازي، مع فحص كل base | — | **`NOT_READY`، ينتظر upstream** | لا يوجد digest أحدث في 2026-12-15: python:3.12-slim `5b5fe805…` (2026-11-28)، وubuntu:noble `168a88cc…` (2026-12-03)، وvault 2.2.2 `dfa48c2f…` (الأحدث). كل base يبقى هدف فحص مستقلًا |
+| Vault وUbuntu وPython بالتوازي، مع فحص كل base | — | **`NOT_READY`** (تصحيح: لا انتظار سلبي؛ البدائل الهندسية في 13.6) | لا يوجد digest أحدث في 2026-12-15: python:3.12-slim `5b5fe805…` (2026-11-28)، وubuntu:noble `168a88cc…` (2026-12-03)، وvault 2.2.2 `dfa48c2f…` (الأحدث). كل base يبقى هدف فحص مستقلًا |
 | لا دمج ما دامت supply-chain تفشل | الكل | **ملتزم** | لم يُدمج أي PR |
 
 ### 12.2 gawk 5.4.2 (#565)
@@ -268,8 +269,8 @@ Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600]
 - **البناء:** في stage منفصل على نفس digest الـpython-slim ونفس الـsnapshot، مع حزم `-dev` بإصدارات دقيقة و`SOURCE_DATE_EPOCH`.
 - **الاختبارات:**
   - `make check` بمستخدم غير root أعطى ALL TESTS PASSED.
-  - اختبار `pma` يعمل في خطوة CI مستقلة على الملف الثنائي المشحون، لأن Docker يمنع `personality(ADDR_NO_RANDOMIZE)` في البناء. النتيجة: PASS.
-  - مع ملف seccomp الافتراضي لا تتوفر الذاكرة الدائمة، وهذا مسجَّل.
+  - اختبار `pma` يعمل في خطوة CI مستقلة على الملف الثنائي المشحون، لأن Docker يمنع `personality(ADDR_NO_RANDOMIZE)` في البناء. النتيجة مع `seccomp=unconfined`: PASS.
+  - **تصحيح (13.5):** مع ملف seccomp الافتراضي لا تكون الذاكرة الدائمة "غير متاحة" فقط، بل ينهار gawk 5.4.2 بـSIGSEGV (rc 139) عند إعادة استخدام الملف. أما Debian 5.2.1 فيعمل في نفس الظروف. هذا تراجع سلوكي، وليس قيدًا قديمًا.
 - **الصورة النهائية:**
   - لا تحتوي حزمة gawk من Debian.
   - `/usr/bin/awk` يشير إلى gawk عبر alternatives (أولوية 10 فوق mawk 5)، و`/usr/bin/gawk` موجود.
@@ -310,3 +311,109 @@ Syft لا يفهرس ثنائيات Chromium الحديثة ([anchore/syft#5600]
 نفس sha256 لملف gawk ظهر في بناءين مستقلين (49639915210 و49643118683)، وهذا دليل على قابلية إعادة الإنتاج.
 
 الحالة الإجمالية: **`NOT_READY`**. لم يُدمج أي PR، ولا توجد استثناءات.
+
+## 13. التوجيه التنفيذي الشامل (2026-12-16)
+
+### 13.1 الـBaseline الحي
+
+- **main:** `32c94377b722e849b065df12f5f3333a4dc51529`. الحماية تشترط `test` فقط (strict، enforce_admins). `supply-chain` **ليس فحصًا مطلوبًا** (انظر 13.8).
+- **لم يُدمج أي PR** منذ #549. #563 مغلق وحل محله #564. #562 مسودة قياس لا تُدمج.
+
+| السلسلة | الترتيب (base ← head) |
+|---|---|
+| البوابة والصور | main ← #539 ← #545 ← #546 ← #547 ← #550 ← #551 ← #552 ← #553 ← #559 ← #557 ← #561 ← #564 ← #565 ← **#566** |
+| offsite | #547 ← #554 ← #555 ← #556 ← #560 |
+| egress | main ← #540 ← #541 |
+| readiness / OSS | main ← #542 ← #543؛ main ← #544؛ main ← #558 (هذا المستند) |
+| القياس | #562 = #566 + #560 + main (مسودة) |
+
+### 13.2 مصفوفة CI على آخر SHA لكل PR
+
+| PR | head | `test` | `supply-chain` | أخرى | run |
+|---|---|---|---|---|---|
+| #539 | `b30397db` | pass | FAIL | | 49091957312 |
+| #540 | `d78282c2` | pass | — (قبل البوابة) | | 49090183529 |
+| #541 | `c3837afd` | pass | — | egress-netns pass | 49091978065 |
+| #542 / #543 / #544 | `e8cf1d0c` / `4dfb7d18` / `42c6f052` | pass | — | | 49090922670 / 49091056553 / 49090852540 |
+| #545 / #546 / #547 | `761f5f9d` / `9ea26a3f` / `623be92c` | pass | FAIL | offsite pass (#545) | 49531373137 / 49531375782 / 49531375074 |
+| #550 / #551 / #552 / #553 / #559 | `be386e1c` / `635e7225` / `d4aa45d2` / `b6074e3b` / `fb2886f3` | pass | FAIL | | 49537746008 / 49581227794 / 49581252167 / 49581261260 / 49581265055 |
+| #554 / #555 / #556 / #560 | `6a76c817` / `f66740a0` / `e172004d` / `a173451a` | pass | FAIL | offsite pass | 49540094546 / 49540370760 / 49540767268 / 49557087855 |
+| #557 / #561 / #564 / #565 | `5062d712` / `ef6679ca` / `b4db1ca6` / `47f5ee1a` | pass | FAIL (511 / 511 / 449 / 447) | | 49633842516 / 49633844066 / 49633856114 / 49639915210 |
+| #566 | `f09273c5` | pass | FAIL | artifact الأدلة موجود | 49678183522 |
+| **#562** | `f60e0081` (merge `7a091eda`) | **5549 passed / 8 skipped، E2E 2 passed** | **FAIL، 104** | offsite pass (49678184242) | **49678184244** |
+
+تصنيف الفشل: كل FAIL في `supply-chain` على السلاسل سببه findings حقيقية في الصور، وليس عطلًا في البنية التحتية. الأرقام 511/449/447 تخص فروعًا لا تحتوي إصلاحات سلسلة offsite. لم يُسجَّل في هذه الجولة أي فشل متقطع.
+
+### 13.3 الاحتفاظ بالأدلة (#566)
+
+- **artifact لكل تشغيل:** `supply-chain-evidence-<sha>-run<run>-<attempt>`، يُحتفظ به 90 يومًا مع `if: always()`.
+- **المحتوى:** المجلد كاملًا:
+  - SBOM الخام (CycloneDX للمصدر، وsyft-json لكل صورة)؛
+  - كل تقارير Grype (sbom، direct، component، canary)؛
+  - أدلة المكونات، و`db-status.json`، و`summary.json` و`summary.md`، وسجلات البناء؛
+  - `run-manifest.json`: commit (merge ref)، و`pr_head_sha`، وrun، وattempt، والوقت، وإصدارات الأدوات، وimage ids، وsha256 لكل ملف.
+- **تحقق:** على run 49678184244، الـ82 ملفًا مطابقة لـmanifest (0 مفقود، 0 اختلاف)، وdigest الـartifact هو `sha256:264a318e…`.
+- **خطر متبقٍّ:** هذا ليس توقيعًا. خطوة داخل نفس الـjob تستطيع تزوير الملفات قبل الرفع. لذلك الـjob لا يرى أي secret، وهذا مثبت باختبار.
+- **قرار سابق عُكس صراحة:** اختبار "لا upload-artifact في supply-chain" استُبدل بتحققات إيجابية بناءً على التوجيه 5/9. المستودع عام، لذلك تقارير الثغرات قابلة للتنزيل علنًا، وهي تخص صورًا عامة.
+
+### 13.4 السجل لكل finding
+
+انظر `docs/readiness/FINDINGS_REGISTER.md`: 104 سجلًا، مولَّدة من artifact التشغيل 49678184244.
+
+| الهدف | blocking | المكونات |
+|---|---|---|
+| python:3.12-slim `5b5fe805…` | 31 | glibc 2.41-12+deb13u5 (CVE-2026-136270 وCVE-2026-84243، على libc6 وlibc-bin = 4)، وOpenSSL 3.5.9-1~deb13u1 (9 CVE × 3 حزم = 27). الإصلاح deb13u6 و3.5.10-1~deb13u1 |
+| pgvector pg17 `5b07d56d…` | 44 (4 Critical) | Go stdlib 1.24.6، وglibc deb13u5، وlibxml2 (wont-fix) |
+| vault 2.2.2 `dfa48c2f…` | 27 | Alpine: busybox/busybox-binsh/ssl_client 1.37.0-r31 (CVE-2026-140044 = 3)، وOpenSSL 3.5.9-r0 (libssl3/libcrypto3، 9 CVE × 2 = 18). Go: apache/thrift v0.24.0 (5 CVE)، وconsul-template v0.42.2-… (CVE-2026-87993) |
+| ubuntu:noble `168a88cc…` | 2 | CVE-2026-136270 على libc6/libc-bin 2.39-0ubuntu8.12. الإصلاح 8.13 |
+
+### 13.5 gawk PMA (قرار المالك 8.2)
+
+- **الـsyscall بالضبط:** في `os_disable_aslr()` (`posix/gawkmisc.c` في 5.4.2): `personality(PER_LINUX | ADDR_NO_RANDOMIZE)` = `personality(0x0040000)`، ثم `execv("/proc/self/exe")`. إذا فشل الاستدعاء يكمل gawk بالـexec رغم ذلك.
+- **ملف Docker الافتراضي:** يسمح فقط بالقيم 0x0 و0x8 و0x20000 و0x20008 و0xffffffff (moby/profiles default.json).
+- **5.2.1:** المصدر لا يحتوي أي استدعاء لـ`personality`.
+- **القياس:**
+
+| الملف الثنائي | الظروف | النتيجة |
+|---|---|---|
+| 5.4.2 المشحون | CI، seccomp الافتراضي، nobody، بلا شبكة | **SIGSEGV rc=139** (`pma-study.json`) |
+| Debian 5.2.1 | نفس الظروف | pass |
+| 5.4.2 non-PIE | تجربة محلية فقط، مع منع `personality` | يعمل 3/3 |
+
+- **الحكم:** هذا تراجع حقيقي عن 5.2.1. PMA **غير معروض** في sandbox، وهذا موثق في `SANDBOX_GAWK.md`.
+- **ما لم يتغير:** لم يُضف أي seccomp profile. الملف الثنائي واختبار CI المنفصل باقيان.
+- **تحليل التهديد:** السماح بالقيمة 0x0040000 يعطّل ASLR للـjob كله، ويُورَّث عبر exec. هذا إضعاف للدفاع في العمق، وليس كسرًا للعزل.
+
+### 13.6 بدائل هندسية: Python وUbuntu وVault (لا انتظار سلبي، ولم يُنفَّذ أي منها)
+
+- **لماذا لا يكفي المشتق:** الصور المشتقة (all-hand وagos-sandbox وagos-browser) = 0 بالفعل. لكن هدف الـbase نفسه يبقى أحمر ما دام `FROM` يشير إليه.
+- **ما يعالج الهدف نفسه:** base لا يعتمد على digest upstream.
+
+| البديل | ما يعالجه | الدليل (محلي، 2026-12-16) | المخاطر / الكلفة |
+|---|---|---|---|
+| **B1:** rootfs بـ`mmdebstrap` من snapshot.debian.org (trixie، `20261215T000000Z`) ثم `FROM scratch` + ADD | الهدف python-slim (OS) | بناءان متطابقان bit-for-bit، sha256 `bab89f6b…`. libc6 `2.41-12+deb13u6`، وopenssl `3.5.10-1~deb13u1`. Grype 0.122.1 على نفس DB: **0 Critical/High قابلة للإصلاح** (كل الـHigh الباقية wont-fix/not-fixed) | يحتاج CPython 3.12 مبنيًا من مصدر python.org (توقيع sigstore) بدل python-slim. يغيّر base لكل صور Python |
+| **B1-noble:** نفس الفكرة من snapshot.ubuntu.com (`20261215T000000Z`) | الهدف ubuntu:noble | بناءان متطابقان، sha256 `dfb2a163…`. glibc `2.39-0ubuntu8.13`. **0 Critical/High** قابلة للإصلاح | يجب أن يبقى متوافقًا مع ما تتوقعه طبقة Playwright |
+| **V1:** صورة مشتقة: ملف Vault 2.2.2 الرسمي (releases.hashicorp.com، SHA256SUMS + توقيع GPG) على alpine:3.25 المثبت | 21 من 27 (Alpine) | alpine:3.25 `69447917…` = 0 blocking | الـ6 في Go (thrift وconsul-template) تبقى، لأنها داخل الملف الثنائي |
+| **V2:** بناء Vault من المصدر مع thrift 0.25.0 وconsul-template 0.43.0 | 27 من 27 | فرع main في upstream ما زال على thrift v0.24.0 | Vault غير رسمي ومعدَّل، يحتاج اختبار Transit كاملًا. الاستخدام الحالي CI فقط (dev server على 127.0.0.1 لاختبارات key_authority) |
+
+لا أطبق أيًا من هذه البدائل قبل موافقة المالك، لأنها تغيّر base أو بنية أحد الأهداف. ولا يوجد أي استثناء.
+
+### 13.7 pgvector (يبقى `UNVERIFIED`)
+
+أمر للمالك، للقراءة فقط، دون أي متغيرات بيئة أو secrets:
+
+```sh
+docker inspect agos-db-1 --format '{{.Name}} {{.Config.Image}} {{.Image}} {{.State.Status}} {{.Created}}'
+docker image inspect "$(docker inspect agos-db-1 --format '{{.Image}}')" \
+  --format '{{json .RepoDigests}} {{.Id}} {{.Created}} {{.Os}}/{{.Architecture}}'
+```
+
+لا يُستنتج أي digest من CI أو من ملفات الاختبار.
+
+### 13.8 خطر حوكمة
+
+- **الوضع:** حماية main تشترط `test` فقط، و`supply-chain` ليس فحصًا مطلوبًا. أي PR يُدمج بـ`test` أخضر رغم findings حرجة.
+- **المقترح للمالك:** إضافة `supply-chain` (وعند الحاجة `offsite`) كفحص مطلوب عبر Branch Protection، من المسار الرسمي وبيد المالك.
+- **ما لم أفعله:** لم أغيّر أي إعداد حماية.
+
+الحالة الإجمالية: **`NOT_READY`**.
