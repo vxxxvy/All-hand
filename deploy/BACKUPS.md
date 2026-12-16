@@ -85,3 +85,7 @@ To test a restore without touching production, restore into a throwaway database
 ## Off-server copy (built, off until the owner picks a destination)
 
 The backups sit on the same disk as the database. That protects against mistakes and corruption but not against losing the server. The optional `offsite` service (`deploy/OFFSITE.md`) encrypts each new dump and vault tar with the owner's age public key and uploads it to a free destination (Cloudflare R2, Backblaze B2, a second machine over sftp, ...), verifies it, keeps 30 sets remotely, and reports to the monitor. It stays disabled until the owner creates the account; the free-tier comparison and recommendation are in `docs/research/OFFSITE_BACKUP.md`.
+
+## صف فحص الجاهزية (`_agos_ready_probe`)
+
+يكتب `GET /ready` صفًا ثابتًا واحدًا في `public.runs` ثم يقرؤه ويحذفه (`app/store.py` `probe_write`)، فلا تحتوي النسخة الاحتياطية عادةً على أي صف فحص. إن صادف وجوده (حذف مرفوض، أو لقطة نسخ وقعت بين الكتابة والحذف) فهو صف واحد بلا محتوى حساس (`id`، `status=probe`، `nonce` عشوائي، `at`) وبلا مالك. يُنسخ ويُستعاد كأي صف، ويبقى البيان متطابقًا، ويُكتب فوقه ثم يُحذف عند أول فحص بعد الاستعادة. الاختبار: `tests/test_backup_restore_postgres.py::test_a_leftover_readiness_probe_row_is_harmless_in_backup_and_restore`.
