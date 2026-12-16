@@ -1098,6 +1098,15 @@ async def due_outbox(limit: int = 50) -> list[dict]:
     return [r for r in rows if due(r.get("next_at"), t)]
 
 
+async def out_chat(key: str) -> int | None:
+    """The recipient chat of an outbox row still to send (pending / sending), else None. Read before the delivery so
+    the owner-channel policy (telegram.send_policy) decides on it; the delivery re-checks it on the leased row."""
+    row = await _get(key)
+    if not row or row["status"] not in ("pending", "sending"):
+        return None
+    return row.get("chat_id")
+
+
 async def lease_out(key: str, holder: str = "") -> dict | None:
     """pending (due) or sending with an expired lease (the sender died) -> sending. Returns the content to send."""
     row = await _get(key)

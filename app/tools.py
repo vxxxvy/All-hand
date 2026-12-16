@@ -1118,6 +1118,38 @@ async def _registration_verify_read(spec) -> str:
     return await accounts.registration_verify_effect(spec if isinstance(spec, dict) else {})
 
 
+async def _owner_browser_input(spec) -> str:
+    """Builtin behind the owner's clicks / keys in a live login or hand-off context (app/admin.py run_owner_effect).
+    The events themselves are staged in memory, never an input: see browser_sessions.input_effect."""
+    from . import browser_sessions
+    return await browser_sessions.input_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _owner_browser_fill(spec) -> str:
+    """Builtin behind «type the saved value» (account identifier / secret, generated signup password, mail code):
+    the value is read inside browser_sessions.fill_effect and never leaves it."""
+    from . import browser_sessions
+    return await browser_sessions.fill_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _telegram_owner_send(spec) -> str:
+    """Builtin behind every Telegram message: the delivery of one durable outbox row to the owner's chat."""
+    from . import telegram
+    return await telegram.send_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _telegram_owner_chat(spec) -> str:
+    """Builtin behind an action in the owner's chat (delete his message holding a secret, acknowledge his button)."""
+    from . import telegram
+    return await telegram.chat_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _telegram_bot_admin(spec) -> str:
+    """Builtin behind the bot's own configuration from the owner's settings (getMe, webhook, commands)."""
+    from . import telegram
+    return await telegram.bot_admin_effect(spec if isinstance(spec, dict) else {})
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1165,6 +1197,16 @@ TOOLS = {
                                "desc": "إرسال رسالة واتساب وافق عليها المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "registration_verify_read": {"fn": _registration_verify_read, "arg": "spec",
                                  "desc": "قراءة تحقق واحدة لتسجيل حساب أبلغ المالك بإكماله، بجلسة التسجيل نفسها وعبر العقد. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "owner_browser_input": {"fn": _owner_browser_input, "arg": "spec",
+                            "desc": "نقل نقرات المالك ومفاتيحه إلى نافذة تسجيل دخول أو تسليم حيّة، عبر العقد وسياسة الأمان. القيم المكتوبة لا تدخل السجلات. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "owner_browser_fill": {"fn": _owner_browser_fill, "arg": "spec",
+                           "desc": "كتابة قيمة محفوظة (معرّف أو سر حساب، كلمة مرور تسجيل، رمز بريد) في نافذة تسجيل دخول أو تسليم حيّة، عبر العقد وسياسة الأمان. القيمة لا تُعاد ولا تُسجَّل. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "telegram_owner_send": {"fn": _telegram_owner_send, "arg": "spec",
+                            "desc": "تسليم رسالة واحدة من صندوق Telegram الدائم إلى محادثة المالك فقط (سياسة المستلم في العقد). للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "telegram_owner_chat": {"fn": _telegram_owner_chat, "arg": "spec",
+                            "desc": "إجراء في محادثة المالك على Telegram (حذف رسالته التي تحمل سرًا، تأكيد زرّه). للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "telegram_bot_admin": {"fn": _telegram_bot_admin, "arg": "spec",
+                           "desc": "إعداد بوت Telegram من إعدادات المالك (التحقق من الرمز، Webhook، الأوامر). للمالك وحده؛ لا تُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1441,7 +1483,8 @@ async def call_builtin(name: str, args) -> str:
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
     if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send",
                 "monitor_alert_mail", "approved_session_read", "approved_account_register", "approved_tool_promote",
-                "approved_whatsapp_send", "registration_verify_read"):
+                "approved_whatsapp_send", "registration_verify_read", "owner_browser_input", "owner_browser_fill",
+                "telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:

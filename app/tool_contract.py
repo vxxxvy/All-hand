@@ -245,6 +245,58 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  auth={"kind": "owner_session", "names": ["the registration's captured browser session"]},
                  output={"type": "text", "verifier": "text_not_error",
                          "note": "receipt: op_id, ok, why, facts (endpoint, final URL, body hash, matched field)"})),
+    # F3: the owner's own input into a live login / hand-off browser context (app/admin.py run_owner_effect). The
+    # typed values are never inputs of the contract: the owner's events are staged in memory under a one-time nonce
+    # (browser_sessions.stage_input), the filled values are read from the vault / sealed copy inside the builtin. The
+    # schema, the usage line's keyed fingerprint, the receipt and the audit therefore never see a value.
+    "owner_browser_input": ({"type": "object", "required": ["target", "login_id", "stage", "events", "actor"],
+                             "properties": {
+        "target": {"type": "string", "enum": ["login", "handoff"]},
+        "login_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{8,64}$"},
+        "op_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"},
+        "stage": {"type": "string", "pattern": r"^[0-9a-f]{32}$"},
+        "events": {"type": "integer", "minimum": 0, "maximum": 60}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=75, idempotent=False, limits=Limits(1_000, 4_000, 5_000),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + the live login / hand-off context"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: target, login, events relayed / failed; the typed value is never in it"})),
+    "owner_browser_fill": ({"type": "object", "required": ["source", "login_id", "enter", "actor"], "properties": {
+        "source": {"type": "string", "enum": ["account_identifier", "account_secret", "registration_password",
+                                              "handoff_otp"]},
+        "login_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{8,64}$"},
+        "account_id": {"type": "string", "pattern": r"^ac_[A-Za-z0-9]{8,16}$"},
+        "secret_n": {"type": "integer", "minimum": 0, "maximum": 1000},
+        "op_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"},
+        "challenge_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"},
+        "enter": {"type": "boolean"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=75, idempotent=False, limits=Limits(1_000, 4_000, 200),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + the vault / the sealed code"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: source, login, typed or not; the value is never in it"})),
+    # F3: every Telegram Bot API call (app/telegram.py): the delivery of one durable outbox row to the owner's chat,
+    # an action in the owner's chat (delete his message holding a secret, acknowledge his button), and the bot's own
+    # configuration from the owner's settings. The recipient rule is a contract policy (POLICIES below).
+    "telegram_owner_send": ({"type": "object", "required": ["key", "chat_id", "retry"], "properties": {
+        "key": {"type": "string", "pattern": r"^out:\S{1,300}$"}, "chat_id": {"type": "integer"},
+        "retry": {"type": "boolean"}}},
+        Contract("1", timeout_s=240, idempotent=False, limits=Limits(1_000, 4_000, 20),
+                 auth={"kind": "owner_channel", "names": ["TELEGRAM_BOT_TOKEN", "the linked owner chat"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: outbox key, recipient class, Telegram's answer; never the text"})),
+    "telegram_owner_chat": ({"type": "object", "required": ["method", "chat_id"], "properties": {
+        "method": {"type": "string", "enum": ["deleteMessage", "answerCallbackQuery"]},
+        "chat_id": {"type": "integer"}, "message_id": {"type": "integer"},
+        "callback_query_id": {"type": "string", "pattern": r"^[0-9A-Za-z_-]{1,80}$"}}},
+        Contract("1", timeout_s=40, idempotent=False, limits=Limits(1_000, 4_000, 20),
+                 auth={"kind": "owner_channel", "names": ["TELEGRAM_BOT_TOKEN", "the linked owner chat"]},
+                 output={"type": "text", "verifier": "text_not_error", "note": "receipt: method, Telegram's answer"})),
+    "telegram_bot_admin": ({"type": "object", "required": ["method", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["getMe", "getWebhookInfo", "setWebhook", "setMyCommands",
+                                              "deleteWebhook"]}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=40, idempotent=False, limits=Limits(1_000, 8_000, 20),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + TELEGRAM_BOT_TOKEN"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: method, ok, the public fields of Telegram's answer"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
@@ -567,6 +619,33 @@ def backoff_scale() -> float:
         return 1.0
 
 
+# ------------------------------------------------------------------ security policy (F3)
+# A tool's own security rule, decided by the contract before anything runs (after the schema, before the limit and
+# the runner): "" admits, any other answer is the refusal code (never a value of the input). The table is fixed here;
+# each rule lives next to the state it reads. A rule that fails is a refusal (fail closed).
+POLICIES: dict[str, tuple[str, str]] = {
+    "owner_browser_input": ("app.browser_sessions", "input_policy"),
+    "owner_browser_fill": ("app.browser_sessions", "fill_policy"),
+    "telegram_owner_send": ("app.telegram", "send_policy"),
+    "telegram_owner_chat": ("app.telegram", "chat_policy"),
+    "telegram_bot_admin": ("app.telegram", "bot_admin_policy"),
+}
+POLICY_CODE = re.compile(r"^[a-z][a-z0-9_:]{0,79}$")
+
+
+def policy_check(spec, args) -> str:
+    ref = POLICIES.get(getattr(spec, "name", ""))
+    if ref is None or getattr(spec, "source", "builtin") != "builtin":
+        return ""
+    import importlib  # noqa: PLC0415
+    try:
+        why = getattr(importlib.import_module(ref[0]), ref[1])(args if isinstance(args, dict) else {})
+    except Exception as e:  # noqa: BLE001  a rule that cannot decide refuses
+        return f"policy_error:{type(e).__name__.lower()}"[:80]
+    why = str(why or "")
+    return "" if not why else (why if POLICY_CODE.match(why) else "policy_refused")
+
+
 async def run(spec, args, runner) -> str:
     """Validate, limit, run with timeout and retry, verify, log. `runner(spec, args)` is the tier decision already
     made by the registry (execute or file an approval)."""
@@ -596,6 +675,13 @@ async def run(spec, args, runner) -> str:
     if err:
         return done("invalid_input", f"{ERROR_MARK}: مدخل الأداة {spec.name} لا يطابق مخططها ({err}). لم يُنفَّذ شيء؛ "
                     "صحّح المدخل وفق وصف الأداة.", error=err)
+    why = policy_check(spec, args)
+    if why:  # the tool's security policy refused this very input: nothing ran (F3, POLICIES)
+        from . import tool_registry  # noqa: PLC0415
+        tool_registry.audit("refused_policy", spec.name, caller, why, None)
+        code = re.sub(r"[^a-z0-9_]", "_", why)[:60]
+        return done("refused", f"{ERROR_MARK}: رفضت سياسة الأمان تشغيل الأداة {spec.name} ({why}). لم يُنفَّذ شيء. "
+                    f"[403|policy:{code}]", error=f"policy: {why}")
     n = count_call(run_id, spec.name, caller)
     if n > c.limits.max_calls_per_run:
         return done("limit", f"{ERROR_MARK}: بلغت الأداة {spec.name} حدها في هذه المهمة ({c.limits.max_calls_per_run} "

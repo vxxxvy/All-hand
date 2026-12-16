@@ -41,7 +41,7 @@ GEN_PREFIX = "gen:"
 # Risk level shown with every tool (derived, never lower than the side effect implies)
 RISK = {"read": "low", "compute": "low", "write_external": "high", "money": "critical", "message": "high"}
 RISK_OVERRIDE = {"run_shell": "medium", "run_python": "medium", "read_with_session": "high",
-                 "registration_verify_read": "high",
+                 "registration_verify_read": "high", "owner_browser_input": "high", "owner_browser_fill": "high",
                  "browser_handoff": "medium", "account_register": "high", "toolsmith": "medium"}
 _LOCK = threading.Lock()
 _AUDIT_MEM: list[dict] = []
@@ -329,6 +329,16 @@ BUILTIN_POLICY = {
     # captured session. The owner's click / standing sweep is the approval (native), no role has it; it runs only
     # through tool_contract.run, and browser_sessions.use refuses outside it (and approved_session_read)
     "registration_verify_read": ("read", "approval"),
+    # F3: the owner's own input into a live login / hand-off context (app/admin.py run_owner_effect, called by the
+    # owner's authenticated endpoints in app/browser_sessions.py and app/accounts.py): it types into a third-party
+    # page, so write_external; the typed values never enter the registry, the contract or a receipt
+    "owner_browser_input": ("write_external", "approval"),
+    "owner_browser_fill": ("write_external", "approval"),
+    # F3: every Telegram Bot API call (app/telegram.py through app/admin.py run_owner_effect). Owner-only recipients
+    # are the contract policy (tool_contract.POLICIES -> telegram.send_policy / chat_policy / bot_admin_policy)
+    "telegram_owner_send": ("message", "approval"),
+    "telegram_owner_chat": ("message", "approval"),
+    "telegram_bot_admin": ("write_external", "approval"),
 }
 # Declared external effects that do NOT yet go through the effects ledger. Listed in the tools page/manifest and every
 # use is audited (event unledgered_send); admin.gmail_send refuses any send that is neither in a ledger slot nor here.
@@ -337,11 +347,16 @@ APPROVED_REQUEST_TOOLS = ("approved_session_read", "approved_account_register", 
                           "approved_whatsapp_send")
 # Owner-internal gateway reads that are not AGOS Requests (app/admin.py run_registration_verify)
 OWNER_READ_TOOLS = ("registration_verify_read",)
+# The owner's own browser input and the owner's Telegram channel (F3): run only by app/admin.py run_owner_effect
+OWNER_INPUT_TOOLS = ("owner_browser_input", "owner_browser_fill")
+OWNER_CHANNEL_TOOLS = ("telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin")
+OWNER_EFFECT_TOOLS = (*OWNER_INPUT_TOOLS, *OWNER_CHANNEL_TOOLS)
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
-                   "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS)
+                   "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS,
+                   *OWNER_EFFECT_TOOLS)
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
                 "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS,
-                *OWNER_READ_TOOLS,
+                *OWNER_READ_TOOLS, *OWNER_EFFECT_TOOLS,
     "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days",
     "slugify", "word_count", "reverse_string", "palindrome_check", "anagram_check", "base64_encode", "base64_decode", "hex_encode", "hex_decode", "url_encode", "url_decode", "json_validate", "json_pretty", "csv_to_table", "md5_hash", "sha1_hash", "sha256_hash", "uuid_generate", "luhn_check", "isbn_check", "password_strength", "case_convert", "truncate_text", "extract_urls", "extract_emails", "levenshtein", "rot13", "caesar_cipher", "morse_encode", "morse_decode", "binary_encode", "binary_decode",
     'amount_in_words',
@@ -867,7 +882,7 @@ async def execute(spec: ToolSpec, args) -> str:
 # The owner's own admin actions (app/admin.py): builtins no role has, run by the owner's authenticated request through the
 # contract and the effects ledger. The only tools run_owner_action accepts, and only for app/admin.py.
 OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
-                                *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS})
+                                *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS, *OWNER_EFFECT_TOOLS})
 
 
 async def _refuse_text(msg: str) -> str:

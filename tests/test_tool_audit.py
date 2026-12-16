@@ -18,7 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 # tool_contract.run with tool_registry.execute and the effects ledger. Each must have that caller.
 OWNER_INTERNAL = {"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
                   "approved_session_read", "approved_account_register", "approved_tool_promote", "approved_whatsapp_send",
-                  "registration_verify_read"}
+                  "registration_verify_read", "owner_browser_input", "owner_browser_fill", "telegram_owner_send",
+                  "telegram_owner_chat", "telegram_bot_admin"}
 
 
 def _mcp(side="read", tier="approval"):
@@ -186,7 +187,8 @@ IMPL_REFS = {"fetch_raw", "fetch_raw_httpx", "read_url", "search_results", "worl
              "ask_owner", "request_email", "read_with_session", "_browser_handoff", "_account_register", "_toolsmith",
              "_owner_mail_self_test", "_approved_mail_send", "_monitor_alert_mail", "_approved_request",
              "_approved_session_read", "_approved_account_register", "_approved_tool_promote",
-             "_approved_whatsapp_send", "_registration_verify_read"}
+             "_approved_whatsapp_send", "_registration_verify_read", "_owner_browser_input", "_owner_browser_fill",
+             "_telegram_owner_send", "_telegram_owner_chat", "_telegram_bot_admin"}
 TOOL_MODULES = {"app/tools.py", "app/tool_registry.py"}
 
 

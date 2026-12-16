@@ -600,32 +600,24 @@ async def api_login(aid: str, request: Request, x_admin_code: str | None = Heade
 
 @router.post("/api/accounts/{aid}/login/{lid}/fill")
 async def api_fill(aid: str, lid: str, body: FillIn, request: Request, x_admin_code: str | None = Header(None)):
-    """Types the account's login or a saved secret into the focused field of the live login. The value goes from
-    the vault to the browser worker only; it is not returned, logged or put in an event."""
+    """Types the account's login or a saved secret into the focused field of the live login of this account's site.
+    Runs only as the owner_browser_fill builtin (registry, contract, policy, receipt; browser_sessions.fill_effect):
+    the value goes from the vault to the browser worker only; it is not returned, logged, receipted or put in an event."""
     from . import browser_sessions as bs
     actor = _owner(request, x_admin_code)
+    _call(get, aid)
     if body.what == "identifier":
-        a = _call(get, aid)
-        value = a["identifier"]
-        if not value:
-            raise HTTPException(400, "لا يوجد بريد أو اسم مستخدم محفوظ لهذا الحساب.")
-        log(aid, "login_typed", "البريد / اسم المستخدم", actor=actor)
+        args = {"source": "account_identifier"}
     else:
         try:
-            n = int(body.what)
+            args = {"source": "account_secret", "secret_n": int(body.what)}
         except ValueError:
             raise HTTPException(400, "حقل غير معروف.") from None
-        value = _call(secret_value, aid, n, "login_typed", actor)
-    events = [{"t": "text", "text": value[i:i + 500]} for i in range(0, len(value), 500)]
-    if body.enter:
-        events.append({"t": "key", "key": "Enter"})
     try:
-        r = await bs.login_input(lid, events)
+        r = await bs.owner_fill({**args, "login_id": lid, "account_id": aid, "enter": bool(body.enter)}, actor)
     except bs.SessionError as e:
         raise HTTPException(400, bs.ERR_AR.get(str(e), str(e))) from e
-    finally:
-        del value, events
-    return {"typed": r["failed"] == 0}
+    return {"typed": r["ok"]}
 
 
 @router.post("/api/accounts/{aid}/login/{lid}/save")

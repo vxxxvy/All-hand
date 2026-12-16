@@ -854,6 +854,63 @@ async def send_monitor_alert(alert_id: str, subject: str, body: str) -> dict:
     return {"status": "in_doubt", "effect_key": k, "error": (text or status or "?")[:300]}
 
 
+# ------------------------------------------------------------------ owner input and owner channel (F3)
+# The owner's own input into a live browser context (app/browser_sessions.py login / hand-off input and fills,
+# app/accounts.py api_fill) and every Telegram Bot API call (app/telegram.py) run only as registered owner-action
+# builtins (tool_registry.OWNER_EFFECT_TOOLS), here: the owner's tier re-checked by the registry (forbidden = nothing
+# runs), tool_contract.run (schema, the tool's security POLICY, per-run limit, durable usage line, timeout), the
+# builtin, and its receipt (JSON, schema agos-owner-effect-v1) verified below; plus one audit line per call.
+# No ledger slot (effects.CHAIN is cleared): each call is a distinct owner act (a keystroke batch, one outbox row
+# whose own durable state already makes it at most once), never a replay of an earlier one.
+OWNER_EFFECT_SCHEMA = "agos-owner-effect-v1"
+OWNER_EFFECTS = ("owner_browser_input", "owner_browser_fill", "telegram_owner_send", "telegram_owner_chat",
+                 "telegram_bot_admin")
+_EFFECT_CODE = re.compile(r"\[(\d{3})\|([a-z][a-z0-9_]{0,30}):([a-z][a-z0-9_]{0,60})\]")
+
+
+async def run_owner_effect(tool: str, args: dict, actor: str, *, task: str, chain: str) -> dict:
+    """One owner act through the registry gateway. Never raises. Returns {"status", "receipt"} on a verified receipt
+    (status ok), else {"status": refused|invalid_input|limit|error|timeout|exception, "error", "http", "code"}:
+    refused / invalid_input / limit = the contract (schema, policy, limit) never ran the builtin, nothing was done."""
+    from . import effects, receipts, tool_contract, tool_registry
+    actor = (actor or "owner")[:40]
+    spec = tool_registry.get(tool) if tool in OWNER_EFFECTS and tool in tool_registry.OWNER_EFFECT_TOOLS else None
+    eff = tool_registry.effective(spec) if spec else None
+    run_id = f"{task}:" + hashlib.sha256(f"agos-owner-effect-v1|{tool}|{chain}".encode()).hexdigest()[:32]
+    if eff is None or eff.tier == "forbidden":
+        tool_registry.audit(task, tool, actor, "forbidden", run_id=run_id)
+        return {"status": "refused", "error": "forbidden by the owner", "http": 403, "code": "gateway:forbidden"}
+    toks = (effects.CHAIN.set(""), receipts.TASK.set(task), approvals.RUN_ID.set(run_id),
+            tool_contract.LAST_STATUS.set(""))
+    try:
+        text = await tool_registry.run_owner_action(eff, args)
+        status = tool_contract.LAST_STATUS.get()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001  the type only: an exception text may carry a value
+        text, status = type(e).__name__, "exception"
+    finally:
+        for var, t in zip((effects.CHAIN, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS), toks):
+            var.reset(t)
+    tool_registry.audit(task, tool, actor, status or "error", run_id=run_id)
+    if status == "ok":
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if isinstance(rec, dict) and rec.get("schema") == OWNER_EFFECT_SCHEMA and rec.get("tool") == tool \
+                and isinstance(rec.get("ok"), bool):
+            return {"status": "ok", "receipt": rec}
+        return {"status": "error", "error": "not this tool's receipt", "http": 502, "code": "gateway:bad_receipt"}
+    m = _EFFECT_CODE.search(text or "")
+    if m:
+        return {"status": status or "error", "error": (text or "")[:300], "http": int(m.group(1)),
+                "code": f"{m.group(2)}:{m.group(3)}"}
+    http = {"refused": 403, "invalid_input": 400, "limit": 429, "timeout": 504}.get(status, 502)
+    return {"status": status or "error", "error": (text or status or "?")[:300], "http": http,
+            "code": f"gateway:{status or 'error'}"}
+
+
 # ------------------------------------------------------------------ registration verification read (F3)
 # accounts.verify_registration (owner's API click or the operations sweep) needs one read-only render of the
 # service's identity endpoint with the registration's captured browser session. That read runs only as the builtin
