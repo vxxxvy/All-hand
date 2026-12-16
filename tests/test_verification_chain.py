@@ -144,8 +144,9 @@ def test_inspector_rules():
 def test_inspect_run_downgrades_unproven_done():
     tasks = {"a": {"status": "done", "attempts": [{"verdict": {"pass": True, "chain": {
         "chief_auditor": {"pass": True}, "inspector_general": {"pass": True}}}}]}}
-    assert chain.inspect_run("done", tasks, {}, {"chain_ok": True}) == ("done", [])
-    status, why = chain.inspect_run("done", tasks, {}, {"chain_ok": False, "broken_at": 2})
+    final = {"chain": {"supervisor": {"pass": True}, "chief_auditor": {"pass": True}, "inspector_general": {"pass": True}}}
+    assert chain.inspect_run("done", tasks, final, {"chain_ok": True}) == ("done", [])
+    status, why = chain.inspect_run("done", tasks, final, {"chain_ok": False, "broken_at": 2})
     assert status == "partial" and why
     status, why = chain.inspect_run("done", tasks, {"chain": {"chief_auditor": {"pass": False}}}, {"chain_ok": True})
     assert status == "partial" and "الجواب النهائي" in why[0]

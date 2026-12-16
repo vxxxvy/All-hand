@@ -475,12 +475,26 @@ def inspect_run(status: str, tasks: dict, verdict: dict, ledger_summary: dict) -
                     reasons.append(f"المهمة {tid} مفوضة لكن لا توجد مهام فرعية تحققت منها")
                 continue
             reasons.append(f"المهمة {tid} انتهت دون سلسلة تحقق (لا مدقق رئيسي ولا مفتش عام)")
-        elif not ((ch.get("chief_auditor") or {}).get("pass") and (ch.get("inspector_general") or {}).get("pass")):
+        elif not _levels_passed(ch, ("chief_auditor", "inspector_general")):
             reasons.append(f"المهمة {tid} لم تجتز المدقق الرئيسي أو المفتش العام")
-    ch = verdict.get("chain") or {}
-    if ch and not (ch.get("chief_auditor") or {}).get("pass", True):
-        reasons.append("الجواب النهائي فيه ادعاءات بلا إيصال")
+    # The final answer is judged by the whole chain, fail closed: no chain, a missing level, a missing `pass`
+    # key or any value other than True is a failure. Every level is consulted, the Inspector General included.
+    ch = (verdict or {}).get("chain")
+    if not isinstance(ch, dict) or not ch:
+        reasons.append("الجواب النهائي انتهى دون سلسلة تحقق (لا مشرف ولا مدقق رئيسي ولا مفتش عام)")
+    else:
+        if not _levels_passed(ch, ("supervisor",)):
+            reasons.append("الجواب النهائي لم يجتز المشرف")
+        if not _levels_passed(ch, ("chief_auditor",)):
+            reasons.append("الجواب النهائي فيه ادعاءات بلا إيصال أو لم يحكم عليه المدقق الرئيسي")
+        if not _levels_passed(ch, ("inspector_general",)):
+            reasons.append("الجواب النهائي لم يجتز المفتش العام")
     return ("partial", reasons) if reasons else ("done", [])
+
+
+def _levels_passed(ch: dict, levels: tuple[str, ...]) -> bool:
+    """True only when every named level is present and its `pass` is exactly True (fail closed)."""
+    return all(isinstance(ch.get(k), dict) and ch[k].get("pass") is True for k in levels)
 
 
 def failure_report(tasks: dict) -> list[dict]:

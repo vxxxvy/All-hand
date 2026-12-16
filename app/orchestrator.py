@@ -1073,7 +1073,7 @@ class Orchestrator:
 
         if p["simple"] and len(tasks) == 1:
             await self.run_task(tasks[0], goal, verify_it=False)
-            return {"ok": tasks[0]["status"] == "done", "output": tasks[0]["output"]}
+            return self._simple_result(tasks[0])
 
         if depth == 0:
             await self.mark("research", "research")
@@ -1301,13 +1301,20 @@ class Orchestrator:
                                       "directly": aff["direct"], "reused": reused})
         return {"tasks": tasks, "simple": False}
 
+    @staticmethod
+    def _simple_result(t: dict) -> dict:
+        """The final answer of a one-task simple plan is that task's output, so it carries that task's chain
+        verdict: the Inspector General at the end of the run judges it, and an absent chain there is a failure."""
+        last = next((a.get("verdict") for a in reversed(t.get("attempts") or []) if a.get("verdict")), None)
+        return {"ok": t["status"] == "done", "output": t["output"], **({"verdict": dict(last)} if last else {})}
+
     async def _continue(self, goal: str, p: dict) -> dict:
         tasks = p["tasks"]
         if p["simple"]:
             t = tasks[0]
             if t["status"] == "pending":
                 await self.run_task(t, goal, verify_it=False)
-            return {"ok": t["status"] == "done", "output": t["output"]}
+            return self._simple_result(t)
         await self.research(tasks)
         await self.mark("analysis", "analysis")
         await self.run_dag(tasks)
