@@ -13,7 +13,9 @@ service not ready (readiness()) and makes runs stop instead of finishing on an u
 """
 from __future__ import annotations
 
+import asyncio
 import os
+import secrets
 import time
 
 import httpx
@@ -28,8 +30,24 @@ FAIL_LIMIT = 3  # consecutive failed saves (of one run, or of the store as a who
 RETRY_DELAY = 0.5  # seconds, times the attempt number, between retries of a start/final save
 EPHEMERAL_ENV = "AGOS_RUNS_EPHEMERAL"
 PROD_ENVS = ("prod", "production")
+# Readiness write probe: one fixed row, upserted with a fresh nonce and read back. Its id cannot match a run id
+# (main._RUN_ID: 12 hex), it has no owner (never in an owner's history) and its status is not resumable (never picked
+# by the auto-resumer). PROBE_TTL bounds how often a public /ready can cause a write (load balancers poll it).
+PROBE_ID = "_agos_ready_probe"
+PROBE_STATUS = "probe"
+PROBE_TTL = 10.0  # seconds a probe outcome (success or failure) is reused
+_PROBE_LOCK: tuple = (None, None)  # (event loop, lock): concurrent /ready calls in one loop share one probe
+
+
+def _probe_lock() -> asyncio.Lock:
+    global _PROBE_LOCK
+    loop = asyncio.get_running_loop()
+    if _PROBE_LOCK[0] is not loop:  # an asyncio.Lock belongs to one loop (tests run several)
+        _PROBE_LOCK = (loop, asyncio.Lock())
+    return _PROBE_LOCK[1]
 STATE: dict = {"writes_ok": 0, "writes_failed": 0, "consecutive_write_failures": 0, "last_write_ok_at": None,
-               "last_write_error": "", "reads_failed": 0, "last_read_error": ""}
+               "last_write_error": "", "reads_failed": 0, "last_read_error": "",
+               "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0}
 SUMMARY = ("id", "goal", "status", "agents_spawned", "created_at", "finished_at", "heartbeat_at",
            "tasks_total", "tasks_done", "tasks_failed", "thread_id", "follow_up_of")
 
@@ -219,10 +237,53 @@ async def ping() -> bool:
         return False
 
 
+async def _probe_once() -> tuple[bool, str]:
+    """One real durable write + read-back: upsert the probe row with a fresh nonce, read it back by id, and require
+    the same nonce. A read or connect alone proves nothing about writes (a read-only key, a full disk, an RLS or
+    permission change all still answer reads)."""
+    nonce = secrets.token_hex(16)
+    data = {"id": PROBE_ID, "status": PROBE_STATUS, "nonce": nonce, "at": time.time()}
+    row = {"id": PROBE_ID, "goal": "readiness probe", "status": PROBE_STATUS, "result": "", "data": data,
+           "agents_spawned": 0}
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            w = await c.post(f"{URL}/rest/v1/{TABLE}", headers=_h(), json=row)
+            if w.status_code >= 300:
+                return False, f"write http_{w.status_code}"
+            r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"id": f"eq.{PROBE_ID}", "select": "data"})
+        if r.status_code != 200:
+            return False, f"read-back http_{r.status_code}"
+        rows = r.json()
+        got = (rows[0].get("data") or {}).get("nonce") if rows and isinstance(rows[0], dict) else None
+        if got != nonce:
+            return False, "read-back mismatch: the probe write was not stored"
+        return True, ""
+    except httpx.HTTPError as e:
+        return False, f"connection: {type(e).__name__}"
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return False, f"read-back: {type(e).__name__}"
+
+
+async def probe_write() -> bool:
+    """Whether a durable write is possible now (write + read-back probe), reusing an outcome younger than PROBE_TTL.
+    A fresh success is a real durable write: it clears consecutive_write_failures (otherwise a drained instance that
+    gets no runs could never become ready again)."""
+    async with _probe_lock():  # concurrent /ready calls share one probe
+        at = STATE["probe_at"]
+        if at is not None and STATE["probe_ok"] is not None and time.time() - at < PROBE_TTL:
+            return bool(STATE["probe_ok"])
+        ok, err = await _probe_once()
+        STATE.update(probe_ok=ok, probe_at=time.time(), probe_error=err,
+                     probe_failures=0 if ok else STATE["probe_failures"] + 1)
+        if ok:
+            STATE.update(consecutive_write_failures=0, last_write_ok_at=time.time())
+        return ok
+
+
 async def readiness() -> dict:
     """Production readiness of run durability. Ready only when a durable store is configured, answers a read now,
-    and its recent writes are not failing (FAIL_LIMIT in a row). The ephemeral test mode is never ready. The write
-    side is judged from real run saves (no probe row is written). No secrets, no URLs."""
+    accepts a real write that reads back (probe_write), and real run saves are not failing (FAIL_LIMIT in a row since
+    the last good write). The ephemeral test mode is never ready. No secrets, no URLs."""
     m = mode()
     reasons = []
     if m != "supabase":
@@ -231,8 +292,11 @@ async def readiness() -> dict:
     else:
         if not await ping():
             reasons.append(f"run store read failed ({STATE['last_read_error'] or 'unknown'})")
+        if not await probe_write():
+            reasons.append(f"run store write probe failed ({STATE['probe_error'] or 'unknown'})")
         if STATE["consecutive_write_failures"] >= FAIL_LIMIT:
             reasons.append(f"last {STATE['consecutive_write_failures']} run saves failed ({STATE['last_write_error']})")
     return {"ready": not reasons, "backend": m, "durable": m == "supabase", "reasons": reasons,
             **{k: STATE[k] for k in ("writes_ok", "writes_failed", "consecutive_write_failures", "last_write_ok_at",
-                                     "last_write_error", "reads_failed", "last_read_error")}}
+                                     "last_write_error", "reads_failed", "last_read_error", "probe_ok", "probe_at",
+                                     "probe_error", "probe_failures")}}

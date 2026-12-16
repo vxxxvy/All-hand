@@ -329,7 +329,8 @@ async def health():
 @app.get("/ready")
 async def ready():
     """Public readiness (deploy gate, load balancer): 200 only when runs can be recorded durably now
-    (store.readiness: a configured durable store that answers and whose writes are not failing). 503 otherwise.
+    (store.readiness: a configured durable store that answers a read, accepts a probe write that reads back, and
+    whose run saves are not failing). 503 otherwise.
     Liveness stays /health. The minimum, like /health: the reasons are owner diagnostics (/api/admin/health)."""
     r = await store.readiness()
     return JSONResponse({"status": "ready" if r["ready"] else "not_ready"}, status_code=200 if r["ready"] else 503)

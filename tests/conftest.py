@@ -46,9 +46,11 @@ def _ephemeral_runs(monkeypatch):
     from app import store
     monkeypatch.setenv(store.EPHEMERAL_ENV, "1")
     monkeypatch.setattr(store, "RETRY_DELAY", 0)
+    monkeypatch.setattr(store, "PROBE_TTL", 0)  # every readiness check probes; tests of the cache set it
     monkeypatch.setattr(store, "STATE", {**store.STATE, "writes_ok": 0, "writes_failed": 0,
                                          "consecutive_write_failures": 0, "last_write_ok_at": None,
-                                         "last_write_error": "", "reads_failed": 0, "last_read_error": ""})
+                                         "last_write_error": "", "reads_failed": 0, "last_read_error": "",
+                                         "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0})
     yield
 
 
