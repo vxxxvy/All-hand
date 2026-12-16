@@ -654,11 +654,16 @@ class Orchestrator:
             run.reviews = {**(prior.get("reviews") or {}), **run.reviews}
         self.ledger_broken: int | None = None  # seq where a stored receipt chain was found broken
         stored = run.receipts or (prior or {}).get("receipts") or []
-        try:  # a resumed run continues the same chain, after checking it
-            run._ledger = receipts.Ledger(run.id, stored)
-        except receipts.LedgerBroken:
-            run._ledger = receipts.Ledger(run.id)
-            self.ledger_broken = next((k for k, x in enumerate(stored, 1) if receipts.digest(x) != x.get("hash")), 1)
+        try:  # a resumed run continues the same chain, after checking it (its durable journal first: app/receipts.py)
+            run._ledger = receipts.run_ledger(run.id, stored, carried_from=None if run.receipts else (prior or {}).get("id"))
+        except receipts.LedgerBroken as e:
+            # the stored chain or its journal was altered: nothing is appended after it, so no tool that may act runs
+            # in this run (fail closed); the broken position is reported
+            run._ledger = receipts.Ledger(run.id, sink=receipts._unavailable_sink(f"receipt chain broken: {e}"[:200]))
+            run._ledger.durable = False
+            at = str(e).rsplit(" ", 1)[-1].rstrip(")")
+            self.ledger_broken = int(at) if at.isdigit() else next(
+                (k for k, x in enumerate(stored, 1) if receipts.digest(x) != x.get("hash")), 1)
         self.ledger = run._ledger
 
     def _run_read(self) -> list[str]:
@@ -755,6 +760,12 @@ class Orchestrator:
         try:
             await r.emit("run_started", {"goal": r.goal, "llm": r.llm_public, "max_agents": r.max_agents,
                                          "memory": bool(r.memory_space)})
+            if self.ledger_broken is not None:  # nothing is appended after a broken chain: no tool runs (fail closed)
+                issue = f"سجل الإيصالات المحفوظ تالف عند الإيصال {self.ledger_broken}"
+                r.verdict = {"pass": False, "issues": [issue], "receipts_summary": self.ledger.summary()}
+                r.result = f"لم يُنفَّذ شيء: {issue}، فلا تُشغَّل أي أداة بعده حتى يُراجعه المالك."
+                r.set_status("failed", f"finished: failed (receipt chain broken at seq {self.ledger_broken})")
+                return
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
                 if r.brief is None and not self.prior:  # runs from before the intake step are not re-asked
                     r.brief = intake.brief(r.goal)
