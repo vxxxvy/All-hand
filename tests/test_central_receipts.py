@@ -173,7 +173,7 @@ def test_builtin_and_generated_tools_get_central_receipts(env, monkeypatch):
     asyncio.run(go())
     builtins = reg.builtins
     monkeypatch.setattr(reg, "get", lambda n: GEN if n == GEN.name else builtins().get(n))
-    monkeypatch.setattr(reg, "overrides", lambda: {GEN.name: {"tier": "auto"}})
+    reg.set_override(GEN.name, "owner", tier="auto")  # the owner's grant (bound to the spec hash under #573)
 
     async def go2():
         approvals.RUN_ID.set("run1")
@@ -369,6 +369,8 @@ def test_approved_call_is_recorded_in_the_system_ledger(env, monkeypatch):
     args = {"program": "1+1"}
     req = {"id": "req_abc123", "run_id": "run9", "decided_by": "owner",
            "payload": {"tool": "calculate", "args": args, "args_sha": approvals.args_sha(args)}}
+    if hasattr(reg, "spec_sha"):  # #573: an approval is bound to the exact registered spec
+        req["payload"]["spec_sha"] = reg.spec_sha(reg.get("calculate"))
     ok, out = asyncio.run(reg.execute_approved(req))
     assert ok and seen == ["1+1"]
     [r] = sys_rows()
