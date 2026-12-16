@@ -1110,6 +1110,14 @@ async def _approved_whatsapp_send(spec) -> str:
     return await _approved_request("whatsapp.send", spec)
 
 
+async def _registration_verify_read(spec) -> str:
+    """Builtin behind the verification read of an owner-reported registration (only app/admin.py
+    run_registration_verify reaches it, through the registry and the contract). Returns the receipt (JSON) or an
+    error text (nothing was read)."""
+    from . import accounts
+    return await accounts.registration_verify_effect(spec if isinstance(spec, dict) else {})
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1155,6 +1163,8 @@ TOOLS = {
                               "desc": "ترقية أداة مولّدة وافق عليها المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "approved_whatsapp_send": {"fn": _approved_whatsapp_send, "arg": "spec",
                                "desc": "إرسال رسالة واتساب وافق عليها المالك في «طلبات AGOS»، عبر العقد وسجل الآثار. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "registration_verify_read": {"fn": _registration_verify_read, "arg": "spec",
+                                 "desc": "قراءة تحقق واحدة لتسجيل حساب أبلغ المالك بإكماله، بجلسة التسجيل نفسها وعبر العقد. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1431,7 +1441,7 @@ async def call_builtin(name: str, args) -> str:
         return await request_email(args if isinstance(args, dict) and "to" in args else (val or {}))
     if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send",
                 "monitor_alert_mail", "approved_session_read", "approved_account_register", "approved_tool_promote",
-                "approved_whatsapp_send"):
+                "approved_whatsapp_send", "registration_verify_read"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:

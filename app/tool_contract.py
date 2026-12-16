@@ -236,6 +236,15 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                          "note": "receipt: request_id, kind, effect_key, the executor's result"}))
        for name, t in (("approved_session_read", 180), ("approved_account_register", 180),
                        ("approved_tool_promote", 60), ("approved_whatsapp_send", 60))},
+    # the verification read of an owner-reported registration (app/admin.py run_registration_verify): by op id only
+    # (the endpoint and the session come from the stored registration and ACCOUNT_VERIFIERS, never from the caller);
+    # never retried (one session use per attempt), never offered to an agent
+    "registration_verify_read": ({"type": "object", "required": ["op_id", "actor"], "properties": {
+        "op_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=150, idempotent=False, limits=Limits(1_000, 8_000, 3),
+                 auth={"kind": "owner_session", "names": ["the registration's captured browser session"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: op_id, ok, why, facts (endpoint, final URL, body hash, matched field)"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},

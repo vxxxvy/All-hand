@@ -854,6 +854,52 @@ async def send_monitor_alert(alert_id: str, subject: str, body: str) -> dict:
     return {"status": "in_doubt", "effect_key": k, "error": (text or status or "?")[:300]}
 
 
+# ------------------------------------------------------------------ registration verification read (F3)
+# accounts.verify_registration (owner's API click or the operations sweep) needs one read-only render of the
+# service's identity endpoint with the registration's captured browser session. That read runs only as the builtin
+# registration_verify_read: classified `read` (risk high: the owner's authorized session), the owner's tier/policy
+# re-checked by the registry (forbidden = nothing is read), tool_contract.run (schema, per-run limit, timeout, usage
+# line), the session's own policy in browser_sessions.use (active, unexpired, allowed domain, final URL), and a receipt
+# (operations receipt registration.verify + the usage line + this audit line). No other path reaches the session.
+REGISTRATION_VERIFY_TOOL = "registration_verify_read"
+REGISTRATION_VERIFY_TASK = "registration_verify"
+
+
+async def run_registration_verify(op_id: str, actor: str) -> dict:
+    """One verification read of registration `op_id` through the registry gateway. Never raises.
+    Returns {"status": ok|refused|invalid_input|limit|error|timeout|exception, "receipt"|"error"}:
+    ok = the builtin ran and returned its receipt (op_id, ok, why, facts); refused/invalid_input/limit = the
+    contract never ran it (nothing was read); anything else = the read-only render failed (nothing outside changed)."""
+    from . import receipts, tool_contract, tool_registry
+    spec = tool_registry.get(REGISTRATION_VERIFY_TOOL)
+    eff = tool_registry.effective(spec) if spec else None
+    chain = "registration-verify:" + hashlib.sha256(f"agos-registration-verify-v1|{op_id}".encode()).hexdigest()[:40]
+    if eff is None or eff.tier == "forbidden":
+        tool_registry.audit("registration_verify", REGISTRATION_VERIFY_TOOL, actor[:40], "forbidden", run_id=chain)
+        return {"status": "refused", "error": "forbidden by the owner"}
+    toks = (receipts.TASK.set(REGISTRATION_VERIFY_TASK), approvals.RUN_ID.set(chain + ":" + pysecrets.token_hex(8)),
+            tool_contract.LAST_STATUS.set(""))
+    try:
+        text = await tool_registry.run_owner_action(eff, {"op_id": op_id, "actor": (actor or "agos")[:40]})
+        status = tool_contract.LAST_STATUS.get()
+    except Exception as e:  # noqa: BLE001 - a read-only render: whatever failed, nothing outside AGOS changed
+        text, status = type(e).__name__, "exception"
+    finally:
+        for var, t in zip((receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS), toks):
+            var.reset(t)
+    tool_registry.audit("registration_verify", REGISTRATION_VERIFY_TOOL, actor[:40], status or "error", run_id=chain)
+    if status == "ok":
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if (isinstance(rec, dict) and rec.get("schema") == "agos-registration-verify-v1"
+                and rec.get("op_id") == op_id and isinstance(rec.get("ok"), bool)):
+            return {"status": "ok", "receipt": rec}
+        return {"status": "error", "error": (text or "not this registration's receipt")[:300]}
+    return {"status": status or "error", "error": (text or status or "?")[:300]}
+
+
 # ------------------------------------------------------------------ AGOS Requests (owner approvals)
 def _appr(fn, *a):
     try:
