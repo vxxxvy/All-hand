@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import hashlib
 import json
 import os
 import re
@@ -347,6 +348,25 @@ def classify(name: str, desc: str, ann: dict) -> tuple[str, str]:
 _CACHE: dict = {}
 
 
+def server_identity(cfg: dict) -> str:
+    """"sha256:<hex>" of WHERE a server's tools run (review 573-H2): transport, the normalized URL (scheme and host
+    lowercased, default port dropped, path and query kept) or the stdio command and its environment. It is part of
+    every tool's spec_sha, so moving a server name to another URL or command voids its manifest entry and every
+    grant bound to it. Header values (credentials, kept in the vault) are not part of it: rotating a key needs no
+    review. The digest only: the URL itself is never written into the manifest."""
+    if cfg.get("transport") == "http":
+        p = urlparse(str(cfg.get("url") or ""))
+        port = p.port
+        host = (p.hostname or "").lower()
+        netloc = host if port is None or (p.scheme, port) in (("http", 80), ("https", 443)) else f"{host}:{port}"
+        ident = {"transport": "http", "url": f"{p.scheme.lower()}://{netloc}{p.path or '/'}" + (f"?{p.query}" if p.query else "")}
+    else:
+        ident = {"transport": str(cfg.get("transport") or ""), "command": list(cfg.get("command") or []),
+                 "env": sorted((str(k), str(v)) for k, v in (cfg.get("env") or {}).items())}
+    raw = json.dumps(ident, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def registered_tools() -> list:
     p = servers_path()
     try:
@@ -367,7 +387,7 @@ def registered_tools() -> list:
                     name=f"{reg.MCP_PREFIX}{s['name']}.{t['name']}", description=str(t.get("description", "")),
                     schema=t.get("schema") or {"type": "object"}, source=f"{reg.MCP_PREFIX}{s['name']}",
                     tier="approval", side_effect=side, roles=frozenset(s.get("roles") or []), server=s["name"],
-                    remote_name=t["name"], side_floor=str(t.get("side_floor") or "")))
+                    remote_name=t["name"], side_floor=str(t.get("side_floor") or ""), endpoint=server_identity(s)))
         _CACHE.update(key=key, specs=specs)
     return list(_CACHE["specs"])
 

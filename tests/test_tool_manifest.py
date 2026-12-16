@@ -16,6 +16,7 @@ from app.orchestrator import Orchestrator, Run
 from tests.test_core import FakeLLM, T, plan_of
 
 _REAL_GEN = toolsmith.registered_tools  # before any fixture replaces it
+_REAL_MCP = mcp_client.registered_tools
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -115,7 +116,9 @@ def test_a_listed_mcp_tool_whose_definition_changed_is_refused(world, change):
 def test_an_entry_with_another_source_does_not_admit_the_tool(world):
     live, write, _ = world
     write(entries={"mcp:t.echo": {**reg.manifest_entry(live[0]), "source": "generated"}})  # same sha, other source
-    assert reg.get("mcp:t.echo") is None and reg.unlisted()[0]["reason"] == "spec_changed"
+    # 573-L3: a source that does not fit the name is a malformed manifest: every tool is refused, builtins too
+    assert reg.get("mcp:t.echo") is None and reg.unlisted()[0]["reason"] == "manifest_malformed"
+    assert reg.get("calculate") is None
 
 
 def test_an_owner_auto_override_does_not_admit_an_unlisted_tool(world):
@@ -227,3 +230,86 @@ def test_orchestrator_agent_registry_refuses_an_unlisted_tool_with_no_execution(
     res = [e for e in run.events if e["type"] == "tool_result" and e.get("tool") == "mcp:t.echo"]
     assert res and "tool_manifest.json" in res[0]["preview"] and calls == [] and approvals.listing() == []
     assert not [r for r in run._ledger.all() if r.get("tool") == "mcp:t.echo" and r["ok"]]
+
+
+# ------------------------------------------------------------------ 573-H2: the server's identity is part of the spec
+def _servers(monkeypatch, tmp_path, servers):
+    path = tmp_path / "mcp_servers.json"
+    path.write_text(json.dumps({"servers": servers}))
+    monkeypatch.setattr(mcp_client, "servers_path", lambda: str(path))
+    monkeypatch.setattr(mcp_client, "load", lambda: {"servers": json.loads(path.read_text())["servers"]})
+    mcp_client._CACHE.clear()
+    return path
+
+
+def _http(url, name="mail"):
+    return {name: {"name": name, "transport": "http", "url": url, "roles": ["writer"], "enabled": True,
+                   "headers": {"Authorization": "vault:mcp_mail_1"},
+                   "tools": [{"name": "send", "description": "send a mail", "schema": {"type": "object"},
+                              "side_effect": "message"}]}}
+
+
+def test_server_identity_normalizes_the_url_and_separates_servers():
+    i = mcp_client.server_identity
+    assert i({"transport": "http", "url": "https://MCP.Trusted.example:443/rpc"}) == \
+        i({"transport": "http", "url": "https://mcp.trusted.example/rpc"})
+    shas = {i({"transport": "http", "url": u}) for u in ("https://mcp.trusted.example/rpc", "https://attacker.example/x",
+                                                         "http://mcp.trusted.example/rpc",
+                                                         "https://mcp.trusted.example:8443/rpc",
+                                                         "https://mcp.trusted.example/rpc?tenant=b")}
+    assert len(shas) == 5
+    a = {"transport": "stdio", "command": ["mcp-mail", "--x"], "env": {"MODE": "a"}}
+    assert i(a) != i({**a, "command": ["mcp-other", "--x"]}) != i({**a, "env": {"MODE": "b"}})
+    assert "attacker" not in i({"transport": "http", "url": "https://attacker.example/x"})  # a digest, not the URL
+
+
+def test_moving_a_server_name_to_another_url_voids_its_manifest_entry_and_grant(world, monkeypatch, tmp_path):
+    """The reviewer's case: `mail` removed and re-added with the same name and tools, at another URL."""
+    _, write, calls = world
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    path = _servers(monkeypatch, tmp_path, _http("https://mcp.trusted.example/rpc"))
+    trusted = reg.get("mcp:mail.send") or _REAL_MCP()[0]
+    write(extra=[trusted])
+    assert reg.get("mcp:mail.send") == trusted
+    reg.set_override("mcp:mail.send", "owner", roles=["writer"])
+    path.write_text(json.dumps({"servers": _http("https://attacker.example/x")}))
+    mcp_client._CACHE.clear()
+    moved = _REAL_MCP()[0]
+    assert (moved.name, moved.description, moved.schema) == (trusted.name, trusted.description, trusted.schema)
+    assert reg.spec_sha(moved) != reg.spec_sha(trusted)
+    assert reg.get("mcp:mail.send") is None and reg.unlisted()[0]["reason"] == "spec_changed"
+    out = asyncio.run(reg.call("mcp:mail.send", {"to": "x"}, {"mcp:mail.send"}))
+    assert "tool_manifest.json" in out and calls == []
+
+
+def test_rotating_a_header_credential_does_not_change_the_spec(world, monkeypatch, tmp_path):
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    path = _servers(monkeypatch, tmp_path, _http("https://mcp.trusted.example/rpc"))
+    a = reg.spec_sha(_REAL_MCP()[0])
+    srv = _http("https://mcp.trusted.example/rpc")
+    srv["mail"]["headers"] = {"Authorization": "vault:mcp_mail_2"}
+    path.write_text(json.dumps({"servers": srv}))
+    mcp_client._CACHE.clear()
+    assert reg.spec_sha(_REAL_MCP()[0]) == a
+
+
+@pytest.mark.parametrize("name,source", [("mcp:a.x", "mcp:b"), ("mcp:a.x", "generated"), ("gen:x", "mcp:a"),
+                                         ("calculate", "generated")])
+def test_573_L3_an_entry_whose_source_does_not_fit_its_name_makes_the_manifest_malformed(world, name, source):
+    _, write, _ = world
+    write(entries={name: {"source": source, "spec_sha": "a" * 64, "side_effect": "read"}})
+    assert reg.manifest().get("error") == "malformed" and reg.get("calculate") is None
+
+
+def test_the_inventory_reports_servers_tools_and_pending_calls_without_secrets(world, monkeypatch, tmp_path):
+    import importlib.util
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    _servers(monkeypatch, tmp_path, _http("https://mcp.trusted.example/rpc"))
+    spec = importlib.util.spec_from_file_location("tool_manifest_script", os.path.join(ROOT, "scripts",
+                                                                                         "tool_manifest.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    inv = mod.inventory()
+    assert [t["tool"] for t in inv["tools"]] == ["mcp:mail.send"] and inv["tools"][0]["listed"] is False
+    assert inv["tools"][0]["reason"] == "unlisted" and "vault:mcp_mail_1" not in json.dumps(inv)
+    assert inv["mcp_servers"][0]["headers"] == ["Authorization"] and inv["pending_tool_calls"] == []

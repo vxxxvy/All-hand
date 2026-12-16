@@ -67,6 +67,7 @@ class ToolSpec:
     server: str = ""  # mcp
     remote_name: str = ""  # mcp: the tool's name on its server
     side_floor: str = ""  # mcp: a class the owner cannot reclassify away from (money/message by name)
+    endpoint: str = ""  # mcp: "sha256:<hex>" of the server's identity (transport, URL / command, env); 573-H2
 
     @property
     def is_mcp(self) -> bool:
@@ -546,6 +547,8 @@ def spec_sha(spec: ToolSpec) -> str:
            "server": spec.server, "remote_name": spec.remote_name, "side_effect": spec.side_effect,
            "side_floor": spec.side_floor, "tier": spec.tier, "roles": sorted(str(r) for r in spec.roles),
            "native_approval": bool(spec.native_approval), "arg": spec.arg}
+    if spec.endpoint:  # review 573-H2: WHERE an MCP tool runs is part of what was reviewed and granted
+        doc["endpoint"] = spec.endpoint
     raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -673,13 +676,22 @@ def manifest() -> dict:
             ok = (isinstance(d, dict) and d.get("schema") == MANIFEST_SCHEMA and isinstance(d.get("version"), int)
                   and isinstance(d.get("tools"), dict)
                   and all(isinstance(v, dict) and re.fullmatch(r"[0-9a-f]{64}", str(v.get("spec_sha", "")))
-                          for v in d["tools"].values()))
+                          and _source_fits(str(n), str(v.get("source", ""))) for n, v in d["tools"].items()))
             m = {"version": d["version"], "tools": d["tools"]} if ok else {"version": 0, "tools": {}, "error": "malformed"}
         except (OSError, ValueError):
             m = {"version": 0, "tools": {}, "error": "malformed"}
         _MANIFEST.clear()
         _MANIFEST.update(key=key, m=m)
     return _MANIFEST["m"]
+
+
+def _source_fits(name: str, source: str) -> bool:
+    """573-L3: an entry's source agrees with its name (mcp:<server>.x <-> mcp:<server>, gen:x <-> generated)."""
+    if name.startswith(MCP_PREFIX):
+        return source.startswith(MCP_PREFIX) and name.startswith(source + ".")
+    if name.startswith(GEN_PREFIX):
+        return source == "generated"
+    return source == "builtin"
 
 
 def listed(spec: ToolSpec) -> dict | None:
