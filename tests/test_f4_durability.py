@@ -238,7 +238,7 @@ async def test_ready_probe_writes_and_reads_back_a_fresh_nonce(db):
 
 
 async def test_ready_probe_cleanup_failure_keeps_one_row_and_stays_ready(db):
-    """The delete is cleanup, not evidence: a failed delete leaves the one fixed row and is recorded."""
+    """The delete is cleanup, not evidence: a failed delete leaves this instance's one row and is recorded."""
     db.delete_status = 403
     for _ in range(3):
         assert (await store.readiness())["ready"]
@@ -256,10 +256,43 @@ async def test_ready_probe_outcome_is_reused_within_ttl(db, monkeypatch):
     assert db.posts == 1
 
 
-async def test_ready_probe_success_clears_stale_run_save_failures(db):
-    """A drained instance gets no runs: a successful probe write is the evidence that lets it become ready again."""
-    store.STATE["consecutive_write_failures"] = store.FAIL_LIMIT
+async def test_ready_stays_503_while_run_saves_fail_even_though_the_probe_succeeds(db, monkeypatch):
+    """Review 580-L1: the probe once reset the streak, so "run saves are not failing" held only for PROBE_TTL. Now
+    FAIL_LIMIT failed run saves keep /ready at 503 for SAVE_FAIL_WINDOW, every probe succeeding meanwhile."""
+    db.write_status = 500
+    for i in range(store.FAIL_LIMIT):
+        assert await store.save({"id": f"abcabcabc00{i}", "status": "running", "goal": "g", "result": "", "agents_spawned": 0}) is False
+    assert store.STATE["last_write_error"] == "http_500"  # real store refusals, not an encode error
+    db.write_status = 201
+    for _ in range(5):  # PROBE_TTL is 0 in tests: every check is a fresh, successful probe
+        r = await store.readiness()
+        assert r["ready"] is False and r["probe_ok"] is True
+        assert any("run saves failed" in x for x in r["reasons"])
+    assert store.STATE["consecutive_write_failures"] == store.FAIL_LIMIT  # the probe does not touch it
+
+
+async def test_a_successful_run_save_ends_the_failure_streak(db):
+    store.STATE.update(consecutive_write_failures=store.FAIL_LIMIT, last_write_failed_at=time.time())
+    assert (await store.readiness())["ready"] is False
+    assert await store.save({"id": "abcabcabcabc", "status": "running", "goal": "g", "result": "", "agents_spawned": 0}) is True
     assert (await store.readiness())["ready"] and store.STATE["consecutive_write_failures"] == 0
+
+
+async def test_a_drained_instance_is_ready_again_after_the_window(db, monkeypatch):
+    """A drained instance gets no runs, so no run save can end the streak: after SAVE_FAIL_WINDOW the probe decides."""
+    store.STATE.update(consecutive_write_failures=store.FAIL_LIMIT,
+                       last_write_failed_at=time.time() - store.SAVE_FAIL_WINDOW - 1)
+    assert (await store.readiness())["ready"]
+    db.write_status = 500  # ... and only if the probe write really works
+    assert (await store.readiness())["ready"] is False
+
+
+async def test_conflicts_are_not_store_failures(db):
+    """Review 580-L1: a stale writer's refused saves are conflicts (write_conflicts), not a down store."""
+    for i in range(store.FAIL_LIMIT + 2):
+        store._conflict(f"abcabcabc00{i}", "test")
+    assert store.STATE["consecutive_write_failures"] == 0 and store.STATE["write_conflicts"] == store.FAIL_LIMIT + 2
+    assert (await store.readiness())["ready"]
 
 
 def test_admin_health_reports_durability(db, monkeypatch):

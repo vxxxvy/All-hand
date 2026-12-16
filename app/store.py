@@ -41,6 +41,13 @@ PROBE_PREFIX = "_agos_ready_probe"
 PROBE_ID = f"{PROBE_PREFIX}_{INSTANCE_ID}"
 PROBE_STATUS = "probe"
 PROBE_TTL = 10.0  # seconds a probe outcome (success or failure) is reused
+# Review 580-L1: FAIL_LIMIT failed run saves in a row keep /ready at 503 for SAVE_FAIL_WINDOW after the latest one,
+# whatever the probe says (a probe once reset the streak, so the rule held only for PROBE_TTL). Only a successful
+# RUN save ends the streak. A drained instance gets no runs: after the window, its probe alone decides again.
+SAVE_FAIL_WINDOW = 120.0
+# Review 580-L2: a crashed or replaced instance leaves its own probe row behind (one per instance id). Every successful
+# probe deletes probe rows of OTHER instances whose `at` is older than this (never its own, never a non-probe row).
+PROBE_STALE_AFTER = 3600.0
 _PROBE_LOCK: tuple = (None, None)  # (event loop, lock): concurrent /ready calls in one loop share one probe
 
 
@@ -51,7 +58,7 @@ def _probe_lock() -> asyncio.Lock:
         _PROBE_LOCK = (loop, asyncio.Lock())
     return _PROBE_LOCK[1]
 STATE: dict = {"writes_ok": 0, "writes_failed": 0, "consecutive_write_failures": 0, "last_write_ok_at": None,
-               "last_write_error": "", "reads_failed": 0, "last_read_error": "",
+               "last_write_error": "", "last_write_failed_at": None, "stale_probes_removed": 0, "reads_failed": 0, "last_read_error": "",
                "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0, "probe_cleanup_error": "",
                "write_conflicts": 0, "last_conflict": ""}
 SUMMARY = ("id", "goal", "status", "agents_spawned", "created_at", "finished_at", "heartbeat_at",
@@ -76,12 +83,16 @@ def mode() -> str:
     return "supabase" if enabled() else ("ephemeral" if ephemeral_allowed() else "none")
 
 
-def _wrote(ok: bool, error: str = "") -> bool:
+def _wrote(ok: bool, error: str = "", conflict: bool = False) -> bool:
+    """Run-save health. A conflict (another writer owns the run) is counted as a failed save but is not a store
+    failure, so it does not extend consecutive_write_failures (review 580-L1); it is counted in write_conflicts."""
     if ok:
         STATE.update(writes_ok=STATE["writes_ok"] + 1, consecutive_write_failures=0, last_write_ok_at=time.time(),
                      last_write_error="")
+    elif conflict:
+        STATE.update(writes_failed=STATE["writes_failed"] + 1, last_write_error=error)
     else:
-        STATE.update(writes_failed=STATE["writes_failed"] + 1,
+        STATE.update(writes_failed=STATE["writes_failed"] + 1, last_write_failed_at=time.time(),
                      consecutive_write_failures=STATE["consecutive_write_failures"] + 1, last_write_error=error)
     return ok
 
@@ -155,7 +166,7 @@ def _save_lock(run_id: str) -> asyncio.Lock:
 def _conflict(run_id: str, why: str) -> bool:
     _CONFLICTED.add(run_id)
     STATE.update(write_conflicts=STATE["write_conflicts"] + 1, last_conflict=why)
-    return _wrote(False, f"conflict: {why}")
+    return _wrote(False, f"conflict: {why}", conflict=True)
 
 
 def _rev_of(data) -> int:
@@ -188,7 +199,7 @@ async def _save(run: dict) -> bool:
         return _wrote(False, "not_configured")
     rid = run["id"]
     if rid in _CONFLICTED:  # lost to another writer: never write over its state again
-        return _wrote(False, "conflict: this process lost the run to another writer")
+        return _wrote(False, "conflict: this process lost the run to another writer", conflict=True)
     async with _save_lock(rid):
         try:
             async with httpx.AsyncClient(timeout=15) as c:
@@ -378,8 +389,10 @@ PROBE_DATA_KEYS = ("id", "status", "nonce", "at")
 
 def probe_row(nonce: str, at: float | None = None) -> dict:
     """The whole probe row, nothing else: constants, a random nonce (32 hex, no meaning, never reused) and a
-    timestamp. No owner, goal text, result, user content, key, URL or host. One fixed id, overwritten by every probe
-    (upsert) and deleted after it: the table holds at most one probe row, ever, and normally none."""
+    timestamp. No owner, goal text, result, user content, key, URL or host. The id is this instance's PROBE_ID
+    (one row per instance, review 580-M1), overwritten by its every probe (upsert) and deleted after it. A live
+    instance holds at most one probe row, normally none; rows of instances that are gone are deleted by
+    _probe_cleanup once older than PROBE_STALE_AFTER (review 580-L2)."""
     return {"id": PROBE_ID, "goal": "readiness probe", "status": PROBE_STATUS, "result": "",
             "data": {"id": PROBE_ID, "status": PROBE_STATUS, "nonce": nonce, "at": time.time() if at is None else at},
             "agents_spawned": 0}
@@ -389,9 +402,9 @@ async def _probe_once() -> tuple[bool, str]:
     """One real durable write + read-back: upsert the probe row with a fresh nonce, read it back by id, and require
     the same nonce. A read or connect alone proves nothing about writes (a read-only key, a full disk, an RLS or
     permission change all still answer reads). Then the row is deleted (like `python -m app.tg_state probe`), so
-    normally no probe row is left and backups do not carry one. The delete is cleanup, not evidence: if it fails the
-    one fixed row stays (overwritten by the next probe, never more than one) and the failure is recorded in
-    STATE["probe_cleanup_error"]."""
+    normally no probe row is left and backups do not carry one. The delete is cleanup, not evidence: if it fails this
+    instance's row stays (overwritten by its next probe, never more than one per instance) and the failure is
+    recorded in STATE["probe_cleanup_error"]."""
     nonce = secrets.token_hex(16)
     row = probe_row(nonce)
     try:
@@ -421,12 +434,37 @@ async def _probe_cleanup(c: httpx.AsyncClient) -> None:
         STATE["probe_cleanup_error"] = "" if d.status_code < 300 else f"delete http_{d.status_code}"
     except httpx.HTTPError as e:
         STATE["probe_cleanup_error"] = f"delete connection: {type(e).__name__}"
+        return
+    if d.status_code < 300:  # a key that cannot delete its own row cannot delete others' either
+        await _probe_cleanup_stale(c)
+
+
+async def _probe_cleanup_stale(c: httpx.AsyncClient) -> None:
+    """Review 580-L2: delete probe rows that other instances left behind (a crash between write and delete, a failed
+    delete, an instance that was replaced). Only rows that are probes by id prefix AND status, not this instance's
+    own, and whose `at` is older than PROBE_STALE_AFTER: a live instance's row lives seconds, a run row never
+    matches (its id is 12 hex, its status is never `probe`). Best effort: a failure is recorded, never fatal."""
+    cutoff = time.time() - PROBE_STALE_AFTER
+    try:
+        d = await c.delete(f"{URL}/rest/v1/{TABLE}", headers={**_h(), "Prefer": "return=representation"},
+                           params={"id": f"like.{PROBE_PREFIX}_*", "status": f"eq.{PROBE_STATUS}",
+                                   "data->at": f"lt.{cutoff:.3f}", "and": f"(id.neq.{PROBE_ID})", "select": "id"})
+        if d.status_code >= 300:
+            STATE["probe_cleanup_error"] = f"stale delete http_{d.status_code}"
+            return
+        try:
+            n = len(d.json() or [])
+        except ValueError:
+            n = 0
+        STATE["stale_probes_removed"] += n
+    except httpx.HTTPError as e:
+        STATE["probe_cleanup_error"] = f"stale delete connection: {type(e).__name__}"
 
 
 async def probe_write() -> bool:
     """Whether a durable write is possible now (write + read-back probe), reusing an outcome younger than PROBE_TTL.
-    A fresh success is a real durable write: it clears consecutive_write_failures (otherwise a drained instance that
-    gets no runs could never become ready again)."""
+    The probe does not touch the run-save counters (review 580-L1): run-save health is judged on its own in
+    readiness() (FAIL_LIMIT in a row, for SAVE_FAIL_WINDOW)."""
     async with _probe_lock():  # concurrent /ready calls share one probe
         at = STATE["probe_at"]
         if at is not None and STATE["probe_ok"] is not None and time.time() - at < PROBE_TTL:
@@ -434,15 +472,15 @@ async def probe_write() -> bool:
         ok, err = await _probe_once()
         STATE.update(probe_ok=ok, probe_at=time.time(), probe_error=err,
                      probe_failures=0 if ok else STATE["probe_failures"] + 1)
-        if ok:
-            STATE.update(consecutive_write_failures=0, last_write_ok_at=time.time())
         return ok
 
 
 async def readiness() -> dict:
     """Production readiness of run durability. Ready only when a durable store is configured, answers a read now,
-    accepts a real write that reads back (probe_write), and real run saves are not failing (FAIL_LIMIT in a row since
-    the last good write). The ephemeral test mode is never ready. No secrets, no URLs."""
+    accepts a real write that reads back (probe_write), and real run saves are not failing: not ready while the
+    last FAIL_LIMIT run saves (conflicts excluded) failed and the latest of them is younger than SAVE_FAIL_WINDOW,
+    whatever the probe says; a successful run save ends that at once, and after the window only the probe decides
+    (a drained instance gets no runs). The ephemeral test mode is never ready. No secrets, no URLs."""
     m = mode()
     reasons = []
     if m != "supabase":
@@ -453,11 +491,13 @@ async def readiness() -> dict:
             reasons.append(f"run store read failed ({STATE['last_read_error'] or 'unknown'})")
         if not await probe_write():
             reasons.append(f"run store write probe failed ({STATE['probe_error'] or 'unknown'})")
-        if STATE["consecutive_write_failures"] >= FAIL_LIMIT:
+        failed_at = STATE.get("last_write_failed_at")
+        if STATE["consecutive_write_failures"] >= FAIL_LIMIT and failed_at is not None \
+                and time.time() - failed_at < SAVE_FAIL_WINDOW:
             reasons.append(f"last {STATE['consecutive_write_failures']} run saves failed ({STATE['last_write_error']})")
     return {"ready": not reasons, "backend": m, "durable": m == "supabase", "reasons": reasons,
             **{k: STATE[k] for k in ("writes_ok", "writes_failed", "consecutive_write_failures", "last_write_ok_at",
-                                     "last_write_error", "reads_failed", "last_read_error", "probe_ok", "probe_at",
+                                     "last_write_error", "last_write_failed_at", "stale_probes_removed", "reads_failed", "last_read_error", "probe_ok", "probe_at",
                                      "probe_error", "probe_failures", "probe_cleanup_error", "write_conflicts",
                                      "last_conflict")},
             "instance": INSTANCE_ID}

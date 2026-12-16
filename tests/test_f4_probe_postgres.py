@@ -8,7 +8,7 @@ runs unchanged here. Hosted Supabase itself (its gateway, its role setup, its qu
 - /ready is 200 only after a real write that reads back; a store that still answers reads but refuses writes
   (grants revoked) is 503, and a new run is refused there (fail closed), nothing is stored.
 - The probe row holds exactly the documented keys and values: no owner, user content, key, URL or host.
-- Cleanup: every probe writes, reads back and deletes one fixed id. After N probes no probe row is left; if the
+- Cleanup: every probe writes, reads back and deletes this instance's one id (one row per instance). After N probes no probe row is left; if the
   delete is refused, exactly one row is left (overwritten in place, never accumulating) and readiness is unaffected.
 - PROBE_TTL: within the TTL no write reaches the database (counted by a trigger on public.runs, test database only).
 - The probe row never appears in an owner's history, in the auto-resumer's list, or through the run API / export.
@@ -130,7 +130,12 @@ def test_reads_work_but_writes_are_refused_ready_is_503_and_runs_are_refused(use
     assert "nothing was executed" in _why(run)
     assert use_pg.psql("select count(*) from public.runs") == "0"  # nothing stored, no probe row either
 
-    use_pg.psql("grant insert, update on public.runs to service_role")  # writes come back: ready again
+    use_pg.psql("grant insert, update on public.runs to service_role")  # writes come back
+    # review 580-L1: the refused run's FAIL_LIMIT failed saves keep /ready at 503 for SAVE_FAIL_WINDOW although the
+    # probe succeeds now; after the window (a drained instance gets no runs) the probe alone decides: ready again
+    d = asyncio.run(store.readiness())
+    assert not d["ready"] and d["probe_ok"] is True and any("run saves failed" in x for x in d["reasons"])
+    monkeypatch.setattr(store, "SAVE_FAIL_WINDOW", 0.0)
     assert asyncio.run(store.readiness())["ready"] and _probe_rows(use_pg) == []
 
 
@@ -179,7 +184,7 @@ def test_n_probes_leave_no_probe_row(use_pg):
 
 
 def test_refused_delete_leaves_exactly_one_row_overwritten_in_place(use_pg):
-    """Worst case for cleanup (the key may write but not delete): one fixed row, overwritten, never accumulating."""
+    """Worst case for cleanup (the key may write but not delete): this instance's one row, overwritten, never accumulating."""
     use_pg.psql("revoke delete on public.runs from service_role")
     for _ in range(25):
         assert asyncio.run(store.readiness())["ready"]  # cleanup is not evidence: still ready
@@ -197,6 +202,27 @@ def test_a_stale_probe_row_from_a_restore_is_overwritten_then_removed(use_pg):
     assert asyncio.run(store.probe_write()) is True
     assert _probe_rows(use_pg) == []
     assert [op for op, _ in _log(use_pg)] == ["INSERT", "UPDATE", "DELETE"]  # stale insert, overwrite, delete
+
+
+def test_probe_rows_left_by_gone_instances_are_removed_and_nothing_else(use_pg):
+    """Review 580-L2: one probe row per instance id, so crashed or replaced instances leave rows behind. A successful
+    probe deletes other instances' probe rows older than PROBE_STALE_AFTER (by id prefix, status and `at`), and
+    keeps a recent row of a live instance, run rows and its own row's lifecycle unchanged."""
+    import time as _t
+    now = _t.time()
+    rows = {f"{store.PROBE_PREFIX}_dead000000000001": 1.0,
+            f"{store.PROBE_PREFIX}_dead000000000002": now - store.PROBE_STALE_AFTER - 5,
+            f"{store.PROBE_PREFIX}_live000000000003": now - 5}
+    for rid, at in rows.items():
+        d = {"id": rid, "status": "probe", "nonce": "0" * 32, "at": at}
+        use_pg.psql(f"insert into public.runs (id, goal, status, result, data, agents_spawned) values "
+                    f"('{rid}', 'readiness probe', 'probe', '', '{json.dumps(d)}'::jsonb, 0)")
+    use_pg.psql("insert into public.runs (id, goal, status, result, data, agents_spawned) values ('abcabcabcabc', "
+                "'g', 'done', '', '{\"id\": \"abcabcabcabc\", \"status\": \"done\", \"at\": 1}'::jsonb, 0)")
+    assert asyncio.run(store.probe_write()) is True
+    left = sorted(use_pg.psql("select string_agg(id, ',' order by id) from public.runs").split(","))
+    assert left == ["_agos_ready_probe_live000000000003", "abcabcabcabc"]
+    assert store.STATE["stale_probes_removed"] == 2 and store.STATE["probe_cleanup_error"] == ""
 
 
 # ---------------------------------------------------------------------------------------- TTL on the real backend
