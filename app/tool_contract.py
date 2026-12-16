@@ -568,8 +568,11 @@ def _registered(spec):
         return spec
 
 
-NO_RECEIPT_TEXT = ("{err}: لم يُحفظ إيصال تنفيذ الأداة {tool} ({why})، فلا تُعدّ نتيجتها نجاحًا. {effect}"
+NO_RECEIPT_TEXT = ("{err}: {what} {tool} ({why})، فلا تُعدّ نتيجتها نجاحًا. {effect}"
                    "لا تدّعِ أنها نُفّذت ولا أنها لم تُنفَّذ، ولا تكررها؛ اذكر ذلك في إجابتك.")
+NO_RECEIPT_WHAT = "لم يُحفظ إيصال تنفيذ الأداة"
+# the receipt is on disk and named by its head, but the anchor refused it (receipts.ReceiptUnanchored): not proof
+UNANCHORED_WHAT = "حُفظ إيصال تنفيذ الأداة على القرص لكن الـanchor رفض تثبيته، فهو ليس دليلًا، للأداة"
 
 
 async def run(spec, args, runner) -> str:
@@ -619,6 +622,7 @@ async def run(spec, args, runner) -> str:
                 **rcpt, "outcome": outcome, "status": status, "ended_at": round(time.time(), 3),
                 "attempts": entry.get("attempts", 0), "effect_key": state["effect"], **extra})
         except receipts.ReceiptNotPersisted as e:
+            state["unanchored"] = isinstance(e, receipts.ReceiptUnanchored)
             return str(e)[:200] or "not persisted"
         return None
 
@@ -630,6 +634,7 @@ async def run(spec, args, runner) -> str:
             unknown = state["started"] and effect_possible
             kw = {**kw, "receipt_error": why}
             text = NO_RECEIPT_TEXT.format(err=ERROR_MARK, tool=spec.name, why=why,
+                                          what=UNANCHORED_WHAT if state.get("unanchored") else NO_RECEIPT_WHAT,
                                           effect="قد يكون أثرها حدث (النتيجة غير مؤكدة). " if unknown else "")
             status = "in_doubt" if unknown else "error"
         elif why is not None:

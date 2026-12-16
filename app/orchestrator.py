@@ -856,7 +856,9 @@ class Orchestrator:
         except receipts.ReceiptNotPersisted as e:
             # a receipt (agent evidence, deliverable, tool call) could not be kept durably: what it would prove is not
             # proven, so nothing of this run is reported as a success (fail closed); the reason is shown and saved
-            issue = f"لم يُحفظ إيصال في سجل الإيصالات الدائم ({str(e)[:160]})، فلا تُعدّ نتيجة هذا التشغيل ناجحة ولم يُسلَّم ملف."
+            what = ("حُفظ إيصال على القرص لكن الـanchor رفض تثبيته" if isinstance(e, receipts.ReceiptUnanchored)
+                    else "لم يُحفظ إيصال في سجل الإيصالات الدائم")
+            issue = f"{what} ({str(e)[:160]})، فلا تُعدّ نتيجة هذا التشغيل ناجحة ولم يُسلَّم ملف."
             for t in r.tasks.values():
                 if t.get("status") in ("running", "pending"):
                     t["status"] = "failed"

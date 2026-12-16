@@ -40,8 +40,13 @@ durable receipt also carries `mac` (see Integrity below).
        - an unreachable anchor (`anchor_unavailable`, `anchor_bad_response`) is counted (`anchor_advance_failed`):
          the anchor stays one step behind and the next check repairs exactly that step; while it is still
          unreachable, the next append fails closed at its check;
-       - any other anchor refusal (conflict, rollback, denied) raises `ReceiptNotPersisted`, with the journal and
-         its head still consistent; the anchor's next check decides.
+       - any other anchor refusal (conflict, rollback, denied) raises `ReceiptUnanchored` (a `ReceiptNotPersisted`:
+         still no success), with the journal and its head still consistent; the anchor's next check decides. The
+         receipt is on disk, so the messages to the agent and the owner say "stored, not anchored", not "not saved".
+     - Known window (581, non-blocking note): after a transient anchor failure the anchor names the previous head
+       until the next successful advance. During that window a rollback of exactly the last receipt (file and head
+       restored together to the previous state) matches the anchor and is not detected. It is at most one receipt
+       per stream, and `anchor_advance_failed` shows that the window is open.
 - A run's ledger (`receipts.run_ledger`) writes every receipt to its journal before it is added to the ledger in
   memory. This gives three guarantees:
   - A non-idempotent tool runs only once its start receipt is on disk.

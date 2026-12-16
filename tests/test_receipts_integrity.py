@@ -572,6 +572,22 @@ def test_a_non_transient_anchor_refusal_after_the_head_write_fails_closed_withou
     def refuse(*a):
         raise anchor.AnchorError("conflict")
     monkeypatch.setattr(anchor, "advance", refuse)
-    with pytest.raises(receipts.ReceiptNotPersisted, match="conflict"):
+    with pytest.raises(receipts.ReceiptUnanchored, match="stored on disk, not anchored.*conflict"):
         _sys().add("note", None, True)
     _consistent(path, hp, 2)  # head and file agree: not bricked by the agent; the anchor decides next
+
+
+def test_a_failure_before_the_head_replace_is_not_reported_as_unanchored(data, monkeypatch):
+    """Only a receipt the head already names is "stored, not anchored"; a failed head write is "not saved"."""
+    _sys().add("note", None, True)
+    monkeypatch.setattr(receipts, "_write_head", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(receipts.ReceiptNotPersisted) as ei:
+        _sys().add("note", None, True)
+    assert not isinstance(ei.value, receipts.ReceiptUnanchored)
+
+
+def test_the_tool_message_says_stored_not_anchored(monkeypatch):
+    from app import tool_contract
+    t = tool_contract.NO_RECEIPT_TEXT.format(err="x", tool="t", why="w", effect="",
+                                             what=tool_contract.UNANCHORED_WHAT)
+    assert "حُفظ إيصال" in t and "لم يُحفظ" not in t

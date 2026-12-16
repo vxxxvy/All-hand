@@ -80,6 +80,12 @@ class ReceiptNotPersisted(Exception):
     """A receipt could not be written durably. The call it describes must not be reported as a success."""
 
 
+class ReceiptUnanchored(ReceiptNotPersisted):
+    """The receipt IS on disk and its head record names it, but the anchor refused that head (conflict, rollback,
+    denied): it is kept, not cut back (581-H4), and it is not proof, so the call is still not a success. Messages
+    must not say it was not saved (review of 581, non-blocking note)."""
+
+
 class ReceiptUnavailable(Exception):
     """No ledger can take the receipt of this call (a run without its ledger, an unwritable system ledger): the call
     does not run (fail closed)."""
@@ -595,6 +601,7 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
     import os  # noqa: PLC0415
     VERIFY_STATS.update(records_last_append=0, bytes_last_append=0)
     torn = None
+    committed: dict = {}  # the commit state of the receipt being written (`replaced` once its head named it)
     try:
         sg = signer()  # no integrity key: nothing is created or written (fail closed)
         with lock:
@@ -616,6 +623,7 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
                 data = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
                 at = os.fstat(fd).st_size
                 cs: dict = {}
+                committed = cs  # read after the outer except: was the head already replaced?
                 try:
                     if os.write(fd, data) != len(data):
                         raise OSError("short write")
@@ -645,6 +653,8 @@ def _durable_append(path: str, make, *, lock, commit=None, after=None, prepare=N
     except Exception as e:  # noqa: BLE001  unwritable, full, broken chain: the receipt does not exist
         _VERIFIED.pop(path, None)
         _report_torn(torn)
+        if committed.get("replaced"):  # on disk and named by its head; only the anchor refused it
+            raise ReceiptUnanchored(f"stored on disk, not anchored: {type(e).__name__}: {e}"[:200]) from e
         raise ReceiptNotPersisted(f"{type(e).__name__}: {e}"[:200]) from e
     _report_torn(torn)
     return rec
