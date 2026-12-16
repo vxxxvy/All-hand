@@ -98,3 +98,49 @@
 - عمل أدوات القراءة حيًّا من الخادم (الإنتاج أو staging).
 - Gmail وBrowser Worker وMCP طرف ثالث، حيًّا.
 - المتخطّى في CI (التشغيل 47455514372، 10 اختبارات): Docker E2E لـBrowser Worker (`AGOS_DOCKER_E2E`)، اختبار Browser Worker الحي (لا Playwright)، 3 اختبارات شبكة، 3 من `test_anchor.py` (Vault KV حقيقي)، واحد من `test_key_authority.py`، و`test_real_docker_isolation` (عولج في T-8).
+
+## آثار المالك وكل اتصال خارجي (F3، PR #579)
+
+قرار المالك: إدخال المالك في المتصفح وإشعارات Telegram آثار، فلا يُستثنى منها شيء. خمس أدوات owner-action مسجّلة دائمًا، يمرّ كل منها بالمسار الكامل: السجل (tool_registry) ← العقد والمخطط (tool_contract) ← سياسة الأمن (`tool_contract.POLICIES` / `policy_check`، والرفض `refused_policy` في سجل التدقيق مع `[403|policy:<code>]`) ← الموافقة (NATIVE_APPROVAL، تنفّذها `admin.run_owner_effect` بمعرّف تشغيل خاص بالسلسلة) ← التنفيذ (GATEWAY) ← الإيصال (`agos-owner-effect-v1`) ← التحقق من الإيصال (المخطط والأداة و`ok`).
+
+| الأداة | التصنيف | السياسة (داخل العقد) | المصدر |
+|---|---|---|---|
+| owner_browser_input | write_external / approval، خطر high | الإدخال مُرحَّل بنونس لمرة واحدة (`stage` 60 ث) ومطابق للهدف؛ عدد الأحداث 1..60؛ لا يُكتب في سياق hand-off من مسار المشرف (`login_is_handoff`)؛ hand-off حيّ ومرتبط بعمليته | browser_sessions.input_policy |
+| owner_browser_fill | write_external / approval، خطر high | سرّ الحساب لا يُكتب إلا في دخول يشمل موقع الحساب (`login_site_mismatch`)؛ كلمة مرور التسجيل لطلبها فقط؛ OTP لتحدٍّ ابنٍ للـhand-off نفسه ولمرة واحدة | browser_sessions.fill_policy |
+| telegram_owner_send | message / approval | المستلم هو محادثة المالك المربوطة فقط (`recipient_not_owner`)؛ ويبقى فحص send/_send_leased دفاعًا ثانيًا | telegram.send_policy |
+| telegram_owner_chat | message / approval | deleteMessage/answerCallbackQuery في محادثة المالك فقط | telegram.chat_policy |
+| telegram_bot_admin | write_external / approval | getMe/getWebhookInfo/setWebhook/setMyCommands/deleteWebhook؛ `not_configured`، و`no_tls` لعنوان webhook غير https؛ سرّ webhook يُقرأ من الخزنة داخل الأثر | telegram.bot_admin_policy |
+
+الحجب: كلمة المرور وOTP وكل نص مكتوب لا يظهر في الإيصال ولا السجل ولا التدقيق ولا سطر الاستخدام ولا الأحداث ولا الاستثناءات. الإيصال يحمل علامة ثابتة `[redacted]` وعدد الأحداث فقط (لا تجزئة قابلة للعكس لرمز قصير)، وأخطاء العامل تُختزل إلى رموز. `tests/test_owner_effects_gateway.py` يزرع سرًّا-كناري ويفحص كل بايت في مجلد البيانات (سجل الآثار والإيصالات وسجل التدقيق وقاعدة العمليات) وسجلات caplog والأحداث وردود HTTP. وفحص AST ثابت يمنع أي `call()` إلى Telegram أو `login_input`/`_fill_value` خارج الأدوات، ومغلّف على `telegram.call` يتحقق من أن كل استدعاء يتم داخل GATEWAY أداته.
+
+### جدول كل اتصال خارجي في app/
+
+التصنيف: write_external / message / read_external / credential (تبادل أو تجديد أو فحص مفتاح) / compute / infra (مخزن AGOS نفسه: Supabase/Postgres أو Vault/KMS أو سجل الآثار).
+
+| الموضع | الأثر | التصنيف | يمر بالبوابة؟ | الدليل |
+|---|---|---|---|---|
+| app/browser_sessions.py:329 login_input (عبر `_worker`:255) | كتابة في المتصفح | write_external | نعم: owner_browser_input / owner_browser_fill فقط | test_owner_effects_gateway (فحص AST + كناري) |
+| app/browser_sessions.py:292، 318، 338، 354، 398، 925 | فتح/إطار/إلغاء/حفظ/إبطال جلسة دخول | read_external / infra (جلسة العامل) | لا: مسارات مشرف | test_browser_sessions؛ UNVERIFIED كأثر |
+| app/telegram.py:159 call | كل Bot API | message / write_external | نعم: الأدوات الثلاث | test_owner_effects_gateway (مغلّف GATEWAY + AST) |
+| app/accounts.py:395 `_probe` (VERIFIERS :406-416، ومنها Telegram getMe :412) | فحص مفتاح يضيفه المالك | credential / read_external | لا | مستثنى صراحة في الفحص الثابت (مرة واحدة، getMe)؛ UNVERIFIED |
+| app/admin.py:244 google_callback | تبادل رمز OAuth + userinfo | credential | لا (state/PKCE لمرة واحدة) | test_admin_vault::test_google_oauth_pkce_mail_and_disconnect؛ UNVERIFIED |
+| app/admin.py:272 access_token | تجديد الرمز | credential | لا (قراءة) | نفسه |
+| app/admin.py:288 google_disconnect | إبطال المنحة لدى Google | write_external | لا | BLOCKER: أثر خارجي خارج السجل |
+| app/admin.py:309 mail_inbox، :414، :448، :467، :480 | قراءة Gmail (صندوق، تسميات، تحقق إرسال) | read_external | لا (قراءة؛ مسار مشرف أو تحقق) | test_mail_send_ledger |
+| app/admin.py:399 gmail_send | إرسال بريد | message | نعم: `_mail_gate` يرفض خارج خانة سجل الآثار؛ المستدعون owner_mail_self_test وmonitor_alert_mail وapproved_mail_send؛ `unledgered_mail` بلا مستدعٍ | test_mail_send_ledger |
+| app/mail_otp.py:251 `_gmail_find`، :290 `_imap_connect` | قراءة البريد بحثًا عن OTP | read_external | لا (قراءة؛ إيصال otp.check) | test_operational_mail_otp؛ UNVERIFIED كقراءة خارج السجل |
+| app/whatsapp.py:435 execute | إرسال WhatsApp | message | نعم: approved_whatsapp_send ← admin._gateway_run | test_whatsapp، test_side_effect_gateway |
+| app/mcp_client.py:515 (استدعاء الأداة: tool_registry.py:869) | أداة MCP | حسب الخادم | نعم: mcp:‹server›.‹tool› عبر tool_contract.run | test_mcp |
+| app/tool_admin.py:121، 130، 139 (mcp_add/refresh/remove) و mcp_client.py:468 | initialize/list_tools وفحص DNS | read_external + إعداد | لا: مسار مشرف | test_mcp؛ UNVERIFIED |
+| app/tools.py:63، 169، 433، 451، 470، 515، 569، 581، 796 | بحث، جلب، World Bank | read_external | نعم: web_search/fetch_url/world_bank (GATEWAY) | test_tool_audit |
+| app/research/specialized.py:37، 66، 89، 102، 111، 126؛ research/browser.py:131 | مصادر البحث وعرض الصفحة | read_external | نعم: research_sources/fetch_url وcall_data | test_research_engine، test_browser_fallback |
+| app/research/documents.py:165 | محلّل مستندات محلي معزول | compute | ضمن fetch_url | test_research_engine |
+| app/tools.py:867، app/sandbox.py:47، 78، 100 | تنفيذ كود | compute | نعم: run_python/run_shell | test_sandbox، test_sandbox_limits |
+| app/toolsmith.py:148 | Docker بلا شبكة | compute | نعم: toolsmith ثم approved_tool_promote | test_operational_toolsmith |
+| app/monitor.py:39 | فحص صحة العامل | read_external (داخلي) | لا (قراءة) | test_monitor |
+| app/providers.py:80 | قائمة نماذج OpenRouter | read_external | لا (قراءة) | test_providers_router |
+| app/llm.py:319 | استدعاء النموذج | compute (مزوّد خارجي) | لا: هو المنسّق نفسه | — UNVERIFIED كأثر |
+| app/oss_mirror.py:132، 210 | git clone/fetch (لا push) | read_external | لا: أداة CLI، لا يستوردها التطبيق | test_oss_mirror |
+| app/store.py، app/memory.py، app/memory_hybrid.py، app/effects.py، app/tg_state.py، app/anchor.py:133، app/key_authority.py:155 | مخزن AGOS وVault/KMS وسجل الآثار | infra | لا (هي البوابة ومخازنها) | test_run_effects*، test_memory*، test_tg_state، test_anchor، test_key_authority |
+
+لم تُجد `requests` ولا `aiohttp` ولا `smtplib` ولا `urlopen` في app/. و`socket` لا يُستعمل إلا لفحص DNS (tools.py، mcp_client.py، oss_mirror.py) ولاسم المضيف في معرّف القفل (effects.py:76).
