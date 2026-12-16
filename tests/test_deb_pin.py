@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "sandbox_worker" / "deb_pin.sh"
 DOCKERFILES = [ROOT / "Dockerfile", ROOT / "sandbox_worker" / "Dockerfile", ROOT / "toolsmith_runtime" / "Dockerfile"]
-SECURITY_SET = {"libc6", "libc-bin", "libssl3t64", "openssl", "openssl-provider-legacy"}
+SECURITY_SET = {"libc6", "libc-bin", "libssl3t64", "openssl", "openssl-provider-legacy", "passwd", "login.defs"}
 
 
 def fake_dpkg(tmp_path, packages, *, broken=False, empty_version=False):
@@ -113,16 +113,16 @@ def apt_tree(tmp_path, codename="trixie"):
 
 def test_sources_writes_snapshot_only(tmp_path):
     env, etc = apt_tree(tmp_path)
-    r = run(["sources", "trixie", "20261215T000000Z"], env)
+    r = run(["sources", "trixie", "20261215T210359Z"], env)
     assert r.returncode == 0, r.stderr
     text = (etc / "sources.list.d" / "debian.sources").read_text()
     assert "deb.debian.org" not in text
-    assert "http://snapshot.debian.org/archive/debian/20261215T000000Z" in text
-    assert "http://snapshot.debian.org/archive/debian-security/20261215T000000Z" in text
+    assert "http://snapshot.debian.org/archive/debian/20261215T210359Z" in text
+    assert "http://snapshot.debian.org/archive/debian-security/20261215T210359Z" in text
     assert "Suites: trixie-security" in text and "Suites: trixie trixie-updates" in text
 
 
-@pytest.mark.parametrize("ts", ["latest", "20261215", "2026-12-15T00:00:00Z", "20261215T000000Z/../x", ""])
+@pytest.mark.parametrize("ts", ["latest", "20261215", "2026-12-15T00:00:00Z", "20261215T210359Z/../x", ""])
 def test_sources_bad_timestamp_fails(tmp_path, ts):
     env, _ = apt_tree(tmp_path)
     assert run(["sources", "trixie", ts], env).returncode != 0
@@ -130,20 +130,20 @@ def test_sources_bad_timestamp_fails(tmp_path, ts):
 
 def test_sources_wrong_codename_fails(tmp_path):
     env, _ = apt_tree(tmp_path, codename="bookworm")
-    r = run(["sources", "trixie", "20261215T000000Z"], env)
+    r = run(["sources", "trixie", "20261215T210359Z"], env)
     assert r.returncode != 0 and "expected 'trixie'" in r.stderr
 
 
 def test_sources_other_active_source_fails(tmp_path):
     env, etc = apt_tree(tmp_path)
     (etc / "sources.list").write_text("deb http://deb.debian.org/debian trixie main\n")
-    assert run(["sources", "trixie", "20261215T000000Z"], env).returncode != 0
+    assert run(["sources", "trixie", "20261215T210359Z"], env).returncode != 0
 
 
 def test_sources_extra_sources_file_fails(tmp_path):
     env, etc = apt_tree(tmp_path)
     (etc / "sources.list.d" / "other.sources").write_text("URIs: http://example.invalid\n")
-    assert run(["sources", "trixie", "20261215T000000Z"], env).returncode != 0
+    assert run(["sources", "trixie", "20261215T210359Z"], env).returncode != 0
 
 
 def dockerfile_stages(path):
@@ -163,7 +163,7 @@ def test_dockerfile_uses_snapshot_and_requires_security_set(path):
     for src, req, stage in stages:
         if "apt-get" in stage:
             # every stage that installs packages takes them from the snapshot, configured before its first apt-get
-            assert src == [("trixie", "20261215T000000Z")]
+            assert src == [("trixie", "20261215T210359Z")]
             assert stage.index("deb_pin sources") < stage.index("apt-get")
             assert len(req) == 1
     src, req, _ = stages[-1]   # the shipped image
@@ -174,3 +174,11 @@ def test_dockerfiles_agree():
     sets = [dockerfile_stages(p)[-1][1][0] for p in DOCKERFILES]
     assert len(sets) == 3
     assert all({k: s[k] for k in SECURITY_SET} == {k: sets[0][k] for k in SECURITY_SET} for s in sets)
+
+
+def test_shadow_fix_is_required_in_every_shipped_image():
+    """CVE-2026-150246 (shadow): fixed in 1:4.17.5-0+deb13u1, first in debian-security at snapshot 20261215T210359Z
+    (snapshot.debian.org first_seen of passwd_4.17.5-0+deb13u1_amd64.deb and login.defs_4.17.5-0+deb13u1_all.deb)."""
+    for p in DOCKERFILES:
+        req = dockerfile_stages(p)[-1][1][0]
+        assert req["passwd"] == req["login.defs"] == "1:4.17.5-0+deb13u1", p

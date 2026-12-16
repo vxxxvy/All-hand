@@ -8,7 +8,7 @@ FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0
 ARG GAWK_VERSION=5.4.2
 ARG GAWK_SHA256=b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a
 COPY --chmod=0755 deb_pin.sh /usr/local/sbin/deb_pin
-RUN deb_pin sources trixie 20261215T000000Z \
+RUN deb_pin sources trixie 20261215T210359Z \
     && apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev make xz-utils libgmp-dev libmpfr-dev \
         libreadline-dev locales \
@@ -49,16 +49,18 @@ RUN make install-strip DESTDIR=/out > /build/install.log 2>&1 \
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 # Debian packages come from snapshot.debian.org at one fixed instant (deb_pin.sh sources), so a rebuild of this
 # commit installs the same versions. That snapshot carries the trixie-security fixes the python:3.12-slim digest
-# lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs). deb_pin.sh require fails the build unless every listed
-# package is installed at exactly that version. The python:3.12-slim base target stays in the scan on its own
-# (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions together (both stages).
+# lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs, shadow CVE-2026-150246). deb_pin.sh require fails the
+# build unless every listed package is installed at exactly that version. The python:3.12-slim base target stays in
+# the scan on its own (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions
+# together (both stages).
 COPY --chmod=0755 deb_pin.sh /usr/local/sbin/deb_pin
-RUN deb_pin sources trixie 20261215T000000Z \
+RUN deb_pin sources trixie 20261215T210359Z \
     && apt-get update && apt-get -y --no-install-recommends upgrade \
     && apt-get install -y --no-install-recommends bash coreutils findutils grep sed jq sqlite3 \
         libgmp10 libmpfr6 libreadline8t64 \
     && deb_pin require libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 libssl3t64=3.5.10-1~deb13u1 \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
         libgmp10=2:6.3.0+dfsg-3 libmpfr6=4.2.2-1 libreadline8t64=8.2-6 \
     && rm -rf /var/lib/apt/lists/*
 # gawk, awk -> gawk, the extensions (/usr/local/lib/gawk), the awk library (/usr/local/share/awk), its helpers

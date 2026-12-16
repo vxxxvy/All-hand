@@ -10,10 +10,11 @@
 # image (security/scan-targets.json), and tested by tests/test_toolsmith_runtime.py with the toolsmith's own flags.
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 COPY --chmod=0755 sandbox_worker/deb_pin.sh /usr/local/sbin/deb_pin
-RUN deb_pin sources trixie 20261215T000000Z \
+RUN deb_pin sources trixie 20261215T210359Z \
     && apt-get update && apt-get -y --no-install-recommends upgrade \
     && deb_pin require libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 libssl3t64=3.5.10-1~deb13u1 \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/* /usr/local/sbin/deb_pin
 # pip is not used at run time (no package is ever installed into a tool's container); removing it removes its
 # findings from the runtime image. The build fails if it is still importable.

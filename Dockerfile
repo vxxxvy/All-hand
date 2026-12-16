@@ -1,16 +1,17 @@
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 # Debian packages come from snapshot.debian.org at one fixed instant (deb_pin.sh sources), so a rebuild of this
 # commit installs the same versions. That snapshot carries the trixie-security fixes the python:3.12-slim digest
-# lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs). deb_pin.sh require fails the build unless every listed
-# package is installed at exactly that version. The python:3.12-slim base target stays in the scan on its own
-# (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions together.
+# lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs, shadow CVE-2026-150246). deb_pin.sh require fails the
+# build unless every listed package is installed at exactly that version. The python:3.12-slim base target stays in
+# the scan on its own (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions together.
 COPY --chmod=0755 sandbox_worker/deb_pin.sh /usr/local/sbin/deb_pin
 # fonts-hosny-amiri: an Arabic font for PDF reports (app/formats.py); Amiri is SIL OFL
-RUN deb_pin sources trixie 20261215T000000Z \
+RUN deb_pin sources trixie 20261215T210359Z \
     && apt-get update && apt-get -y --no-install-recommends upgrade \
     && apt-get install -y --no-install-recommends fonts-hosny-amiri \
     && deb_pin require libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 libssl3t64=3.5.10-1~deb13u1 \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt ./

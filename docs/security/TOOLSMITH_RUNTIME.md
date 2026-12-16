@@ -16,7 +16,7 @@ as is. While that is so, its findings stay blocking under any base-image classif
 (`security/scan-targets.json` `built_images`):
 
 - `FROM` the same `python:3.12-slim` digest (same CPython bytes, same ABI);
-- Debian packages from snapshot.debian.org at `20261215T000000Z` with `apt-get upgrade`, and `deb_pin require` of the
+- Debian packages from snapshot.debian.org at `20261215T210359Z` with `apt-get upgrade`, and `deb_pin require` of the
   same security set as all-hand and agos-sandbox (`tests/test_deb_pin.py` checks the three agree);
 - pip removed (a generated tool never installs anything; it runs as `python -I -`); `USER 65534:65534`.
 

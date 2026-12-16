@@ -40,7 +40,7 @@ def test_dockerfile_same_base_digest_and_snapshot_as_all_hand():
     assert froms == [BASE]  # one stage, the exact digest the toolsmith runs today
     root = (ROOT / "Dockerfile").read_text()
     snap = re.compile(r"deb_pin sources (\S+) (\S+)")
-    assert snap.findall(text) == snap.findall(root) == [("trixie", "20261215T000000Z")]
+    assert snap.findall(text) == snap.findall(root) == [("trixie", "20261215T210359Z")]
     assert "apt-get -y --no-install-recommends upgrade" in text
     assert "pip uninstall" in text and "USER 65534:65534" in text
 

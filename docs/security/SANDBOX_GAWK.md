@@ -40,7 +40,7 @@ because their target is scanned. Hard links are still gaps.
 
 ## Build (sandbox_worker/Dockerfile)
 
-1. Stage `gawk`: same `python:3.12-slim` digest and the same Debian snapshot (`20261215T000000Z`) as the image, with
+1. Stage `gawk`: same `python:3.12-slim` digest and the same Debian snapshot (`20261215T210359Z`) as the image, with
    exact `-dev` versions (`libgmp-dev 2:6.3.0+dfsg-3`, `libmpfr-dev 4.2.2-1`, `libreadline-dev 8.2-6`).
 2. Download, check the sha256, `./configure --prefix=/usr/local --with-mpfr --with-readline` with
    `SOURCE_DATE_EPOCH` set to the mtime of the release's `configure` file, then `make`.
