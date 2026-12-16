@@ -50,7 +50,8 @@ def _ephemeral_runs(monkeypatch):
     monkeypatch.setattr(store, "STATE", {**store.STATE, "writes_ok": 0, "writes_failed": 0,
                                          "consecutive_write_failures": 0, "last_write_ok_at": None,
                                          "last_write_error": "", "reads_failed": 0, "last_read_error": "",
-                                         "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0})
+                                         "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0,
+                                         "probe_cleanup_error": ""})
     yield
 
 

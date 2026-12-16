@@ -54,6 +54,8 @@ class PostgREST:
         self.writes: list[tuple[str, str]] = []
         self.drop_writes = False  # answers 2xx to a write but does not store it (lost write)
         self.posts = 0
+        self.probes: list[dict] = []  # every probe row written (its data)
+        self.delete_status = 204
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.down:
@@ -64,6 +66,8 @@ class PostgREST:
                 return httpx.Response(self.write_status, json={"message": "write refused"})
             row = json.loads(request.content)
             self.posts += 1
+            if row["id"] == store.PROBE_ID:
+                self.probes.append(row["data"])
             if self.drop_writes:
                 return httpx.Response(201)
             self.rows[row["id"]] = row
@@ -85,6 +89,11 @@ class PostgREST:
                 return httpx.Response(200, json=[])
             row["data"] = json.loads(request.content)["data"]
             return httpx.Response(200, json=[{"id": rid}])
+        if request.method == "DELETE":
+            if self.delete_status >= 300:
+                return httpx.Response(self.delete_status, json={})
+            self.rows.pop(p["id"].removeprefix("eq."), None)
+            return httpx.Response(204)
         return httpx.Response(405)
 
 
@@ -203,12 +212,23 @@ def test_ready_is_503_when_write_is_acknowledged_but_not_stored(db):
 
 async def test_ready_probe_writes_and_reads_back_a_fresh_nonce(db):
     assert (await store.readiness())["ready"]
-    first = db.rows[store.PROBE_ID]["data"]["nonce"]
     assert (await store.readiness())["ready"]
-    second = db.rows[store.PROBE_ID]["data"]
-    assert second["nonce"] != first and db.posts == 2  # a new write each time (PROBE_TTL 0 in tests)
-    assert second["status"] == store.PROBE_STATUS and "owner" not in second  # never in any history, never resumed
+    assert len(db.probes) == 2 and db.probes[0]["nonce"] != db.probes[1]["nonce"]  # a new write each time (TTL 0)
+    assert sorted(db.probes[1]) == sorted(store.PROBE_DATA_KEYS)  # never an owner: never in any history
+    assert db.probes[1]["status"] == store.PROBE_STATUS
+    assert store.PROBE_ID not in db.rows and store.STATE["probe_cleanup_error"] == ""  # deleted after the check
     assert not main._RUN_ID.fullmatch(store.PROBE_ID)  # not reachable as a run through the API
+
+
+async def test_ready_probe_cleanup_failure_keeps_one_row_and_stays_ready(db):
+    """The delete is cleanup, not evidence: a failed delete leaves the one fixed row and is recorded."""
+    db.delete_status = 403
+    for _ in range(3):
+        assert (await store.readiness())["ready"]
+    assert [k for k in db.rows if k == store.PROBE_ID] == [store.PROBE_ID]
+    assert store.STATE["probe_cleanup_error"] == "delete http_403"
+    db.delete_status = 204
+    assert (await store.readiness())["ready"] and store.PROBE_ID not in db.rows
 
 
 async def test_ready_probe_outcome_is_reused_within_ttl(db, monkeypatch):

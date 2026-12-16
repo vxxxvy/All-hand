@@ -30,9 +30,9 @@ FAIL_LIMIT = 3  # consecutive failed saves (of one run, or of the store as a who
 RETRY_DELAY = 0.5  # seconds, times the attempt number, between retries of a start/final save
 EPHEMERAL_ENV = "AGOS_RUNS_EPHEMERAL"
 PROD_ENVS = ("prod", "production")
-# Readiness write probe: one fixed row, upserted with a fresh nonce and read back. Its id cannot match a run id
-# (main._RUN_ID: 12 hex), it has no owner (never in an owner's history) and its status is not resumable (never picked
-# by the auto-resumer). PROBE_TTL bounds how often a public /ready can cause a write (load balancers poll it).
+# Readiness write probe: one fixed row, upserted with a fresh nonce, read back, then deleted. Its id cannot match a
+# run id (main._RUN_ID: 12 hex), it has no owner (never in an owner's history) and its status is not resumable (never
+# picked by the auto-resumer). PROBE_TTL bounds how often a public /ready can cause a write (load balancers poll it).
 PROBE_ID = "_agos_ready_probe"
 PROBE_STATUS = "probe"
 PROBE_TTL = 10.0  # seconds a probe outcome (success or failure) is reused
@@ -47,7 +47,7 @@ def _probe_lock() -> asyncio.Lock:
     return _PROBE_LOCK[1]
 STATE: dict = {"writes_ok": 0, "writes_failed": 0, "consecutive_write_failures": 0, "last_write_ok_at": None,
                "last_write_error": "", "reads_failed": 0, "last_read_error": "",
-               "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0}
+               "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0, "probe_cleanup_error": ""}
 SUMMARY = ("id", "goal", "status", "agents_spawned", "created_at", "finished_at", "heartbeat_at",
            "tasks_total", "tasks_done", "tasks_failed", "thread_id", "follow_up_of")
 
@@ -106,7 +106,7 @@ async def save(run: dict) -> bool:
 
 
 async def load(run_id: str) -> dict | None:
-    if not enabled():
+    if not enabled() or run_id == PROBE_ID:  # the readiness probe row is never a run
         return None
     try:
         async with httpx.AsyncClient(timeout=15) as c:
@@ -127,7 +127,7 @@ class Unreachable(Exception):
 async def load_checked(run_id: str) -> dict | None:
     """Like load(), but a store that cannot be read raises Unreachable instead of looking like a missing run.
     Recovery decisions (start a run again or not) must never be taken on a guess."""
-    if not enabled():
+    if not enabled() or run_id == PROBE_ID:  # the readiness probe row is never a run
         return None
     try:
         async with httpx.AsyncClient(timeout=15) as c:
@@ -153,6 +153,7 @@ async def list_for_owner(owner: str, limit: int = LIST_LIMIT) -> list[dict] | No
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(),
                             params={"select": select, "data->>owner": f"eq.{owner}",
+                                    "status": f"neq.{PROBE_STATUS}",  # never the readiness probe row
                                     "order": "data->created_at.desc", "limit": str(limit)})
         if r.status_code != 200:
             return None
@@ -237,31 +238,54 @@ async def ping() -> bool:
         return False
 
 
+PROBE_DATA_KEYS = ("id", "status", "nonce", "at")
+
+
+def probe_row(nonce: str, at: float | None = None) -> dict:
+    """The whole probe row, nothing else: constants, a random nonce (32 hex, no meaning, never reused) and a
+    timestamp. No owner, goal text, result, user content, key, URL or host. One fixed id, overwritten by every probe
+    (upsert) and deleted after it: the table holds at most one probe row, ever, and normally none."""
+    return {"id": PROBE_ID, "goal": "readiness probe", "status": PROBE_STATUS, "result": "",
+            "data": {"id": PROBE_ID, "status": PROBE_STATUS, "nonce": nonce, "at": time.time() if at is None else at},
+            "agents_spawned": 0}
+
+
 async def _probe_once() -> tuple[bool, str]:
     """One real durable write + read-back: upsert the probe row with a fresh nonce, read it back by id, and require
     the same nonce. A read or connect alone proves nothing about writes (a read-only key, a full disk, an RLS or
-    permission change all still answer reads)."""
+    permission change all still answer reads). Then the row is deleted (like `python -m app.tg_state probe`), so
+    normally no probe row is left and backups do not carry one. The delete is cleanup, not evidence: if it fails the
+    one fixed row stays (overwritten by the next probe, never more than one) and the failure is recorded in
+    STATE["probe_cleanup_error"]."""
     nonce = secrets.token_hex(16)
-    data = {"id": PROBE_ID, "status": PROBE_STATUS, "nonce": nonce, "at": time.time()}
-    row = {"id": PROBE_ID, "goal": "readiness probe", "status": PROBE_STATUS, "result": "", "data": data,
-           "agents_spawned": 0}
+    row = probe_row(nonce)
     try:
         async with httpx.AsyncClient(timeout=8) as c:
             w = await c.post(f"{URL}/rest/v1/{TABLE}", headers=_h(), json=row)
             if w.status_code >= 300:
                 return False, f"write http_{w.status_code}"
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"id": f"eq.{PROBE_ID}", "select": "data"})
-        if r.status_code != 200:
-            return False, f"read-back http_{r.status_code}"
-        rows = r.json()
-        got = (rows[0].get("data") or {}).get("nonce") if rows and isinstance(rows[0], dict) else None
-        if got != nonce:
-            return False, "read-back mismatch: the probe write was not stored"
+            if r.status_code != 200:
+                return False, f"read-back http_{r.status_code}"
+            rows = r.json()
+            got = (rows[0].get("data") or {}).get("nonce") if rows and isinstance(rows[0], dict) else None
+            if got != nonce:
+                return False, "read-back mismatch: the probe write was not stored"
+            await _probe_cleanup(c)
         return True, ""
     except httpx.HTTPError as e:
         return False, f"connection: {type(e).__name__}"
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         return False, f"read-back: {type(e).__name__}"
+
+
+async def _probe_cleanup(c: httpx.AsyncClient) -> None:
+    try:
+        d = await c.delete(f"{URL}/rest/v1/{TABLE}", headers=_h(),
+                           params={"id": f"eq.{PROBE_ID}", "status": f"eq.{PROBE_STATUS}"})
+        STATE["probe_cleanup_error"] = "" if d.status_code < 300 else f"delete http_{d.status_code}"
+    except httpx.HTTPError as e:
+        STATE["probe_cleanup_error"] = f"delete connection: {type(e).__name__}"
 
 
 async def probe_write() -> bool:
@@ -299,4 +323,4 @@ async def readiness() -> dict:
     return {"ready": not reasons, "backend": m, "durable": m == "supabase", "reasons": reasons,
             **{k: STATE[k] for k in ("writes_ok", "writes_failed", "consecutive_write_failures", "last_write_ok_at",
                                      "last_write_error", "reads_failed", "last_read_error", "probe_ok", "probe_at",
-                                     "probe_error", "probe_failures")}}
+                                     "probe_error", "probe_failures", "probe_cleanup_error")}}
