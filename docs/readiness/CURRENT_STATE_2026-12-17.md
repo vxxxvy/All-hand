@@ -109,3 +109,39 @@ Local full suite on Python 3.14: 4 failures. They are environment-only and repro
 | 6 | #580 Supabase staging receipt | BLOCKED_OWNER: staging project (D3) |
 | 7 | #581 real Vault evidence, or a waiver | BLOCKED_OWNER (D4) |
 | 8 | Supply-chain chain #539→… action-pinning fix at #539 | READY |
+
+---
+
+## Update, 2026-12-17 session 2 (after the owner's D1/D3/D4/P0 decisions)
+
+```text
+MAIN_SHA:   edbc8644bedc1e45ffc958aec70b05b4ca516e32 (merge of #585, 2026-12-17T16:16:21Z, --match-head-commit)
+```
+
+### D1: #585 merged (VERIFIED via API)
+- Before merging: ruleset 29704624 active with no bypass actors. Required check `test`, `strict`, `enforce_admins`. `supply-chain` is **not** a required check and does not exist in main's `ci.yml`. It is red on every PR head where it runs (not hidden, not disabled). xuuux-voox approved #585 on its exact head `0a0f7637`. No check was disabled and no protection was bypassed.
+- After merging: `.github/CODEOWNERS` is on main (blob `b9cce141`), and `codeowners/errors` returns `[]`.
+- #574 was updated to `b9e74879` and #584 to `097af25b` (merge of main only). Re-review was requested at [#574](https://github.com/vxxxvy/All-hand/pull/574#issuecomment-7812413338) and [#584](https://github.com/vxxxvy/All-hand/pull/584#issuecomment-7812413944).
+- **Finding:** the API now shows xuuux-voox `APPROVED` with `commit_id` = the new heads, and `mergeable_state: clean`. But the #574 review body is pinned to the old head `b05865c8` and states that any new commit invalidates it, and its `submitted_at` (2026-12-16) predates the new commits (2026-12-17T16:16Z). GitHub carried the old approvals forward over a base-only merge. That is **not** a fresh independent review on the new SHA, so neither PR is merged. Each waits for a new xuuux-voox review on `b9e74879` / `097af25b`.
+
+### D3: Supabase staging: none usable (BLOCKED_OWNER_DECISION)
+- The GitHub environment `r161-staging` exists, but it has no secrets. Its required reviewer is the executor `reeveero-tech` itself, with `prevent_self_review: false`.
+- `R161_STORAGE_URL` points to `tecghrfscighyahufmga.supabase.co`, which has **no DNS record**. The last deployments were on 2026-10-18.
+- Production data was not used and no migration was run.
+- **The owner must provide:** a Supabase staging project with no production data; its URL and service key as environment secrets on a staging environment; a required reviewer other than the executor (`prevent_self_review: true`); and approval to apply the #580 migrations **to staging only**.
+- **E1 receipt the run must produce for #580:** `/ready` returns 200 when healthy and 503 when not, a stale writer is rejected, a failed first save refuses execution, and probe cleanup never deletes run rows.
+
+### D4: Vault/Transit (VERIFIED_LOCAL with a real Vault, plus CI)
+- CI already runs `hashicorp/vault@sha256:4e33b126…` 1.21.4 dev with `AGOS_REQUIRE_KMS_IT=1`. Only the `[double]` variants skip.
+- Locally, a GPG-verified Vault 1.21.4 dev server (key fingerprint C874 011F 0AB4 0511 0D02 1055 3436 5D94 72D7 468F) passed 168 tests, including the new `tests/test_receipts_real_vault.py`. These were pushed to #581 as `8a8117f6`, and CI is green ([comment](https://github.com/vxxxvy/All-hand/pull/581#issuecomment-7812537535)).
+- **Not equivalent to production:** dev mode has no TLS, no HA and no production policies. `AGOS_ANCHOR` stays off in production. Waiving that requirement is the owner's decision only. #581 LOW findings 1–3 are still open. #581 is now behind main.
+
+### P0 #573
+- CI green on `43a3f739` (run 50095265600).
+- B1 (run `--inventory` on the deployed instance) is BLOCKED_EXTERNAL: the executor has no access to the deployed instance. Owner runbook: `python scripts/tool_manifest.py --inventory; echo exit=$?`. The output contains only tool names and hashes, no secrets.
+- Still waiting for xuuux-voox's review on `43a3f739`.
+
+### P0 #579 (F3)
+- Head `8d05d8dd` (commit `8b5f9f0b` plus a merge of main). It adds five registered owner tools and refuses at every choke point. The inventory is machine-checked: `docs/security/outbound_inventory.json` and `OUTBOUND_CALL_INVENTORY.md` list 70 sites in `app/`, and any unclassified site fails `tests/test_outbound_inventory.py`. Deterministic refusal tests are mutation-checked: all 8 guards fail when removed.
+- Local full suite: 5270 passed, 0 failed. Deselected: `tests/acceptance/test_phase_a_false_claims.py` and `test_trafilatura_main_text_for_html`, which fail in this sandbox's environment.
+- Open: **H3**, which needs the full path integrated with #581 on one SHA. `infra_backend` and `model_egress` need reviewer/owner sign-off (D6).

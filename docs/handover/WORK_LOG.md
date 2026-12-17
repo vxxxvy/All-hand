@@ -7,3 +7,13 @@
 - Requested re-review of #572 at `0da6fccb`.
 - Nothing merged.
 - **Next action:** start #579 by inventorying every outbound and side-effect call (`docs/security/OUTBOUND_CALL_INVENTORY.md`) on `fix/f3-side-effect-gateway`. Check CI run 50095265600 on #573.
+
+## 2026-12-17, session 2 (executor reeveero-tech)
+- D1: verified the ruleset, protection and supply-chain status (not required, red, not hidden). xuuux-voox approved #585 on `0a0f7637`; merged with `--match-head-commit` → main `edbc8644`. CODEOWNERS confirmed on main with no errors.
+- #574 → `b9e74879` and #584 → `097af25b` (merge of main). GitHub carried the old approvals forward; the review body is pinned to the old SHA, so they are not counted. Not merged.
+- D3: searched for staging and found none usable (see CURRENT_STATE §D3). No production data touched.
+- D4: real Vault 1.21.4 (GPG-verified) passes 168 tests; pushed to #581 as `8a8117f6`; CI green.
+- #573: CI green on `43a3f739`. B1 BLOCKED_EXTERNAL (D8).
+- #579: `8b5f9f0b` + merge of main → `8d05d8dd`. Outbound inventory (70 sites, AST-checked), 5 owner tools, refusal tests (8/8 mutations caught), OTP codes kept out of receipts. Local suite 5270 passed.
+- Nothing changed in protection, rulesets, secrets or production.
+- **Next action:** CI on `8d05d8dd`, then request xuuux-voox's review of #579. Then wait for reviews on #574/#584/#573/#572/#581.
