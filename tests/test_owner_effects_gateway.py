@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from app import accounts, admin, browser_sessions as bs, main, mail_otp, operations, telegram, tg_state, \
     tool_contract, tool_registry as reg, tools, vault
 from app.main import app
+from gateway_helper import admitted, run_as  # noqa: F401
 from ops_env import H, REAL_NOTIFY, run, setup
 from test_operational_mail_otp import Gmail
 
@@ -142,7 +143,7 @@ def test_input_policy_refuses_at_the_contract_and_nothing_is_typed(env):
     assert r.status_code == 404 and w.events == 0  # login_not_found, decided by the policy
     assert _audit("refused_policy", "owner_browser_input")[0]["detail"] == "login_not_found"
     # a hand-off's context takes input only through its own link (token) route
-    h = run(bs.request_handoff("https://shop.example/login", "login", run_id="run1"))
+    h = run_as("browser_handoff", bs.request_handoff("https://shop.example/login", "login", run_id="run1"))
     hlid = operations.get(h["op"]["id"])["data"]["login_id"]
     r2 = c.post(f"/api/admin/browser-sessions/login/{hlid}/input", json=ev, headers=H)
     assert r2.status_code == 403 and w.events == 0
@@ -167,7 +168,7 @@ def test_input_policy_refuses_at_the_contract_and_nothing_is_typed(env):
 def test_handoff_input_is_bound_to_its_own_live_handoff(env):
     tmp, w, _, caplog = env
     c = TestClient(app)
-    h = run(bs.request_handoff("https://shop.example/login", "login", run_id="run1"))
+    h = run_as("browser_handoff", bs.request_handoff("https://shop.example/login", "login", run_id="run1"))
     hh = {**H, "x-handoff-token": h["token"]}
     r = c.post("/api/handoff/input", json={"events": [{"t": "text", "text": CANARY}]}, headers=hh)
     assert r.status_code == 200 and r.json() == {"done": 1, "failed": 0} and w.events == 1
@@ -216,7 +217,7 @@ def otp_env(env, monkeypatch):
     vault.put("GOOGLE_OAUTH_CLIENT_ID", "cid.apps.googleusercontent.com", "owner")
     vault.put("GOOGLE_OAUTH_CLIENT_SECRET", "client-secret-test", "owner")
     vault.put("GOOGLE_REFRESH_TOKEN", "1//refresh-test-token", "oauth")
-    h = run(bs.request_handoff("https://shop.example/login", "otp", run_id="run1"))
+    h = run_as("browser_handoff", bs.request_handoff("https://shop.example/login", "otp", run_id="run1"))
     return (*env, g, h)
 
 
@@ -236,7 +237,7 @@ def test_handoff_otp_fill_types_the_code_once_and_keeps_it_out_of_every_sink(otp
     op = operations.get(h["op"]["id"])
     assert [x["kind"] for x in op["receipts"]].count("handoff.otp_typed") == 1 and operations.verify(op["id"])[0]
     # a challenge of another hand-off is refused by the policy (nothing consumed, nothing typed)
-    h2 = run(bs.request_handoff("https://shop.example/login", "otp", run_id="run2"))
+    h2 = run_as("browser_handoff", bs.request_handoff("https://shop.example/login", "otp", run_id="run2"))
     f2 = c.post("/api/handoff/fill-otp", json={"challenge_id": ch}, headers={**H, "x-handoff-token": h2["token"]})
     assert f2.status_code == 400 and w.events == 2
     assert _audit("refused_policy", "owner_browser_fill")[0]["detail"] == "handoff_not_found"
@@ -436,7 +437,7 @@ def test_no_code_types_into_a_browser_around_the_tools():
     b = _tree("app/browser_sessions.py")
     assert set(_callers(b, "login_input")) == {"input_effect", "fill_effect"}
     assert set(_callers(b, "_STAGED")) == {"stage_input", "discard_input", "input_policy", "input_effect"}
-    assert set(_callers(b, "run_owner_effect", "admin")) == {"owner_input", "owner_fill"}
+    assert set(_callers(b, "run_owner_effect", "admin")) == {"owner_input", "owner_fill", "open_login"}
     assert set(_callers(b, "owner_input")) == {"api_login_input", "api_handoff_input"}
     assert set(_callers(b, "owner_fill")) == {"api_handoff_fill_otp", "api_handoff_fill_password"}
     assert _callers(_tree("app/accounts.py"), "owner_fill", "bs") == ["api_fill"]

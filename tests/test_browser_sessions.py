@@ -25,6 +25,9 @@ PASSWORD = "typed-Passw0rd-xyz"
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
 
+from gateway_helper import run_as  # noqa: E402
+
+
 def run(c):
     return asyncio.run(c)
 
@@ -295,7 +298,7 @@ def test_revoke_works_even_when_worker_is_down(env, monkeypatch):
 def test_worker_contract_rejects_bad_signature(env, monkeypatch):
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "wrong-secret")
     with pytest.raises(bs.SessionError):
-        run(bs.start_login("https://shop.example/login", "x", [], 7, "admin"))
+        run_as("owner_browser_login", bs.start_login("https://shop.example/login", "x", [], 7, "admin"))
 
 
 def test_session_never_attached_without_authorized_flag(env):

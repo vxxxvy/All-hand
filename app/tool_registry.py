@@ -42,6 +42,7 @@ GEN_PREFIX = "gen:"
 RISK = {"read": "low", "compute": "low", "write_external": "high", "money": "critical", "message": "high"}
 RISK_OVERRIDE = {"run_shell": "medium", "run_python": "medium", "read_with_session": "high",
                  "registration_verify_read": "high", "owner_browser_input": "high", "owner_browser_fill": "high",
+                 "owner_mailbox_read": "high", "credential_probe_read": "high", "owner_browser_login": "medium",
                  "browser_handoff": "medium", "account_register": "high", "toolsmith": "medium"}
 _LOCK = threading.Lock()
 _AUDIT_MEM: list[dict] = []
@@ -339,6 +340,14 @@ BUILTIN_POLICY = {
     "telegram_owner_send": ("message", "approval"),
     "telegram_owner_chat": ("message", "approval"),
     "telegram_bot_admin": ("write_external", "approval"),
+    # F3 (#579 review B1/B2/H1/H2): every Google OAuth / Gmail read, credential probe and MCP server contact made for
+    # the owner's own endpoints (app/admin.py run_owner_effect). Each choke point refuses outside its builtin:
+    # admin._http (Google), mail_otp._imap_connect (IMAP), accounts._probe, mcp_client._run_ops.
+    "google_account_admin": ("write_external", "approval"),
+    "owner_mailbox_read": ("read", "approval"),
+    "credential_probe_read": ("read", "approval"),
+    "mcp_server_admin": ("write_external", "approval"),
+    "owner_browser_login": ("read", "approval"),
 }
 # Declared external effects that do NOT yet go through the effects ledger. Listed in the tools page/manifest and every
 # use is audited (event unledgered_send); admin.gmail_send refuses any send that is neither in a ledger slot nor here.
@@ -350,7 +359,11 @@ OWNER_READ_TOOLS = ("registration_verify_read",)
 # The owner's own browser input and the owner's Telegram channel (F3): run only by app/admin.py run_owner_effect
 OWNER_INPUT_TOOLS = ("owner_browser_input", "owner_browser_fill")
 OWNER_CHANNEL_TOOLS = ("telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin")
-OWNER_EFFECT_TOOLS = (*OWNER_INPUT_TOOLS, *OWNER_CHANNEL_TOOLS)
+# The owner's own service calls (F3, #579): Google account connect / disconnect, mailbox reads, credential probes,
+# MCP server contact. Run only by app/admin.py run_owner_effect
+OWNER_SERVICE_TOOLS = ("google_account_admin", "owner_mailbox_read", "credential_probe_read", "mcp_server_admin",
+                       "owner_browser_login")
+OWNER_EFFECT_TOOLS = (*OWNER_INPUT_TOOLS, *OWNER_CHANNEL_TOOLS, *OWNER_SERVICE_TOOLS)
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
                    "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS,
                    *OWNER_EFFECT_TOOLS)

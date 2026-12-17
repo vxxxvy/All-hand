@@ -279,7 +279,56 @@ def _reap_logins() -> None:
         LOGINS.pop(k, None)
 
 
+# F3 (#579): opening a third-party login page in the worker is an outbound contact. It runs only inside the
+# browser_handoff builtin (an agent's hand-off) or approved_account_register (the owner-approved registration's
+# hand-off), both admitted by the registry, or the owner_browser_login builtin (the
+# owner's endpoints, through app/admin.py run_owner_effect). Anywhere else it refuses before the worker is asked.
+LOGIN_TOOL = "owner_browser_login"
+LOGIN_OPEN_TOOLS = ("browser_handoff", "approved_account_register", LOGIN_TOOL)
+
+
+def login_policy(args: dict) -> str:
+    """tool_contract.POLICIES: owner_browser_login. Sessions enabled; a URL the worker may open (http/https)."""
+    if not enabled():
+        return "not_enabled"
+    return "" if urlparse(str(args.get("start_url") or "")).scheme in ("http", "https") else "bad_url"
+
+
+async def login_effect(spec: dict) -> str:
+    """The owner_browser_login builtin (app/tools.py): opens one login context for the owner."""
+    from . import tool_contract  # noqa: PLC0415
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != LOGIN_TOOL:
+        return f"{tool_contract.ERROR_MARK}: {LOGIN_TOOL} يُشغَّل فقط عبر سجل الأدوات وعقدها. [403|gateway:not_admitted]"
+    try:
+        out = await start_login(spec["start_url"], spec.get("label") or "", spec.get("allowed_domains") or None,
+                                int(spec.get("ttl_days") or DEFAULT_TTL_DAYS), str(spec.get("actor") or "owner"))
+        facts = {"ok": True, "login": out}
+    except SessionError as e:
+        facts = {"ok": False, "error": str(e)[:80]}
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": LOGIN_TOOL, **facts}, ensure_ascii=False, sort_keys=True)
+
+
+async def open_login(start_url: str, label: str, allowed_domains, ttl_days: int, actor: str) -> dict:
+    """The owner's endpoints open a login context only through the gateway. Raises SessionError like start_login."""
+    from . import admin  # noqa: PLC0415
+    args = {"start_url": str(start_url)[:2048], "label": str(label or "")[:80],
+            "allowed_domains": [str(x)[:253] for x in (allowed_domains or [])][:20],
+            "ttl_days": max(1, min(MAX_TTL_DAYS, int(ttl_days or DEFAULT_TTL_DAYS))), "actor": (actor or "owner")[:40]}
+    res = await admin.run_owner_effect(LOGIN_TOOL, args, actor, task=LOGIN_TOOL,
+                                       chain="login:" + secrets.token_hex(8))
+    if res.get("status") != "ok":
+        code = str(res.get("code") or "")
+        raise SessionError(code.split(":", 1)[1] if code.startswith("policy:") else "gateway_refused")
+    if not res["receipt"].get("ok"):
+        raise SessionError(str(res["receipt"].get("error") or "worker_error"))
+    return res["receipt"]["login"]
+
+
 async def start_login(start_url: str, label: str, allowed_domains, ttl_days: int, actor: str) -> dict:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in LOGIN_OPEN_TOOLS:
+        raise SessionError("not_admitted")
     if not enabled():
         raise SessionError("not_enabled")
     await _check_public(start_url)
@@ -605,7 +654,7 @@ async def api_list(request: Request, x_admin_code: str | None = Header(None)):
 @_http
 async def api_login_start(body: LoginIn, request: Request, x_admin_code: str | None = Header(None)):
     actor = _admin(request, x_admin_code)
-    return await start_login(body.start_url, body.label, body.allowed_domains, body.ttl_days, actor)
+    return await open_login(body.start_url, body.label, body.allowed_domains, body.ttl_days, actor)
 
 
 @router.get("/api/admin/browser-sessions/login/{lid}/frame")

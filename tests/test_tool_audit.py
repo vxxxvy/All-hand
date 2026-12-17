@@ -19,7 +19,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 OWNER_INTERNAL = {"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
                   "approved_session_read", "approved_account_register", "approved_tool_promote", "approved_whatsapp_send",
                   "registration_verify_read", "owner_browser_input", "owner_browser_fill", "telegram_owner_send",
-                  "telegram_owner_chat", "telegram_bot_admin"}
+                  "telegram_owner_chat", "telegram_bot_admin", "google_account_admin", "owner_mailbox_read",
+                  "credential_probe_read", "mcp_server_admin", "owner_browser_login"}
 
 
 def _mcp(side="read", tier="approval"):

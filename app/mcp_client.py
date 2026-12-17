@@ -77,6 +77,8 @@ ERR_AR = {
     "disabled": "الخادم معطّل", "unknown_tool": "الأداة غير موجودة في آخر قائمة من الخادم",
     "bad_args": "المدخلات لا تطابق مخطط الأداة", "timeout": "انتهت المهلة",
     "unsupported_protocol": "الخادم يتكلم إصدار MCP غير مدعوم", "response_too_large": "رد الخادم أكبر من الحد",
+    "not_admitted": "الاتصال بخادم MCP خارج سجل الأدوات وعقدها مرفوض؛ لم يُرسل شيء",
+    "gateway_refused": "رفضت بوابة الأدوات الاتصال بالخادم؛ لم يُرسل شيء",
 }
 
 
@@ -197,7 +199,7 @@ async def add_server(body: dict, actor: str, refresh_now: bool = True) -> dict:
     reg.audit("mcp_server_added", f"mcp:{cfg['name']}", actor, cfg["transport"], run_id="")
     if refresh_now:
         try:
-            return await refresh(cfg["name"], actor)
+            return await refresh_via_gateway(cfg["name"], actor)
         except McpError:
             pass
     return _public(server(cfg["name"]))
@@ -220,8 +222,69 @@ def remove_server(name: str, actor: str) -> bool:
     return True
 
 
+# F3 (#579 review H1): every contact with an MCP server (HTTP initialize / tools/list / tools/call, or a stdio launch
+# in the sandbox worker) goes through _run_ops, and _run_ops admits only (a) the registry's contract run of one of
+# this server's registered tools (tool_contract.RUN = "mcp:<server>.<tool>", tools/call only) or (b) the
+# mcp_server_admin builtin (tools/list only), reached from the owner's endpoints through app/admin.py
+# run_owner_effect. Anything else refuses before a DNS lookup, a connection or a launch.
+ADMIN_TOOL = "mcp_server_admin"
+
+
+def admin_policy(args: dict) -> str:
+    """tool_contract.POLICIES: mcp_server_admin. A configured server; stdio only with the sandbox."""
+    s = load()["servers"].get(args.get("server") or "")
+    if not s:
+        return "unknown_server"
+    if s.get("transport") == "stdio" and not _sandbox_ready():
+        return "stdio_needs_sandbox"
+    return ""
+
+
+async def admin_effect(spec: dict) -> str:
+    """The mcp_server_admin builtin (app/tools.py): one refresh (initialize + tools/list) of a configured server."""
+    from . import tool_contract  # noqa: PLC0415
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != ADMIN_TOOL:
+        return f"{tool_contract.ERROR_MARK}: {ADMIN_TOOL} يُشغَّل فقط عبر سجل الأدوات وعقدها. [403|gateway:not_admitted]"
+    name = str(spec.get("server") or "")
+    try:
+        pub = await refresh(name, str(spec.get("actor") or "owner")[:40])
+        facts = {"ok": True, "tools": len(pub.get("tools") or []), "rejected": len(pub.get("rejected") or [])}
+    except McpError as e:
+        facts = {"ok": False, "error": str(e)[:200]}
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": ADMIN_TOOL, "server": name, **facts},
+                      ensure_ascii=False, sort_keys=True)
+
+
+async def refresh_via_gateway(name: str, actor: str) -> dict:
+    """The owner's refresh of server `name` (app/tool_admin.py, add_server): through the gateway only."""
+    from . import admin  # noqa: PLC0415
+    import secrets as _sec  # noqa: PLC0415
+    res = await admin.run_owner_effect(ADMIN_TOOL, {"method": "refresh", "server": name, "actor": (actor or "owner")[:40]},
+                                       actor, task=ADMIN_TOOL, chain=f"refresh:{name}:{_sec.token_hex(4)}")
+    if res.get("status") != "ok":
+        raise McpError("not_found" if res.get("code") == "policy:unknown_server" else
+                       "stdio_needs_sandbox" if res.get("code") == "policy:stdio_needs_sandbox" else "gateway_refused")
+    if not res["receipt"].get("ok"):
+        raise McpError(str(res["receipt"].get("error") or "gateway_refused"))
+    return _public(server(name))
+
+
+def _admitted(cfg: dict, ops: list[dict]) -> bool:
+    from . import tool_contract  # noqa: PLC0415
+    methods = {o.get("method") for o in ops}
+    if tool_contract.GATEWAY.get() == ADMIN_TOOL:
+        return methods == {"tools/list"}
+    run = tool_contract.RUN.get() or ""
+    return run.startswith(f"{reg.MCP_PREFIX}{cfg.get('name')}.") and methods == {"tools/call"}
+
+
 async def refresh(name: str, actor: str) -> dict:
-    """tools/list → validated, cached, registered. A tool that fails validation is listed under `rejected`."""
+    """tools/list → validated, cached, registered. A tool that fails validation is listed under `rejected`.
+    Only inside the mcp_server_admin builtin (refresh_via_gateway)."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != ADMIN_TOOL:
+        raise McpError("not_admitted")
     cfg = server(name)
     try:
         res = await _run_ops(cfg, [{"method": "tools/list"}])
@@ -432,6 +495,8 @@ def _sandbox_ready() -> bool:
 
 
 async def _run_ops(cfg: dict, ops: list[dict]) -> dict:
+    if not _admitted(cfg, ops):
+        raise McpError("not_admitted")
     if cfg["transport"] == "stdio":
         return await _stdio_ops(cfg, ops)
     return await _http_ops(cfg, ops)
@@ -439,6 +504,8 @@ async def _run_ops(cfg: dict, ops: list[dict]) -> dict:
 
 async def _stdio_ops(cfg: dict, ops: list[dict]) -> dict:
     """Through the sandbox worker only. There is deliberately no code path that spawns the server in this process."""
+    if not _admitted(cfg, ops):
+        raise McpError("not_admitted")
     from . import sandbox
     if not _sandbox_ready():
         raise McpError("stdio_needs_sandbox")
@@ -631,6 +698,8 @@ def _json_or_none(s: str):
 
 
 async def _http_ops(cfg: dict, ops: list[dict]) -> dict:
+    if not _admitted(cfg, ops):
+        raise McpError("not_admitted")
     try:
         async with _HttpSession(cfg) as s:
             init = await asyncio.wait_for(s.initialize(), TIMEOUT_S)

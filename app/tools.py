@@ -109,6 +109,7 @@ async def fetch_raw(url: str, timeout: float = 20.0, browser_fallback: bool = Tr
     real Chromium (app/research/browser.py). A rendered page goes through every check a fetched one does (wall
     detection, relevance gate, evidence); it is marked via="browser". A CAPTCHA, login or MFA wall is never
     solved: it is returned as needs_human for the owner. robots.txt is never read through the browser."""
+    _net_gate("fetch_raw")
     out = await fetch_raw_httpx(url, timeout)
     why = _needs_browser(out) if browser_fallback and not urlparse(url or "").path.endswith("/robots.txt") else None
     if not why:
@@ -163,6 +164,7 @@ async def fetch_raw_httpx(url: str, timeout: float = 20.0) -> dict:
     capped at MAX_BYTES, or DOC_MAX_BYTES when the server or URL announces a document (PDF, Office).
     Returns {"ok", "error" (message, when no HTTP answer), "status", "url" (final), "ctype", "charset",
     "body" (bytes), "truncated", "headers" (retry-after, last-modified, content-length)}. Never raises."""
+    _net_gate("fetch_raw_httpx")
     out = {"ok": False, "error": None, "status": None, "url": url, "ctype": "", "charset": None, "body": b"",
            "truncated": False, "headers": {}}
     try:
@@ -430,6 +432,7 @@ async def _ddg_request(send):
 
 
 async def _ddg(query: str) -> list[dict]:
+    _net_gate("_ddg")
     async with httpx.AsyncClient(timeout=10, follow_redirects=True, headers={"User-Agent": UA}) as c:
         r = await _ddg_request(lambda: c.get("https://lite.duckduckgo.com/lite/", params={"q": query}))
     if r.status_code != 200:
@@ -448,6 +451,7 @@ async def _ddg(query: str) -> list[dict]:
 
 async def _ddg_html(query: str) -> list[dict]:
     """Second DuckDuckGo endpoint, behind the same gate."""
+    _net_gate("_ddg_html")
     async with httpx.AsyncClient(timeout=10, follow_redirects=True, headers={"User-Agent": UA}) as c:
         r = await _ddg_request(lambda: c.post("https://html.duckduckgo.com/html/", data={"q": query}))
     if r.status_code != 200:
@@ -465,6 +469,7 @@ async def _ddg_html(query: str) -> list[dict]:
 
 
 async def _wikipedia(query: str, lang: str) -> list[dict]:
+    _net_gate("_wikipedia")
     url = (f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json"
            f"&srlimit=5&srsearch={quote_plus(query)}")
     async with httpx.AsyncClient(timeout=15, headers={"User-Agent": UA}) as c:
@@ -510,6 +515,7 @@ async def _gnews_decode(c: httpx.AsyncClient, link: str) -> str | None:
 
 async def _gnews(query: str) -> list[dict]:
     """Google News RSS (keyless): recent articles, useful for markets, launches and competitors."""
+    _net_gate("_gnews")
     ar = bool(re.search(r"[\u0600-\u06FF]", query))
     loc = "hl=ar&gl=SA&ceid=SA:ar" if ar else "hl=en-US&gl=US&ceid=US:en"
     async with httpx.AsyncClient(timeout=15, headers={"User-Agent": UA}, follow_redirects=True,
@@ -556,6 +562,7 @@ TAVILY_COOLDOWN = 600.0
 async def _tavily(query: str) -> list[dict]:
     """Tavily search. With TAVILY_API_KEY it uses the owner's (free, 1,000 credits/month) key; without one it uses
     Tavily's documented keyless mode (free, rate-limited, no account: docs.tavily.com/documentation/keyless)."""
+    _net_gate("_tavily")
     key = os.environ.get("TAVILY_API_KEY")
     if not key and time.monotonic() < _tavily_gate["cool_until"]:
         STATS["tavily_skipped_cooldown"] = STATS.get("tavily_skipped_cooldown", 0) + 1
@@ -578,6 +585,7 @@ async def _tavily(query: str) -> list[dict]:
 
 
 async def _brave(query: str) -> list[dict]:
+    _net_gate("_brave")
     async with httpx.AsyncClient(timeout=15) as c:
         r = await c.get("https://api.search.brave.com/res/v1/web/search", params={"q": query, "count": 6},
                         headers={"X-Subscription-Token": os.environ["BRAVE_API_KEY"], "Accept": "application/json"})
@@ -787,6 +795,7 @@ WB_URL = "https://api.worldbank.org/v2/country/{c}/indicator/{i}?format=json&mrv
 
 async def world_bank(spec: str) -> str:
     """Official World Bank indicator values (keyless, reliable): '<ISO3 country> <indicator code>'."""
+    _net_gate("world_bank")
     parts = re.findall(r"[A-Za-z0-9._]+", str(spec or ""))
     if len(parts) < 2 or not re.fullmatch(r"[A-Za-z]{2,3}", parts[0]):
         return "خطأ: المدخل «رمز الدولة ورمز المؤشر»، مثل: SAU SP.POP.TOTL"
@@ -1150,6 +1159,36 @@ async def _telegram_bot_admin(spec) -> str:
     return await telegram.bot_admin_effect(spec if isinstance(spec, dict) else {})
 
 
+async def _google_account_admin(spec) -> str:
+    """Builtin behind the owner's Google account connect (code exchange) and disconnect (revoke at Google)."""
+    from . import admin
+    return await admin.google_account_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _owner_mailbox_read(spec) -> str:
+    """Builtin behind every read of the connected mailbox for the owner (inbox, sent lookup, OTP candidates)."""
+    from . import admin
+    return await admin.mailbox_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _credential_probe_read(spec) -> str:
+    """Builtin behind the check of one stored account secret at the service's official endpoint."""
+    from . import accounts
+    return await accounts.probe_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _mcp_server_admin(spec) -> str:
+    """Builtin behind contacting a configured MCP server for the owner (initialize + tools/list)."""
+    from . import mcp_client
+    return await mcp_client.admin_effect(spec if isinstance(spec, dict) else {})
+
+
+async def _owner_browser_login(spec) -> str:
+    """Builtin behind the owner opening a login context in the browser worker."""
+    from . import browser_sessions
+    return await browser_sessions.login_effect(spec if isinstance(spec, dict) else {})
+
+
 async def _toolsmith(spec) -> str:
     from . import toolsmith
     return await toolsmith.toolsmith(spec)
@@ -1207,6 +1246,16 @@ TOOLS = {
                             "desc": "إجراء في محادثة المالك على Telegram (حذف رسالته التي تحمل سرًا، تأكيد زرّه). للمالك وحده؛ لا تُعرض على الوكلاء."},
     "telegram_bot_admin": {"fn": _telegram_bot_admin, "arg": "spec",
                            "desc": "إعداد بوت Telegram من إعدادات المالك (التحقق من الرمز، Webhook، الأوامر). للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "google_account_admin": {"fn": _google_account_admin, "arg": "spec",
+                             "desc": "ربط حساب Google للمالك (تبادل رمز التفويض) أو فصله (إلغاء التفويض لدى Google)، عبر العقد وسياسة الأمان. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "owner_mailbox_read": {"fn": _owner_mailbox_read, "arg": "spec",
+                           "desc": "قراءة صندوق بريد المالك المربوط (الوارد، التحقق من رسالة مرسلة، رموز التحقق) عبر العقد وسياسة الأمان. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "credential_probe_read": {"fn": _credential_probe_read, "arg": "spec",
+                              "desc": "فحص سر حساب محفوظ لدى الخدمة الرسمية الخاصة به، عبر العقد وسياسة الأمان. القيمة لا تُعاد ولا تُسجَّل. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "mcp_server_admin": {"fn": _mcp_server_admin, "arg": "spec",
+                         "desc": "الاتصال بخادم MCP أضافه المالك لقراءة أدواته (initialize وtools/list)، عبر العقد وسياسة الأمان. للمالك وحده؛ لا تُعرض على الوكلاء."},
+    "owner_browser_login": {"fn": _owner_browser_login, "arg": "spec",
+                            "desc": "فتح نافذة تسجيل دخول للمالك في متصفح العزل لصفحة يحددها، عبر العقد وسياسة الأمان. للمالك وحده؛ لا تُعرض على الوكلاء."},
     "toolsmith": {"fn": _toolsmith, "arg": "spec",
                   "desc": "إنشاء أداة Python مساعدة صغيرة (حساب فقط: بلا شبكة ولا ملفات) مع اختباراتها. تُفحص وتُختبر في بيئة معزولة، ثم يُطلب من المالك اعتمادها؛ لا تُستخدم قبل موافقته. المصدر يجب أن يعرّف def run(args) والاختبارات دوال test_* تستورد tool. المدخل: {\"spec\": {\"name\": \"vat_calc\", \"description\": \"...\", \"source\": \"def run(args): ...\", \"tests\": \"import tool\\ndef test_a(): assert tool.run({...}) == ...\"}}"},
 }
@@ -1454,6 +1503,18 @@ async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
     return await tool_registry.call(name, args, allowed)
 
 
+# F3 (#579): agent-facing egress (search providers, page reads, World Bank) runs only inside one of the four read
+# builtins the registry admitted (tool_registry.call / call_data open GATEWAY with that name). Each network leaf asserts
+# it itself (tests/test_outbound_inventory.py), so no other module can reach a provider around the registry.
+NET_TOOLS = ("web_search", "fetch_url", "research_sources", "world_bank")
+
+
+def _net_gate(fn: str) -> None:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in NET_TOOLS:
+        raise NotThroughGateway(fn)
+
+
 class NotThroughGateway(RuntimeError):
     """A builtin tool was asked to run outside the tool registry's gateway (tool_registry.execute / call_data)."""
 
@@ -1484,7 +1545,8 @@ async def call_builtin(name: str, args) -> str:
     if name in ("browser_handoff", "account_register", "toolsmith", "owner_mail_self_test", "approved_mail_send",
                 "monitor_alert_mail", "approved_session_read", "approved_account_register", "approved_tool_promote",
                 "approved_whatsapp_send", "registration_verify_read", "owner_browser_input", "owner_browser_fill",
-                "telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin"):
+                "telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin", "google_account_admin",
+                "owner_mailbox_read", "credential_probe_read", "mcp_server_admin", "owner_browser_login"):
         return await spec["fn"](args if isinstance(args, dict) and "spec" not in args else (val or {}))
     if name == "write_file":
         if isinstance(args, dict) and "path" in args:

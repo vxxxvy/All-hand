@@ -297,6 +297,48 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  auth={"kind": "owner_session", "names": ["owner (admin gate) + TELEGRAM_BOT_TOKEN"]},
                  output={"type": "text", "verifier": "text_not_error",
                          "note": "receipt: method, ok, the public fields of Telegram's answer"})),
+    # F3 (#579): the owner's own service calls. No caller supplies a destination, a token or a code: the exchange
+    # code and PKCE verifier are staged under a one-time handle (admin.stage_google_exchange), the request / challenge /
+    # account / server is looked up by id inside the builtin, and each destination is fixed by the code.
+    "google_account_admin": ({"type": "object", "required": ["method", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["exchange", "revoke"]},
+        "handle": {"type": "string", "pattern": r"^[0-9a-f]{32}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=60, idempotent=False, limits=Limits(1_000, 4_000, 3),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate or OAuth state) + GOOGLE_OAUTH_CLIENT_*"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: method, outcome, revoked; never a token or the code"})),
+    "owner_mailbox_read": ({"type": "object", "required": ["method", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["inbox", "sent_lookup", "otp_find"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 25}, "q": _s(200, 0),
+        "request_id": {"type": "string", "pattern": r"^req_[0-9a-f]{12}$"},
+        "challenge_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=90, idempotent=False, limits=Limits(2_000, 20_000, 20),
+                 auth={"kind": "owner_session", "names": ["GOOGLE_REFRESH_TOKEN or IMAP_PASSWORD"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: method, ok, the public fields read (inbox metadata, lookup proof, "
+                                 "candidate codes for the server only)"})),
+    "credential_probe_read": ({"type": "object", "required": ["account_id", "n", "actor"], "properties": {
+        "account_id": {"type": "string", "pattern": r"^ac_[A-Za-z0-9]{8,16}$"},
+        "n": {"type": "integer", "minimum": 1, "maximum": 1000}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=30, idempotent=False, limits=Limits(1_000, 2_000, 5),
+                 auth={"kind": "owner_session", "names": ["the stored account secret (read inside the builtin)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: verdict (true/false/null), detail; never the secret"})),
+    "mcp_server_admin": ({"type": "object", "required": ["method", "server", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["refresh"]},
+        "server": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{0,31}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=90, idempotent=False, limits=Limits(1_000, 20_000, 5),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + the server's stored header names"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: server, ok, error code, accepted / rejected tool counts"})),
+    "owner_browser_login": ({"type": "object", "required": ["start_url", "actor"], "properties": {
+        "start_url": {"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
+        "label": _s(80, 0), "allowed_domains": {"type": "array", "maxItems": 20, "items": _s(253, 1)},
+        "ttl_days": {"type": "integer", "minimum": 1, "maximum": 365}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=90, idempotent=False, limits=Limits(4_000, 4_000, 5),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: login id, allowed domains, label; nothing the page showed"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
@@ -629,6 +671,11 @@ POLICIES: dict[str, tuple[str, str]] = {
     "telegram_owner_send": ("app.telegram", "send_policy"),
     "telegram_owner_chat": ("app.telegram", "chat_policy"),
     "telegram_bot_admin": ("app.telegram", "bot_admin_policy"),
+    "google_account_admin": ("app.admin", "google_account_policy"),
+    "owner_mailbox_read": ("app.admin", "mailbox_policy"),
+    "credential_probe_read": ("app.accounts", "probe_policy"),
+    "mcp_server_admin": ("app.mcp_client", "admin_policy"),
+    "owner_browser_login": ("app.browser_sessions", "login_policy"),
 }
 POLICY_CODE = re.compile(r"^[a-z][a-z0-9_:]{0,79}$")
 

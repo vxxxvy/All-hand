@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from app import approvals, browser_sessions as bs, operations
 from app.main import app, run_ended
+from gateway_helper import admitted, run_as  # noqa: F401
 from ops_env import H, run, setup
 
 URL = "https://shop.example/login"
@@ -19,7 +20,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _start(run_id="run1", reason="login"):
-    return run(bs.request_handoff(URL, reason, run_id=run_id, purpose="read my orders"))
+    return run_as("browser_handoff", bs.request_handoff(URL, reason, run_id=run_id, purpose="read my orders"))
 
 
 def test_link_is_https_fragment_short_lived_and_owner_only(env):
@@ -119,7 +120,7 @@ def test_agent_tool_waits_and_never_sees_the_link(env, monkeypatch):
     monkeypatch.setenv("AGOS_HANDOFF_WAIT_S", "0")
     tok = approvals.RUN_ID.set("run7")
     try:
-        out = run(bs.browser_handoff({"url": URL, "reason": "captcha"}))
+        out = run_as("browser_handoff", bs.browser_handoff({"url": URL, "reason": "captcha"}))
     finally:
         approvals.RUN_ID.reset(tok)
     op = operations.find("handoff", run_id="run7")[0]

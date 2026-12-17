@@ -151,6 +151,12 @@ def _bot() -> str:
 
 # ------------------------------------------------------------------ Bot API
 async def call(method: str, payload: dict | None = None, files: dict | None = None) -> dict:
+    """The Bot API transport. F3 (#579 review M1): it asserts its own admission, independently of its callers: only
+    inside one of the three owner-channel builtins (send_effect / chat_effect / bot_admin_effect) that the registry
+    admitted. Anywhere else nothing is sent and the token is not read."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in (SEND_TOOL, CHAT_TOOL, BOT_TOOL):
+        return {"ok": False, "description": "gateway:not_admitted"}
     tok = _token()
     if not tok:
         raise HTTPException(503, "Telegram غير مهيأ.")

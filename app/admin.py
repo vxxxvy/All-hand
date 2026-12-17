@@ -200,7 +200,25 @@ def redirect_uri() -> str:
     return os.environ.get("AGOS_PUBLIC_URL", "http://localhost:8000").rstrip("/") + "/api/oauth/google/callback"
 
 
+# F3 (#579 review B1/B2/H2): the one Google client. It is built only inside a registered builtin that the registry
+# admitted (tool_contract.GATEWAY): the owner's mail tools, the account connect / disconnect, the mailbox reads.
+# Anywhere else it refuses before any connection exists (tests/test_outbound_inventory.py proves each caller).
+GOOGLE_ACCOUNT_TOOL, MAILBOX_TOOL = "google_account_admin", "owner_mailbox_read"
+GOOGLE_GATEWAY_TOOLS = ("owner_mail_self_test", "approved_mail_send", "monitor_alert_mail", GOOGLE_ACCOUNT_TOOL,
+                        MAILBOX_TOOL)
+
+
+class OutsideGateway(HTTPException):
+    """A Google call was asked for outside an admitted builtin: nothing was sent."""
+
+    def __init__(self):
+        super().__init__(403, "اتصال Google خارج سجل الأدوات وعقدها مرفوض؛ لم يُرسل شيء. [403|gateway:not_admitted]")
+
+
 def _http(timeout: float = 20) -> httpx.AsyncClient:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in GOOGLE_GATEWAY_TOOLS:
+        raise OutsideGateway()
     return httpx.AsyncClient(timeout=timeout, transport=GOOGLE_TRANSPORT)
 
 
@@ -239,17 +257,92 @@ async def google_callback(state: str = "", code: str = "", error: str = ""):
         return RedirectResponse("/?google=bad_state#settings", status_code=303)
     if error or not code:
         return RedirectResponse(f"/?google={'denied' if error == 'access_denied' else 'error'}#settings", status_code=303)
+    # the code and the PKCE verifier never become contract inputs: staged here under a one-time handle that only the
+    # google_account_admin builtin consumes (the usage line, the receipt and the audit never see them)
+    h = pysecrets.token_hex(16)
+    _EXCHANGES[h] = {"code": code, "verifier": st["verifier"], "at": time.time()}
+    try:
+        res = await run_owner_effect(GOOGLE_ACCOUNT_TOOL, {"method": "exchange", "handle": h, "actor": "owner"},
+                                     "owner", task=GOOGLE_ACCOUNT_TOOL, chain="exchange:" + h)
+    finally:
+        _EXCHANGES.pop(h, None)
+    outcome = (res.get("receipt") or {}).get("outcome") if res.get("status") == "ok" else None
+    if outcome not in ("connected", "exchange_failed", "no_refresh_token"):
+        outcome = "error"
+    return RedirectResponse(f"/?google={outcome}#settings", status_code=303)
+
+
+_EXCHANGES: dict[str, dict] = {}
+_OTP_FOUND: dict[str, dict] = {}  # one-time handle -> OTP candidates found by owner_mailbox_read (never in a receipt)
+
+
+def take_otp_found(handle: str, challenge_id: str) -> list[tuple[str, str]]:
+    """Once, for the challenge it was read for, within 60 s; anything else gets nothing."""
+    for k in [k for k, v in _OTP_FOUND.items() if time.time() - v["at"] > 60]:
+        _OTP_FOUND.pop(k, None)
+    ex = _OTP_FOUND.pop(handle or "", None)
+    if not ex or ex["challenge"] != challenge_id:
+        return []
+    return [(str(a), str(b)) for a, b in ex["found"]]
+
+
+def google_account_policy(args: dict) -> str:
+    """tool_contract.POLICIES: google_account_admin. A configured OAuth client; an exchange only of a staged handle."""
+    if args.get("method") == "exchange":
+        ex = _EXCHANGES.get(args.get("handle") or "")
+        if not ex or time.time() - ex["at"] > STATE_TTL:
+            return "no_staged_exchange"
+        if not _client_configured():
+            return "not_configured"
+    return ""
+
+
+def _service_receipt(tool: str, ok: bool, **facts) -> str:
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": tool, "ok": ok, **facts}, ensure_ascii=False,
+                      sort_keys=True, default=str)
+
+
+def _not_admitted(tool: str) -> str:
+    from . import tool_contract  # noqa: PLC0415
+    return (f"{tool_contract.ERROR_MARK}: {tool} يُشغَّل فقط عبر سجل الأدوات وعقدها؛ لم يُرسل شيء. "
+            "[403|gateway:not_admitted]")
+
+
+async def google_account_effect(spec: dict) -> str:
+    """The google_account_admin builtin (app/tools.py): the code exchange + userinfo of a connect, or the revoke of a
+    disconnect. Every destination is fixed here (TOKEN_URL, USERINFO_URL, REVOKE_URL); no token is in the receipt."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != GOOGLE_ACCOUNT_TOOL:
+        return _not_admitted(GOOGLE_ACCOUNT_TOOL)
+    if spec.get("method") == "revoke":
+        actor = str(spec.get("actor") or "owner")[:40]
+        refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "revoke at google")
+        revoked = False
+        if refresh:
+            async with _http() as c:
+                r = await c.post(REVOKE_URL, data={"token": refresh})
+            revoked = r.status_code == 200
+        del refresh
+        vault.delete("GOOGLE_REFRESH_TOKEN", actor)
+        vault.delete("GOOGLE_ACCOUNT", actor)
+        _TOKEN.clear()
+        return _service_receipt(GOOGLE_ACCOUNT_TOOL, True, method="revoke", revoked=revoked)
+    ex = _EXCHANGES.pop(str(spec.get("handle") or ""), None)
+    if not ex:
+        return _service_receipt(GOOGLE_ACCOUNT_TOOL, False, method="exchange", outcome="error")
     cid, sec = _client()
     async with _http() as c:
-        r = await c.post(TOKEN_URL, data={"code": code, "client_id": cid, "client_secret": sec,
+        r = await c.post(TOKEN_URL, data={"code": ex["code"], "client_id": cid, "client_secret": sec,
                                           "redirect_uri": redirect_uri(), "grant_type": "authorization_code",
-                                          "code_verifier": st["verifier"]})
+                                          "code_verifier": ex["verifier"]})
+        del ex
         if r.status_code != 200:
-            return RedirectResponse("/?google=exchange_failed#settings", status_code=303)
+            return _service_receipt(GOOGLE_ACCOUNT_TOOL, False, method="exchange", outcome="exchange_failed",
+                                    http=r.status_code)
         tok = r.json()
         refresh = tok.get("refresh_token")
         if not refresh:
-            return RedirectResponse("/?google=no_refresh_token#settings", status_code=303)
+            return _service_receipt(GOOGLE_ACCOUNT_TOOL, False, method="exchange", outcome="no_refresh_token")
         u = await c.get(USERINFO_URL, headers={"authorization": f"Bearer {tok.get('access_token', '')}"})
     email = u.json().get("email", "") if u.status_code == 200 else ""
     vault.put("GOOGLE_REFRESH_TOKEN", refresh, "oauth")
@@ -257,7 +350,8 @@ async def google_callback(state: str = "", code: str = "", error: str = ""):
                                             "connected_at": int(time.time())}), "oauth")
     _TOKEN.clear()
     _TOKEN.update(access=tok.get("access_token", ""), exp=time.time() + int(tok.get("expires_in", 0)) - 60)
-    return RedirectResponse("/?google=connected#settings", status_code=303)
+    return _service_receipt(GOOGLE_ACCOUNT_TOOL, True, method="exchange", outcome="connected",
+                            email_known=bool(email))
 
 
 async def access_token() -> str:
@@ -281,16 +375,11 @@ async def access_token() -> str:
 @router.post("/api/admin/google/disconnect")
 async def google_disconnect(request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
-    refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "revoke at google")
-    revoked = False
-    if refresh:
-        async with _http() as c:
-            r = await c.post(REVOKE_URL, data={"token": refresh})
-        revoked = r.status_code == 200
-    vault.delete("GOOGLE_REFRESH_TOKEN", actor)
-    vault.delete("GOOGLE_ACCOUNT", actor)
-    _TOKEN.clear()
-    return {"ok": True, "revoked_at_google": revoked}
+    res = await run_owner_effect(GOOGLE_ACCOUNT_TOOL, {"method": "revoke", "actor": actor[:40]}, actor,
+                                 task=GOOGLE_ACCOUNT_TOOL, chain="revoke:" + pysecrets.token_hex(8))
+    if res["status"] != "ok":
+        raise HTTPException(res.get("http") or 502, res.get("error") or "gateway")
+    return {"ok": True, "revoked_at_google": res["receipt"].get("revoked") is True}
 
 
 # ------------------------------------------------------------------ AGOS Mail (Gmail API)
@@ -303,7 +392,73 @@ def _hdr(msg: dict, name: str) -> str:
 
 @router.get("/api/admin/mail/inbox")
 async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_code: str | None = Header(None)):
-    require_admin(request, x_admin_code)
+    actor = require_admin(request, x_admin_code)
+    res = await run_owner_effect(MAILBOX_TOOL, {"method": "inbox", "limit": max(1, min(int(limit), 25)), "q": q[:200],
+                                                "actor": actor[:40]}, actor, task=MAILBOX_TOOL,
+                                 chain="inbox:" + pysecrets.token_hex(8))
+    if res["status"] != "ok":
+        raise HTTPException(res.get("http") or 502, res.get("error") or "gateway")
+    rec = res["receipt"]
+    if not rec["ok"]:
+        raise HTTPException(int(rec.get("http") or 502), str(rec.get("error") or "Gmail")[:200])
+    return {"messages": rec.get("messages") or []}
+
+
+def mailbox_policy(args: dict) -> str:
+    """tool_contract.POLICIES: owner_mailbox_read. The mailbox exists; a lookup only of an in_doubt mail.send request;
+    an OTP read only of a waiting challenge (the query and the senders come from the stored challenge)."""
+    m = args.get("method")
+    if m == "otp_find":
+        from . import operations  # noqa: PLC0415
+        op = operations.get(args.get("challenge_id") or "")
+        return "" if op and op.get("kind") == "otp" and op.get("status") == "waiting" else "challenge_not_waiting"
+    if not vault.exists("GOOGLE_REFRESH_TOKEN"):
+        return "not_connected"
+    if m == "sent_lookup":
+        r = approvals.get(args.get("request_id") or "")
+        return "" if r and r.get("kind") == "mail.send" and r.get("status") == "in_doubt" else "not_reconcilable"
+    return ""
+
+
+async def mailbox_effect(spec: dict) -> str:
+    """The owner_mailbox_read builtin (app/tools.py). Reads only; never sends."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != MAILBOX_TOOL:
+        return _not_admitted(MAILBOX_TOOL)
+    m = spec.get("method")
+    if m == "otp_find":
+        from . import mail_otp  # noqa: PLC0415
+        try:
+            found = await mail_otp.find_candidates(str(spec.get("challenge_id") or ""))
+        except mail_otp.OtpError as e:
+            return _service_receipt(MAILBOX_TOOL, False, method=m, error=str(e)[:80])
+        # The codes never enter the receipt (it is returned, audited and redacted like any tool output): they stay
+        # in this process under a one-time handle that mail_otp._find_via_gateway takes, bound to the challenge.
+        h = pysecrets.token_urlsafe(18)
+        _OTP_FOUND[h] = {"challenge": str(spec.get("challenge_id") or ""), "found": list(found), "at": time.time()}
+        return _service_receipt(MAILBOX_TOOL, True, method=m, handle=h, count=len(found),
+                                messages=[hashlib.sha256(a.encode()).hexdigest()[:16] for a, _ in found])
+    if m == "sent_lookup":
+        rid = str(spec.get("request_id") or "")
+        r = approvals.get(rid) or {}
+        p = r.get("payload") or {}
+        acct = google_account("reconcile mail")
+        try:
+            tok = await access_token()
+            found = await resolve_unclear_send(request_message_id(rid), sender=acct.get("email", ""), to=p.get("to", ""),
+                                               token=tok, unclear="reconcile")
+        except Exception as e:  # noqa: BLE001 - nothing proves it either way
+            why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconcile error: {type(e).__name__}"
+            return _service_receipt(MAILBOX_TOOL, False, method=m, why=why)
+        return _service_receipt(MAILBOX_TOOL, True, method=m, found=found)
+    try:
+        return _service_receipt(MAILBOX_TOOL, True, method="inbox",
+                                messages=await _inbox(int(spec.get("limit") or 10), str(spec.get("q") or "")))
+    except HTTPException as e:
+        return _service_receipt(MAILBOX_TOOL, False, method="inbox", http=e.status_code, error=str(e.detail)[:200])
+
+
+async def _inbox(limit: int, q: str) -> list[dict]:
     tok = await access_token()
     h = {"authorization": f"Bearer {tok}"}
     async with _http() as c:
@@ -319,7 +474,7 @@ async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_cod
                 out.append({"id": j["id"], "from": _hdr(j, "From"), "subject": _hdr(j, "Subject"),
                             "date": _hdr(j, "Date"), "snippet": j.get("snippet", "")[:200],
                             "unread": "UNREAD" in j.get("labelIds", [])})
-    return {"messages": out}
+    return out
 
 
 class GmailSendError(HTTPException):
@@ -864,7 +1019,8 @@ async def send_monitor_alert(alert_id: str, subject: str, body: str) -> dict:
 # whose own durable state already makes it at most once), never a replay of an earlier one.
 OWNER_EFFECT_SCHEMA = "agos-owner-effect-v1"
 OWNER_EFFECTS = ("owner_browser_input", "owner_browser_fill", "telegram_owner_send", "telegram_owner_chat",
-                 "telegram_bot_admin")
+                 "telegram_bot_admin", GOOGLE_ACCOUNT_TOOL, MAILBOX_TOOL, "credential_probe_read", "mcp_server_admin",
+                 "owner_browser_login")
 _EFFECT_CODE = re.compile(r"\[(\d{3})\|([a-z][a-z0-9_]{0,30}):([a-z][a-z0-9_]{0,60})\]")
 
 
@@ -1459,13 +1615,16 @@ async def reconcile_request(req_id: str, actor: str) -> dict:
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
     p, mid, k = r["payload"], request_message_id(req_id), mail_request_effect_key(req_id)
-    try:
-        tok = await access_token()
-        found = await resolve_unclear_send(mid, sender=acct["email"], to=p["to"], token=tok, unclear="reconcile")
-    except Exception as e:  # noqa: BLE001 - nothing proves it either way: stays in_doubt
-        why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconcile error: {type(e).__name__}"
+    # the Gmail lookup is a read through the gateway (owner_mailbox_read): recipient, sender and Message-ID are
+    # taken from the stored request inside the builtin, never from this caller
+    res = await run_owner_effect(MAILBOX_TOOL, {"method": "sent_lookup", "request_id": req_id, "actor": actor[:40]},
+                                 actor, task="mail_reconcile", chain=f"reconcile:{req_id}:{pysecrets.token_hex(4)}")
+    got = res.get("receipt") if res.get("status") == "ok" else None
+    if not got or not got.get("ok") or not isinstance(got.get("found"), dict):
+        why = (got or {}).get("why") or f"reconcile error: {res.get('code') or 'gateway'}"
         tool_registry_audit("mail_reconcile", actor, "in_doubt")
-        raise HTTPException(409, {"code": "in_doubt", "why": why}) from e
+        raise HTTPException(409, {"code": "in_doubt", "why": str(why)[:300]})
+    found = got["found"]
     rec = {"schema": "agos-mail-request-v2", "request_id": req_id, "effect_key": k, "to": p["to"],
            "message_id_header": mid, **found, "state": "confirmed", "verification": "confirmed",
            "reconciled_by": actor[:20], "confirmed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

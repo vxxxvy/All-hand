@@ -113,34 +113,18 @@
 
 الحجب: كلمة المرور وOTP وكل نص مكتوب لا يظهر في الإيصال ولا السجل ولا التدقيق ولا سطر الاستخدام ولا الأحداث ولا الاستثناءات. الإيصال يحمل علامة ثابتة `[redacted]` وعدد الأحداث فقط (لا تجزئة قابلة للعكس لرمز قصير)، وأخطاء العامل تُختزل إلى رموز. `tests/test_owner_effects_gateway.py` يزرع سرًّا-كناري ويفحص كل بايت في مجلد البيانات (سجل الآثار والإيصالات وسجل التدقيق وقاعدة العمليات) وسجلات caplog والأحداث وردود HTTP. وفحص AST ثابت يمنع أي `call()` إلى Telegram أو `login_input`/`_fill_value` خارج الأدوات، ومغلّف على `telegram.call` يتحقق من أن كل استدعاء يتم داخل GATEWAY أداته.
 
-### جدول كل اتصال خارجي في app/
+### الأدوات الخمس الإضافية (إغلاق B1 وB2 وH1 وH2 في مراجعة #579)
 
-التصنيف: write_external / message / read_external / credential (تبادل أو تجديد أو فحص مفتاح) / compute / infra (مخزن AGOS نفسه: Supabase/Postgres أو Vault/KMS أو سجل الآثار).
+| الأداة | التصنيف | ما كان يتجاوز البوابة | نقطة الاختناق التي ترفض خارجها |
+|---|---|---|---|
+| google_account_admin | write_external | تبادل رمز OAuth وuserinfo (google_callback)، وإلغاء المنحة (google_disconnect) | `admin._http` (المصنع الوحيد لعميل Google) |
+| owner_mailbox_read | read | mail_inbox، والمصالحة reconcile_request، وقراءة OTP عبر Gmail وIMAP؛ الرموز لا تدخل الإيصال (مقبض لمرة واحدة مرتبط بالتحدي) | `admin._http`، `mail_otp._imap_connect` |
+| credential_probe_read | read | accounts.check ← `_probe` | `accounts._probe` |
+| mcp_server_admin | write_external | refresh (initialize + tools/list) عند الإضافة والتحديث، وتشغيل stdio في العزل | `mcp_client._admitted` في `_run_ops` و`_http_ops` و`_stdio_ops` |
+| owner_browser_login | read، خطر medium | start_login من نقاط المالك (فتح صفحة طرف ثالث في العامل) | `browser_sessions.start_login` (LOGIN_OPEN_TOOLS) |
 
-| الموضع | الأثر | التصنيف | يمر بالبوابة؟ | الدليل |
-|---|---|---|---|---|
-| app/browser_sessions.py:329 login_input (عبر `_worker`:255) | كتابة في المتصفح | write_external | نعم: owner_browser_input / owner_browser_fill فقط | test_owner_effects_gateway (فحص AST + كناري) |
-| app/browser_sessions.py:292، 318، 338، 354، 398، 925 | فتح/إطار/إلغاء/حفظ/إبطال جلسة دخول | read_external / infra (جلسة العامل) | لا: مسارات مشرف | test_browser_sessions؛ UNVERIFIED كأثر |
-| app/telegram.py:159 call | كل Bot API | message / write_external | نعم: الأدوات الثلاث | test_owner_effects_gateway (مغلّف GATEWAY + AST) |
-| app/accounts.py:395 `_probe` (VERIFIERS :406-416، ومنها Telegram getMe :412) | فحص مفتاح يضيفه المالك | credential / read_external | لا | مستثنى صراحة في الفحص الثابت (مرة واحدة، getMe)؛ UNVERIFIED |
-| app/admin.py:244 google_callback | تبادل رمز OAuth + userinfo | credential | لا (state/PKCE لمرة واحدة) | test_admin_vault::test_google_oauth_pkce_mail_and_disconnect؛ UNVERIFIED |
-| app/admin.py:272 access_token | تجديد الرمز | credential | لا (قراءة) | نفسه |
-| app/admin.py:288 google_disconnect | إبطال المنحة لدى Google | write_external | لا | BLOCKER: أثر خارجي خارج السجل |
-| app/admin.py:309 mail_inbox، :414، :448، :467، :480 | قراءة Gmail (صندوق، تسميات، تحقق إرسال) | read_external | لا (قراءة؛ مسار مشرف أو تحقق) | test_mail_send_ledger |
-| app/admin.py:399 gmail_send | إرسال بريد | message | نعم: `_mail_gate` يرفض خارج خانة سجل الآثار؛ المستدعون owner_mail_self_test وmonitor_alert_mail وapproved_mail_send؛ `unledgered_mail` بلا مستدعٍ | test_mail_send_ledger |
-| app/mail_otp.py:251 `_gmail_find`، :290 `_imap_connect` | قراءة البريد بحثًا عن OTP | read_external | لا (قراءة؛ إيصال otp.check) | test_operational_mail_otp؛ UNVERIFIED كقراءة خارج السجل |
-| app/whatsapp.py:435 execute | إرسال WhatsApp | message | نعم: approved_whatsapp_send ← admin._gateway_run | test_whatsapp، test_side_effect_gateway |
-| app/mcp_client.py:515 (استدعاء الأداة: tool_registry.py:869) | أداة MCP | حسب الخادم | نعم: mcp:‹server›.‹tool› عبر tool_contract.run | test_mcp |
-| app/tool_admin.py:121، 130، 139 (mcp_add/refresh/remove) و mcp_client.py:468 | initialize/list_tools وفحص DNS | read_external + إعداد | لا: مسار مشرف | test_mcp؛ UNVERIFIED |
-| app/tools.py:63، 169، 433، 451، 470، 515، 569، 581، 796 | بحث، جلب، World Bank | read_external | نعم: web_search/fetch_url/world_bank (GATEWAY) | test_tool_audit |
-| app/research/specialized.py:37، 66، 89، 102، 111، 126؛ research/browser.py:131 | مصادر البحث وعرض الصفحة | read_external | نعم: research_sources/fetch_url وcall_data | test_research_engine، test_browser_fallback |
-| app/research/documents.py:165 | محلّل مستندات محلي معزول | compute | ضمن fetch_url | test_research_engine |
-| app/tools.py:867، app/sandbox.py:47، 78، 100 | تنفيذ كود | compute | نعم: run_python/run_shell | test_sandbox، test_sandbox_limits |
-| app/toolsmith.py:148 | Docker بلا شبكة | compute | نعم: toolsmith ثم approved_tool_promote | test_operational_toolsmith |
-| app/monitor.py:39 | فحص صحة العامل | read_external (داخلي) | لا (قراءة) | test_monitor |
-| app/providers.py:80 | قائمة نماذج OpenRouter | read_external | لا (قراءة) | test_providers_router |
-| app/llm.py:319 | استدعاء النموذج | compute (مزوّد خارجي) | لا: هو المنسّق نفسه | — UNVERIFIED كأثر |
-| app/oss_mirror.py:132، 210 | git clone/fetch (لا push) | read_external | لا: أداة CLI، لا يستوردها التطبيق | test_oss_mirror |
-| app/store.py، app/memory.py، app/memory_hybrid.py، app/effects.py، app/tg_state.py، app/anchor.py:133، app/key_authority.py:155 | مخزن AGOS وVault/KMS وسجل الآثار | infra | لا (هي البوابة ومخازنها) | test_run_effects*، test_memory*، test_tg_state، test_anchor، test_key_authority |
+و`telegram.call` يتحقق من قبوله بنفسه (M1)، ولا يُفتح GATEWAY/ENTRY إلا في tool_registry ولا RUN إلا في tool_contract (L1)، وكل ورقة شبكة للبحث والجلب تتحقق من NET_TOOLS.
 
-لم تُجد `requests` ولا `aiohttp` ولا `smtplib` ولا `urlopen` في app/. و`socket` لا يُستعمل إلا لفحص DNS (tools.py، mcp_client.py، oss_mirror.py) ولاسم المضيف في معرّف القفل (effects.py:76).
+### جرد كل اتصال خارجي
+
+الجدول اليدوي السابق استُبدل بجرد آلي: `docs/security/OUTBOUND_CALL_INVENTORY.md` و`docs/security/outbound_inventory.json`. يفحص `tests/test_outbound_inventory.py` كل `app/` بـAST ويفشل عند أي موضع اتصال أو عملية غير مصنّف، ويثبت الحارس لكل موضع `gated`. و`tests/test_outbound_refusals.py` يثبت سلوكيًا رفض كل نقطة اختناق بلا قبول وبقبول أداة أخرى، مع مسجّل على httpx وIMAP وsocket يبقى فارغًا؛ وإزالة أي حارس من الثمانية تُفشله (فحص طفرات موثق في وصف PR).

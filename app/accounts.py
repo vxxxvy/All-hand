@@ -389,7 +389,46 @@ def log(aid: str, action: str, detail: str = "", ok: bool = True, run: str = "",
 
 
 # ------------------------------------------------------------------ real checks (only where an official endpoint exists)
+PROBE_TOOL = "credential_probe_read"
+
+
+def probe_policy(args: dict) -> str:
+    """tool_contract.POLICIES: credential_probe_read. The account and the secret exist, and an official check exists
+    for that (site, kind): the destination is VERIFIERS' fixed URL, never the caller's."""
+    a = _load()["accounts"].get(args.get("account_id") or "") if ID_RE.match(args.get("account_id") or "") else None
+    s = next((x for x in (a or {}).get("secrets", []) if x.get("n") == args.get("n")), None)
+    if not a or not s:
+        return "secret_not_found"
+    return "" if (a.get("site"), s.get("kind")) in VERIFIERS else "no_official_check"
+
+
+async def probe_effect(spec: dict) -> str:
+    """The credential_probe_read builtin (app/tools.py): reads the secret itself, probes, returns a receipt without it."""
+    from . import tool_contract  # noqa: PLC0415
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != PROBE_TOOL:
+        return (f"{tool_contract.ERROR_MARK}: {PROBE_TOOL} يُشغَّل فقط عبر سجل الأدوات وعقدها؛ لم يُرسل شيء. "
+                "[403|gateway:not_admitted]")
+    aid, n, actor = str(spec.get("account_id")), spec.get("n"), str(spec.get("actor") or "owner")[:40]
+    a = get(aid)
+    s = next((x for x in a["secrets"] if x["n"] == n), None)
+    fn = VERIFIERS.get((a["site"], (s or {}).get("kind")))
+    if not s or not fn:
+        verdict, detail = None, "no_official_check"
+    else:
+        v = secret_value(aid, n, "secret_checked", actor)
+        try:
+            verdict, detail = await fn(v)
+        finally:
+            del v
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": PROBE_TOOL, "ok": True, "verdict": verdict,
+                       "detail": detail}, ensure_ascii=False, sort_keys=True)
+
+
 async def _probe(url: str, headers: dict) -> tuple[bool | None, str]:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != PROBE_TOOL:
+        raise PermissionError("credential probe outside its gateway builtin")  # before any connection
     kw = {"transport": TRANSPORT} if TRANSPORT else {}
     try:
         async with httpx.AsyncClient(timeout=15, **kw) as c:
@@ -429,10 +468,15 @@ async def check(aid: str, n: int, actor: str = "owner") -> dict:
     fn = VERIFIERS.get((a["site"], s["kind"]))
     if not fn:
         ok, detail = None, "لا توجد طريقة رسمية لفحص هذا النوع آليًا؛ يبقى «غير متحقق» حتى يُستخدم بنجاح"
-    else:
-        v = secret_value(aid, n, "secret_checked", actor)
-        ok, detail = await fn(v)
-        del v
+    else:  # F3 (#579 review H2): the probe runs only as the credential_probe_read builtin, through the gateway
+        from . import admin  # noqa: PLC0415
+        res = await admin.run_owner_effect(PROBE_TOOL, {"account_id": aid, "n": int(n), "actor": actor[:40]}, actor,
+                                           task=PROBE_TOOL, chain=f"probe:{aid}:{n}:{_secrets.token_hex(4)}")
+        rec = res.get("receipt") if res.get("status") == "ok" else None
+        if rec and rec.get("ok"):
+            ok, detail = rec.get("verdict"), str(rec.get("detail") or "")[:200]
+        else:
+            ok, detail = None, "رفضت البوابة الفحص أو تعذّر؛ لم يُحسم"
     with _LOCK:
         d = _load()
         acc = d["accounts"][aid]
@@ -591,7 +635,7 @@ async def api_login(aid: str, request: Request, x_admin_code: str | None = Heade
         raise HTTPException(400, "حدد موقع هذا الحساب أولًا.")
     doms = [a["site"]]
     try:
-        out = await bs.start_login(a["login_url"], f"{a['name']} · {a['identifier_masked']}".strip(" ·"), doms, 30, actor)
+        out = await bs.open_login(a["login_url"], f"{a['name']} · {a['identifier_masked']}".strip(" ·"), doms, 30, actor)
     except bs.SessionError as e:
         raise HTTPException(400, bs.ERR_AR.get(str(e), str(e))) from e
     log(aid, "login_opened", a["login_url"], actor=actor)
