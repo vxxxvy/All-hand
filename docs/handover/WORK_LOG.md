@@ -26,3 +26,5 @@
 - #573 → `6ec051c0`. F2: each store is read once. LOW: an unset store env makes the inventory incomplete. Merged main. Local suite: 5116 passed. B1 is still BLOCKED_EXTERNAL (D8).
 - Added D9 (free provider default) and the owner configuration notes to DECISIONS_REQUIRED.
 - Nothing changed in protection, rulesets, secrets or production.
+- CI: #579 `5370384e` run 50125111144 success (5602 passed). #573 `6ec051c0` run 50125114947 success (5392 passed). #572 `9526fe29` success. Independent review requested on all three, and on #584 `7d8daf19`.
+- **Next action:** wait for xuuux-voox reviews on #584 `7d8daf19`, #572 `9526fe29`, #579 `5370384e` and #573 `6ec051c0`. Merge only after a fresh approval on the exact SHA. Order for the conflicting PRs: #573 → #579 → #581 (#581 after D4).
