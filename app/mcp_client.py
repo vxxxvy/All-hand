@@ -126,6 +126,10 @@ def validate_config(body: dict) -> dict:
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password or len(url) > 500 or p.fragment:
             raise McpError("bad_url")
+        try:
+            p.port  # noqa: B018  out of range or not a number raises (review 573 finding 3)
+        except ValueError:
+            raise McpError("bad_url") from None
         cfg["url"] = url
         headers = body.get("headers") or {}
         if not isinstance(headers, dict) or len(headers) > 8:
@@ -356,8 +360,12 @@ def server_identity(cfg: dict) -> str:
     review. The digest only: the URL itself is never written into the manifest."""
     if cfg.get("transport") == "http":
         p = urlparse(str(cfg.get("url") or ""))
-        port = p.port
         host = (p.hostname or "").lower()
+        try:
+            port = p.port
+        except ValueError:  # a malformed port (stored before validate_config checked it): a distinct, stable digest
+            port = None
+            host = p.netloc.rpartition("@")[2].lower()
         netloc = host if port is None or (p.scheme, port) in (("http", 80), ("https", 443)) else f"{host}:{port}"
         ident = {"transport": "http", "url": f"{p.scheme.lower()}://{netloc}{p.path or '/'}" + (f"?{p.query}" if p.query else "")}
     else:

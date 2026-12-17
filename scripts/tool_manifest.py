@@ -44,18 +44,36 @@ def drift(doc: dict) -> list[str]:
     return out
 
 
+def _public_url(url: str) -> tuple[str, str]:
+    """(printable url, error). Only scheme, host and port are printed: a path segment can carry a token as well as
+    a query string (review 573 finding 1, e.g. /mcp/<secret>/sse), so the path is reduced to its segment count. A
+    malformed port is reported, never raised (finding 3)."""
+    from urllib.parse import urlparse  # noqa: PLC0415
+    p = urlparse(url)
+    err, port = "", ""
+    try:
+        port = f":{p.port}" if p.port else ""
+    except ValueError:
+        err, port = "bad_port", ":<invalid>"
+    segs = [x for x in p.path.split("/") if x]
+    path = f"/<{len(segs)} path segment{'s' if len(segs) != 1 else ''} redacted>" if segs else ""
+    return f"{p.scheme}://{p.hostname or ''}{port}{path}" + ("?<redacted>" if p.query else ""), err
+
+
 def _public_server(s: dict) -> dict:
-    """A server as it may be pasted into a PR (review of 573, non-blocking note): no query string (it can carry a
+    """A server as it may be pasted into a PR (review of 573): no URL path or query string (either can carry a
     token), no user info, no stdio arguments or environment values (they can too). The `endpoint` digest is what the
     spec pins, so the reviewer can still match it."""
-    from urllib.parse import urlparse  # noqa: PLC0415
     from app import mcp_client  # noqa: PLC0415
     out = {k: s.get(k) for k in ("name", "transport", "enabled", "roles", "headers")}
-    out["endpoint"] = mcp_client.server_identity(s)
+    try:
+        out["endpoint"] = mcp_client.server_identity(s)
+    except Exception as e:  # noqa: BLE001  one bad server must not hide the others
+        out["endpoint"], out["error"] = "", f"identity_failed:{type(e).__name__}"
     if s.get("transport") == "http":
-        p = urlparse(str(s.get("url") or ""))
-        host = p.hostname or ""
-        out["url"] = f"{p.scheme}://{host}{f':{p.port}' if p.port else ''}{p.path}" + ("?<redacted>" if p.query else "")
+        out["url"], err = _public_url(str(s.get("url") or ""))
+        if err:
+            out["error"] = err
     else:
         cmd = list(s.get("command") or [])
         out["command"] = cmd[:1] + ([f"<{len(cmd) - 1} arguments redacted>"] if len(cmd) > 1 else [])
@@ -63,13 +81,47 @@ def _public_server(s: dict) -> dict:
     return out
 
 
+def _store_status() -> dict:
+    """Where this inventory read from and whether each store was actually read (review 573 finding 2). An empty
+    `tools` list means "no tools" only when every status here is ok/absent and `complete` is true."""
+    from app import mcp_client, toolsmith, tool_registry as reg  # noqa: PLC0415
+    d = reg._dir()  # noqa: SLF001
+    st = {"env_set": {k: bool(os.environ.get(k)) for k in ("AGOS_TOOLS_DIR", "AGOS_VAULT_PATH")},
+          "tools_dir": d, "tools_dir_exists": os.path.isdir(d)}
+    p = mcp_client.servers_path()
+    m = {"path": p, "status": "ok"}
+    try:
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+        if not isinstance(doc, dict) or not isinstance(doc.get("servers", {}), dict):
+            m.update(status="error", error="malformed")
+    except FileNotFoundError:
+        m["status"] = "absent"
+    except (OSError, ValueError) as e:
+        m.update(status="error", error=type(e).__name__)
+    st["mcp_servers"] = m
+    try:
+        toolsmith.promoted()
+        st["toolsmith"] = {"status": "ok"}
+    except Exception as e:  # noqa: BLE001
+        st["toolsmith"] = {"status": "error", "error": type(e).__name__}
+    return st
+
+
 def inventory() -> dict:
     """What the manifest would refuse on THIS instance (review 573-B1). Read-only; prints no secret (header values
-    stay in the vault; server_listing gives header names only)."""
+    stay in the vault; server_listing gives header names only). `complete` is false, and main() exits 2, when a
+    store could not be read, so a failed read is never mistaken for an empty installation."""
     from app import approvals, mcp_client, toolsmith, tool_registry as reg  # noqa: PLC0415
+    stores = _store_status()
     tools = [*mcp_client.registered_tools(), *toolsmith.registered_tools()]
     pend = []
-    for r in approvals.listing("pending"):
+    try:
+        rows = approvals.listing("pending")
+        stores["approvals"] = {"status": "ok"}
+    except Exception as e:  # noqa: BLE001
+        rows, stores["approvals"] = [], {"status": "error", "error": type(e).__name__}
+    for r in rows:
         if r.get("kind") != "tool.call":
             continue
         p = r.get("payload") or {}
@@ -78,8 +130,13 @@ def inventory() -> dict:
         pend.append({"id": r.get("id"), "tool": p.get("tool"), "has_spec_sha": bool(p.get("spec_sha")),
                      "spec_matches": bool(now) and p.get("spec_sha") == now,
                      "tool_listed": bool(spec) and reg.listed(spec) is None})
-    return {"manifest_version": reg.manifest().get("version"),
-            "mcp_servers": [_public_server(s) for s in mcp_client.server_listing()],
+    servers = [_public_server(s) for s in mcp_client.server_listing()]
+    problems = [f"{k}:{v.get('error', '')}" for k, v in stores.items() if isinstance(v, dict) and v.get("status") == "error"]
+    if not stores["tools_dir_exists"]:
+        problems.append("tools_dir_missing")
+    problems += [f"server:{s.get('name')}:{s['error']}" for s in servers if s.get("error")]
+    return {"manifest_version": reg.manifest().get("version"), "stores": stores, "complete": not problems,
+            "problems": problems, "mcp_servers": servers,
             "tools": [{"tool": t.name, "source": t.source, "side_effect": t.side_effect, "spec_sha": reg.spec_sha(t),
                        "listed": reg.listed(t) is None, "reason": (reg.listed(t) or {}).get("reason", "")}
                       for t in tools],
@@ -111,7 +168,11 @@ def main() -> int:
         print(f"wrote manifest v{new['version']}: {len(tools)} tools")
         return 0
     if a.inventory:
-        print(json.dumps(inventory(), ensure_ascii=False, indent=1, sort_keys=True))
+        inv = inventory()
+        print(json.dumps(inv, ensure_ascii=False, indent=1, sort_keys=True))
+        if not inv["complete"]:
+            print("inventory INCOMPLETE: " + ", ".join(inv["problems"]), file=sys.stderr)
+            return 2
         return 0
     print(json.dumps({u["tool"]: {"source": u["source"], "spec_sha": u["current_sha"], "side_effect": u["side_effect"]}
                       for u in reg.unlisted()}, ensure_ascii=False, indent=1, sort_keys=True))

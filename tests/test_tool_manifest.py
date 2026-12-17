@@ -331,6 +331,80 @@ def test_the_inventory_redacts_url_query_and_stdio_arguments(world, monkeypatch,
     raw = json.dumps(inv)
     assert "SECRET" not in raw
     by = {s["name"]: s for s in inv["mcp_servers"]}
-    assert by["mail"]["url"] == "https://mcp.trusted.example:8443/rpc?<redacted>"
+    assert by["mail"]["url"] == "https://mcp.trusted.example:8443/<1 path segment redacted>?<redacted>"
     assert by["cli"]["command"] == ["mcp-cli", "<2 arguments redacted>"] and by["cli"]["env"] == ["MODE"]
     assert by["mail"]["endpoint"] == mcp_client.server_identity(srv["mail"])
+
+
+def _script(name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "scripts", "tool_manifest.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_573_f1_a_token_in_the_url_path_is_never_printed(world, monkeypatch, tmp_path):
+    """Review 573 finding 1: hosted MCP links often carry the secret in a path segment (/mcp/<secret>/sse)."""
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    srv = _http("https://actions.example.com/mcp/sk-PATHSECRET999/sse")
+    _servers(monkeypatch, tmp_path, srv)
+    inv = _script("tool_manifest_f1").inventory()
+    assert "PATHSECRET" not in json.dumps(inv)
+    [s] = inv["mcp_servers"]
+    assert s["url"] == "https://actions.example.com/<3 path segments redacted>"
+    assert s["endpoint"] == mcp_client.server_identity(srv["mail"])  # still matchable by digest
+
+
+def test_573_f2_an_unreadable_toolsmith_store_is_reported_and_exits_nonzero(world, monkeypatch, tmp_path, capsys):
+    """Review 573 finding 2: a failed store read must not look like an installation with no tools."""
+    from app import operations
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    _servers(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(toolsmith, "registered_tools", _REAL_GEN)
+
+    def boom(*a, **k):
+        raise RuntimeError("store down")
+    monkeypatch.setattr(operations, "find", boom)
+    mod = _script("tool_manifest_f2")
+    inv = mod.inventory()
+    assert inv["tools"] == [] and inv["complete"] is False
+    assert inv["stores"]["toolsmith"] == {"status": "error", "error": "RuntimeError"}
+    assert "toolsmith:RuntimeError" in inv["problems"]
+    monkeypatch.setattr(sys, "argv", ["tool_manifest.py", "--inventory"])
+    assert mod.main() == 2
+    assert "INCOMPLETE" in capsys.readouterr().err
+
+
+def test_573_f2_an_unreadable_mcp_servers_file_is_an_error_and_a_missing_one_is_reported(world, monkeypatch, tmp_path):
+    mod = _script("tool_manifest_f2b")
+    path = tmp_path / "mcp_servers.json"
+    monkeypatch.setattr(mcp_client, "servers_path", lambda: str(path))
+    st = mod._store_status()
+    assert st["mcp_servers"]["status"] == "absent" and st["mcp_servers"]["path"] == str(path)
+    path.write_text("{not json")
+    assert mod._store_status()["mcp_servers"]["status"] == "error"
+    path.write_text(json.dumps({"servers": []}))
+    assert mod._store_status()["mcp_servers"] == {"path": str(path), "status": "error", "error": "malformed"}
+
+
+def test_573_f2_a_missing_tools_dir_makes_the_inventory_incomplete(world, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGOS_TOOLS_DIR", str(tmp_path / "does-not-exist"))
+    inv = _script("tool_manifest_f2c").inventory()
+    assert inv["complete"] is False and "tools_dir_missing" in inv["problems"]
+    assert inv["stores"]["env_set"]["AGOS_TOOLS_DIR"] is True
+
+
+@pytest.mark.parametrize("url", ["https://h.example:99999/x", "https://h.example:abc/x", "https://h.example:-1/x"])
+def test_573_f3_a_malformed_port_is_refused_at_config_and_does_not_abort_the_inventory(world, monkeypatch, tmp_path,
+                                                                                         url):
+    with pytest.raises(mcp_client.McpError, match="bad_url"):
+        mcp_client.validate_config({"name": "bad", "transport": "http", "url": url})
+    monkeypatch.setattr(mcp_client, "registered_tools", _REAL_MCP)
+    srv = {**_http(url, name="bad"), **_http("https://ok.example/rpc", name="ok")}
+    _servers(monkeypatch, tmp_path, srv)
+    inv = _script("tool_manifest_f3").inventory()  # stored before the check existed: reported, never raised
+    by = {s["name"]: s for s in inv["mcp_servers"]}
+    assert by["bad"]["error"] == "bad_port" and by["ok"].get("error") is None
+    assert inv["complete"] is False and "server:bad:bad_port" in inv["problems"]
+    assert mcp_client.server_identity(srv["bad"]) != mcp_client.server_identity(srv["ok"])
