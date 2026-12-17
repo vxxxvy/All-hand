@@ -16,4 +16,5 @@
 - #573: CI green on `43a3f739`. B1 BLOCKED_EXTERNAL (D8).
 - #579: `8b5f9f0b` + merge of main → `8d05d8dd`. Outbound inventory (70 sites, AST-checked), 5 owner tools, refusal tests (8/8 mutations caught), OTP codes kept out of receipts. Local suite 5270 passed.
 - Nothing changed in protection, rulesets, secrets or production.
-- **Next action:** CI on `8d05d8dd`, then request xuuux-voox's review of #579. Then wait for reviews on #574/#584/#573/#572/#581.
+- CI on `8d05d8dd`: run 50106242984 success (5547 passed). Review requested: https://github.com/vxxxvy/All-hand/pull/579#issuecomment-7813937201
+- **Next action:** wait for xuuux-voox reviews on #579 `8d05d8dd`, #574 `b9e74879`, #584 `097af25b`, #573 `43a3f739`, #572 `0da6fccb`, #581 `8a8117f6`. Then wait for reviews on #574/#584/#573/#572/#581.
