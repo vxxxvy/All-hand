@@ -18,3 +18,11 @@
 - Nothing changed in protection, rulesets, secrets or production.
 - CI on `8d05d8dd`: run 50106242984 success (5547 passed). Review requested: https://github.com/vxxxvy/All-hand/pull/579#issuecomment-7813937201
 - **Next action:** wait for xuuux-voox reviews on #579 `8d05d8dd`, #574 `b9e74879`, #584 `097af25b`, #573 `43a3f739`, #572 `0da6fccb`, #581 `8a8117f6`. Then wait for reviews on #574/#584/#573/#572/#581.
+
+## 2026-12-17, session 3 (executor reeveero-tech)
+- After the xuuux-voox reviews: merged #574 on its approved head `b9e74879` (`--match-head-commit`). Main is now `c6d1a95a`. CI was green, and the approval was fresh, on that SHA.
+- #584 → `7d8daf19` and #572 → `9526fe29` (update-branch). #584's approval was carried forward automatically and is not counted. Re-review requested; not merged.
+- #579 → `e40c1257`, then `5370384e`. H1: structural guard proof, pinned guards, a counterfeit corpus, and a refusal test for every choke point with a transport-level recorder. H2: per-site pins in the test, with JSON as documentation only. H3: one scanner over app/, browser_worker/, sandbox_worker/ and scripts/, with an evasion corpus that includes passing a primitive by reference. A gap the review missed was found and fixed: `IMAP_FACTORY or imaplib.IMAP4_SSL`. D6: allowlists for model destinations (`MODEL_HOSTS`/`MODEL_EGRESS_HOSTS`) and substrate destinations (`app/egress.py`), with refusal tests. NIT: the robotparser check. 11/11 mutations caught. Local suite: 5326 passed. CI run 50122878815 on `e40c1257`: 4 failures. A Postgres test probed an unconfigured endpoint, which was the new refusal working as intended; the test now configures `INFRA_EGRESS_HOSTS`, as in `5370384e`.
+- #573 → `6ec051c0`. F2: each store is read once. LOW: an unset store env makes the inventory incomplete. Merged main. Local suite: 5116 passed. B1 is still BLOCKED_EXTERNAL (D8).
+- Added D9 (free provider default) and the owner configuration notes to DECISIONS_REQUIRED.
+- Nothing changed in protection, rulesets, secrets or production.

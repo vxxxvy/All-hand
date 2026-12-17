@@ -145,3 +145,23 @@ MAIN_SHA:   edbc8644bedc1e45ffc958aec70b05b4ca516e32 (merge of #585, 2026-12-17T
 - Head `8d05d8dd` (commit `8b5f9f0b` plus a merge of main). It adds five registered owner tools and refuses at every choke point. The inventory is machine-checked: `docs/security/outbound_inventory.json` and `OUTBOUND_CALL_INVENTORY.md` list 70 sites in `app/`, and any unclassified site fails `tests/test_outbound_inventory.py`. Deterministic refusal tests are mutation-checked: all 8 guards fail when removed.
 - Local full suite: 5270 passed, 0 failed. Deselected: `tests/acceptance/test_phase_a_false_claims.py` and `test_trafilatura_main_text_for_html`, which fail in this sandbox's environment.
 - Open: **H3**, which needs the full path integrated with #581 on one SHA. `infra_backend` and `model_egress` need reviewer/owner sign-off (D6).
+
+## Update, session 3 (2026-12-17, after the xuuux-voox reviews)
+
+```text
+MAIN_SHA: c6d1a95a997da4f0e5a4b85d7600e8fbd1da637d (#574 merged 17:51:34Z; before it edbc8644 = #585)
+```
+
+| PR | Head | Review on that head | CI `test` | State |
+|---|---|---|---|---|
+| #585 | merged | APPROVE | success | MERGED (`edbc8644`), CODEOWNERS on main |
+| #574 | merged | APPROVE 6396949926 on `b9e74879` | success | MERGED (`c6d1a95a`) with `--match-head-commit` |
+| #584 | `7d8daf19` (update-branch) | carried-forward approval only; review body pinned to `097af25b` | success | waiting for a fresh review on `7d8daf19`; not merged |
+| #572 | `9526fe29` (update-branch) | REQUEST_CHANGES on `0da6fccb` (update + CI) | in progress at check time | waiting for CI and re-review |
+| #579 | `e40c1257` | REQUEST_CHANGES on `8d05d8dd` (H1/H2/H3/D6/NIT) | in progress | fixes pushed, see WORK_LOG; H3 (integration with #581) open |
+| #573 | being updated | REQUEST_CHANGES on `43a3f739` (F2 second read, LOW env, HIGH behind) | — | F2/LOW fixed locally; B1 BLOCKED_EXTERNAL (D8) |
+| #581 | `8a8117f6` | REQUEST_CHANGES (no production-like Vault, no owner D4) | success | BLOCKED_OWNER_DECISION (D4) |
+
+Evidence labels: D3 UNVERIFIED (no staging), D4 UNVERIFIED for production-like (local dev Vault only), #573 B1 UNVERIFIED.
+
+Integration (H3): #573 and #581 conflict in `app/tool_registry.py`, and #581 and #579 in `app/tool_contract.py`. Proposed order: #573 → #579 → #581, each rebased on the previous merge with CI and a fresh review. #581 cannot merge before D4 in any case.
