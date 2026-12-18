@@ -4,9 +4,9 @@
   "registry_images": [
     {
       "ref": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
-      "roles": ["base", "direct"],
-      "consumers": [".github/workflows/ci.yml", "Dockerfile", "app/toolsmith.py", "sandbox_worker/Dockerfile", "toolsmith_runtime/Dockerfile"],
-      "why": "base of all-hand, agos-sandbox and agos-toolsmith; run directly by the toolsmith sandbox (app/toolsmith.py DEFAULT_IMAGE) and pulled in CI"
+      "roles": ["base"],
+      "consumers": ["Dockerfile", "sandbox_worker/Dockerfile", "toolsmith_runtime/Dockerfile"],
+      "why": "base of all-hand, agos-sandbox and agos-toolsmith (build-only since the owner decision of 2026-12-18: app/toolsmith.py runs agos-toolsmith; CI no longer pulls it)"
     },
     {
       "ref": "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",

@@ -48,11 +48,14 @@ ALLOWED_IMPORTS = frozenset({"math", "json", "re", "statistics", "datetime", "de
 FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile", "open", "__import__", "globals", "locals", "vars", "getattr",
                              "setattr", "delattr", "input", "breakpoint", "memoryview", "exit", "quit", "help",
                              "classmethod", "staticmethod", "super", "type", "object"})
-# The one-shot isolation image, pinned by digest (multi-arch index of python:3.12-slim): a moving tag would let the
-# registry change what runs. Bump it in a reviewed PR together with sandbox_worker/Dockerfile and the root Dockerfile.
-DEFAULT_IMAGE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
-DOCKER_FLAGS = ("--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt",
-                "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--memory-swap", "256m", "--cpus", "1",
+# The one-shot isolation image: agos-toolsmith, built locally from toolsmith_runtime/Dockerfile (owner decision
+# 2026-12-18; docs/security/TOOLSMITH_RUNTIME.md): the digest-pinned python:3.12-slim interpreter with the Debian
+# packages of the same snapshot as all-hand, pip and perl-base removed. The host builds it
+# (`docker build -t agos-toolsmith -f toolsmith_runtime/Dockerfile .`); `--pull never` makes a missing image fail
+# closed instead of fetching anything named agos-toolsmith from a registry.
+DEFAULT_IMAGE = "agos-toolsmith"
+DOCKER_FLAGS = ("--rm", "--pull", "never", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--memory-swap", "256m", "--cpus", "1",
                 "--user", "65534:65534", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m", "--ipc", "none")
 TIMEOUT_S = 60
 SANDBOX_TRANSPORT = None  # tests: a stand-in for the sandbox worker

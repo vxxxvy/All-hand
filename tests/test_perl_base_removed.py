@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGES = ["Dockerfile", "sandbox_worker/Dockerfile"]
+IMAGES = ["Dockerfile", "sandbox_worker/Dockerfile", "toolsmith_runtime/Dockerfile"]
 PURGE = "dpkg --purge --force-remove-essential --force-depends perl-base"
 
 
