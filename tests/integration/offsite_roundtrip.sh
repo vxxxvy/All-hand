@@ -12,7 +12,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
 MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
-PG_IMAGE=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (PostgreSQL 17 + pgvector v0.8.7)
+PG_BUILT=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (never pulled), like agos-offsite:test
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
@@ -30,7 +30,7 @@ echo "== build offsite and pgvector images"
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
   -t agos-offsite:test -f "$ROOT/deploy/offsite/Dockerfile" "$ROOT/deploy" >/dev/null
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
-  -t $PG_IMAGE -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
+  -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
 
 echo "== keys (fake, test only)"
 $DOCKER run --rm --network none -v "$W/config:/c" --entrypoint sh agos-offsite:test -c \
@@ -40,9 +40,9 @@ chmod 644 "$W/config/ssh_key"
 
 echo "== source database with data (pgvector, 6 tables incl. a vector column)"
 $DOCKER run -d --name $P-src --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=agos \
-  -e PGPORT=55432 $PG_IMAGE >/dev/null
+  -e PGPORT=55432 $PG_BUILT >/dev/null
 $DOCKER run -d --name $P-dst --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=scratch \
-  -e PGPORT=55433 $PG_IMAGE >/dev/null
+  -e PGPORT=55433 $PG_BUILT >/dev/null
 for port in 55432 55433; do
   for _ in $(seq 60); do $DOCKER exec $P-src pg_isready -q -h 127.0.0.1 -p $port && break; sleep 1; done
 done
@@ -74,7 +74,7 @@ run_backup() {  # the real deploy/db-backup.sh, as in production compose; one du
   $DOCKER run -d --name $P-backup --network host -e PGHOST=127.0.0.1 -e PGPORT=55432 -e PGUSER=agos_admin \
     -e PGPASSWORD=fakepw -e PGDATABASE=agos -e BACKUP_INTERVAL_S=3600 -e BACKUP_KEEP=14 \
     -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
-    --entrypoint sh $PG_IMAGE /script/db-backup.sh >/dev/null
+    --entrypoint sh $PG_BUILT /script/db-backup.sh >/dev/null
   for _ in $(seq 60); do
     cur=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
     [ -n "$cur" ] && [ "$cur" != "$old" ] && break; sleep 1
