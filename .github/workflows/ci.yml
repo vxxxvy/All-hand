@@ -398,7 +398,7 @@ jobs:
       - name: "vault functional: V2 (source build, agos-vault-v2)"
         if: always()
         run: bash tests/integration/vault_functional.sh agos-vault-v2 V2
-      - name: "vault functional: V1 (official release binary on alpine:3.25, agos-vault-v1)"
+      - name: "vault functional: V1 (official release binary on Alpine 3.25, agos-vault-v1)"
         if: always()
         run: bash tests/integration/vault_functional.sh agos-vault-v1 V1
       - name: "vault functional: official image"

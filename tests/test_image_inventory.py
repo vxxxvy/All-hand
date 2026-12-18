@@ -156,7 +156,7 @@ def test_changed_digest_in_a_consumer_fails(repo):
     old = next(t["ref"] for t in _targets(repo)["registry_images"] if t["ref"].startswith("alpine:"))
     df.write_text(text.replace(old, old[:-1] + ("0" if old[-1] != "0" else "1")))
     errors = ii.check(repo)
-    assert any(e.startswith("missing: alpine:3.25@") for e in errors)
+    assert any(e.startswith("missing: " + old.split("@")[0] + "@") for e in errors)
 
 
 def test_new_consumer_must_be_declared(repo):
@@ -164,19 +164,18 @@ def test_new_consumer_must_be_declared(repo):
     assert any(e.startswith("consumers:") for e in ii.check(repo))
 
 
-# split so this file is not itself a consumer of the refs (the inventory reads every scanned file)
-_ALPINE_DIGEST = "sha256:" + "deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
-_GOLANG_DIGEST = "sha256:" + "8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"
-
-
 def test_removed_consumer_must_be_recorded(repo):
     # alpine:3.25 has several consumers; dropping it from one Dockerfile must be recorded in scan-targets.json
+    # (refs come from scan-targets.json: a literal here would itself be a use of the image, app/base_policy.py)
+    refs = [t["ref"] for t in _targets(repo)["registry_images"]]
+    base = next(r for r in refs if r.startswith("alpine:"))
+    other = next(r for r in refs if r.startswith("golang:"))
     df = repo / "deploy/vault/Dockerfile"  # its only alpine use is the runtime stage
-    df.write_text(df.read_text().replace(
-        "FROM alpine:3.25@" + _ALPINE_DIGEST + "\n",
-        "FROM golang:1.27.5-alpine3.25@" + _GOLANG_DIGEST + "\n"))
+    text = df.read_text()
+    assert text.count(f"FROM {base}\n") == 1
+    df.write_text(text.replace(f"FROM {base}\n", f"FROM {other}\n"))
     errors = ii.check(repo)
-    assert any(e.startswith("consumers: alpine:3.25") for e in errors), errors
+    assert any(e.startswith(f"consumers: {base}") for e in errors), errors
 
 
 def test_last_consumer_removed_makes_target_orphan(repo):
