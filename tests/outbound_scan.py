@@ -160,6 +160,7 @@ class Index:
         self.violations: dict[str, set] = {}
         self._scan()
         self.factories = {k for k, u in self._unit_items() if self._returns_prim(k, u)}
+        self._untyped_client_params()
         self.sites = self._sites()
 
     def _unit_items(self):
@@ -236,6 +237,67 @@ class Index:
                         if any((x or "").split(".")[0] in ("ctypes", "cffi", "importlib") and
                                not (x or "").startswith("importlib.util") for x in names):
                             self.violations.setdefault(key, set()).add("import:" + ",".join(x for x in names if x))
+
+    def client_names(self, m: Module, u) -> set[str]:
+        """Names bound in a unit to an HTTP client: annotated client parameters, `with <client ctor|factory>() as c`,
+        `c = <client ctor|factory>()`."""
+        out = set(client_params(m, u))
+        q_nodes = own_nodes(u) if isinstance(u, (ast.FunctionDef, ast.AsyncFunctionDef)) else _module_level(u)
+        for n in q_nodes:
+            if isinstance(n, (ast.With, ast.AsyncWith)):
+                for it in n.items:
+                    if isinstance(it.optional_vars, ast.Name) and self._is_client_expr(m, it.context_expr):
+                        out.add(it.optional_vars.id)
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and \
+                    self._is_client_expr(m, n.value):
+                out.add(n.targets[0].id)
+        return out
+
+    def _is_client_expr(self, m: Module, e) -> bool:
+        return isinstance(e, ast.Call) and (self.call_kind(m, e) in CLIENT_CTORS or
+                                            self.resolve_unit(m, e.func) in self.factories)
+
+    def _untyped_client_params(self):
+        """review #579 H3 (open item): a client passed to a parameter WITHOUT an annotation.
+        (a) any send-verb call other than .get on an unannotated parameter is a site (`param.<verb>`): in AGOS no
+            non-client object is called that way (measured 2026-12-18: zero such calls), so this has no false
+            positives today and a new one must be pinned or gated;
+        (b) `.get(...)` (also used by dicts) on an unannotated parameter is a site when any caller passes a client
+            object to that parameter (inter-procedural, positional and keyword)."""
+        params_of: dict[str, list[str]] = {}
+        for key, u in self._unit_items():
+            if isinstance(u, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                params_of[key] = [a.arg for a in [*u.args.posonlyargs, *u.args.args, *u.args.kwonlyargs]]
+        fed: dict[str, set[str]] = {}
+        for key, u in self._unit_items():
+            m, _ = self.unit(key)
+            clients = self.client_names(m, u)
+            if not clients:
+                continue
+            for t, n in self.calls_in(key):
+                names = params_of.get(t)
+                if not names:
+                    continue
+                offset = 1 if names and names[0] in ("self", "cls") and isinstance(n.func, ast.Attribute) else 0
+                for i, a in enumerate(n.args):
+                    if isinstance(a, ast.Name) and a.id in clients and i + offset < len(names):
+                        fed.setdefault(t, set()).add(names[i + offset])
+                for kw in n.keywords:
+                    if isinstance(kw.value, ast.Name) and kw.value.id in clients and kw.arg in names:
+                        fed.setdefault(t, set()).add(kw.arg)
+        send = HTTP_VERBS - {"get"}
+        for key, u in self._unit_items():
+            if not isinstance(u, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            m, _ = self.unit(key)
+            untyped = {a.arg for a in [*u.args.posonlyargs, *u.args.args, *u.args.kwonlyargs]
+                       if a.annotation is None and a.arg not in ("self", "cls")}
+            for n in own_nodes(u):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
+                        isinstance(n.func.value, ast.Name) and n.func.value.id in untyped:
+                    verb, p = n.func.attr, n.func.value.id
+                    if verb in send or (verb == "get" and p in fed.get(key, set())):
+                        self.prims.setdefault(key, set()).add(f"param.{verb}")
 
     def _returns_prim(self, key, u) -> bool:
         """A client factory: returns a newly built client (httpx.AsyncClient / Client / ...)."""

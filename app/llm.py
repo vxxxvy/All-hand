@@ -136,6 +136,22 @@ def _clip(text: str, n: int) -> str:
     return text[:head] + "\n[...اختُصر هنا لحدود طول الطلب؛ ليس نقصًا في الأصل...]\n" + text[-(n - head - 70):]
 
 
+def scrub_messages(messages: list[dict]) -> list[dict]:
+    """Every string content passed through sensitive.scrub_for_model; non-string content (multimodal parts) has its
+    text parts scrubbed too. Pure, deterministic, applied to every provider right before the request is built."""
+    from .sensitive import scrub_for_model  # noqa: PLC0415
+    out = []
+    for m in messages:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, str):
+            m = {**m, "content": scrub_for_model(c)[0]}
+        elif isinstance(c, list):
+            m = {**m, "content": [{**p, "text": scrub_for_model(p["text"])[0]}
+                                  if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in c]}
+        out.append(m)
+    return out
+
+
 def fit_messages(messages: list[dict], budget: int) -> list[dict]:
     """Shrink a conversation to a character budget without losing the system prompt or the latest turn:
     older middle turns are shortened first, then dropped, then the remaining messages are clipped evenly."""
@@ -369,6 +385,7 @@ class LLM:
         from . import vault  # noqa: PLC0415  a vault value is never sent to a model provider
         messages = [{**m, "content": vault.redact(m["content"])} if isinstance(m.get("content"), str) else m
                     for m in messages]
+        messages = scrub_messages(messages)  # D9: no credential reaches any model provider (Pollinations included)
         body = {"model": self.cfg.model, "messages": messages,
                 "temperature": temperature, "max_tokens": max_tokens}
         last, attempt, limited, kind, sent = "", 0, 0, "unknown_provider_error", 0
