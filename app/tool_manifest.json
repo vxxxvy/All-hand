@@ -26,10 +26,30 @@
    "source": "builtin",
    "spec_sha": "6fad469e889abab3c350badde9c0d518d97fa56a800171b2c31fcc8d192d54a2"
   },
+  "approved_account_register": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "d16d486eb436eede840b786a57c9e5cfa529110a2da109177357dd04271e2772"
+  },
   "approved_mail_send": {
    "side_effect": "message",
    "source": "builtin",
    "spec_sha": "4b7b58aecee7cfcb3274b81cb87348e6ea7e5c82b18b91003ca6c7daa2770ec5"
+  },
+  "approved_session_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "d5c57ad0fed276a906228dc879e0b81282e9e5b922f8df56db346e5ba1535151"
+  },
+  "approved_tool_promote": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "85db3cf8e8fa3b4f6d6ba6d7610ec71afd7cda0efe0feb42424c5758fb6c9bbb"
+  },
+  "approved_whatsapp_send": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "2e77ccd4d21f8ddd1044e624e25332de4b0b4d40012af3f55b0d43b8b2aa8dba"
   },
   "area_converter": {
    "side_effect": "compute",
@@ -160,6 +180,11 @@
    "side_effect": "compute",
    "source": "builtin",
    "spec_sha": "287d2a73174351b30d788ac34232d08822549694390eec295e6447d8723c6001"
+  },
+  "credential_probe_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "be8c55295dc3197b2de87f3d4978373836d0c759880ab6b628f46a68c5fcfc75"
   },
   "csv_delimiter_converter": {
    "side_effect": "compute",
@@ -340,6 +365,11 @@
    "side_effect": "compute",
    "source": "builtin",
    "spec_sha": "c5f26f2b68cc744af063f8a0e8c868ce8d49394f3f9bc3461ce7a70940d3671d"
+  },
+  "google_account_admin": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "7647d35ca0daeef16fb4ffc163270da5fa832d6dff280ecf74e7260d585a59ca"
   },
   "grid_calculator": {
    "side_effect": "compute",
@@ -536,6 +566,11 @@
    "source": "builtin",
    "spec_sha": "7269a860c28cd9257721dd64664c6ec79fe73370a060bc6720f10339caeb632e"
   },
+  "mcp_server_admin": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "19e55e0e94f453fc1f38e3f4952a8f757dae2d9ffd4386bd087b186358013017"
+  },
   "md5_hash": {
    "side_effect": "compute",
    "source": "builtin",
@@ -586,10 +621,30 @@
    "source": "builtin",
    "spec_sha": "dfcbffa5b050c10336a029218e3c2dcea7667de203951331d60a8558d64f929f"
   },
+  "owner_browser_fill": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "026c44f7872f8303083f933da50672255e3929d8011f3477f36fae1f14d18bbb"
+  },
+  "owner_browser_input": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "8dd979531a0f7d3cb70d61bcb8fe52d50ab59127ab5db441d674b548de06f865"
+  },
+  "owner_browser_login": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "c02895e21b0a1e3b97ebb6ad9c36e549bd43f425715b8858d35dc60dfdfbf94d"
+  },
   "owner_mail_self_test": {
    "side_effect": "message",
    "source": "builtin",
    "spec_sha": "5f2a904b5339726fb41367524ff726238c40aba565d98fe8fced64df31dcd60d"
+  },
+  "owner_mailbox_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "cc8855fdb41558b09bc72a0283368734b837ddd5954ab7e917d2c8ccd042b42d"
   },
   "palindrome_check": {
    "side_effect": "compute",
@@ -695,6 +750,11 @@
    "side_effect": "compute",
    "source": "builtin",
    "spec_sha": "8d6f8be0b2e56ebbd08d38b935ad845f0ed72202e28fafbb33d269db2b8271db"
+  },
+  "registration_verify_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "ddf9c7265128399b3db555319d71907b26acdeb4abbf2b14c2709882a8eb11f1"
   },
   "remove_duplicate_lines": {
    "side_effect": "compute",
@@ -896,6 +956,21 @@
    "source": "builtin",
    "spec_sha": "b16a8c9c441cf9e1ecf2be504a772583a27774dbd66b580d1d2f50353ff1aeec"
   },
+  "telegram_bot_admin": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "7d86a4a4046c54b513a27e3b8a740fd2ef1fdc43433f62ba097592d2ff14777b"
+  },
+  "telegram_owner_chat": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "f7e3cbf8be4e401292a20162702c8011c15a47affec8fb7b6796e5c63b0c7643"
+  },
+  "telegram_owner_send": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "6e4500fc7ad9f1319ef8d439fc38dd29e4b6b82db57ceb48cf3ac22dec295c2e"
+  },
   "temperature_converter": {
    "side_effect": "compute",
    "source": "builtin",
@@ -1092,5 +1167,5 @@
    "spec_sha": "78423535b875571eaba115620cde4809d454b51c78acaebabf901dc2c5001513"
   }
  },
- "version": 1
+ "version": 2
 }
