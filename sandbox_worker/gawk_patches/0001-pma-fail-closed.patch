@@ -1,0 +1,38 @@
+--- a/posix/gawkmisc.c
++++ b/posix/gawkmisc.c
+@@ -334,15 +334,30 @@
+ 			static const char exe[] = "/proc/self/exe";
+ 
+ 			(void) setenv("GAWK_PMA_REINCARNATION", "true", true);
++			// AGOS: fail closed. Without ASLR disabled the persistent heap is
++			// mapped against randomized code and data and a later run crashes
++			// (SIGSEGV). Refuse instead of exec'ing anyway.
+ 			if (personality(PER_LINUX | ADDR_NO_RANDOMIZE) < 0) {
+-				fprintf(stderr, _("warning: personality: %s\n"),
+-							strerror(errno));
+-				fflush(stderr);
+-				// do the exec anyway...
++				fprintf(stderr, "%s: fatal: persistent memory (GAWK_PERSIST_FILE) is not available here: "
++						"personality(ADDR_NO_RANDOMIZE) was refused (%s)\n",
++						myname, strerror(errno));
++				exit(EXIT_FATAL);
+ 			}
+ 			execv(exe, argv);
+-		} else
++			fprintf(stderr, "%s: fatal: persistent memory (GAWK_PERSIST_FILE) is not available here: "
++					"cannot re-exec %s (%s)\n", myname, exe, strerror(errno));
++			exit(EXIT_FATAL);
++		} else {
+ 			(void) unsetenv("GAWK_PMA_REINCARNATION");
++			// AGOS: the re-exec'd process must really run with ASLR off; a
++			// GAWK_PMA_REINCARNATION set by the caller does not count.
++			int pers = personality(0xffffffff);
++			if (pers < 0 || (pers & ADDR_NO_RANDOMIZE) == 0) {
++				fprintf(stderr, "%s: fatal: persistent memory (GAWK_PERSIST_FILE) is not available here: "
++						"address space randomization is still on\n", myname);
++				exit(EXIT_FATAL);
++			}
++		}
+ 	}
+ #endif
+ 

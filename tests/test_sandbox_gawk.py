@@ -30,7 +30,9 @@ def test_gawk_is_built_from_the_verified_release_in_a_separate_stage():
     # only the persistent-memory test is left out of the build (seccomp), and CI runs it on the shipped binary
     assert "make check NEED_PMA= >" in build and build.count("NEED_PMA") == 2
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert 'docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk' in ci
+    assert 'docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /gawk_compat/pma_check.sh /usr/local/bin/gawk' in ci
+    # and under the default profile the shipped binary must refuse persistent memory cleanly (gating, no override)
+    assert '          docker run "${opts[@]}" agos-sandbox /gawk_compat/pma_refusal_check.sh\n' in ci
     assert (COMPAT / "pma_check.sh").stat().st_mode & 0o111
 
 
@@ -81,3 +83,43 @@ def test_pma_stays_unavailable_without_a_new_seccomp_profile():
     assert "gawk=1:5.2.1-2+b1" in study
     doc = (ROOT / "docs/security/SANDBOX_GAWK.md").read_text(encoding="utf-8")
     assert "**not offered**" in doc and "personality(0x0040000)" in doc
+
+
+PATCH = ROOT / "sandbox_worker/gawk_patches/0001-pma-fail-closed.patch"
+
+
+def test_pma_fail_closed_patch_is_pinned_applied_and_minimal():
+    """Directive 2.1: PMA stays in the binary, GAWK_PERSIST_FILE is refused with a clear error instead of SIGSEGV when
+    ASLR cannot be disabled. One reviewed patch, pinned by SHA-256, touching only os_disable_aslr()."""
+    import hashlib
+    data = PATCH.read_bytes()
+    build = stages()[0]
+    want = re.search(r"^ARG GAWK_PMA_PATCH_SHA256=([0-9a-f]{64})$", build, re.M).group(1)
+    assert hashlib.sha256(data).hexdigest() == want
+    assert "COPY gawk_patches/0001-pma-fail-closed.patch /build/" in build
+    assert '| sha256sum -c -' in build and "patch -p1 --forward" in build and "patch=2.8-2+deb13u1" in build
+    text = data.decode()
+    files = re.findall(r"^\+\+\+ b/(\S+)", text, re.M)
+    assert files == ["posix/gawkmisc.c"]                       # nothing else in gawk (PMA itself) is changed
+    added = [l[1:] for l in text.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    removed = [l[1:] for l in text.splitlines() if l.startswith("-") and not l.startswith("---")]
+    assert any("// do the exec anyway..." in l for l in removed)  # the upstream fall-through is gone
+    assert sum("exit(EXIT_FATAL);" in l for l in added) == 3      # refused, exec failed, ASLR still on
+    assert any("personality(0xffffffff)" in l for l in added)     # query only: allowed by the default profile
+    assert any("ADDR_NO_RANDOMIZE) == 0" in l for l in added)     # forged GAWK_PMA_REINCARNATION is refused
+    assert not any("seccomp" in l for l in added)
+
+
+def test_pma_refusal_check_covers_every_way_a_job_can_set_the_variable():
+    sh = (COMPAT / "pma_refusal_check.sh").read_text(encoding="utf-8")
+    assert (COMPAT / "pma_refusal_check.sh").stat().st_mode & 0o111
+    for path in ("/usr/local/bin/gawk", "/usr/bin/gawk", "/usr/bin/awk"):
+        assert path in sh
+    for label in ("run 1 run 2 run 3", "empty value", "relative path", "forged GAWK_PMA_REINCARNATION",
+                  "exported in a shell", "from python subprocess", "nested: gawk system()", "script file with -f",
+                  "--persist option", "heap file untouched", "plain gawk", "gawk -M", "gawk --csv"):
+        if label == "run 1 run 2 run 3":
+            assert "for run in 1 2 3" in sh
+        else:
+            assert label in sh, label
+    assert 'want_rc' in sh and "expect " in sh and 'exit 1' in sh

@@ -82,60 +82,74 @@ Results:
 The final image runs `run.py check` for `/usr/local/bin/gawk` (`5.4.2` and `5.4.2-gnu`) and for `/usr/bin/awk`, with
 the shipped libraries. The corpus is bind-mounted and is not left in the image.
 
-## Persistent memory (PMA): unavailable in the sandbox (owner decision, directive 8.2)
+## Persistent memory (PMA): refused in the sandbox, fails closed (owner decision, directive 2.1)
 
-Status: gawk's persistent memory (`GAWK_PERSIST_FILE`) is **not offered** by agos-sandbox. It is not advertised as a
-sandbox capability. The binary, its PMA code and the separate CI test stay; no seccomp profile is widened.
+Status: gawk's persistent memory (`GAWK_PERSIST_FILE`) is **not offered** by agos-sandbox and is not advertised as a
+sandbox capability. PMA stays in the shipped binary (`PMA Avon 8-g1`) and works wherever the kernel lets gawk disable
+ASLR (CI step with `seccomp=unconfined`, `pma_check.sh`). No seccomp profile is widened or added, the binary stays
+PIE, gawk is not replaced.
 
 ### The exact syscall
 
 `posix/gawkmisc.c`, `os_disable_aslr()` in gawk 5.4.2: when `GAWK_PERSIST_FILE` is set and
 `GAWK_PMA_REINCARNATION` is not, gawk sets `GAWK_PMA_REINCARNATION=true`, calls
 `personality(PER_LINUX | ADDR_NO_RANDOMIZE)`, that is `personality(0x0040000)`, and then `execv("/proc/self/exe")`.
-If the call fails it prints `warning: personality: Operation not permitted` and **execs anyway**. Docker's default
-seccomp profile allows `personality` only for a few fixed values (0x0, 0x8, 0x20000, 0x20008, 0xffffffff), not 0x0040000
-(https://github.com/moby/profiles/blob/main/seccomp/default.json, checked 2026-12-16).
-Without the personality call the code runs with ASLR on.
+Upstream, if the call fails it prints `warning: personality: Operation not permitted` and **execs anyway**. Docker's
+default seccomp profile allows `personality` only for 0x0, 0x8, 0x20000, 0x20008 and 0xffffffff, not 0x0040000
+(https://github.com/moby/profiles/blob/main/seccomp/default.json, checked 2026-12-16). gawk 5.2.1 has no
+`os_disable_aslr()` and never makes the call.
+
+### The fix: `sandbox_worker/gawk_patches/0001-pma-fail-closed.patch`
+
+Pinned by SHA-256 in the Dockerfile (`GAWK_PMA_PATCH_SHA256`), applied with `patch -p1 --forward` before configure,
+and it changes only `os_disable_aslr()`:
+
+1. `personality(ADDR_NO_RANDOMIZE)` refused: `gawk: fatal: persistent memory (GAWK_PERSIST_FILE) is not available
+   here: personality(ADDR_NO_RANDOMIZE) was refused (Operation not permitted)`, exit 2. Nothing is mapped; the heap
+   file is not touched.
+2. `execv("/proc/self/exe")` failed: the same kind of message, exit 2. Upstream would continue with ASLR on.
+3. In the re-exec'd process, `personality(0xffffffff)` (a query the default profile allows) must show
+   `ADDR_NO_RANDOMIZE`. Otherwise: `... address space randomization is still on`, exit 2. A caller cannot skip the
+   check by setting `GAWK_PMA_REINCARNATION` itself.
+
+Why in the binary and not in the jail: the jail's environment is fixed (`server.py _env`), but code inside a job can
+set any variable for its own children (shell `export`, `env`, Python `subprocess`, gawk `system()`). Every one of
+those paths ends in the same `os_disable_aslr()` code, so the decision is made there, deterministically.
 
 ### Measured (2026-12-16)
 
-| Binary | personality denied | Result on the second run of the same heap file |
+| Binary | personality(0x0040000) | Result |
 |---|---|---|
-| GNU 5.4.2 as shipped (PIE) | yes (LD_PRELOAD stub returning EPERM, locally; Docker default seccomp in CI) | **SIGSEGV** (rc 139) |
-| GNU 5.4.2 rebuilt non-PIE (`-fno-pie -no-pie`), local experiment only | yes (same stub) | works (3/3 runs) |
-| Debian 5.2.1 (`1:5.2.1-2+b1`, shipped before) | not called: 5.2.1 has no `os_disable_aslr` | works (local, ASLR on, `randomize_va_space=2`) |
+| GNU 5.4.2 unpatched (PIE) | refused (Docker default in CI, run 49678184244; LD_PRELOAD stub locally) | **SIGSEGV** (rc 139) on reuse of the heap file |
+| GNU 5.4.2 + `0001-pma-fail-closed.patch` (shipped) | refused (stub that mimics the default profile's rules) | exit 2 with the message, every run; `pma_refusal_check.sh`: PASS |
+| same, unpatched, same script (negative control) | refused | FAIL: rc 0 then 139 |
+| GNU 5.4.2 + patch | allowed (host) | PMA works: 1, 2, 3 on one heap file; `make check` (pma included): ALL TESTS PASSED |
+| Debian 5.2.1 (`1:5.2.1-2+b1`, shipped before) | never called | works under the default profile (CI, `pma-study.json`) |
 
-CI under Docker's real default profile (run 49675486103, artifact `pma-study.json`, as nobody, no network, no
-capabilities, read-only): shipped 5.4.2 `fail rc=139` (SIGSEGV), Debian 5.2.1 `pass`.
+`gawk_compat/pma_refusal_check.sh` runs in CI on the shipped image under the default profile (gating). It covers:
+- the binary as `/usr/local/bin/gawk`, `/usr/bin/gawk`, `/usr/bin/awk`, `awk` and `gawk`, three times each on the
+  same file;
+- a missing file, an empty value and a relative path;
+- a forged `GAWK_PMA_REINCARNATION` (two values);
+- a shell `export`, a Python subprocess, a nested gawk `system()`, `-f` script files and `--persist`;
+- the heap file left untouched;
+- plain gawk, `-M` and `--csv` still working.
 
-So this is a behaviour change from 5.2.1, not a pre-existing limit: 5.2.1's PMA worked without the syscall, 5.4.2's
-crashes without it. The CI step "study: gawk persistent memory under Docker's default seccomp profile" measures both
-binaries under the real default profile on every run (`pma-study.json` in the evidence artifact). It never changes the
-gate result.
-
-### Threat analysis of allowing personality(0x0040000)
+### Threat analysis of allowing personality(0x0040000) (not done)
 
 What it grants: the process (and what it execs) runs with ASLR off. That is exactly a weaker mitigation for the
 untrusted code the sandbox runs: addresses of the binary, libraries, stack and heap become predictable, which makes
 memory-corruption exploits (gawk has had them: CVE-2026-40467/-40468/-40469) much easier. The personality is inherited
 across `fork`/`exec`, so any job could call it once and run every later program without ASLR, not only gawk.
-Seccomp rules are per value, so an allow rule could be limited to 0x0040000 (no `READ_IMPLIES_EXEC`, no other flag);
-it would still disable ASLR for the whole job. No kernel privilege, capability or namespace escape is involved, and
-the jail's rlimits, uid separation and no-network stay. The cost is defence in depth, not isolation.
+Seccomp rules are per value, so an allow rule could be limited to 0x0040000; it would still disable ASLR for the whole
+job. No kernel privilege, capability or namespace escape is involved. The cost is defence in depth, not isolation.
+The patch adds no capability: it only turns an upstream fall-through (crash) into a refusal.
 
-Alternatives, none applied (each needs the owner):
+Rejected by the owner: a non-PIE build, which worked in a local test but takes ASLR away from gawk's code for every
+job; widening seccomp; removing PMA; mawk.
 
-1. Keep as is (decided): PMA unavailable; a job that sets `GAWK_PERSIST_FILE` gets a crash on reuse of the file.
-2. Non-PIE gawk: works without the syscall in the local test, but the gawk binary itself loses ASLR for its code,
-   for every job, PMA or not. Weaker than option 3 for the common case.
-3. Seccomp allow for 0x0040000 only: ASLR off only for jobs that ask, but any job can ask.
-4. Unset `GAWK_PERSIST_FILE` in the jail's environment so the crash path is never reached: a capability restriction,
-   needs owner approval (section 6).
-
-No new seccomp profile is added to the repository or the runtime. The only non-default profile used anywhere is
-`seccomp=unconfined` for the one CI test container of the shipped binary (no network, no capabilities, read-only,
-nobody), kept as decided. The runtime seccomp profile of the production sandbox container is defined on the server,
-not in this repository: it is UNVERIFIED here and is assumed to be Docker's default.
+The runtime seccomp profile of the production sandbox container is defined on the server, not in this repository:
+it is UNVERIFIED here and assumed to be Docker's default. With any other profile the patch still fails closed.
 
 ## Closure evidence (to be filled from CI of the final SHA)
 
