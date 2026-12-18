@@ -1,6 +1,86 @@
-# Security-sensitive paths: changes need the owner's review once "Require review from Code Owners" is enabled on main
-# (docs/security/VULN_POLICY.md section 4).
-/security/                @reeveero-tech
-/app/vuln_gate.py         @reeveero-tech
-/.github/                 @reeveero-tech
-/docs/security/           @reeveero-tech
+# AGOS code owners.
+#
+# Two-account review model, decided by the repository owner on 2026-12-18
+# (supersedes the 2026-12-16 single-owner entry; see docs/security/DECISIONS.md, decision G1):
+#
+#   Every path is owned by BOTH @xuuux-voox and @reeveero-tech. ONE approving code-owner review is
+#   enough, but it must come from the account that did NOT create the work:
+#     - GitHub never lets a PR author approve their own PR, so a PR opened by one account needs
+#       the other account's approval.
+#     - Ruleset 29704624 sets require_last_push_approval: the account that pushed the most recent
+#       commit cannot provide the approval either. If the reviewer pushes to a PR, the other
+#       account (or a fresh push by the author followed by a new review) is required.
+#     - dismiss_stale_reviews_on_push: any new commit voids earlier approvals.
+#   Both accounts approving the same PR is NOT required.
+#
+# Enforcement comes from ruleset 29704624 (owner-controlled, unchanged by this file).
+# GitHub applies the LAST matching pattern; every rule lists the same two owners, and the explicit
+# paths are kept so coverage of critical areas stays auditable and survives a future split.
+
+# Default: everything in the repository.
+*                               @xuuux-voox @reeveero-tech
+
+# Ownership rules themselves, CI and workflows.
+/.github/                       @xuuux-voox @reeveero-tech
+/.github/CODEOWNERS             @xuuux-voox @reeveero-tech
+/.github/workflows/             @xuuux-voox @reeveero-tech
+
+# Security policy, vulnerability gate, exceptions and approvers.
+/security/                      @xuuux-voox @reeveero-tech
+/docs/security/                 @xuuux-voox @reeveero-tech
+/app/vuln_gate.py               @xuuux-voox @reeveero-tech
+
+# Orchestration and agents.
+/app/orchestrator.py            @xuuux-voox @reeveero-tech
+/app/agents.py                  @xuuux-voox @reeveero-tech
+/app/resumer.py                 @xuuux-voox @reeveero-tech
+/app/gates.py                   @xuuux-voox @reeveero-tech
+/app/final_review.py            @xuuux-voox @reeveero-tech
+/app/verification_chain.py      @xuuux-voox @reeveero-tech
+
+# Tool registry, contracts, side-effect gateway and approvals.
+/app/tool_registry.py           @xuuux-voox @reeveero-tech
+/app/tool_contract.py           @xuuux-voox @reeveero-tech
+/app/tool_admin.py              @xuuux-voox @reeveero-tech
+/app/tools.py                   @xuuux-voox @reeveero-tech
+/app/toolsmith.py               @xuuux-voox @reeveero-tech
+/app/effects.py                 @xuuux-voox @reeveero-tech
+/app/approvals.py               @xuuux-voox @reeveero-tech
+/app/mcp_client.py              @xuuux-voox @reeveero-tech
+/app/tool_manifest.json         @xuuux-voox @reeveero-tech
+/scripts/tool_manifest.py       @xuuux-voox @reeveero-tech
+
+# Receipts, durable state and evidence.
+/app/receipts.py                @xuuux-voox @reeveero-tech
+/app/store.py                   @xuuux-voox @reeveero-tech
+/app/anchor.py                  @xuuux-voox @reeveero-tech
+
+# Memory (hybrid graph + vector).
+/app/memory.py                  @xuuux-voox @reeveero-tech
+/app/memory_hybrid.py           @xuuux-voox @reeveero-tech
+
+# Secrets, keys, auth, owner channels and sandboxing.
+/app/vault.py                   @xuuux-voox @reeveero-tech
+/app/auth.py                    @xuuux-voox @reeveero-tech
+/app/key_authority.py           @xuuux-voox @reeveero-tech
+/app/key_migration.py           @xuuux-voox @reeveero-tech
+/app/sensitive.py               @xuuux-voox @reeveero-tech
+/app/exec_guard.py              @xuuux-voox @reeveero-tech
+/app/sandbox.py                 @xuuux-voox @reeveero-tech
+/app/accounts.py                @xuuux-voox @reeveero-tech
+/app/admin.py                   @xuuux-voox @reeveero-tech
+/app/browser_sessions.py        @xuuux-voox @reeveero-tech
+/app/mail_otp.py                @xuuux-voox @reeveero-tech
+/app/telegram.py                @xuuux-voox @reeveero-tech
+/app/tg_state.py                @xuuux-voox @reeveero-tech
+/app/whatsapp.py                @xuuux-voox @reeveero-tech
+
+# Workers, images, dependencies, deployment and database migrations.
+/sandbox_worker/                @xuuux-voox @reeveero-tech
+/browser_worker/                @xuuux-voox @reeveero-tech
+/Dockerfile                     @xuuux-voox @reeveero-tech
+/requirements.txt               @xuuux-voox @reeveero-tech
+/requirements-dev.txt           @xuuux-voox @reeveero-tech
+/deploy/                        @xuuux-voox @reeveero-tech
+/migrations/                    @xuuux-voox @reeveero-tech
+/manifests/                     @xuuux-voox @reeveero-tech
