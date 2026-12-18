@@ -9,10 +9,10 @@
       "why": "base of all-hand and agos-sandbox; run directly by the toolsmith sandbox (app/toolsmith.py DEFAULT_IMAGE) and pulled in CI"
     },
     {
-      "ref": "alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
-      "roles": ["base", "direct"],
-      "consumers": ["deploy/offsite/Dockerfile", "tests/integration/offsite_roundtrip.sh"],
-      "why": "base of agos-offsite; run directly by the offsite-backup integration test"
+      "ref": "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
+      "roles": ["base"],
+      "consumers": ["deploy/offsite/Dockerfile"],
+      "why": "base of agos-offsite (busybox >= 1.38.0-r13 floor in its final stage)"
     },
     {
       "ref": "mcr.microsoft.com/playwright/python:v1.49.1-noble@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866",

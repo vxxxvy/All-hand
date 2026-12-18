@@ -18,7 +18,8 @@ ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
-  $DOCKER run --rm --network none -v "$W:/w" alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc rm -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  # The built agos-offsite:test image (busybox floor applied) removes the root-owned files: no separate alpine pull.
+  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
