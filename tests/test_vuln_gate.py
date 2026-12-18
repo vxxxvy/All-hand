@@ -271,7 +271,7 @@ def test_ci_pins_the_scanners_by_checksum():
     for key in ("SYFT_VERSION", "SYFT_SHA256", "GRYPE_VERSION", "GRYPE_SHA256"):
         assert f"{key}:" in ci
     assert "python -m app.vuln_gate" in ci
-    job = ci.split("supply-chain:")[1]
+    job = ci.split("\n  supply-chain:")[1].split("\n  evidence-attest:")[0]
     # directive 5/9: the raw evidence is kept as a downloadable artifact bound to commit and run, also on failure.
     # The repository is public, so the job must hold no secret that a log or report could carry into the artifact.
     assert "secrets." not in job, "the supply-chain job publishes its evidence: it must not see any secret"
@@ -284,6 +284,40 @@ def test_ci_pins_the_scanners_by_checksum():
     for pat in ("path: ${{ runner.temp }}/sc/\n", "if-no-files-found: error"):
         assert pat in step
     assert "run-manifest.json" in job and "not a signature" in job and "pr_head_sha" in job
+    assert "id-token" not in job and "attestations" not in job, "the job that runs repository code cannot sign"
+
+
+def _job_permissions(job):
+    block = job.split("    permissions:\n", 1)[1]
+    out = {}
+    for line in block.splitlines():
+        if not line.startswith("      ") or line.startswith("       "):
+            break
+        k, v = line.strip().split(": ")
+        out[k] = v
+    return out
+
+
+def test_evidence_provenance_is_signed_by_a_separate_job_that_runs_no_repository_code():
+    """Directive 2.6: the signing privilege is separate from building and scanning. The attesting job re-verifies the
+    artifact digest and every file against run-manifest.json and the run, then signs; it never checks out the repo."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    sc = ci.split("\n  supply-chain:")[1].split("\n  evidence-attest:")[0]
+    att = ci.split("\n  evidence-attest:")[1]
+    assert _job_permissions(sc) == {"contents": "read"}
+    assert _job_permissions(att) == {"actions": "read", "id-token": "write", "attestations": "write"}
+    assert "id-token" not in ci.split("\n  supply-chain:")[0], "no other job may get an OIDC token"
+    assert "needs: supply-chain" in att and "always()" in att
+    assert "head.repo.full_name == github.repository" in att
+    assert "actions/checkout" not in att and "secrets." not in att and "pip " not in att
+    uses = re.findall(r"uses: (\S+)", att)
+    assert uses == ["actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"]
+    assert "evidence-digest: ${{ steps.evidence.outputs.artifact-digest }}" in sc
+    assert 'echo "${EVIDENCE_DIGEST}  evidence.zip" | sha256sum -c -' in att
+    for check in ('"not this run"', '"files differ from the manifest"', 'm["files_sha256"][f]'):
+        assert check in att
+    assert "subject-path: ${{ runner.temp }}/ev/*" in att
+    assert "not independent of\n  # repository writers" in ci or "not independent of repository writers" in ci
 
 
 # The weak check that lived here (only "", .py, .sh, .yml, .yaml; tests/ skipped) is replaced by
