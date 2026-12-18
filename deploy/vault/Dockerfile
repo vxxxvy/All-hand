@@ -12,7 +12,7 @@
 # Reproducibility: CGO_ENABLED=0, -trimpath, -buildvcs=false, -buildid=, fixed version ldflags (the official binary's
 # own values). The binary is built twice, the second time from a copy of the source at another path with an empty build
 # cache; the build fails unless both sha256 are equal.
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 ARG VAULT_TAG=v2.2.2
 ARG VAULT_COMMIT=c56e7e670bd8c79104c27b6c10138226538a6db2
 ARG VAULT_SRC_SHA256=ba50caa0697675ae2e68eb62eef162c782a72e8de6c756ac339d3def1579eee1
@@ -62,7 +62,11 @@ RUN set -eu \
 
 # Runtime: alpine:3.25 as pulled (no package added: Vault is a static binary; the base already has the CA bundle),
 # one non-root user, the binary and its licence. No setuid helper, no shell entrypoint script.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+# Alpine 3.25's base digest still ships busybox 1.38.0-r9 (CVE-2026-38753 and later busybox CVEs, fixed by
+# 1.38.0-r13 in v3.25/main). A versioned apk add upgrades in place and fails the build if the fix is unavailable.
+RUN apk add --no-cache 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
+ && for p in busybox busybox-binsh ssl_client; do apk info -e "$p>=1.38.0-r13" > /dev/null || exit 1; done
 RUN addgroup -S -g 10001 vault && adduser -S -D -H -u 10001 -G vault -h /vault -s /sbin/nologin vault \
  && mkdir -p /vault/config /vault/data /vault/logs && chown -R vault:vault /vault
 COPY --from=build /out/vault /bin/vault

@@ -33,22 +33,16 @@
       "why": "restore drill and offsite round-trip database; production digest is UNVERIFIED (BASELINE 5.6)"
     },
     {
-      "ref": "golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
+      "ref": "golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa",
       "roles": ["base"],
       "consumers": ["deploy/vault/Dockerfile"],
       "why": "build stage of agos-vault-v2 (Vault 2.2.2 from source); only the static vault binary and its licence leave it"
     },
     {
-      "ref": "alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
+      "ref": "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
       "roles": ["base"],
       "consumers": ["deploy/vault/Dockerfile", "deploy/vault/Dockerfile.v1"],
       "why": "runtime base of agos-vault-v2 and agos-vault-v1; signature-check stage of agos-vault-v1 (docs/security/VAULT_V2.md)"
-    },
-    {
-      "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",
-      "roles": ["direct"],
-      "consumers": [".github/workflows/ci.yml"],
-      "why": "CI-only sandbox KMS (dev mode) for the key-authority tests"
     },
     {
       "ref": "pgsty/minio:latest@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372",

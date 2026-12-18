@@ -1,7 +1,9 @@
 # Vault V2 (source build) and V1 (signed release binary)
 
-Status: **candidate images, CI only.** The `test` job still runs the official `hashicorp/vault:2.2.2@sha256:dfa48c2f…`
-image; switching it (or using either image anywhere else) is an owner decision. Owner decision recorded in the task:
+Status: **CI only.** Owner decision 2026-12-18: CI's Vault is `agos-vault-v2` (the `test` job's sandbox key authority
+and the `supply-chain` job's tests); no CI step runs the official image any more and it left `security/scan-targets.json`.
+`agos-vault-v1` stays built, scanned, gated and functionally tested until it is rebuilt or removed (section 10).
+Using either image outside CI (production key authority) is a separate owner decision. Owner decision recorded in the task:
 **V2 is the primary path, V1 the fallback.** Background: [VAULT_FINDINGS.md](VAULT_FINDINGS.md) (27 blocking findings in
 the official image: 21 Alpine, 6 Go modules).
 
@@ -12,12 +14,12 @@ CI evidence below is from run 49739273118 (commit `3a2207fb`).
 |---|---|---|
 | `agos-vault-v2` | `deploy/vault/Dockerfile` | Vault 2.2.2 built here from the official source tag, only `apache/thrift` → v0.25.0 and `hashicorp/consul-template` → v0.43.0, on `alpine:3.25` |
 | `agos-vault-v1` | `deploy/vault/Dockerfile.v1` | HashiCorp's own `vault_2.2.2_linux_amd64.zip` (GPG + SHA-256 verified), unchanged, on `alpine:3.25` |
-| official | (registry) | `hashicorp/vault:2.2.2` at digest `dfa48c2f…7ad6` (full reference in `security/scan-targets.json`) |
+| official | (registry) | `hashicorp/vault:2.2.2` at digest `dfa48c2f…7ad6`: comparison reference of the earlier runs only, no longer run or scanned (2026-12-18) |
 
-All three are in `security/scan-targets.json`: the two built images under `built_images` (built, SBOM'd with Syft,
+The two built images are in `security/scan-targets.json`: under `built_images` (built, SBOM'd with Syft,
 scanned with Grype and gated by `app/vuln_gate.py` in the `supply-chain` job), their bases
-`golang:1.27.5-alpine3.25@sha256:116c17d8…` and `alpine:3.25@sha256:69447917…` as registry targets with role `base`
-(scanned on their own), the official image unchanged.
+`golang:1.27.5-alpine3.25@sha256:8a75a689…` and `alpine:3.25@sha256:deacde40…` as registry targets with role `base`
+(scanned on their own).
 
 ## 1. Source evidence (V2)
 
@@ -187,3 +189,39 @@ AGOS product exposes Vault functionality to paying third parties (the "competiti
 of the images (they are built in CI and not published today); (3) HashiCorp's licence FAQ
 (https://www.hashicorp.com/license-faq) is named in the licence as binding interpretive guidance. **Owner / counsel
 decision; nothing here is a legal opinion.**
+
+### 9.1 What the CI switch to agos-vault-v2 changes (2026-12-18)
+
+- Same licence as before: the official image is also Vault ≥ 1.15 under BUSL-1.1 (same `LICENSE`, sha256
+  `45f5550c3bf6df29cd3bd8811857dcd8fbb266d319736a11939c32b60d67da64` at
+  https://raw.githubusercontent.com/hashicorp/vault/v2.2.2/LICENSE, licensor IBM Corp.). The switch adds no new
+  licence and removes none.
+- CI use is non-production use, which BUSL grants without the Additional Use Grant ("copy, modify, create derivative
+  works, redistribute, and make non-production use").
+- New with V2: AGOS now builds a **modified** copy (four Go modules bumped). BUSL allows derivative works; any copy
+  must keep the licence displayed: the image ships it at `/usr/share/doc/vault/LICENSE` and is labelled
+  `org.opencontainers.image.licenses="BUSL-1.1"`. The images are not published (CI-local); publishing them would be
+  redistribution, which BUSL permits with the licence attached, and is a separate owner decision.
+- Not changed by this switch and still open for the owner/counsel: any production use, and whether an AGOS offering
+  could be a "competitive offering" (point 1 above). An MPL-2.0 alternative (e.g. OpenBao) would be a separate
+  evaluation; none was done here.
+
+## 10. agos-vault-v1: rebuild or removal plan (no silent exclusion)
+
+V1 is HashiCorp's signed `vault_2.2.2_linux_amd64.zip`, unchanged. Its blocking findings (CI run 50261381050, grype DB
+2026-12-18) are all inside HashiCorp's binary: `github.com/apache/thrift` v0.24.0 (5), `github.com/hashicorp/consul-template`
+(1), `golang.org/x/net` v0.62.0 (2), Go stdlib 1.27.4 (4) = 12. They stay counted: V1 remains a `built_images` target,
+`security/vuln-exceptions.json` stays empty, and no VEX statement exists. While V1 is not clean its base
+`alpine:3.25` is counted too (base policy rule b).
+
+Rebuild path (preferred while a signed-binary fallback is wanted):
+1. Trigger: a Vault Community Edition release whose binary carries thrift ≥ 0.25.0, consul-template ≥ 0.43.0,
+   x/net ≥ 0.64.0 and Go ≥ 1.27.5. As of 2026-12-18 the latest CE release is 2.2.2 (2026-11-12,
+   https://api.releases.hashicorp.com/v1/releases/vault?license_class=oss): none qualifies yet.
+2. Change: `deploy/vault/Dockerfile.v1` `VAULT_VERSION` + zip sha256 (GPG check of SHA256SUMS unchanged); the
+   functional test's expected version/commit.
+3. Proof before review: `supply-chain` shows V1 at 0 blocking on the exact head, `vault functional: V1` passes.
+
+Removal path (if the owner decides V2 is the only Vault image): delete `deploy/vault/Dockerfile.v1`, its
+`built_images` entry, the `vault functional: V1` CI step and the V1 rows of this file, in one reviewed PR that states
+the decision. Until one of the two lands, V1's findings keep the `supply-chain` gate red, by design.
