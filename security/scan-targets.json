@@ -11,8 +11,8 @@
     {
       "ref": "golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa",
       "roles": ["base"],
-      "consumers": ["deploy/offsite/Dockerfile"],
-      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied"
+      "consumers": ["deploy/offsite/Dockerfile", "deploy/pgvector/Dockerfile"],
+      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied; build stage of agos-pgvector: rebuilds gosu 1.20 from source with Go 1.27.5; only the gosu binary leaves it"
     },
     {
       "ref": "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
@@ -27,10 +27,10 @@
       "why": "base of agos-browser"
     },
     {
-      "ref": "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
-      "roles": ["direct"],
-      "consumers": ["deploy/restore-check.sh", "tests/integration/offsite_roundtrip.sh"],
-      "why": "restore drill and offsite round-trip database; production digest is UNVERIFIED (BASELINE 5.6)"
+      "ref": "postgres:17-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
+      "roles": ["base"],
+      "consumers": ["deploy/pgvector/Dockerfile"],
+      "why": "base and pgvector build stage of agos-pgvector (PostgreSQL 17 + pgvector v1.0.0 built from source, gosu rebuilt with Go 1.27.5, busybox floor); the offsite round-trip database and the restore drill"
     },
     {
       "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",
@@ -55,7 +55,8 @@
     {"name": "all-hand", "context": ".", "dockerfile": "Dockerfile", "build_args": ["AGOS_BUILD_COMMIT"]},
     {"name": "agos-sandbox", "context": "sandbox_worker", "dockerfile": "Dockerfile", "build_args": []},
     {"name": "agos-browser", "context": "browser_worker", "dockerfile": "Dockerfile", "build_args": []},
-    {"name": "agos-offsite", "context": "deploy", "dockerfile": "offsite/Dockerfile", "build_args": []}
+    {"name": "agos-offsite", "context": "deploy", "dockerfile": "offsite/Dockerfile", "build_args": []},
+    {"name": "agos-pgvector", "context": "deploy/pgvector", "dockerfile": "Dockerfile", "build_args": []}
   ],
   "reference_scan": {
     "_doc": "Files searched for image references: all Git-tracked and untracked-not-ignored files. Each exclusion must say why it cannot hold a used image.",

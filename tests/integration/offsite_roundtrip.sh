@@ -12,14 +12,14 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
 MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
-PG_IMAGE=pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+PG_BUILT=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (never pulled), like agos-offsite:test
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
   # The built agos-offsite:test image (busybox floor applied) removes the root-owned files: no separate alpine pull.
-  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out /w/receipts >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -33,9 +33,11 @@ wait_s3() {  # fail closed with the server's own output: a silent timeout here s
 mkdir -p "$W"/{backups,state,status,config,out,vault}
 echo '{"v":1,"items":{"FAKE":"ciphertext-only-test-value"}}' > "$W/vault/vault.json"
 
-echo "== build offsite image"
+echo "== build offsite and pgvector images"
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
   -t agos-offsite:test -f "$ROOT/deploy/offsite/Dockerfile" "$ROOT/deploy" >/dev/null
+$DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
+  -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
 
 echo "== keys (fake, test only)"
 $DOCKER run --rm --network none -v "$W/config:/c" --entrypoint sh agos-offsite:test -c \
@@ -45,9 +47,9 @@ chmod 644 "$W/config/ssh_key"
 
 echo "== source database with data (pgvector, 6 tables incl. a vector column)"
 $DOCKER run -d --name $P-src --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=agos \
-  -e PGPORT=55432 $PG_IMAGE >/dev/null
+  -e PGPORT=55432 $PG_BUILT >/dev/null
 $DOCKER run -d --name $P-dst --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=scratch \
-  -e PGPORT=55433 $PG_IMAGE >/dev/null
+  -e PGPORT=55433 $PG_BUILT >/dev/null
 for port in 55432 55433; do
   for _ in $(seq 60); do $DOCKER exec $P-src pg_isready -q -h 127.0.0.1 -p $port && break; sleep 1; done
 done
@@ -78,14 +80,16 @@ run_backup() {  # the real deploy/db-backup.sh, as in production compose; one du
   old=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
   $DOCKER run -d --name $P-backup --network host -e PGHOST=127.0.0.1 -e PGPORT=55432 -e PGUSER=agos_admin \
     -e PGPASSWORD=fakepw -e PGDATABASE=agos -e BACKUP_INTERVAL_S=3600 -e BACKUP_KEEP=14 \
-    -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
-    --entrypoint sh $PG_IMAGE /script/db-backup.sh >/dev/null
+    -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$ROOT/deploy/backup-manifest.sql:/script/backup-manifest.sql:ro" \
+    -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
+    --entrypoint sh $PG_BUILT /script/db-backup.sh >/dev/null
   for _ in $(seq 60); do
     cur=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
     [ -n "$cur" ] && [ "$cur" != "$old" ] && break; sleep 1
   done
   $DOCKER rm -f $P-backup >/dev/null
   echo "backup: $(cat "$W/backups/db/STATUS")"
+  grep -q 'manifest=yes' "$W/backups/db/STATUS" || bad "backup made without manifest (compose mounts backup-manifest.sql)"
   sleep 1  # next timestamp must differ (1 s resolution)
 }
 
@@ -188,6 +192,15 @@ echo "== 7. disabled by default"
 mkdir -p "$W/status-off"
 $DOCKER run --rm --network host -v "$W/backups/db:/backups/db:ro" -v "$W/status-off:/status" agos-offsite:test once >/dev/null
 grep -q '^DISABLED' "$W/status-off/OFFSITE_STATUS" && ok "no OFFSITE_REMOTE -> DISABLED, nothing uploaded" || bad "disabled mode"
+
+echo "== 8. restore drill: the real deploy/restore-check.sh with its default image (agos-pgvector, built from deploy/pgvector)"
+if AGOS_DIR="$W" bash "$ROOT/deploy/restore-check.sh" "$W/backups/db" latest > "$W/rc.log" 2>&1 \
+   && grep -q '^RESULT OK$' "$W"/receipts/restore_"$TS4"_*.txt; then
+  ok "restore-check.sh: $(grep -E '^## (image|server|manifest):' "$W"/receipts/restore_"$TS4"_*.txt | tr '\n' ' ')"
+else bad "restore-check.sh: $(tail -n 20 "$W/rc.log")"; fi
+grep -q '^## image: agos-pgvector:restore-check (sha256:' "$W"/receipts/restore_"$TS4"_*.txt \
+  && ok "receipt names the drill image and its ID" || bad "receipt has no image ID"
+(cd "$W/receipts" && sha256sum -c restore_"$TS4"_*.txt.sha256 >/dev/null) && ok "receipt checksum verifies" || bad "receipt checksum"
 
 echo "RESULT: $PASS passed, $FAILN failed"
 [ "$FAILN" -eq 0 ]

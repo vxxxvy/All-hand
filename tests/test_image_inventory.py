@@ -35,7 +35,8 @@ def test_baseline_gaps_are_now_targets():
     data = ii.load_targets(ROOT)
     refs = {t["ref"].split("@")[0] for t in data["registry_images"]}
     assert {"pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless", "atmoz/sftp:alpine"} <= refs  # used by workflow offsite-backup
-    assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite"}
+    assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite",
+                                                          "agos-pgvector"}
 
 
 def test_every_built_image_is_built_in_ci():
@@ -163,9 +164,32 @@ def test_new_consumer_must_be_declared(repo):
 
 
 def test_removed_consumer_must_be_recorded(repo):
-    (repo / "deploy/restore-check.sh").write_text("#!/bin/sh\necho moved\n")
+    # golang:1.27.5-alpine3.25 has two consumers; dropping it from one Dockerfile must be recorded in scan-targets.json
+    # (refs come from scan-targets.json: a literal here would itself be a use of the image)
+    refs = [t["ref"] for t in _targets(repo)["registry_images"]]
+    base = next(r for r in refs if r.startswith("golang:"))
+    other = next(r for r in refs if r.startswith("alpine:"))
+    df = repo / "deploy/pgvector/Dockerfile"  # its only golang use is the gosu build stage
+    text = df.read_text()
+    assert text.count(f"FROM {base} AS gosu\n") == 1
+    df.write_text(text.replace(f"FROM {base} AS gosu\n", f"FROM {other} AS gosu\n"))
     errors = ii.check(repo)
-    assert any(e.startswith("consumers: pgvector/pgvector") for e in errors), errors
+    assert any(e.startswith(f"consumers: {base}") for e in errors), errors
+
+
+def test_last_consumer_removed_makes_target_orphan(repo):
+    # atmoz/sftp:alpine is used only by the offsite round trip
+    p = repo / "tests/integration/offsite_roundtrip.sh"
+    p.write_text("\n".join(ln for ln in p.read_text().splitlines() if "atmoz/sftp" not in ln) + "\n")
+    errors = ii.check(repo)
+    assert any(e.startswith("orphan: atmoz/sftp") for e in errors), errors
+
+
+def test_the_restore_drill_image_is_no_longer_a_registry_target():
+    # owner decision 2026-12-18: deploy/restore-check.sh builds agos-pgvector; the official image is not run by the repo
+    refs = [t["ref"] for t in _targets(ROOT)["registry_images"]]
+    assert not any(r.startswith("pgvector/pgvector") for r in refs), refs
+    assert any(b["name"] == "agos-pgvector" for b in _targets(ROOT)["built_images"])
 
 
 def test_built_image_without_dockerfile_fails(repo):

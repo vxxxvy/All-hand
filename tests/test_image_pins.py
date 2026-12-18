@@ -92,8 +92,40 @@ def test_image_defaults_in_shell_scripts_are_pinned_by_digest():
     The default must be pinned; an override is the operator's explicit choice."""
     loose = []
     for sh in sorted([*(ROOT / "deploy").rglob("*.sh"), *(ROOT / "tests" / "integration").rglob("*.sh")]):
-        for n, line in enumerate(sh.read_text().splitlines(), 1):
+        text = sh.read_text()
+        for n, line in enumerate(text.splitlines(), 1):
             for m in re.finditer(r"\b\w*IMAGE(?:=\"?\$\{\w+:-|=\"?)([^\s\"}]+)", line):
-                if not DIGEST.search(m.group(1)):
-                    loose.append(f"{sh.relative_to(ROOT)}:{n}: {m.group(1)}")
+                value = m.group(1)
+                if DIGEST.search(value) or value.startswith("$"):  # "$X" is the operator's override, not a default
+                    continue
+                if BUILT_DEFAULTS.get((str(sh.relative_to(ROOT)), value)) and _builds_here(text, BUILT_DEFAULTS[
+                        (str(sh.relative_to(ROOT)), value)]):
+                    continue
+                loose.append(f"{sh.relative_to(ROOT)}:{n}: {value}")
     assert loose == [], "image defaults without @sha256 digest:\n" + "\n".join(loose)
+
+
+# A default may instead be an agos-* image the SAME script builds from a repo Dockerfile (whose bases are pinned by
+# test_every_dockerfile_base_image_is_pinned_by_digest). Owner decision 2026-12-18: the restore drill runs agos-pgvector.
+BUILT_DEFAULTS = {("deploy/restore-check.sh", "agos-pgvector:restore-check"): "pgvector/Dockerfile"}
+
+
+def _builds_here(text: str, dockerfile: str) -> bool:
+    return any(re.search(r"\bdocker\s+build\b", ln) and f"/{dockerfile}" in ln and not ln.lstrip().startswith("#")
+               for ln in text.splitlines()) and (ROOT / "deploy" / dockerfile).is_file()
+
+
+def test_the_restore_drill_defaults_to_the_built_agos_pgvector():
+    text = (ROOT / "deploy" / "restore-check.sh").read_text()
+    assert "IMAGE=agos-pgvector:restore-check" in text
+    assert _builds_here(text, "pgvector/Dockerfile")
+    assert "pgvector/pgvector" not in "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    df = (ROOT / "deploy" / "pgvector" / "Dockerfile").read_text()
+    # the restore manifest compares extversion: the drill must carry the documented db image's pgvector (1.0.0)
+    assert "ARG PGVECTOR_TAG=v1.0.0" in df and 'grep -Fx "1.0.0"' in df
+
+
+def test_a_built_default_needs_the_build_line(tmp_path):
+    assert not _builds_here("IMAGE=agos-pgvector:restore-check\n# docker build -f x/pgvector/Dockerfile\n",
+                            "pgvector/Dockerfile")
+    assert not _builds_here("docker build -f x/nope/Dockerfile\n", "nope/Dockerfile")

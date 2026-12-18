@@ -51,9 +51,10 @@ cd /opt/agos-project
 sudo bash app-src/deploy/restore-check.sh                 # latest set in backups/db
 sudo bash app-src/deploy/restore-check.sh backups/db 20261201T051348Z
 ```
-It starts an empty `pgvector/pgvector:pg17` container with **no network**, checks every sha256, applies the roles,
+It builds `agos-pgvector` from `deploy/pgvector/Dockerfile` (PostgreSQL 17.12 on Alpine 3.25 + pgvector v1.0.0, the
+version in the db image above; `RESTORE_IMAGE=` overrides) and starts it empty with **no network**, checks every sha256, applies the roles,
 runs `pg_restore --create --exit-on-error`, recomputes the manifest on the copy and `diff`s it with the set's own.
-Receipt: `receipts/restore_<set>_<UTC>.txt` and its `.sha256`; exit 0 only on `RESULT OK`. The container is removed.
+Receipt: `receipts/restore_<set>_<UTC>.txt` (it names the image and its ID) and its `.sha256`; exit 0 only on `RESULT OK`. The container is removed.
 Tested in CI by `tests/test_backup_restore_postgres.py` (good set, set without roles, flipped byte, existing target
 database, old compose without manifest, writes during the backup, the `public` owner case, the full off-server round
 trip). First production drill: set `20261201T122621Z`, 357 facts identical, receipt sha256
