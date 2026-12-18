@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import hashlib
 import json
 import os
 import re
@@ -125,6 +126,10 @@ def validate_config(body: dict) -> dict:
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password or len(url) > 500 or p.fragment:
             raise McpError("bad_url")
+        try:
+            p.port  # noqa: B018  out of range or not a number raises (review 573 finding 3)
+        except ValueError:
+            raise McpError("bad_url") from None
         cfg["url"] = url
         headers = body.get("headers") or {}
         if not isinstance(headers, dict) or len(headers) > 8:
@@ -252,6 +257,7 @@ async def refresh(name: str, actor: str) -> dict:
             protocol=res.get("protocol", ""), server_info=res.get("server_info") or {})
     reg.audit("mcp_server_refreshed", f"mcp:{name}", actor, f"{len(accepted)} accepted, {len(rejected)} rejected",
               run_id="")
+    reg.audit_bindings()  # an owner grant made for a tool whose definition just changed falls back to approval
     return _public(server(name))
 
 
@@ -346,6 +352,29 @@ def classify(name: str, desc: str, ann: dict) -> tuple[str, str]:
 _CACHE: dict = {}
 
 
+def server_identity(cfg: dict) -> str:
+    """"sha256:<hex>" of WHERE a server's tools run (review 573-H2): transport, the normalized URL (scheme and host
+    lowercased, default port dropped, path and query kept) or the stdio command and its environment. It is part of
+    every tool's spec_sha, so moving a server name to another URL or command voids its manifest entry and every
+    grant bound to it. Header values (credentials, kept in the vault) are not part of it: rotating a key needs no
+    review. The digest only: the URL itself is never written into the manifest."""
+    if cfg.get("transport") == "http":
+        p = urlparse(str(cfg.get("url") or ""))
+        host = (p.hostname or "").lower()
+        try:
+            port = p.port
+        except ValueError:  # a malformed port (stored before validate_config checked it): a distinct, stable digest
+            port = None
+            host = p.netloc.rpartition("@")[2].lower()
+        netloc = host if port is None or (p.scheme, port) in (("http", 80), ("https", 443)) else f"{host}:{port}"
+        ident = {"transport": "http", "url": f"{p.scheme.lower()}://{netloc}{p.path or '/'}" + (f"?{p.query}" if p.query else "")}
+    else:
+        ident = {"transport": str(cfg.get("transport") or ""), "command": list(cfg.get("command") or []),
+                 "env": sorted((str(k), str(v)) for k, v in (cfg.get("env") or {}).items())}
+    raw = json.dumps(ident, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def registered_tools() -> list:
     p = servers_path()
     try:
@@ -354,21 +383,28 @@ def registered_tools() -> list:
     except OSError:
         return []
     if _CACHE.get("key") != key:
-        specs = []
-        for s in load()["servers"].values():
-            if not s.get("enabled", True) or not SERVER_NAME.match(str(s.get("name", ""))):
-                continue
-            for t in s.get("tools") or []:
-                if not isinstance(t, dict) or not TOOL_NAME.match(str(t.get("name", ""))):
-                    continue
-                side = t.get("side_effect") if t.get("side_effect") in reg.SIDE_EFFECTS else "write_external"
-                specs.append(reg.ToolSpec(
-                    name=f"{reg.MCP_PREFIX}{s['name']}.{t['name']}", description=str(t.get("description", "")),
-                    schema=t.get("schema") or {"type": "object"}, source=f"{reg.MCP_PREFIX}{s['name']}",
-                    tier="approval", side_effect=side, roles=frozenset(s.get("roles") or []), server=s["name"],
-                    remote_name=t["name"], side_floor=str(t.get("side_floor") or "")))
+        specs = specs_from(load()["servers"])
         _CACHE.update(key=key, specs=specs)
     return list(_CACHE["specs"])
+
+
+def specs_from(servers: dict) -> list:
+    """Registry specs from one read of the servers document (the inventory reads the file once and builds its status,
+    its server list and its tool list from that read, review 573 F2)."""
+    specs = []
+    for s in servers.values():
+        if not s.get("enabled", True) or not SERVER_NAME.match(str(s.get("name", ""))):
+            continue
+        for t in s.get("tools") or []:
+            if not isinstance(t, dict) or not TOOL_NAME.match(str(t.get("name", ""))):
+                continue
+            side = t.get("side_effect") if t.get("side_effect") in reg.SIDE_EFFECTS else "write_external"
+            specs.append(reg.ToolSpec(
+                name=f"{reg.MCP_PREFIX}{s['name']}.{t['name']}", description=str(t.get("description", "")),
+                schema=t.get("schema") or {"type": "object"}, source=f"{reg.MCP_PREFIX}{s['name']}",
+                tier="approval", side_effect=side, roles=frozenset(s.get("roles") or []), server=s["name"],
+                remote_name=t["name"], side_floor=str(t.get("side_floor") or ""), endpoint=server_identity(s)))
+    return specs
 
 
 # ------------------------------------------------------------------ calling a tool
