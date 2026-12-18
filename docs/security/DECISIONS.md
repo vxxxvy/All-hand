@@ -43,9 +43,13 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Conditions that still apply (not waived):**
   - no secrets or credentials: every message is passed through `vault.redact` before any provider request
     (`app/llm.py`, `LLM.chat`);
-  - no sensitive memory: not yet enforced per provider. Open item: a content filter that drops
-    `sensitive`-classified memory and owner-channel data from prompts sent to the `free` provider, with a
-    deterministic test. Until it exists, this condition rests on the callers.
+  - no credentials in any prompt, whatever their source (task text, memory, tool results): every message is
+    also passed through `sensitive.scrub_for_model` (well-known key shapes, labelled passwords / keys / tokens,
+    one-time codes next to a credential) in `app/llm.py` `scrub_messages`, for every provider; checked on the
+    bytes sent (`tests/test_model_prompt_scrub.py`).
+  - **residual risk, accepted by this decision:** memory has no sensitivity label, so non-credential personal or
+    business content in a prompt (names, emails, documents) still reaches the provider. Closing it needs a
+    memory classification field and a per-provider policy; not implemented.
 - **How to reverse:** set `FREE_LLM_ENABLED=0` in the deployment (no code change), or change the default in code
   through a reviewed PR.
 - **Verify:** `grep -n FREE_LLM_ENABLED app/llm.py app/providers.py`; this entry.

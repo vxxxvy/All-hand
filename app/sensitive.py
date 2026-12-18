@@ -148,3 +148,42 @@ def mask(text: str) -> str:
     """The text with any detected secret replaced: for logs, goals and replies."""
     d = detect(text)
     return d["rest"] if d else text
+
+
+SCRUBBED = "[محجوب]"
+
+
+def scrub_for_model(text: str) -> tuple[str, int]:
+    """The text with every credential replaced by SCRUBBED, unchanged otherwise (no truncation, no whitespace
+    change), and the number of values removed. Used on every prompt before it leaves for a model provider
+    (docs/security/DECISIONS.md D9: no secrets or credentials to external services, Pollinations included).
+
+    Deterministic and conservative: only well-known key shapes (KEYS), labelled passwords (PW) and labelled
+    keys / tokens (KEYV), plus one-time codes in a message that also holds a credential. The bare-token heuristic
+    of detect() is NOT used here: it would also hide commit SHAs and hashes the task needs."""
+    t = text or ""
+    if not t.strip():
+        return t, 0
+    spans: list[tuple[int, int]] = []
+
+    def add(s: int, e: int):
+        if e > s and not any(a < e and s < b for a, b in spans):
+            spans.append((s, e))
+    for rx, _k, _l in KEYS:
+        for m in rx.finditer(t):
+            add(*m.span(0))
+    for m in PW.finditer(t):
+        sep = bool(re.search(r"[:=：\-–]|هي|هو|\bis\b", m.group(0)[: m.start(1) - m.start(0)]))
+        if sep or re.search(r"[0-9!@#$%^&*_.]", m.group(1)):
+            add(*m.span(1))
+    for m in KEYV.finditer(t):
+        add(*m.span(1))
+    if spans:
+        for m in OTP_WORDS.finditer(t):
+            add(*m.span(1))
+    out, last = [], 0
+    for s, e in sorted(spans):
+        out += [t[last:s], SCRUBBED]
+        last = e
+    out.append(t[last:])
+    return "".join(out), len(spans)

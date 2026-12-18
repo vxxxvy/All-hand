@@ -403,7 +403,33 @@ EVASIONS = {
     "multiprocessing": "import multiprocessing\ndef f(t):\n    multiprocessing.Process(target=t).start()\n",
     "runpy": "import runpy\ndef f(m):\n    runpy.run_module(m)\n",
     "socketserver": "import socketserver\ndef f(h):\n    socketserver.TCPServer((h, 0), None)\n",
+    # review #579 round 2, H3 open item: clients passed to parameters without an annotation
+    "untyped_param_post": "def f(c, u):\n    return c.post(u)\n",
+    "untyped_param_stream": "async def f(c, u):\n    async with c.stream('GET', u) as r:\n        return r\n",
 }
+
+UNTYPED_GET = {
+    "positional": "import httpx\ndef g(c, u):\n    return c.get(u)\nasync def f(u):\n"
+                  "    async with httpx.AsyncClient() as c:\n        return g(c, u)\n",
+    "keyword": "import httpx\ndef g(u, c=None):\n    return c.get(u)\ndef f(u):\n    c = httpx.Client()\n"
+               "    return g(u, c=c)\n",
+    "method": "import httpx\nclass K:\n    def g(self, c, u):\n        return c.get(u)\n"
+              "    def f(self, u):\n        with httpx.Client() as c:\n            return self.g(c, u)\n",
+    "from_factory": "import httpx\ndef mk():\n    return httpx.Client()\ndef g(c, u):\n    return c.get(u)\n"
+                    "def f(u):\n    c = mk()\n    return g(c, u)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(UNTYPED_GET))
+def test_untyped_client_param_get_is_a_site(name):
+    ix = scan.Index({"app/zz_p.py": UNTYPED_GET[name]})
+    assert any("param.get" in v for v in ix.sites.values()), (name, ix.sites)
+
+
+def test_dict_get_on_untyped_param_is_not_a_site():
+    """Control: `.get` on a parameter that never receives a client is a dict lookup, not a site."""
+    ix = scan.Index({"app/zz_p.py": "def g(d, k):\n    return d.get(k)\ndef f():\n    return g({}, 'a')\n"})
+    assert not ix.sites, ix.sites
 
 
 @pytest.mark.parametrize("name", sorted(EVASIONS))
