@@ -44,8 +44,10 @@ An entry in `security/vuln-exceptions.json` waives one finding only if **all** h
 
 - `id` and `package` match (and `version` / `target` if given);
 - `reason` is non-empty (why it is not exploitable here, or why no fix can be taken yet, and the mitigation);
-- `approved_by` is a login listed in `security/vuln-approvers.json` (today: the owner `reeveero-tech` only;
-  an automation account must never be listed);
+- `approved_by` is a login listed in `security/vuln-approvers.json` (today: the owner `vxxxvy` only).
+  That file also lists, under `never_approve`, the execution account `reeveero-tech` (it writes the changes,
+  including exception entries) and any automation account. The gate refuses to run if a login is in both
+  lists (case-insensitive), so the author of a change can never be the approver of its exception;
 - `approval_ref` names the reviewed PR that added the entry;
 - `created <= today <= expires` and `expires - created <= 90` days.
 

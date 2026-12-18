@@ -52,6 +52,14 @@ def load_approvers(path: Path) -> frozenset[str]:
     approvers = data.get("approvers") if isinstance(data, dict) else None
     if not isinstance(approvers, list) or not all(isinstance(a, str) and a for a in approvers):
         raise GateInputError(f"{path}: 'approvers' must be a list of non-empty GitHub logins")
+    # Separation of duties: the execution / automation accounts are named explicitly and may never approve.
+    never = data.get("never_approve")
+    if not isinstance(never, list) or not never or not all(isinstance(a, str) and a for a in never):
+        raise GateInputError(f"{path}: 'never_approve' must be a non-empty list of the execution/automation logins")
+    norm = lambda xs: {a.strip().lower() for a in xs}  # GitHub logins are case-insensitive  # noqa: E731
+    both = sorted(norm(approvers) & norm(never))
+    if both:
+        raise GateInputError(f"{path}: {both} cannot approve exceptions (listed in never_approve)")
     return frozenset(approvers)
 
 
