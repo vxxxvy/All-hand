@@ -165,7 +165,11 @@ def test_the_cost_of_an_append_does_not_grow_with_history(data, monkeypatch):
     small = receipts.VERIFY_STATS["records_last_append"]
     fill(200)  # 40 sealed segments
     assert len(led._sealed()) == 40
-    led.add("note", None, True)  # a fresh check of every segment written in the racy window
+    # Let every segment written by fill() leave the racy window BEFORE the first check. Otherwise how many segments
+    # are still "racily clean" (and so re-verified by the next append, by design) depends on the runner's speed
+    # (CI run 50239295511: 14 records). The bound under test is then exact: active segment + the one just sealed.
+    settle(monkeypatch)
+    led.add("note", None, True)  # a fresh check of every segment
     settle(monkeypatch)
     led.add("note", None, True)
     large = dict(receipts.VERIFY_STATS)
