@@ -22,9 +22,12 @@ continues the same chain.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import json
+import re
+import threading
 import time
 from types import MappingProxyType
 
@@ -226,7 +229,7 @@ SCOPE: contextvars.ContextVar[str] = contextvars.ContextVar("agos_receipt_scope"
 SYSTEM_RUN_ID = "system"
 SYSTEM_FILE = "receipts_system.jsonl"
 STATE: dict = {"written": 0, "not_persisted": 0, "refused_no_ledger": 0, "last_error": ""}
-_SYS_LOCK = __import__("threading").Lock()
+_SYS_LOCK = threading.Lock()
 _SYS_MEM: list[Ledger] = []  # the test suite's ephemeral system ledger only (tool_contract.ephemeral_log_allowed)
 
 
@@ -902,10 +905,10 @@ class SystemLedger:
             tail = _tail(active, head, seq)
             reconcile(self.stream, self.head_path, read_head(self.stream, self.head_path), tail, repair=False)
         except LedgerBroken as e:
-            m = __import__("re").search(r"seq (\d+)", str(e))
+            m = re.search(r"seq (\d+)", str(e))
             if m:
                 return False, int(m.group(1))
-            m = __import__("re").search(r"names (\d+) receipts, (\d+) are on disk", str(e))
+            m = re.search(r"names (\d+) receipts, (\d+) are on disk", str(e))
             return False, (int(m.group(2)) + 1) if m else 1
         except (OSError, ValueError, ReceiptUnavailable):
             return False, 1
@@ -923,7 +926,7 @@ def _seal_msg(seal_hash: str) -> bytes:
 # non-idempotent call is on disk before the tool runs, and its end receipt is on disk before success is reported;
 # both survive a kill -9 and are what a restarted process reads back (Orchestrator: journal first).
 RUNS_DIR = "receipts_runs"
-_RUN_LOCK = __import__("threading").Lock()
+_RUN_LOCK = threading.Lock()
 
 
 def run_journal_path(run_id: str) -> str:
@@ -1079,7 +1082,7 @@ async def prune_run_journals(status_of, *, live=(), now: float | None = None, da
                         "head": items[-1]["hash"] if items else GENESIS, "sha256": sha, "status": status,
                         "age_days": round(age, 2), "policy_days": days}, excerpt=False)
                     os.unlink(path)
-                    with __import__("contextlib").suppress(FileNotFoundError):
+                    with contextlib.suppress(FileNotFoundError):
                         os.unlink(jr.head_path)  # its head record goes with it (the deletion is receipted above)
                     _fsync_dir(path)
                     _VERIFIED.pop(path, None)
