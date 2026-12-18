@@ -16,7 +16,7 @@ CI evidence below is from run 49739273118 (commit `3a2207fb`).
 
 All three are in `security/scan-targets.json`: the two built images under `built_images` (built, SBOM'd with Syft,
 scanned with Grype and gated by `app/vuln_gate.py` in the `supply-chain` job), their bases
-`golang:1.27.5-alpine3.25@sha256:116c17d8…` and `alpine:3.25@sha256:69447917…` as registry targets with role `base`
+`golang:1.27.5-alpine3.25@sha256:8a75a689…` and `alpine:3.25@sha256:deacde40…` as registry targets with role `base`
 (scanned on their own), the official image unchanged.
 
 ## 1. Source evidence (V2)

@@ -12,7 +12,7 @@
 # pinned Go 1.27.5 toolchain; only x/net (and the x/ modules it requires) raised, verified exactly like age. Built
 # in the module's own tree, so `go version -m` reports the main module as (devel); the release identity is checked
 # via `rclone version` (fs.VersionTag of the downloaded v1.76.0 module, empty VersionSuffix as in release builds).
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS age
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS age
 ARG AGE_VERSION=v1.4.0
 ARG AGE_XCRYPTO=v0.61.0
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-trimpath GOSUMDB=sum.golang.org
@@ -25,7 +25,7 @@ RUN dir=$(go mod download -json "filippo.io/age@${AGE_VERSION}" | sed -n 's/^\t"
  && go version -m /out/age | grep -E "golang.org/x/crypto[[:space:]]+${AGE_XCRYPTO}[[:space:]]" \
  && /out/age --version
 
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS rclone
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS rclone
 # Not RCLONE_*-prefixed names rclone would read: rclone maps every RCLONE_<FLAG> environment variable to a flag, and
 # build ARGs are in the RUN environment (RCLONE_VERSION=v1.76.0 broke `rclone version` in run 49801214614).
 ARG SRC_RCLONE_TAG=v1.76.0
@@ -42,11 +42,17 @@ RUN dir=$(go mod download -json "github.com/rclone/rclone@${SRC_RCLONE_TAG}" | s
  && go version -m /out/rclone | grep -E "^[[:space:]]+path[[:space:]]+github.com/rclone/rclone$" \
  && /out/rclone version | head -n 1 | grep -Fx "rclone ${SRC_RCLONE_TAG}"
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # The test sandbox cannot reach https package mirrors through its proxy; apk verifies package signatures either way.
 ARG APK_REPO_SCHEME=https
 RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/apk/repositories; fi \
  && apk add --no-cache postgresql17-client ca-certificates tzdata \
+ && if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^http://#https://#' /etc/apk/repositories; fi
+# Alpine 3.25's base digest still ships busybox 1.38.0-r9 (CVE-2026-38753 and later busybox CVEs, fixed by
+# 1.38.0-r13 in v3.25/main). A versioned apk add upgrades in place and fails the build if the fix is unavailable.
+RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/apk/repositories; fi \
+ && apk add --no-cache 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
+ && apk version -t "$(apk info -v busybox 2>/dev/null | sed -n 's/^busybox-//p' | head -n1)" 1.38.0-r13 | grep -qE '^[>=]$' \
  && if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^http://#https://#' /etc/apk/repositories; fi
 COPY --from=age /out/age /out/age-keygen /usr/local/bin/
 COPY --from=rclone /out/rclone /usr/local/bin/

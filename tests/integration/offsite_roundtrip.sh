@@ -18,7 +18,8 @@ ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
-  $DOCKER run --rm --network none -v "$W:/w" alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc rm -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  # The built agos-offsite:test image (busybox floor applied) removes the root-owned files: no separate alpine pull.
+  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -87,7 +88,7 @@ $DOCKER run -d --name $P-minio --network host -e MINIO_ROOT_USER=fakeminio -e MI
 mkdir -p "$W/sftp"
 printf 'Port 52222\nListenAddress 127.0.0.1\nProtocol 2\nHostKey /etc/ssh/ssh_host_ed25519_key\nUseDNS no\nPermitRootLogin no\nX11Forwarding no\nAllowTcpForwarding no\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\nChrootDirectory %%h\nPasswordAuthentication no\n' > "$W/sftp/sshd_config"
 $DOCKER run -d --name $P-sftp --network host -v "$W/sftp/sshd_config:/etc/ssh/sshd_config:ro" \
-  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp:alpine@sha256:a4d5c4c5d7e43148f42ff049af68258f6b0a9dadacccd279bc6ef66de5ab680d agos::1001:1001:upload >/dev/null
+  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp:alpine@sha256:ae60bfbc20f971533cc91149c6fb25edc0eb1410d00d6280a315871dbbcc8b8e agos::1001:1001:upload >/dev/null
 for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
 sleep 2
 
