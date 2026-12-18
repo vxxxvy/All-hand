@@ -13,7 +13,7 @@ from app import vuln_gate as vg
 
 ROOT = Path(__file__).resolve().parents[1]
 TODAY = dt.date(2026, 12, 13)
-APPROVERS = frozenset({"reeveero-tech"})
+APPROVERS = frozenset({"vxxxvy"})
 
 
 def match(vid, sev, pkg="cryptography", ver="44.0.0", fix="fixed", versions=("50.0.0",)):
@@ -52,8 +52,8 @@ IMG = "alpine:3.22@sha256:" + "3" * 64
 def exc(**kw):
     base = {"id": "CVE-1", "package": "cryptography", "version": "44.0.0", "target": "source", "scope": ["ci"],
             "reason": "no fix compatible yet; not reachable", "compensating_controls": "egress denied; no TLS server",
-            "owner": "reeveero-tech", "created": "2026-12-01", "review_by": "2027-01-01", "expires": "2027-01-15",
-            "approved_by": "reeveero-tech", "approval_ref": "reeveero-tech/All-hand#999"}
+            "owner": "vxxxvy", "created": "2026-12-01", "review_by": "2027-01-01", "expires": "2027-01-15",
+            "approved_by": "vxxxvy", "approval_ref": "reeveero-tech/All-hand#999"}
     base.update(kw)
     return base
 
@@ -262,7 +262,7 @@ def test_summary_is_redacted():
 def test_committed_exceptions_and_approvers_are_valid():
     excs = vg.load_exceptions(ROOT / "security/vuln-exceptions.json")
     approvers = vg.load_approvers(ROOT / "security/vuln-approvers.json")
-    assert approvers == {"reeveero-tech"}  # the owner only; an automation account must never approve
+    assert approvers == {"vxxxvy"}  # the owner only; the execution account must never approve
     assert excs == []  # no exception is in force: only the owner can approve one (BASELINE 5.8)
 
 
@@ -818,3 +818,35 @@ def test_ci_scans_every_cpe_with_the_gate_parsed_version_and_a_canary():
     assert 'python -m app.vuln_gate --parse-version "$vendor:$product" "$evidence"' in ci
     assert '--canary ${gate_name}=${vendor}:${product}=' in ci
     assert "BASH_REMATCH" not in ci   # no second, Chrome-only version regex
+
+
+# ------------------------------------------------------------------ separation of duties (approvers vs execution)
+def _approvers_file(tmp_path, data):
+    p = tmp_path / "approvers.json"
+    p.write_text(json.dumps(data))
+    return p
+
+
+def test_the_execution_account_is_never_an_approver():
+    data = json.loads((ROOT / "security/vuln-approvers.json").read_text())
+    assert "reeveero-tech" in data["never_approve"] and "reeveero-tech" not in data["approvers"]
+
+
+@pytest.mark.parametrize("login", ["reeveero-tech", "Reeveero-Tech", " reeveero-tech "])
+def test_an_approver_listed_in_never_approve_is_refused(tmp_path, login):
+    p = _approvers_file(tmp_path, {"approvers": ["vxxxvy", login], "never_approve": ["reeveero-tech"]})
+    with pytest.raises(vg.GateInputError, match="never_approve"):
+        vg.load_approvers(p)
+
+
+@pytest.mark.parametrize("never", [None, [], [""], "reeveero-tech"])
+def test_the_never_approve_list_is_mandatory(tmp_path, never):
+    data = {"approvers": ["vxxxvy"]} if never is None else {"approvers": ["vxxxvy"], "never_approve": never}
+    with pytest.raises(vg.GateInputError, match="never_approve"):
+        vg.load_approvers(_approvers_file(tmp_path, data))
+
+
+def test_an_exception_approved_by_the_execution_account_does_not_waive():
+    e = exc(approved_by="reeveero-tech")
+    approvers = vg.load_approvers(ROOT / "security/vuln-approvers.json")
+    assert vg.exception_status(e, approvers, TODAY) == "not-approved"
