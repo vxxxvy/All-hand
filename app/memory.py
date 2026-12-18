@@ -19,6 +19,8 @@ import os
 
 import httpx
 
+from . import egress
+
 from . import memory_hybrid as hybrid
 from . import store as sb
 from .llm import LLM, LLMError
@@ -178,7 +180,7 @@ class MemoryStore:
         if not sb.enabled():
             return sorted((normalise(dict(i)) for i in self._mem.get(sh, []) if i.get("status", "active") == "active"),
                           key=lambda i: -i["created_at"])
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
                             params={"space": f"eq.{sh}", "order": "created_at.desc", "limit": str(MAX_ITEMS),
                                     "status": "eq.active",
@@ -223,7 +225,7 @@ class MemoryStore:
             return out
         rows = [{**{k: i.get(k) for k in ("id", "kind", "content", "run_id", "importance", "content_key") + META},
                  "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(i["created_at"]))} for i in items]
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             if self.idempotent is not False:
                 r = await c.post(f"{sb.URL}/rest/v1/rpc/agos_memory_add", headers=self._h(),
                                  json={"p_space": sh, "p_rows": rows})
@@ -249,7 +251,7 @@ class MemoryStore:
             return []
         if not sb.enabled():
             return [normalise(dict(i)) for i in self._mem.get(sh, []) if i.get("run_id") == run_id]
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
                             params={"space": f"eq.{sh}", "run_id": f"eq.{run_id}", "order": "created_at.asc",
                                     "select": "id,kind,content,run_id,importance,created_at," + ",".join(META)})
@@ -273,7 +275,7 @@ class MemoryStore:
             before = len(self._mem.get(sh, []))
             self._mem[sh] = [i for i in self._mem.get(sh, []) if i["id"] not in ids]
             return before - len(self._mem[sh])
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.delete(f"{sb.URL}/rest/v1/{TABLE}", headers={**self._h(), "Prefer": "return=representation"},
                                params={"space": f"eq.{sh}", "id": f"in.({','.join(ids)})"})
         if r.status_code != 200:
@@ -297,7 +299,7 @@ class MemoryStore:
                     await hybrid.HYBRID.index(sh, [dict(it)], edited=True)  # edited text: new vector, new links
                     return normalise(dict(it))
             return None
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             params = {"space": f"eq.{sh}", "id": f"eq.{item_id}"}
             r = await c.get(f"{sb.URL}/rest/v1/{TABLE}", headers=self._h(),
                             params={**params, "select": "kind,content," + ",".join(META)})
@@ -335,7 +337,7 @@ class MemoryStore:
         await hybrid.HYBRID.clear(sh)
         if not sb.enabled():
             return len(self._mem.pop(sh, []))
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.delete(f"{sb.URL}/rest/v1/{TABLE}", headers={**self._h(), "Prefer": "return=representation"},
                                params={"space": f"eq.{sh}"})
         if r.status_code != 200:

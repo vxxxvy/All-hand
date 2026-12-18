@@ -22,6 +22,13 @@ import httpx
 
 from . import registry
 
+
+def _net_gate(fn: str) -> None:
+    """F3 (#579): only inside a registry-admitted read builtin (app/tools.py NET_TOOLS)."""
+    from .. import tool_contract, tools  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in tools.NET_TOOLS:
+        raise tools.NotThroughGateway(fn)
+
 UA = "Mozilla/5.0 (compatible; All-hand-agent/1.0; +https://github.com/reeveero-tech/All-hand)"
 MAILTO = os.environ.get("RESEARCH_MAILTO", "")
 
@@ -31,6 +38,7 @@ def _strip(s: str) -> str:
 
 
 async def crossref(query: str) -> list[dict]:
+    _net_gate("crossref")
     params = {"query": query, "rows": 6, "select": "DOI,title,container-title,published,publisher,URL,abstract,type,link,license"}
     if MAILTO:
         params["mailto"] = MAILTO
@@ -56,6 +64,7 @@ _arxiv_gate = {"next": 0.0, "lock": None}
 
 
 async def arxiv(query: str) -> list[dict]:
+    _net_gate("arxiv")
     if _arxiv_gate["lock"] is None:
         _arxiv_gate["lock"] = asyncio.Lock()
     async with _arxiv_gate["lock"]:  # arXiv's terms: no more than one request every three seconds
@@ -83,6 +92,7 @@ async def arxiv(query: str) -> list[dict]:
 
 
 async def github_repos(query: str) -> list[dict]:
+    _net_gate("github_repos")
     headers = {"User-Agent": UA, "Accept": "application/vnd.github+json"}
     if os.environ.get("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
@@ -97,6 +107,7 @@ async def github_repos(query: str) -> list[dict]:
 
 
 async def searxng(query: str) -> list[dict]:
+    _net_gate("searxng")
     base = os.environ.get("SEARXNG_URL", "").rstrip("/")
     lang = "ar" if re.search(r"[\u0600-\u06FF]", query) else "en"
     async with httpx.AsyncClient(timeout=20, headers={"User-Agent": UA}) as c:
@@ -108,6 +119,7 @@ async def searxng(query: str) -> list[dict]:
 
 
 async def openalex(query: str) -> list[dict]:
+    _net_gate("openalex")
     async with httpx.AsyncClient(timeout=20, headers={"User-Agent": UA}) as c:
         r = await c.get("https://api.openalex.org/works",
                         params={"search": query, "per-page": 6, "api_key": os.environ["OPENALEX_API_KEY"]})
@@ -121,6 +133,7 @@ async def openalex(query: str) -> list[dict]:
 async def open_access(doi: str) -> list[str]:
     """Legal open-access copies of a DOI from Unpaywall (free; needs a real contact e-mail in RESEARCH_MAILTO,
     which Unpaywall requires). Without it, nothing is asked and [] is returned."""
+    _net_gate("open_access")
     if not (MAILTO and doi):
         return []
     async with httpx.AsyncClient(timeout=15, headers={"User-Agent": UA}) as c:

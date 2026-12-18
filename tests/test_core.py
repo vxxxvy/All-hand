@@ -144,7 +144,7 @@ async def test_python_sandbox_has_no_secrets(monkeypatch):
 
 
 async def test_tools_guard():
-    assert "ممنوعة" in await fetch_url("http://127.0.0.1:8000/")
+    assert "ممنوعة" in await call_tool("fetch_url", {"url": "http://127.0.0.1:8000/"}, {"fetch_url"})
     assert "غير متاحة" in await call_tool("run_python", {"code": "1"}, {"web_search"})
 
 

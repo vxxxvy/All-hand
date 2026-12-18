@@ -506,7 +506,7 @@ DEFAULTS = {
 
 
 @pytest.mark.parametrize("defaults", list(DEFAULTS))
-def test_migration_grants_service_role_exactly_four_privileges_whatever_the_defaults(pg, defaults):
+def test_migration_grants_service_role_exactly_four_privileges_whatever_the_defaults(pg, defaults, monkeypatch):
     """`wider`: default privileges give service_role, anon and authenticated ALL (truncate, references, trigger
     included) on new tables. `public`: they give ALL to PUBLIC, which every role inherits. `wider+public`: both.
     `none`: no default privileges at all. Whatever the defaults, 003 alone leaves PUBLIC with nothing, service_role
@@ -536,6 +536,8 @@ def test_migration_grants_service_role_exactly_four_privileges_whatever_the_defa
         r = httpx.get(f"{pg.url}/rest/v1/telegram_state", headers={"Authorization": f"Bearer {anon}", "apikey": anon},
                       timeout=5)
         assert r.status_code in (401, 403) and r.json().get("code") == "42501"  # permission denied
+        # app/egress.py (#579 D6): an explicit endpoint must be a configured substrate host (here the CI sidecar)
+        monkeypatch.setenv("INFRA_EGRESS_HOSTS", httpx.URL(pg.url).host)
         r = asyncio.run(tg_state.probe(url=pg.url, key=pg.key))  # the app's write/read/update/delete, service key
         assert r["ok"] and r["backend"] == "postgres", f"{r['error']}\n{pg.diagnose()}"
     finally:

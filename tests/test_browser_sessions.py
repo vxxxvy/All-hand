@@ -25,6 +25,9 @@ PASSWORD = "typed-Passw0rd-xyz"
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
 
+from gateway_helper import run_as  # noqa: E402
+
+
 def run(c):
     return asyncio.run(c)
 
@@ -184,7 +187,7 @@ def test_blob_is_bound_to_its_session_id_and_key(env, monkeypatch):
     with pytest.raises(bs.SessionError):
         bs._open(bs._blob_path(s2["id"]), b"agos-bs:" + s2["id"].encode())
     monkeypatch.setenv("AGOS_BYOK_KEK", "z" * 48)
-    assert run(bs.use(s1["id"], "https://shop.example/a")).failure == "session_revoked"  # blob gone for s1
+    assert run(bs._render_with_session(s1["id"], "https://shop.example/a")).failure == "session_revoked"  # blob gone for s1
 
 
 def test_keystrokes_are_not_logged(env, caplog):
@@ -241,13 +244,13 @@ def test_use_is_domain_bound_and_audited(env):
     tmp, w = env
     c = TestClient(app)
     sid = _login_and_save(c).json()["session"]["id"]
-    res = run(bs.use(sid, "https://www.shop.example/orders?token=abc", run_id="r1"))
+    res = run(bs._render_with_session(sid, "https://www.shop.example/orders?token=abc", run_id="r1"))
     assert res.ok and "Welcome owner" in res.text
     assert w.renders[-1]["cookie_domains"] == [".www.shop.example", "shop.example"]  # only the session's domain
     for url in ("https://evil.example/", "https://shop.example.evil.example/", "http://127.0.0.1/"):
-        assert run(bs.use(sid, url)).failure == "session_domain_mismatch"
+        assert run(bs._render_with_session(sid, url)).failure == "session_domain_mismatch"
     assert len(w.renders) == 1  # refused before the worker
-    res = run(bs.use(sid, "https://shop.example/go-away"))  # the worker ended on another domain
+    res = run(bs._render_with_session(sid, "https://shop.example/go-away"))  # the worker ended on another domain
     assert not res.ok and res.failure == "session_cross_domain_redirect" and not res.text
     m = bs.describe(sid)
     assert m["uses"] == 2 and m["refused"] == 3 and m["last_used"]
@@ -262,7 +265,7 @@ def test_expired_session_is_refused_and_its_blob_deleted(env):
     d = bs._load()
     d["sessions"][sid]["expires"] = int(time.time()) - 1
     bs._save(d)
-    assert run(bs.use(sid, "https://shop.example/a")).failure == "session_expired"
+    assert run(bs._render_with_session(sid, "https://shop.example/a")).failure == "session_expired"
     assert not os.path.exists(bs._blob_path(sid)) and bs.describe(sid)["status"] == "expired"
     assert not env[1].renders
 
@@ -277,7 +280,7 @@ def test_revoke_deletes_blob_and_closes_live_contexts(env):
                                                  "worker_notified": True}
     assert w.revoked == [sid] and not os.path.exists(bs._blob_path(sid))
     assert bs.describe(sid)["status"] == "revoked"
-    assert run(bs.use(sid, "https://shop.example/a")).failure == "session_revoked"
+    assert run(bs._render_with_session(sid, "https://shop.example/a")).failure == "session_revoked"
     assert not w.renders
 
 
@@ -295,7 +298,7 @@ def test_revoke_works_even_when_worker_is_down(env, monkeypatch):
 def test_worker_contract_rejects_bad_signature(env, monkeypatch):
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "wrong-secret")
     with pytest.raises(bs.SessionError):
-        run(bs.start_login("https://shop.example/login", "x", [], 7, "admin"))
+        run_as("owner_browser_login", bs.start_login("https://shop.example/login", "x", [], 7, "admin"))
 
 
 def test_session_never_attached_without_authorized_flag(env):

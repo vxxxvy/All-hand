@@ -130,7 +130,8 @@ class VaultKV:
         import httpx
         self.check()
         try:
-            return httpx.request(method, self._url(stream), json=body, headers={"X-Vault-Token": self._token()},
+            from . import egress  # noqa: PLC0415
+            return httpx.request(method, egress.check_infra(self._url(stream)), json=body, headers={"X-Vault-Token": self._token()},
                                  timeout=self.timeout, verify=self.cacert or True, follow_redirects=False)
         except httpx.HTTPError as e:
             raise AnchorError("anchor_unavailable") from e

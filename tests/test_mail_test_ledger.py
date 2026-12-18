@@ -451,7 +451,8 @@ def test_gmail_send_never_claims_success_without_a_message_id(mail, mode):
             return await admin.gmail_send("agos.test@gmail.com", "s", "b")
         finally:
             effects.ACTIVE.reset(t)
-    with pytest.raises(admin.GmailUnclearReply):
+    from gateway_helper import admitted
+    with pytest.raises(admin.GmailUnclearReply), admitted("monitor_alert_mail"):  # inside its builtin (admin._http)
         asyncio.run(go())
     assert len(g.sent) == 1
 

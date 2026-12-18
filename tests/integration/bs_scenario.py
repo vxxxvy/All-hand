@@ -134,7 +134,7 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
 
     # 3. a read-only use attaches the session to its own domain only
     t.reset()
-    res = run(bs.use(sid, t.url("shop.test", "/account"), run_id="run-e2e"))
+    res = run(bs._render_with_session(sid, t.url("shop.test", "/account"), run_id="run-e2e"))
     assert res.ok, res.failure
     assert "Welcome agos-owner-77" in res.text and site_mod.SESSION_COOKIE not in res.text
     time.sleep(0.5)
@@ -148,7 +148,7 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
     # third-party redirects are followed hop by hop by the worker: another third party gets no Referer/Origin,
     # an internal address is never requested, and a hop back into the session's domain is refused (no cookie)
     t.reset()
-    res = run(bs.use(sid, t.url("shop.test", "/tp-bounce"), run_id="run-e2e"))
+    res = run(bs._render_with_session(sid, t.url("shop.test", "/tp-bounce"), run_id="run-e2e"))
     assert res.ok, res.failure
     time.sleep(0.5)
     log = t.log()
@@ -160,14 +160,14 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
 
     # 4. cross-domain redirect: dropped, and the other site never sees the cookie
     t.reset()
-    res = run(bs.use(sid, t.url("shop.test", "/go-evil")))
+    res = run(bs._render_with_session(sid, t.url("shop.test", "/go-evil")))
     assert not res.ok and res.failure == "session_cross_domain_redirect" and not res.text, res
     time.sleep(0.3)
     assert all(site_mod.SESSION_COOKIE not in e["cookie"] for e in t.log() if e["host"] != "shop.test")
     checks["cross_domain_redirect_dropped"] = True
 
     # 5. another domain is refused by the app and by the worker itself (even with a forged-but-signed request)
-    assert run(bs.use(sid, t.url("evil.test", "/landing"))).failure == "session_domain_mismatch"
+    assert run(bs._render_with_session(sid, t.url("evil.test", "/landing"))).failure == "session_domain_mismatch"
     forged = run(worker_call(t, "/render", {"url": t.url("evil.test", "/landing"), "action": "render", "wait_s": 5,
                                             "use_authorized_session": True,
                                             "session": {"id": sid, "allowed_domains": ["shop.test"],
@@ -177,19 +177,19 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
 
     # 6. forms/purchases: an auto-submitting POST form is blocked
     t.reset()
-    run(bs.use(sid, t.url("shop.test", "/buy-form")))
+    run(bs._render_with_session(sid, t.url("shop.test", "/buy-form")))
     time.sleep(0.3)
     assert not [e for e in t.log() if e["method"] == "POST"]
     checks["form_submission_blocked"] = True
 
     # 7. SSRF still holds: internal redirect, internal sub-requests, internal start URLs
     t.reset()
-    res = run(bs.use(sid, t.url("shop.test", "/internal-redirect")))
+    res = run(bs._render_with_session(sid, t.url("shop.test", "/internal-redirect")))
     assert not res.ok and res.failure == "unsafe_redirect" and "INTERNAL-ONLY" not in res.text
     # (a main-frame redirect hop is not seen by Playwright's route(); the hop's page is discarded, see the doc)
     checks["note_internal_redirect_hop_not_requested"] = not any(e["path"] == "/secret" for e in t.log())
     t.reset()
-    res = run(bs.use(sid, t.url("shop.test", "/ssrf-sub")))
+    res = run(bs._render_with_session(sid, t.url("shop.test", "/ssrf-sub")))
     time.sleep(0.3)
     assert not [e for e in t.log() if e["path"] in ("/ping", "/ping2")], t.log()
     for bad in (t.internal + "/", "http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8000/health"):
@@ -209,7 +209,7 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
 
     # 9. revoke kills a live use immediately
     async def slow_then_revoke():
-        task = asyncio.ensure_future(bs.use(sid, t.url("shop.test", "/slow")))
+        task = asyncio.ensure_future(bs._render_with_session(sid, t.url("shop.test", "/slow")))
         for _ in range(100):
             await asyncio.sleep(0.1)
             if any(e["path"] == "/slow" for e in t.log()):
@@ -224,7 +224,7 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
     assert not res.ok and res.failure == "session_revoked" and not res.text, res
     assert took < 4, took  # the page needed 6 s; revoke ended it at once
     assert not os.path.exists(bs._blob_path(sid))
-    assert run(bs.use(sid, t.url("shop.test", "/account"))).failure == "session_revoked"
+    assert run(bs._render_with_session(sid, t.url("shop.test", "/account"))).failure == "session_revoked"
     again = run(worker_call(t, "/render", {"url": t.url("shop.test", "/account"), "action": "render", "wait_s": 5,
                                            "use_authorized_session": True,
                                            "session": {"id": sid, "allowed_domains": ["shop.test"],
@@ -237,7 +237,7 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
     d = bs._load()
     d["sessions"][s2["id"]]["expires"] = int(time.time()) - 1
     bs._save(d)
-    assert run(bs.use(s2["id"], t.url("shop.test", "/account"))).failure == "session_expired"
+    assert run(bs._render_with_session(s2["id"], t.url("shop.test", "/account"))).failure == "session_expired"
     assert not os.path.exists(bs._blob_path(s2["id"]))
     checks["expired_refused_by_app"] = True
 

@@ -46,6 +46,14 @@ KINDS = {"mail.send": "إرسال بريد", "tool.call": "تشغيل أداة",
          "account.register": "تسجيل حساب خدمة", "tool.promote": "ترقية أداة مولّدة"}
 # Kinds whose approval records the owner's decision and executes nothing (app/effects.py: replay_conflict, in_doubt).
 REVIEW_ONLY = ("effect.review",)
+# The approved kinds that act outside the requests file, each executed ONLY as its owner-action builtin: app/admin.py
+# _gateway_run → tool_registry.run_owner_action → tool_contract.run (schema, limits, usage line) → the effects ledger
+# under a key derived from the request id (guarded side effects record their intent before acting; a resumed or
+# re-approved request is replayed or held, never executed twice). mail.send has its own builtin (approved_mail_send)
+# and tool.call goes through tool_registry.execute_approved. The executor of each kind calls require_gateway(kind)
+# first, so a direct call (not inside its builtin, i.e. not admitted by the registry) refuses and does nothing.
+GATEWAY_TOOLS = {"browser.session_read": "approved_session_read", "account.register": "approved_account_register",
+                 "tool.promote": "approved_tool_promote", "whatsapp.send": "approved_whatsapp_send"}
 MAX_TOOL_ARGS = 20_000
 MAX_PENDING, MAX_PER_RUN, KEEP = 50, 3, 500
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
@@ -156,6 +164,15 @@ def validate_mail(payload: dict) -> dict:
     if len(body) > 20_000:
         raise ApprovalError("body_too_long")
     return {"to": to, "subject": subject, "body": body}
+
+
+def require_gateway(kind: str) -> None:
+    """Raises ApprovalError("not_through_gateway") unless the tool registry admitted this kind's builtin (the gateway
+    admission is opened only by app/tool_registry.py, inside tool_contract.run). Nothing has been done when it raises."""
+    from . import tool_contract  # noqa: PLC0415
+    tool = GATEWAY_TOOLS.get(kind)
+    if not tool or tool_contract.GATEWAY.get() != tool:
+        raise ApprovalError("not_through_gateway")
 
 
 def args_sha(args) -> str:
@@ -494,7 +511,8 @@ ERR_AR = {"bad_recipient": "عنوان المستلم غير صالح", "missing
           "args_too_large": "مدخلات الأداة أكبر من 20 ألف حرف", "bad_review": "طلب مراجعة غير صالح",
           "not_approved": "تغيّرت حالة الطلب قبل التنفيذ؛ لم يُرسل شيء",
           "store_not_durable": "تعذّر حفظ سجل الطلبات على القرص بشكل دائم؛ لم يُنفَّذ شيء",
-          "not_in_doubt": "الطلب ليس بنتيجة غير معروفة"}
+          "not_in_doubt": "الطلب ليس بنتيجة غير معروفة",
+          "not_through_gateway": "تنفيذ مباشر خارج سجل الأدوات وعقدها وسجل الآثار مرفوض؛ لم يُنفَّذ شيء"}
 
 
 async def request_email(spec) -> str:
