@@ -80,7 +80,8 @@ run_backup() {  # the real deploy/db-backup.sh, as in production compose; one du
   old=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
   $DOCKER run -d --name $P-backup --network host -e PGHOST=127.0.0.1 -e PGPORT=55432 -e PGUSER=agos_admin \
     -e PGPASSWORD=fakepw -e PGDATABASE=agos -e BACKUP_INTERVAL_S=3600 -e BACKUP_KEEP=14 \
-    -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
+    -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$ROOT/deploy/backup-manifest.sql:/script/backup-manifest.sql:ro" \
+    -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
     --entrypoint sh $PG_BUILT /script/db-backup.sh >/dev/null
   for _ in $(seq 60); do
     cur=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
@@ -88,6 +89,7 @@ run_backup() {  # the real deploy/db-backup.sh, as in production compose; one du
   done
   $DOCKER rm -f $P-backup >/dev/null
   echo "backup: $(cat "$W/backups/db/STATUS")"
+  grep -q 'manifest=yes' "$W/backups/db/STATUS" || bad "backup made without manifest (compose mounts backup-manifest.sql)"
   sleep 1  # next timestamp must differ (1 s resolution)
 }
 
