@@ -163,7 +163,7 @@ def test_exception_must_match_id_package_version_target_exactly():
 
 def test_one_image_exception_does_not_cover_other_images():
     crit = report(match("CVE-1", "Critical"))
-    other = "python:3.12-slim@sha256:" + "5" * 64
+    other = "example.org/other:1@sha256:" + "5" * 64
     s = run([(IMG, "image", crit), (other, "image", crit)], [exc(target=IMG)])
     assert not s["pass"] and s["blocking_total"] == 1
 

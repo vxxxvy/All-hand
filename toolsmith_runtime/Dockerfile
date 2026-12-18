@@ -1,13 +1,14 @@
 # agos-toolsmith: the one-shot isolation image of generated tools (app/toolsmith.py, docker isolation).
 #
-# Why: app/toolsmith.py DEFAULT_IMAGE runs python:3.12-slim as is, so its Debian packages (31 blocking findings on
-# run 49734423088) are in a runtime path. This image is the same interpreter on the same base digest, with the Debian
-# packages taken from snapshot.debian.org at the same instant as all-hand and agos-sandbox (deb_pin.sh), and nothing
-# a generated tool does not need (pip is removed: tools are pure stdlib, run as `python -I -`).
+# Why: app/toolsmith.py ran python:3.12-slim as is, so its Debian packages (31 blocking findings on run 49734423088)
+# were in a runtime path. Since the owner decision of 2026-12-18 DEFAULT_IMAGE is this image: the same interpreter on
+# the same base digest, with the Debian packages taken from snapshot.debian.org at the same instant as all-hand and
+# agos-sandbox (deb_pin.sh), and nothing a generated tool does not need (pip is removed: tools are pure stdlib, run
+# as `python -I -`).
 #
-# NOT the production default yet: switching DEFAULT_IMAGE needs this image published by digest and the owner's
-# approval (docs/security/TOOLSMITH_RUNTIME.md). Built from the repository root (context "."), scanned as a built
-# image (security/scan-targets.json), and tested by tests/test_toolsmith_runtime.py with the toolsmith's own flags.
+# The host builds it (docs/security/TOOLSMITH_RUNTIME.md); the toolsmith runs it with --pull never. Built from the
+# repository root (context "."), scanned as a built image (security/scan-targets.json), and tested by
+# tests/test_toolsmith_runtime.py with the toolsmith's own flags.
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 COPY --chmod=0755 sandbox_worker/deb_pin.sh /usr/local/sbin/deb_pin
 RUN deb_pin sources trixie 20261215T210359Z \

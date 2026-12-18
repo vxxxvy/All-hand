@@ -89,8 +89,9 @@ workflow service, a restore script, compose, an integration test, a Markdown com
 continuation line, an undeclared Dockerfile; a final image not scanned, not bound to its digest, with blocking
 findings, clean only by an exception, without SBOM, or still containing the affected package; a `direct` role).
 
-Today `python:3.12-slim` is run directly (`app/toolsmith.py:53`, `.github/workflows/ci.yml` `docker pull`), and
-`alpine:3.22` too (`tests/integration/offsite_roundtrip.sh`): both stay counted whatever their final images show.
+Since the owner decision of 2026-12-18 the Python base is no longer run directly: `app/toolsmith.py` runs the built
+`agos-toolsmith` (`--pull never`) and CI builds it instead of pulling the base, so the base is judged by rules (a)-(c).
+Any new direct use makes it counted again (`tests/test_base_policy.py::test_real_repo_python_slim_is_now_build_only`).
 
 ## 4. Exceptions (time-bound, human-approved, one finding on one image)
 

@@ -101,9 +101,9 @@ jobs:
             hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6 server -dev
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health >/dev/null && break; sleep 1; done
           curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"2.2.2"'
-      # the toolsmith's real isolation container (app/toolsmith.py AGOS_TOOLSMITH_IMAGE default): without the image
-      # tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped in every CI run (TOOL_AUDIT T-8)
-      - run: docker pull -q python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+      # the toolsmith's real isolation container (app/toolsmith.py DEFAULT_IMAGE agos-toolsmith, run with --pull never):
+      # without the image tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped (TOOL_AUDIT T-8)
+      - run: docker build -q -t agos-toolsmith -f toolsmith_runtime/Dockerfile .
       - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200
@@ -142,10 +142,9 @@ jobs:
           AGOS_BROWSER_IMAGE: agos-browser
       - run: docker build -t agos-sandbox sandbox_worker
 
-  # agos-toolsmith (toolsmith_runtime/Dockerfile, docs/security/TOOLSMITH_RUNTIME.md): the snapshot-pinned image
-  # proposed to replace python:3.12-slim in app/toolsmith.py. Built here and tested with the toolsmith's own docker
-  # flags against the image run today (same interpreter, ABI, imports; network none, limits, timeout, cleanup).
-  # It is NOT the production default: DEFAULT_IMAGE is unchanged until the owner approves the switch.
+  # agos-toolsmith (toolsmith_runtime/Dockerfile, docs/security/TOOLSMITH_RUNTIME.md): app/toolsmith.py DEFAULT_IMAGE
+  # since the owner decision of 2026-12-18. Built here and tested with the toolsmith's own docker flags against the
+  # base digest's recorded interpreter facts (same CPython bytes, ABI, imports; network none, limits, timeout, cleanup).
   toolsmith-runtime:
     runs-on: ubuntu-latest
     permissions:
@@ -156,7 +155,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
-      - run: docker pull -q python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
       - name: build agos-toolsmith (context = repository root)
         run: |
           set -euo pipefail
@@ -168,7 +166,7 @@ jobs:
           AGOS_TOOLSMITH_RUNTIME_IMAGE: agos-toolsmith
           AGOS_REQUIRE_TOOLSMITH_RUNTIME: "1"
         run: pytest -q -rs tests/test_toolsmith_runtime.py
-      - name: the toolsmith's existing real-isolation test, on agos-toolsmith instead of python:3.12-slim
+      - name: the toolsmith's existing real-isolation test, on its default image agos-toolsmith
         env:
           AGOS_TOOLSMITH_IMAGE: agos-toolsmith
           AGOS_REQUIRE_DOCKER_IT: "1"

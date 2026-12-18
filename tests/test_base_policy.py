@@ -215,13 +215,16 @@ def test_non_base_targets_are_always_counted(tmp_path):
 
 
 # ------------------------------------------------------------------ the real repository
-def test_real_repo_python_slim_is_run_directly_and_stays_counted():
-    """python:3.12-slim is the toolsmith's DEFAULT_IMAGE (app/toolsmith.py): it can never be a build-only base."""
+def test_real_repo_python_slim_is_now_build_only():
+    """Owner decision 2026-12-18: app/toolsmith.py runs agos-toolsmith, CI builds it instead of pulling the base, so
+    the Python base is used only on FROM lines. Any new direct use (code, test, workflow, doc command) makes it
+    counted again: bp.usage finds it and this test fails, in front of the reviewer."""
     data = ii.load_targets(ROOT)
-    py = next(t for t in data["registry_images"] if t["ref"].startswith("python:3.12-slim@"))
+    py = next(t for t in data["registry_images"] if t["ref"].startswith("python:"))
+    assert py["roles"] == ["base"]
     use = bp.usage(ROOT, py["ref"], data)
-    assert any(d.startswith("app/toolsmith.py:") for d in use["direct"]), use["direct"]
-    assert any(d.startswith(".github/workflows/ci.yml:") for d in use["direct"])
+    assert use["direct"] == [], use["direct"]
+    assert sorted(use["dockerfiles"]) == ["Dockerfile", "sandbox_worker/Dockerfile", "toolsmith_runtime/Dockerfile"]
 
 
 def test_real_repo_direct_images_are_never_classified_as_base():

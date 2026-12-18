@@ -21,7 +21,7 @@ def stages():
 
 def test_gawk_is_built_from_the_verified_release_in_a_separate_stage():
     build, final = stages()
-    assert build.startswith("python:3.12-slim@sha256:") and " AS gawk\n" in build.split("\n", 1)[0] + "\n"
+    assert build.startswith("python:") and "@sha256:" in build.split(" ", 1)[0] and " AS gawk\n" in build.split("\n", 1)[0] + "\n"
     assert build.split(" ", 1)[0] == final.split("\n", 1)[0]               # same base digest in both stages
     assert "ARG GAWK_VERSION=5.4.2\n" in build and f"ARG GAWK_SHA256={GAWK_SHA256}\n" in build
     assert "https://ftp.gnu.org/gnu/gawk/gawk-{v}.tar.xz" in build and "if got != want" in build

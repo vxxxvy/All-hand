@@ -142,12 +142,12 @@ def test_removing_a_target_still_used_fails(repo):
 
 def test_removing_a_base_target_because_a_derived_image_was_updated_fails(repo):
     data = _targets(repo)
-    py = next(t for t in data["registry_images"] if t["ref"].startswith("python:3.12-slim"))
+    py = next(t for t in data["registry_images"] if t["ref"].startswith("python:"))
     data["registry_images"].remove(py)
     _write_targets(repo, data)
     errors = ii.check(repo)
-    assert any(e.startswith("missing: python:3.12-slim") for e in errors)
-    assert any("FROM python:3.12-slim" in e and "not a digest-pinned scan target" in e for e in errors)
+    assert any(e.startswith(f"missing: {py['ref']}") for e in errors)
+    assert any(f"FROM {py['ref']}" in e and "not a digest-pinned scan target" in e for e in errors)
 
 
 def test_changed_digest_in_a_consumer_fails(repo):
