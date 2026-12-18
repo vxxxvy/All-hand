@@ -42,6 +42,22 @@ RUN_PREFIX = "f4rc"  # 4 + 8 hex = a 12-char run id this script owns; never an i
 BAD_KEY = "not-a-key"
 
 
+def _checked(url: str) -> str:
+    """The destination check of app/egress.py when this build has it (#579: substrate hosts only, https, no URL
+    credentials); otherwise the URL as given. Staging app URLs need their host in INFRA_EGRESS_HOSTS there."""
+    try:
+        from app import egress  # noqa: PLC0415
+    except ImportError:
+        return url
+    return egress.check_infra(url)
+
+
+def _http(method: str, url: str, **kw):
+    """The script's only HTTP request site."""
+    import httpx  # noqa: PLC0415
+    return httpx.request(method, _checked(url), timeout=kw.pop("timeout", 15), **kw)
+
+
 def _git_head() -> str:
     try:
         return subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -53,14 +69,11 @@ def _git_head() -> str:
 # ------------------------------------------------------------------ steps (child processes)
 
 async def _counts(run_id: str) -> dict:
-    import httpx  # noqa: PLC0415
     from app import store  # noqa: PLC0415
     out = {}
-    async with httpx.AsyncClient(timeout=15) as c:
-        for k, flt in (("probe_rows", f"like.{store.PROBE_PREFIX}*"), ("receipt_run_rows", f"eq.{run_id}")):
-            r = await c.get(f"{store.URL}/rest/v1/{store.TABLE}", headers=store._h(),
-                            params={"id": flt, "select": "id"})
-            out[k] = len(r.json()) if r.status_code == 200 else f"http_{r.status_code}"
+    for k, flt in (("probe_rows", f"like.{store.PROBE_PREFIX}*"), ("receipt_run_rows", f"eq.{run_id}")):
+        r = _http("GET", f"{store.URL}/rest/v1/{store.TABLE}", headers=store._h(), params={"id": flt, "select": "id"})
+        out[k] = len(r.json()) if r.status_code == 200 else f"http_{r.status_code}"
     return {"pass": all(isinstance(v, int) for v in out.values()), **out}
 
 
@@ -72,20 +85,18 @@ async def _ready() -> dict:
 
 
 async def _stale_writer(run_id: str) -> dict:
-    import httpx  # noqa: PLC0415
     from app import store  # noqa: PLC0415
     run = {"id": run_id, "goal": "f4 staging receipt", "status": "running", "result": "", "agents_spawned": 0,
            "owner": "f4-staging-receipt", "created_at": time.time(), "heartbeat_at": time.time(), "marker": "A1"}
     store.begin_writer(run_id)
     first = await store.save(run)
     # another writer (another instance) writes the row next: rev 1 -> 2, its own marker
-    async with httpx.AsyncClient(timeout=15) as c:
-        g = await c.get(f"{store.URL}/rest/v1/{store.TABLE}", headers=store._h(),
-                        params={"id": f"eq.{run_id}", "select": "data"})
-        data = (g.json() or [{}])[0].get("data") or {}
-        other = {**data, "rev": 2, "marker": "B2"}
-        p = await c.patch(f"{store.URL}/rest/v1/{store.TABLE}", headers={**store._h(), "Prefer": "return=minimal"},
-                          params={"id": f"eq.{run_id}", "data->>rev": "eq.1"}, json={"data": other})
+    g = _http("GET", f"{store.URL}/rest/v1/{store.TABLE}", headers=store._h(),
+              params={"id": f"eq.{run_id}", "select": "data"})
+    data = (g.json() or [{}])[0].get("data") or {}
+    other = {**data, "rev": 2, "marker": "B2"}
+    p = _http("PATCH", f"{store.URL}/rest/v1/{store.TABLE}", headers={**store._h(), "Prefer": "return=minimal"},
+              params={"id": f"eq.{run_id}", "data->>rev": "eq.1"}, json={"data": other})
     second = await store.save({**run, "marker": "A2", "heartbeat_at": time.time()})
     stored = await store.load(run_id) or {}
     res = {"first_save": first, "rev_after_first": data.get("rev"), "other_writer_http": p.status_code,
@@ -153,7 +164,7 @@ def _run_child(step: str, run_id: str, env_over: dict | None = None) -> dict:
 def _get(url: str) -> int | str:
     import httpx  # noqa: PLC0415
     try:
-        return httpx.get(url.rstrip("/") + "/ready", timeout=20).status_code
+        return _http("GET", url.rstrip("/") + "/ready", timeout=20).status_code
     except httpx.HTTPError as e:
         return type(e).__name__
 
@@ -178,7 +189,7 @@ def drive(a) -> dict:
     import httpx  # noqa: PLC0415
     h = {"apikey": key, "Authorization": f"Bearer {key}"}
     try:
-        d = httpx.delete(f"{url.rstrip('/')}/rest/v1/runs", headers=h, params={"id": f"eq.{run_id}"}, timeout=15)
+        d = _http("DELETE", f"{url.rstrip('/')}/rest/v1/runs", headers=h, params={"id": f"eq.{run_id}"})
         s["cleanup"] = {"http": d.status_code, "pass": d.status_code < 300}
     except httpx.HTTPError as e:
         s["cleanup"] = {"error": type(e).__name__, "pass": False}
