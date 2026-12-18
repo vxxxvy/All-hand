@@ -1,8 +1,10 @@
-# Toolsmith runtime image (agos-toolsmith): proposal, not in production
+# Toolsmith runtime image (agos-toolsmith)
 
-Status: **PROPOSED**. `app/toolsmith.py` `DEFAULT_IMAGE` is unchanged and still runs
-`python:3.12-slim@sha256:5b5fe805…` directly (`app/toolsmith.py:53`). Switching it is an owner decision
-(OWNER_DECISIONS 2026-12-16, D2), taken only after reviewing the CI evidence of this image.
+Status: **DEFAULT in code, not verified in production**. Owner decision 2026-12-18: `app/toolsmith.py`
+`DEFAULT_IMAGE = "agos-toolsmith"`, subject to the runtime compatibility tests below, and `DOCKER_FLAGS` gains
+`--pull never` (a missing image fails closed; nothing named `agos-toolsmith` is ever fetched from a registry).
+Before: `python:3.12-slim@sha256:5b5fe805…` was run as is. No deployed host has been shown to build or run the new
+image yet (no production/staging receipt): that stays UNVERIFIED.
 
 ## Why
 
@@ -30,7 +32,7 @@ use, through `toolsmith.docker_cmd()`.
 
 | Check | How |
 |---|---|
-| Python 3.12 and ABI | interpreter sha256, `sys.version`, `SOABI`, `MULTIARCH`, cache tag and libc equal to the image run today; 19 C extensions load in both |
+| Python 3.12 and ABI | interpreter sha256, `sys.version`, `SOABI`, `MULTIARCH`, cache tag and libc equal to `BASE_FACTS`, recorded from the base digest's own amd64 rootfs (the base is no longer run in CI); 19 C extensions load |
 | deps | every `ALLOWED_IMPORTS` module imports; the toolsmith's real runner passes a tool and its tests; pip absent |
 | network | no route (`1.1.1.1:53` refused), no DNS, only `lo` |
 | limits | cgroup `memory.max` 256 MiB, `memory.swap.max` 0, `pids.max` 64, `cpu.max` 1 CPU; 400 MB allocation OOM-killed (137); thread creation stops below 64; 20 MB in /tmp fails (16m) |
@@ -39,11 +41,16 @@ use, through `toolsmith.docker_cmd()`.
 
 The existing `tests/test_operational_toolsmith.py::test_real_docker_isolation` also runs on `agos-toolsmith`.
 
-## What switching would need (owner)
+## Operating the switch (host side)
 
-1. Publish `agos-toolsmith` to a registry and pin `DEFAULT_IMAGE` to that `@sha256:` digest (a local image id is
-   not reproducible across hosts), with that registry ref added as a scan target.
-2. Approval of the switch after reviewing the runs above. Until then this file's status stays PROPOSED.
+1. Each host that enables docker isolation (`AGOS_TOOLSMITH_DOCKER=1`) builds the image from the deployed commit:
+   `docker build -t agos-toolsmith -f toolsmith_runtime/Dockerfile .` (base pinned by digest, Debian packages by
+   snapshot, `deb_pin require` fails the build on any other version). Without it, generated tools fail to run
+   (`--pull never`), they never fall back to the base image.
+2. Residual: a local tag is not a registry digest, so the bytes on a host are proven only by that host's build log
+   and `docker image inspect` ID. Publishing to a registry and pinning by digest stays a separate owner decision
+   (infrastructure). The CI scan covers the image built from the same recipe (`supply-chain`, built image
+   `agos-toolsmith`).
 
 ## Finding fixed on the way (isolation cleanup, independent of the image)
 

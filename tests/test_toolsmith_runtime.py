@@ -1,9 +1,9 @@
-"""agos-toolsmith (toolsmith_runtime/Dockerfile): the snapshot-pinned isolation image proposed to replace running
-python:3.12-slim directly (app/toolsmith.py DEFAULT_IMAGE). docs/security/TOOLSMITH_RUNTIME.md.
+"""agos-toolsmith (toolsmith_runtime/Dockerfile): app/toolsmith.py DEFAULT_IMAGE since the owner decision of
+2026-12-18 (it replaced running its Python base image directly). docs/security/TOOLSMITH_RUNTIME.md.
 
 Static checks always run. The container checks need the built image: CI job ``toolsmith-runtime`` builds it as
-``agos-toolsmith``, pulls the current DEFAULT_IMAGE, and sets AGOS_REQUIRE_TOOLSMITH_RUNTIME=1 so a missing image or
-Docker fails instead of skipping. Every container check goes through app/toolsmith.py's own command line
+``agos-toolsmith`` and sets AGOS_REQUIRE_TOOLSMITH_RUNTIME=1 so a missing image or Docker fails instead of skipping.
+The base digest is NOT run: its interpreter facts are recorded below (BASE_FACTS) and the image must reproduce them. Every container check goes through app/toolsmith.py's own command line
 (``docker_cmd()`` / ``_run_docker``): the same isolation flags the toolsmith uses, only the image differs.
 """
 import asyncio
@@ -22,16 +22,26 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "toolsmith_runtime" / "Dockerfile"
 IMAGE = os.environ.get("AGOS_TOOLSMITH_RUNTIME_IMAGE", "agos-toolsmith")
 REQUIRED = os.environ.get("AGOS_REQUIRE_TOOLSMITH_RUNTIME") == "1"
-BASE = toolsmith.DEFAULT_IMAGE
+BASE = re.findall(r"^FROM\s+(\S+)", DOCKERFILE.read_text(), re.M)[0]
+# ABI_PROBE run on BASE itself (its linux/amd64 rootfs, digest 5b5fe805..., 2026-12-18): the facts the
+# toolsmith ran on before the switch. A base bump must re-record them in a reviewed change.
+BASE_FACTS = {"version": "3.12.16 (main, Nov 24 2026, 05:00:06) [GCC 14.2.0]", "info": [3, 12, 16],
+              "cache_tag": "cpython-312", "soabi": "cpython-312-x86_64-linux-gnu", "multiarch": "x86_64-linux-gnu",
+              "libc": ["glibc", "2.41"],
+              "exe_sha256": "0e6475dfda68a9b2d93501449fc47593ca169010e8f4881577b97463fd0c1263"}
+BASE_EXTS = ("_ssl", "_hashlib", "_decimal", "_json", "zlib", "_ctypes", "_sqlite3", "_uuid", "_bz2", "_lzma",
+             "_struct", "_datetime", "_statistics", "unicodedata", "_csv", "_heapq", "_bisect", "_random", "math")
 
 
-# ------------------------------------------------------------------ static: what is built, and what is NOT switched
-def test_production_default_is_not_switched():
-    """This PR proposes the image; it does not change what production runs (owner decision 2026-12-16). The PR that
-    switches DEFAULT_IMAGE must change this test, in front of the owner."""
+# ------------------------------------------------------------------ static: what is built and what runs
+def test_production_default_is_agos_toolsmith():
+    """Owner decision 2026-12-18: the toolsmith runs agos-toolsmith, never the base directly, never pulled."""
+    assert toolsmith.DEFAULT_IMAGE == "agos-toolsmith"
+    assert BASE.startswith("python:3.12") and BASE.endswith(
+        "@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016")  # the digest BASE_FACTS describe
     data = json.loads((ROOT / "security" / "scan-targets.json").read_text())
-    py = [t["ref"] for t in data["registry_images"] if t["ref"].startswith("python:3.12-slim@sha256:")]
-    assert py == [BASE]
+    py = [t for t in data["registry_images"] if t["ref"].startswith("python:")]
+    assert [t["ref"] for t in py] == [BASE] and py[0]["roles"] == ["base"]
 
 
 def test_dockerfile_same_base_digest_and_snapshot_as_all_hand():
@@ -50,7 +60,7 @@ def test_image_is_a_scan_target():
     b = next(b for b in data["built_images"] if b["name"] == "agos-toolsmith")
     assert (b["context"], b["dockerfile"]) == (".", "toolsmith_runtime/Dockerfile")
     py = next(t for t in data["registry_images"] if t["ref"] == BASE)
-    assert "toolsmith_runtime/Dockerfile" in py["consumers"] and "direct" in py["roles"]  # base stays scanned
+    assert "toolsmith_runtime/Dockerfile" in py["consumers"]  # the base stays a scan target (role base)
 
 
 # ------------------------------------------------------------------ container checks
@@ -98,16 +108,14 @@ print("OUT " + json.dumps({
 
 
 @needs_image
-def test_python_312_and_abi_identical_to_the_image_run_today(monkeypatch):
-    """Same interpreter bytes, same ABI tags, every C extension still loads against the snapshot's libraries."""
+def test_python_312_and_abi_identical_to_the_base_run_before(monkeypatch):
+    """Same interpreter bytes, same ABI tags as the base the toolsmith ran before the switch, every C extension still
+    loads against the snapshot's libraries."""
     new = _json(_run(IMAGE, ABI_PROBE, monkeypatch))
-    old = _json(_run(BASE, ABI_PROBE, monkeypatch))
     assert new["info"][:2] == [3, 12] and new["cache_tag"] == "cpython-312"
-    for k in ("version", "info", "cache_tag", "soabi", "multiarch", "libc", "exe_sha256"):
-        assert new[k] == old[k], (k, new[k], old[k])
-    assert new["libc"][0] == "glibc"
-    assert set(new["exts"].values()) == {"ok"}, new["exts"]
-    assert new["exts"] == old["exts"]
+    for k, v in BASE_FACTS.items():
+        assert new[k] == v, (k, new[k], v)
+    assert new["exts"] == {m: "ok" for m in BASE_EXTS}, new["exts"]
     assert "3.5.10" in new["openssl"], new["openssl"]  # the snapshot's OpenSSL (deb_pin require), not the base's
 
 

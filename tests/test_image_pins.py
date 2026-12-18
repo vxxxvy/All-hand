@@ -1,6 +1,6 @@
 """Every external container image AGOS builds from or runs is pinned by digest.
 
-A tag (`python:3.12-slim`, `latest`) is a pointer the registry can move: the same recipe can then build or run
+A tag (`python:<version>-slim`, `latest`) is a pointer the registry can move: the same recipe can then build or run
 different bytes on different days, and no SBOM, scan or receipt describes what actually ran. The environment directive
 (docs/environment/ENVIRONMENT_DESIGN.md §2.4) requires `@sha256:` everywhere. This test reads the recipes themselves,
 deterministically and offline, so a regression fails CI instead of being caught by review.
@@ -60,7 +60,7 @@ def _loose_in_workflow_line(line: str):
 
 
 def test_the_workflow_check_is_not_vacuous():
-    assert _loose_in_workflow_line("      - run: docker pull -q python:3.12-slim") == ["python:3.12-slim"]
+    assert _loose_in_workflow_line("      - run: docker pull -q python:3.13") == ["python:3.13"]
     assert _loose_in_workflow_line("            hashicorp/vault:1.21 server -dev") == ["hashicorp/vault:1.21"]
     assert _loose_in_workflow_line("  docker run --rm ghcr.io/org/tool:v1 x") == ["ghcr.io/org/tool:v1"]
     assert _loose_in_workflow_line("            hashicorp/vault@sha256:" + "a" * 64 + " server -dev") == []
@@ -75,16 +75,23 @@ def test_every_image_ci_pulls_or_runs_is_pinned_by_digest():
     assert loose == [], "images in CI without @sha256 digest:\n" + "\n".join(loose)
 
 
-def test_the_toolsmith_isolation_image_is_pinned_and_matches_the_ci_pull():
-    assert DIGEST.search(toolsmith.DEFAULT_IMAGE), toolsmith.DEFAULT_IMAGE
+def test_the_toolsmith_isolation_image_is_built_from_a_pinned_recipe_and_never_pulled():
+    """Owner decision 2026-12-18: DEFAULT_IMAGE is agos-toolsmith, a local image built from toolsmith_runtime/Dockerfile
+    (base pinned by digest, packages by snapshot). `--pull never`: a missing image fails, a registry is never asked."""
+    assert toolsmith.DEFAULT_IMAGE == "agos-toolsmith"
+    flags = list(toolsmith.DOCKER_FLAGS)
+    assert flags[flags.index("--pull") + 1] == "never"
+    assert toolsmith.docker_cmd()[:2] == ["docker", "run"] and "never" in toolsmith.docker_cmd()
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-    assert f"docker pull -q {toolsmith.DEFAULT_IMAGE}" in ci, "CI must pull exactly the image the toolsmith runs"
+    assert "docker build -q -t agos-toolsmith -f toolsmith_runtime/Dockerfile ." in ci, "CI must build what runs"
+    assert all(DIGEST.search(i) for i in _from_images(ROOT / "toolsmith_runtime" / "Dockerfile"))
 
 
 def test_the_python_base_is_the_same_digest_everywhere():
-    """One Python base, one digest: the app, the sandbox and the toolsmith container must not drift apart."""
-    bases = {img for p in (ROOT / "Dockerfile", ROOT / "sandbox_worker" / "Dockerfile") for img in _from_images(p)}
-    assert bases == {toolsmith.DEFAULT_IMAGE}, bases
+    """One Python base, one digest: the app, the sandbox and the toolsmith image must not drift apart."""
+    bases = {img for p in (ROOT / "Dockerfile", ROOT / "sandbox_worker" / "Dockerfile",
+                           ROOT / "toolsmith_runtime" / "Dockerfile") for img in _from_images(p)}
+    assert len(bases) == 1 and next(iter(bases)).startswith("python:3.12") and DIGEST.search(next(iter(bases))), bases
 
 
 def test_image_defaults_in_shell_scripts_are_pinned_by_digest():
