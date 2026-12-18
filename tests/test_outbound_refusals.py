@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import imaplib
+import pathlib
+import sys
+import threading
 import smtplib
 import socket
 import subprocess
@@ -20,6 +23,34 @@ from gateway_helper import admitted, run_as
 from app import accounts, admin, anchor, browser_sessions, egress, key_authority, llm, mail_otp, mcp_client, \
     providers, store, telegram, tools, whatsapp
 from app.research import specialized
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+# review #579 H1-a: COVERS is bound by behaviour, not by name. Every test in this file runs under a profiler that
+# records which AGOS functions were really entered (file + qualified name); test_covers_are_behavioural (last in
+# this file) then requires each COVERS target to have been entered by the tests that claim to cover it.
+ENTERED: dict[str, set[tuple[str, str]]] = {}
+
+
+@pytest.fixture(autouse=True)
+def _entered(request):
+    seen: set[tuple[str, str]] = set()
+    app_dir = str(_ROOT / "app")
+
+    def prof(frame, event, arg):
+        if event == "call":
+            fn = frame.f_code.co_filename
+            if fn.startswith(app_dir):
+                seen.add((pathlib.Path(fn).relative_to(_ROOT).as_posix(), frame.f_code.co_qualname))
+    old, old_t = sys.getprofile(), threading.getprofile()
+    sys.setprofile(prof)
+    threading.setprofile(prof)
+    try:
+        yield
+    finally:
+        sys.setprofile(old)
+        threading.setprofile(old_t)
+        ENTERED.setdefault(request.node.originalname, set()).update(seen)
+
 
 WRONG = "web_search"  # a real, admitted-elsewhere builtin: admission is per tool, not "any gateway"
 
@@ -379,3 +410,26 @@ COVERS = {
     **{f"app/research/specialized.py::{n}": ["test_net_leaves_refused"] for n in
        ("arxiv", "crossref", "github_repos", "open_access", "openalex", "searxng")},
 }
+
+
+def test_covers_are_behavioural(request):
+    """H1-a: each gated choke point in COVERS was really ENTERED (profiler, not source text) by every test that
+    claims to cover it; those tests assert the refusal and an empty recorder themselves. Must stay last in the file."""
+    missing_runs = sorted({t for ts in COVERS.values() for t in ts if t not in ENTERED})
+    if missing_runs:
+        if request.config.option.keyword or request.config.option.markexpr:
+            pytest.skip(f"partial run (-k/-m): covering tests not run: {missing_runs}")
+        pytest.fail(f"covering tests did not run in this session: {missing_runs}")
+    bad = []
+    for target, tests in COVERS.items():
+        rel, q = target.split("::", 1)
+        for t in tests:
+            if (rel, q) not in ENTERED[t]:
+                bad.append(f"{t} never entered {target}")
+    assert not bad, bad
+
+
+def test_profiler_detects_a_test_that_never_calls_its_target():
+    """Control for H1-a: a test that only NAMES a site (the old text binding accepted it) is not counted."""
+    seen = ENTERED.get("test_covers_are_behavioural", set())
+    assert ("app/telegram.py", "call") not in seen

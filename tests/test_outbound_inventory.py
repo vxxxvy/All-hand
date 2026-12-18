@@ -47,7 +47,7 @@ CLASS_KINDS = {
     # the factory (app/egress.py) and the two sync Vault calls, whose URL is wrapped in egress.check_infra(...)
     "infra_backend": {INFRA, "factory", "httpx.AsyncClient", "httpx.request", "httpx.post"},
     "model_egress": {"httpx.AsyncClient"},
-    "internal_worker": {"httpx.AsyncClient"},
+    "internal_worker": {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"},  # UDS transport to the local sandbox
     "worker_service": {"socket.getaddrinfo", "*.goto", "playwright.async_api.async_playwright",
                        "asyncio.create_subprocess_exec"},
 }
@@ -93,8 +93,8 @@ PINNED = {
     # internal_worker: AGOS's own workers, destination only from the server's environment / fixed socket URL
     "app/browser_sessions.py::_worker": ("internal_worker", {"httpx.AsyncClient"}, {"url.rstrip('/') + path"}),
     "app/monitor.py::_browser": ("internal_worker", {"httpx.AsyncClient"}, {"url.rstrip('/') + '/health'"}),
-    "app/sandbox.py::call": ("internal_worker", {"httpx.AsyncClient"}, {"'http://sandbox' + path"}),
-    "app/sandbox.py::status": ("internal_worker", {"httpx.AsyncClient"}, {"'http://sandbox/health'"}),
+    "app/sandbox.py::call": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox' + path"}),
+    "app/sandbox.py::status": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox/health'"}),
     # local_process / dns_validation / offline_cli
     "app/research/documents.py::_run_worker": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
     "app/sandbox.py::mock_sandbox.handler": ("local_process", {"subprocess.run"}, set()),
@@ -214,8 +214,9 @@ def test_every_gated_site_is_proven_behind_the_gateway(inv, ix):
 
 
 def test_every_gated_choke_point_has_a_behavioural_refusal_test(inv, ix):
-    """H1 (a): each gated site whose proof is its own guard (or the guarded factory it uses) is exercised by a
-    refusal test in tests/test_outbound_refusals.py, and that test really names it."""
+    """H1 (a): each gated site whose proof is its own guard (or the guarded factory it uses) is listed in COVERS with
+    an existing refusal test. That the test really CALLS the site is proven behaviourally (profiler) by
+    tests/test_outbound_refusals.py::test_covers_are_behavioural, not by the name check kept here as a cheap lint."""
     src = {n: inspect.getsource(getattr(refusals, n)) for n in dir(refusals) if n.startswith("test_")}
     missing = []
     for k, e in inv["sites"].items():
@@ -256,6 +257,59 @@ def test_only_the_registry_opens_an_admission(ix):
                 if any("gateway_helper" in (x or "") for x in names):
                     bad.append(f"{rel}:{n.lineno} imports the test helper")
     assert not bad, bad
+
+
+ADMISSIONS = {"app.tool_contract.GATEWAY", "app.tool_contract.ENTRY", "app.tool_contract.RUN"}
+ADMISSION_OWNERS = {"app/tool_contract.py", "app/tool_registry.py"}
+
+
+def admission_misuse(ix) -> list[str]:
+    """review L1: outside tool_contract / tool_registry an admission variable may only be READ in place
+    (`<GATEWAY|ENTRY|RUN>.get()`). Binding it to another name (`G = tool_contract.GATEWAY`), passing it as an
+    argument, storing it, or calling anything else on it is refused, so an alias cannot hide a `.set`."""
+    bad = []
+    for rel, m in ix.mods.items():
+        if rel in ADMISSION_OWNERS:
+            continue
+        parents = {}
+        for n in ast.walk(m.tree):
+            for ch in ast.iter_child_nodes(n):
+                parents[id(ch)] = n
+        for n in ast.walk(m.tree):
+            if not isinstance(n, (ast.Name, ast.Attribute)) or m.dotted(n) not in ADMISSIONS:
+                continue
+            p = parents.get(id(n))
+            if isinstance(n, ast.Name) and isinstance(p, ast.Attribute) and p.value is n and \
+                    m.dotted(p) in ADMISSIONS:
+                continue  # `tool_contract` in `tool_contract.GATEWAY`: the Attribute node is checked instead
+            gp = parents.get(id(p)) if p is not None else None
+            if isinstance(p, ast.Attribute) and p.value is n and p.attr == "get" and isinstance(gp, ast.Call) \
+                    and gp.func is p and not gp.args and not gp.keywords:
+                continue
+            bad.append(f"{rel}:{n.lineno} {ast.unparse(p) if p is not None else ast.unparse(n)}")
+    return bad
+
+
+def test_admissions_are_only_read_in_place(ix):
+    assert not admission_misuse(ix), admission_misuse(ix)
+
+
+@pytest.mark.parametrize("src", [
+    "from app import tool_contract\nG = tool_contract.GATEWAY\ndef f():\n    G.set('credential_probe_read')\n",
+    "from app.tool_contract import GATEWAY as G\ndef f():\n    G.set('x')\n",
+    "from app import tool_contract\ndef f(h):\n    h(tool_contract.RUN)\n",
+    "from app import tool_contract\ndef f():\n    return tool_contract.ENTRY\n",
+    "from app import tool_contract\ndef f():\n    tool_contract.GATEWAY.set('x')\n",
+    "from app import tool_contract\ndef f():\n    getattr(tool_contract.GATEWAY, 'se' + 't')('x')\n",
+])
+def test_admission_aliases_are_refused(src):
+    assert admission_misuse(scan.Index({"app/zz_l1.py": src}))
+
+
+def test_admission_read_in_place_is_allowed():
+    src = "from app import tool_contract\nfrom app.tool_contract import RUN\ndef f():\n" \
+          "    return tool_contract.GATEWAY.get() == 'x' and RUN.get()\n"
+    assert not admission_misuse(scan.Index({"app/zz_l1.py": src}))
 
 
 def test_model_calls_pass_model_destination(ix):
@@ -330,6 +384,25 @@ EVASIONS = {
     "ctypes": "import ctypes\n",
     "by_reference": "import imaplib\ndef f(h, x=None):\n    factory = x or imaplib.IMAP4_SSL\n    return factory(h)\n",
     "client_param": "import httpx\nasync def f(c: httpx.AsyncClient, u):\n    return await c.get(u)\n",
+    # review #579 round 2, H3 (each one reproduced by the reviewer as undetected at 5370384e)
+    "dunder_dict": "import httpx\ndef f(u):\n    return httpx.__dict__['post'](u)\n",
+    "sys_modules": "import sys\ndef f(u):\n    return sys.modules['httpx'].post(u)\n",
+    "sys_modules_get": "import sys\ndef f(u):\n    return sys.modules.get('httpx').post(u)\n",
+    "sys_modules_dynamic": "import sys\ndef f(n, u):\n    return sys.modules[n].post(u)\n",
+    "httpcore": "import httpcore\ndef f(u):\n    return httpcore.request('GET', u)\n",
+    "httpx_transport": "import httpx\nasync def f(r):\n    return await httpx.AsyncHTTPTransport().handle_async_request(r)\n",
+    "foreign_client": "from app import llm\nasync def f(cfg, u):\n    return await llm.LLM(cfg)._client.post(u)\n",
+    "asyncio_subprocess_alias": "import asyncio.subprocess as asp\nasync def f():\n"
+                                "    await asp.create_subprocess_exec('curl', 'https://x.example')\n",
+    "anyio": "import anyio\nasync def f(h):\n    await anyio.connect_tcp(h, 443)\n",
+    "xmlrpc": "import xmlrpc.client\ndef f(u):\n    return xmlrpc.client.ServerProxy(u).ping()\n",
+    "vars_module": "import httpx\ndef f(u):\n    return vars(httpx)['post'](u)\n",
+    "globals_literal": "import httpx\ndef f(u):\n    return globals()['httpx'].post(u)\n",
+    "globals_dynamic": "import httpx\ndef f(n, u):\n    return globals()[n].post(u)\n",
+    "webbrowser": "import webbrowser\ndef f(u):\n    webbrowser.open(u)\n",
+    "multiprocessing": "import multiprocessing\ndef f(t):\n    multiprocessing.Process(target=t).start()\n",
+    "runpy": "import runpy\ndef f(m):\n    runpy.run_module(m)\n",
+    "socketserver": "import socketserver\ndef f(h):\n    socketserver.TCPServer((h, 0), None)\n",
 }
 
 
@@ -360,12 +433,47 @@ COUNTERFEITS = {
                     "    if tool_contract.GATEWAY.get() != 'x':\n        return True\n    return httpx.post(url)\n",
     "other_contextvar": "import httpx\nimport contextvars\nGATEWAY = contextvars.ContextVar('g')\ndef f(url):\n"
                         "    if GATEWAY.get() != 'x':\n        raise RuntimeError\n    return httpx.post(url)\n",
+    # review #579 round 2, H1: the three counterfeits the reviewer proved end to end, plus close variants
+    "inverted_none": "import httpx\nfrom app import tool_contract\ndef f(url):\n"
+                     "    if tool_contract.GATEWAY.get() not in (None, ''):\n        raise RuntimeError\n"
+                     "    return httpx.post(url)\n",
+    "inverted_none_ne": "import httpx\nfrom app import tool_contract\ndef f(url):\n"
+                        "    if tool_contract.GATEWAY.get() != None:\n        raise RuntimeError\n"
+                        "    return httpx.post(url)\n",
+    "inverted_empty": "import httpx\nfrom app import tool_contract\ndef f(url):\n"
+                      "    if tool_contract.GATEWAY.get() != '':\n        raise RuntimeError\n    return httpx.post(url)\n",
+    "self_compare": "import httpx\nfrom app import tool_contract\ndef f(url):\n"
+                    "    if tool_contract.GATEWAY.get() != tool_contract.GATEWAY.get():\n        raise RuntimeError\n"
+                    "    return httpx.post(url)\n",
+    "call_in_body": "import httpx\nfrom app import tool_contract\ndef f(url):\n"
+                    "    if tool_contract.GATEWAY.get() != 'x':\n        return httpx.post(url)\n"
+                    "    return httpx.post(url)\n",
+    "call_in_raise": "import httpx\nfrom app import tool_contract\ndef f(url):\n"
+                     "    if tool_contract.GATEWAY.get() != 'x':\n        raise RuntimeError(httpx.post(url))\n"
+                     "    return httpx.post(url)\n",
+    "site_helper_in_body": "import httpx\nfrom app import tool_contract\ndef _send(url):\n    return httpx.post(url)\n"
+                           "def f(url):\n    if tool_contract.GATEWAY.get() != 'x':\n        _send(url)\n"
+                           "        raise RuntimeError\n    return httpx.post(url)\n",
+    "verb_on_unknown_in_body": "import httpx\nfrom app import tool_contract\ndef f(url, c):\n"
+                               "    if tool_contract.GATEWAY.get() != 'x':\n        c.post(url)\n"
+                               "        raise RuntimeError\n    return httpx.post(url)\n",
+    "parameter_rhs": "import httpx\nfrom app import tool_contract\ndef f(url, name):\n"
+                     "    if tool_contract.GATEWAY.get() != name:\n        raise RuntimeError\n    return httpx.post(url)\n",
+    "mutable_constant": "import httpx\nfrom app import tool_contract\nT = 'x'\ndef g():\n    global T\n    T = None\n"
+                        "def f(url):\n    if tool_contract.GATEWAY.get() != T:\n        raise RuntimeError\n"
+                        "    return httpx.post(url)\n",
+    "empty_collection": "import httpx\nfrom app import tool_contract\nTOOLS = ()\ndef f(url):\n"
+                        "    if tool_contract.GATEWAY.get() not in TOOLS:\n        raise RuntimeError\n"
+                        "    return httpx.post(url)\n",
+    "raising_guard_with_param": "import httpx\nfrom app import approvals\ndef f(url, kind):\n"
+                                "    approvals.require_gateway(kind)\n    return httpx.post(url)\n",
 }
 
 
 @pytest.mark.parametrize("name", sorted(COUNTERFEITS))
 def test_counterfeit_guards_fail_the_proof(name):
-    ix = scan.Index({"app/zz_h1.py": COUNTERFEITS[name], "app/mcp_client.py": "def _admitted(cfg, ops):\n    return True\n"})
+    ix = scan.Index({"app/zz_h1.py": COUNTERFEITS[name], "app/mcp_client.py": "def _admitted(cfg, ops):\n    return True\n",
+                     "app/approvals.py": "def require_gateway(kind):\n    pass\n"})
     assert "app/zz_h1.py::f" in ix.sites
     assert not ix.guard_proof("app/zz_h1.py::f", GUARDS), name
 
@@ -374,6 +482,24 @@ def test_a_real_guard_passes_the_proof():
     """Control for the counterfeits: the accepted shape is accepted."""
     src = ("import httpx\nfrom app import tool_contract\ndef f(url):\n    \"\"\"doc\"\"\"\n"
            "    if tool_contract.GATEWAY.get() not in ('a', 'b'):\n        raise RuntimeError\n    return httpx.post(url)\n")
+    assert scan.Index({"app/zz_ok.py": src}).guard_proof("app/zz_ok.py::f", GUARDS)
+
+
+@pytest.mark.parametrize("op,rhs", [("!=", "'a'"), ("not in", "('a', 'b')"), ("!=", "T"), ("not in", "TS"),
+                                     ("!=", "other.T"), ("not in", "other.TS")])
+def test_constant_tool_names_pass_the_proof(op, rhs):
+    """Controls for H1: a literal, a fixed tuple, and module constants (also another module's) are accepted."""
+    src = ("import httpx\nfrom app import tool_contract, other\nT = 'a'\nTS = ('a', T)\ndef f(url):\n"
+           f"    if tool_contract.GATEWAY.get() {op} {rhs}:\n        raise RuntimeError\n    return httpx.post(url)\n")
+    ix = scan.Index({"app/zz_ok.py": src, "app/other.py": "T = 'b'\nTS = (T, 'c')\n"})
+    assert ix.guard_proof("app/zz_ok.py::f", GUARDS), rhs
+
+
+def test_audited_refusal_body_passes_the_proof():
+    """Control: a guard body may record the refusal through local helpers that cannot reach the network."""
+    src = ("import httpx\nfrom app import tool_contract\nT = 'a'\ndef _audit(x):\n    return dict(x=x)\n"
+           "def f(url):\n    if tool_contract.GATEWAY.get() != T:\n        _audit(url)\n        return 'refused'\n"
+           "    return httpx.post(url)\n")
     assert scan.Index({"app/zz_ok.py": src}).guard_proof("app/zz_ok.py::f", GUARDS)
 
 

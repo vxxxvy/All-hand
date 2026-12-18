@@ -31,17 +31,24 @@ PRIMS_EXACT = {
     "asyncio.open_unix_connection", "asyncio.start_server", "asyncio.start_unix_server",
     "os.system", "os.popen", "os.fork", "os.forkpty",
     "playwright.async_api.async_playwright", "playwright.sync_api.sync_playwright",
+    # review H3: httpx transports send by themselves (handle_request / handle_async_request)
+    "httpx.HTTPTransport", "httpx.AsyncHTTPTransport",
 } | {f"httpx.{a}" for a in _HTTPX}
 PRIMS_PREFIX = ("imaplib.", "smtplib.", "poplib.", "ftplib.", "telnetlib.", "http.client.", "urllib.request.",
                 "urllib3.", "requests.", "aiohttp.", "websockets.", "pty.", "paramiko.", "pycurl.", "os.exec",
-                "os.spawn", "os.posix_spawn")
+                "os.spawn", "os.posix_spawn",
+                # review H3: further network / process primitives
+                "httpcore.", "anyio.connect_", "anyio.open_process", "anyio.run_process", "anyio.create_tcp",
+                "anyio.create_udp", "anyio.create_unix", "xmlrpc.client.", "socketserver.", "webbrowser.",
+                "multiprocessing.", "runpy.", "asyncio.subprocess.create_subprocess_")
 CLIENT_CTORS = {"httpx.AsyncClient", "httpx.Client"}
 HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream", "send"}
 METHOD_PRIMS = {"create_connection", "create_datagram_endpoint", "create_unix_connection", "subprocess_exec",
                 "subprocess_shell", "sock_connect", "open_connection", "getaddrinfo", "goto"}
 NET_MODULES = ("httpx", "imaplib", "smtplib", "poplib", "ftplib", "telnetlib", "http", "urllib", "urllib3",
                "requests", "aiohttp", "websockets", "socket", "subprocess", "pty", "paramiko", "pycurl", "os",
-               "asyncio", "playwright")
+               "asyncio", "playwright", "httpcore", "anyio", "xmlrpc", "socketserver", "webbrowser",
+               "multiprocessing", "runpy")
 GATE_VARS = {"app.tool_contract.GATEWAY", "app.tool_contract.RUN"}
 
 
@@ -220,6 +227,9 @@ class Index:
                         v = _violation(m, n)
                         if v:
                             self.violations.setdefault(key, set()).add(v)
+                    v = node_violation(m, n)
+                    if v:
+                        self.violations.setdefault(key, set()).add(v)
                     if isinstance(n, (ast.Import, ast.ImportFrom)):
                         names = [a.name for a in n.names] + ([n.module] if isinstance(n, ast.ImportFrom) and
                                                              n.module else [])
@@ -264,24 +274,145 @@ class Index:
 
     # guard proof
 
-    def is_gate_compare(self, m: Module, t) -> bool:
+    def is_gate_compare(self, m: Module, t, pinned_guard: bool = False) -> bool:
         if isinstance(t, ast.BoolOp) and isinstance(t.op, ast.Or):
-            return any(self.is_gate_compare(m, v) for v in t.values)
-        return (isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], (ast.NotEq, ast.NotIn))
-                and isinstance(t.left, ast.Call) and not t.left.args and isinstance(t.left.func, ast.Attribute)
-                and t.left.func.attr == "get" and m.dotted(t.left.func.value) in GATE_VARS)
+            return any(self.is_gate_compare(m, v, pinned_guard) for v in t.values)
+        if not (isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], (ast.NotEq, ast.NotIn))
+                and isinstance(t.left, ast.Call) and not t.left.args and not t.left.keywords
+                and isinstance(t.left.func, ast.Attribute) and t.left.func.attr == "get"
+                and m.dotted(t.left.func.value) in GATE_VARS):
+            return False
+        # review H1: the right side must be a fixed tool name (or a fixed collection of them), never None / "",
+        # a call (e.g. the gate itself: `!= GATEWAY.get()`), a parameter or anything else the caller controls.
+        rhs = t.comparators[0]
+        if pinned_guard and isinstance(rhs, ast.Name):
+            # a pinned guard function (GUARDS, code-owner reviewed) compares with its own variable, e.g.
+            # require_gateway's `tool = GATEWAY_TOOLS.get(kind)`; its call sites pass constants (guard_stmt)
+            return True
+        if isinstance(t.ops[0], ast.NotEq):
+            return self.tool_name(m, rhs)
+        return self.tool_names(m, rhs)
+
+    def _const_value(self, m: Module, e, depth=0):
+        """The module-level constant a Name / dotted attribute is bound to (one plain assignment), else None."""
+        if depth > 4:
+            return None
+        if isinstance(e, (ast.Constant, ast.Tuple, ast.List, ast.Set)):
+            return e
+        d = m.dotted(e) if isinstance(e, (ast.Name, ast.Attribute)) else None
+        if isinstance(e, ast.Name) and not d:
+            d = f"{m.name}.{e.id}"
+        if not d:
+            return None
+        modname, _, attr = d.rpartition(".")
+        tm = self.by_name.get(modname)
+        if tm is None:
+            return None
+        found = []
+        for s in tm.tree.body:
+            if isinstance(s, ast.Assign):
+                for tg in s.targets:
+                    if isinstance(tg, ast.Name) and tg.id == attr:
+                        found.append(s.value)
+                    elif isinstance(tg, ast.Tuple) and isinstance(s.value, ast.Tuple) and \
+                            len(tg.elts) == len(s.value.elts):
+                        found += [v for n, v in zip(tg.elts, s.value.elts) if isinstance(n, ast.Name) and n.id == attr]
+            elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id == attr and s.value:
+                found.append(s.value)
+        # rebinding anywhere in the module (global stmt, augmented assignment) disqualifies the constant
+        rebound = any(isinstance(n, ast.Global) and attr in n.names for n in ast.walk(tm.tree)) or \
+            any(isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == attr
+                for n in ast.walk(tm.tree))
+        if len(found) != 1 or rebound:
+            return None
+        v = found[0]
+        return v if isinstance(v, (ast.Constant, ast.Tuple, ast.List, ast.Set)) else \
+            self._const_value(tm, v, depth + 1)
+
+    def tool_name(self, m: Module, e) -> bool:
+        v = self._const_value(m, e)
+        return isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value.strip() != ""
+
+    def tool_names(self, m: Module, e) -> bool:
+        v = self._const_value(m, e)
+        if not isinstance(v, (ast.Tuple, ast.List, ast.Set)) or not v.elts:
+            return False
+        mm = m if v is e else None
+        # elements are resolved in the module that holds the collection
+        owner = mm or self._owner_of(m, e)
+        return owner is not None and all(self.tool_name(owner, x) for x in v.elts)
+
+    def _owner_of(self, m: Module, e):
+        d = m.dotted(e) if isinstance(e, (ast.Name, ast.Attribute)) else None
+        if isinstance(e, ast.Name) and not d:
+            return m
+        return self.by_name.get(d.rpartition(".")[0]) if d else None
+
+    def reaching(self) -> set[str]:
+        """Units that hold a site or (transitively) call a unit that does."""
+        if getattr(self, "_reaching", None) is None:
+            out = set(self.sites)
+            edges = {k: {t for t, _n in self.calls_in(k)} for k, _ in self._unit_items()}
+            changed = True
+            while changed:
+                changed = False
+                for k, ts in edges.items():
+                    if k not in out and ts & out:
+                        out.add(k)
+                        changed = True
+            self._reaching = out
+        return self._reaching
+
+    def _call_is_inert(self, m: Module, n: ast.Call, cls) -> bool:
+        """A call allowed inside a guard body: not a primitive, not a factory, not a unit that reaches a site, not a
+        verb / primitive method on an object the scan cannot resolve, not reflective."""
+        if self.call_kind(m, n) or _violation(m, n):
+            return False
+        t = self.resolve_unit(m, n.func, cls)
+        if t is not None:
+            return t not in self.factories and t not in self.reaching()
+        if isinstance(n.func, ast.Attribute) and n.func.attr in HTTP_VERBS | METHOD_PRIMS | {"connect", "send",
+                                                                                           "sendall", "urlopen"}:
+            return False
+        d = m.dotted(n.func) if isinstance(n.func, (ast.Name, ast.Attribute)) else None
+        if d and d.split(".")[0] in _SEND_MODULES_TOP:
+            return False
+        return isinstance(n.func, (ast.Name, ast.Attribute))
+
+    def _exit_is_clean(self, m: Module, s, cls=None) -> bool:
+        """review H1: the guard body exits (raise / return) and nothing in it can reach the network: no primitive,
+        factory, unit that reaches a site, verb on an unresolvable object, await, lambda or nested def; the exit
+        is never `return True`."""
+        last = s.body[-1]
+        if isinstance(last, ast.Return) and isinstance(last.value, ast.Constant) and last.value.value is True:
+            return False
+        for st in s.body:
+            for n in [st, *ast.walk(st)]:
+                if isinstance(n, (ast.Await, ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                  ast.AsyncWith, ast.AsyncFor)):
+                    return False
+                if isinstance(n, ast.Call) and not self._call_is_inert(m, n, cls):
+                    return False
+                if isinstance(n, (ast.Attribute, ast.Name)) and prim_kind(m.dotted(n)):
+                    return False
+                if node_violation(m, n):
+                    return False
+        return isinstance(last, (ast.Raise, ast.Return))
 
     def guard_stmt(self, m: Module, s, guards: dict) -> bool:
-        if isinstance(s, ast.If) and s.body and isinstance(s.body[-1], (ast.Raise, ast.Return)) and not (
-                isinstance(s.body[-1], ast.Return) and isinstance(s.body[-1].value, ast.Constant)
-                and s.body[-1].value.value is True):
+        if isinstance(s, ast.If) and s.body and isinstance(s.body[-1], (ast.Raise, ast.Return)) and \
+                self._exit_is_clean(m, s):
             t = s.test
             if self.is_gate_compare(m, t):
                 return True
             if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and isinstance(t.operand, ast.Call):
                 return guards.get(self.resolve_unit(m, t.operand.func)) == "bool"
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
-            return guards.get(self.resolve_unit(m, s.value.func)) == "raise"
+            # review H1: a raising guard call proves admission for a fixed tool / kind only (a literal or a module
+            # constant), never for a value the caller passes in
+            c = s.value
+            return guards.get(self.resolve_unit(m, c.func)) == "raise" and not c.keywords and \
+                len(c.args) == 1 and self.tool_name(m, c.args[0])
         return False
 
     def guard_proof(self, key: str, guards: dict) -> bool:
@@ -303,7 +434,8 @@ class Index:
         """A raising guard: a gate comparison whose body raises, and no return before it."""
         m, u = self.unit(key)
         for s in u.body:
-            if isinstance(s, ast.If) and self.is_gate_compare(m, s.test) and isinstance(s.body[-1], ast.Raise):
+            if isinstance(s, ast.If) and self.is_gate_compare(m, s.test, pinned_guard=True) and \
+                    isinstance(s.body[-1], ast.Raise) and self._exit_is_clean(m, s):
                 return not any(isinstance(n, ast.Return) and n.lineno < s.lineno for n in ast.walk(u))
         return False
 
@@ -377,8 +509,59 @@ def _violation(m: Module, call: ast.Call) -> str | None:
     d = m.dotted(f) or ""
     if d.startswith("importlib.") and not d.startswith("importlib.util.find_spec"):
         return d
-    if isinstance(f, ast.Name) and f.id in ("getattr", "setattr") and call.args:
+    if isinstance(f, ast.Name) and f.id in ("getattr", "setattr", "vars") and call.args:
         target = m.dotted(call.args[0]) or ""
         if target.split(".")[0] in NET_MODULES:
             return f"{f.id}({target})"
+    return None
+
+
+def _net_alias(m: Module, name: str) -> bool:
+    return m.aliases.get(name, "").split(".")[0] in NET_MODULES
+
+
+# modules whose mere import makes a dynamic globals()/vars() lookup suspicious (pure helpers such as urllib.parse,
+# os.path or asyncio's event loop API are excluded; a literal key naming any network alias is always refused)
+_SEND_MODULES_TOP = {"httpx", "httpcore", "socket", "subprocess", "requests", "aiohttp", "urllib3", "imaplib", "smtplib",
+                     "poplib", "ftplib", "telnetlib", "websockets", "paramiko", "pycurl", "anyio", "xmlrpc",
+                     "socketserver", "webbrowser", "multiprocessing", "runpy", "pty", "playwright"}
+_SEND_MODULES = ("httpx", "httpcore", "socket", "subprocess", "requests", "aiohttp", "urllib3", "urllib.request",
+                 "http.client", "imaplib", "smtplib", "poplib", "ftplib", "telnetlib", "websockets", "paramiko",
+                 "pycurl", "anyio", "xmlrpc", "socketserver", "webbrowser", "multiprocessing", "runpy", "pty",
+                 "playwright")
+
+
+def _imports_sender(m: Module) -> bool:
+    return any(v == x or v.startswith(x + ".") for v in m.aliases.values() for x in _SEND_MODULES)
+
+
+def node_violation(m: Module, n) -> str | None:
+    """review H3: reflective access that hides a network module from the scan."""
+    # httpx.__dict__[...] / socket.__dict__ ...
+    if isinstance(n, ast.Attribute) and n.attr == "__dict__":
+        d = m.dotted(n.value) or ""
+        if d.split(".")[0] in NET_MODULES:
+            return f"__dict__({d})"
+    if isinstance(n, ast.Subscript) and isinstance(getattr(n, "ctx", None), ast.Load):
+        base = m.dotted(n.value) if isinstance(n.value, (ast.Name, ast.Attribute)) else None
+        key = n.slice.value if isinstance(n.slice, ast.Constant) else None
+        # sys.modules["httpx"], sys.modules[name]
+        if base == "sys.modules":
+            if not isinstance(key, str) or key.split(".")[0] in NET_MODULES:
+                return f"sys.modules[{ast.unparse(n.slice)}]"
+        # globals()["httpx"] / vars()[name] in a module that imports a network module
+        if isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name) and \
+                n.value.func.id in ("globals", "vars", "locals") and not n.value.args:
+            if (isinstance(key, str) and _net_alias(m, key)) or (
+                    not isinstance(key, str) and _imports_sender(m)):
+                return f"{n.value.func.id}()[{ast.unparse(n.slice)}]"
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and \
+            (m.dotted(n.func.value) or "") == "sys.modules":
+        key = n.args[0].value if n.args and isinstance(n.args[0], ast.Constant) else None
+        if not isinstance(key, str) or key.split(".")[0] in NET_MODULES:
+            return f"sys.modules.get({ast.unparse(n.args[0]) if n.args else ''})"
+    # another module's pinned client: only app/llm.py may touch LLM._client
+    if isinstance(n, ast.Attribute) and n.attr == "_client" and m.rel != "app/llm.py":
+        if not (isinstance(n.value, ast.Name) and n.value.id in ("self", "cls")):
+            return f"_client({ast.unparse(n.value)})"
     return None

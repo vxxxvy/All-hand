@@ -27,3 +27,25 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Known gap (open):** the ruleset has no required status checks, so a green CI run is not
   enforced by GitHub. Changing that needs a separate owner decision.
 - **Verify:** `gh api repos/vxxxvy/All-hand/rulesets/29704624` and `.github/CODEOWNERS` on main.
+
+## D9: Pollinations keyless model provider stays default-on (2026-12-18)
+
+- **Decided by:** repository owner, in the executive-agent handover of 2026-12-18 ("Pollinations default-on is
+  explicitly accepted by the owner, including the risk of the external connection. Do not send secrets,
+  credentials or sensitive memory to external services."). Recorded by the executor account `reeveero-tech`;
+  the reviewer should confirm the wording with the owner before approving.
+- **What stays:** `FREE_LLM_ENABLED` defaults to `"1"`, `FREE_BASE` defaults to
+  `https://text.pollinations.ai/openai`, and `text.pollinations.ai` stays in `MODEL_HOSTS`
+  (`app/llm.py:27-28,252`, `app/providers.py:127,152`).
+- **Risk accepted by the owner:** task context, tool results, memory excerpts and documents sent in a prompt
+  reach a keyless third-party service with no data-processing agreement. `model_destination` restricts only the
+  destination, not the content.
+- **Conditions that still apply (not waived):**
+  - no secrets or credentials: every message is passed through `vault.redact` before any provider request
+    (`app/llm.py`, `LLM.chat`);
+  - no sensitive memory: not yet enforced per provider. Open item: a content filter that drops
+    `sensitive`-classified memory and owner-channel data from prompts sent to the `free` provider, with a
+    deterministic test. Until it exists, this condition rests on the callers.
+- **How to reverse:** set `FREE_LLM_ENABLED=0` in the deployment (no code change), or change the default in code
+  through a reviewed PR.
+- **Verify:** `grep -n FREE_LLM_ENABLED app/llm.py app/providers.py`; this entry.
