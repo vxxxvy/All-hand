@@ -202,10 +202,28 @@ def test_built_image_without_dockerfile_fails(repo):
 
 def test_base_role_must_match_a_dockerfile(repo):
     data = _targets(repo)
-    vault = next(t for t in data["registry_images"] if t["ref"].startswith("hashicorp/vault"))
-    vault["roles"] = ["base"]
+    sftp = next(t for t in data["registry_images"] if t["ref"].startswith("atmoz/sftp"))
+    sftp["roles"] = ["base"]
     _write_targets(repo, data)
-    assert any(e.startswith("roles: hashicorp/vault") for e in ii.check(repo))
+    assert any(e.startswith("roles: atmoz/sftp") for e in ii.check(repo))
+
+
+def _exceptions():
+    p = ROOT / "security" / "vuln-exceptions.json"
+    raw = json.loads(p.read_text()) if p.exists() else []
+    return raw.get("exceptions", []) if isinstance(raw, dict) else raw
+
+
+def test_ci_runs_no_official_vault_image_and_v1_stays_scanned():
+    """Owner decision 2026-12-18: CI's Vault is agos-vault-v2; agos-vault-v1 is NOT dropped from the scan."""
+    data = _targets(ROOT)
+    assert not any(t["ref"].startswith("hashicorp/vault") for t in data["registry_images"])
+    names = {b["name"] for b in data["built_images"]}
+    assert {"agos-vault-v2", "agos-vault-v1"} <= names
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "agos-vault-v2 server -dev" in ci.split("\n  toolsmith-runtime:")[0]  # the test job's key authority
+    assert "vault_functional.sh agos-vault-v1 V1" in ci
+    assert not any(e.get("target", "").startswith("agos-vault-v1") for e in _exceptions())
 
 
 def test_multistage_internal_stage_is_not_an_image():

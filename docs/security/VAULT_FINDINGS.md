@@ -5,7 +5,8 @@ as active; Go findings stay blockers until upstream ships fixes.
 
 ## 1. What the repository runs
 
-`hashicorp/vault` is used only by the `test` job in `.github/workflows/ci.yml`. It runs as a throwaway dev-mode Transit
+Since the owner decision of 2026-12-18 no CI step runs `hashicorp/vault` (CI uses `agos-vault-v2`,
+[VAULT_V2.md](VAULT_V2.md)); this file records why. Until then `hashicorp/vault` was used only by the `test` job. It runs as a throwaway dev-mode Transit
 server on loopback for `tests/test_key_authority.py` (ADR-0001). It is not a production image: production key
 authority is an owner decision.
 

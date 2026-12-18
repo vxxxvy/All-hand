@@ -69,16 +69,6 @@
       "why": "base and pgvector build stage of agos-pgvector (PostgreSQL 17 + pgvector v1.0.0 built from source, gosu rebuilt with Go 1.27.5, busybox floor); the offsite round-trip database"
     },
     {
-      "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",
-      "roles": [
-        "direct"
-      ],
-      "consumers": [
-        ".github/workflows/ci.yml"
-      ],
-      "why": "CI-only sandbox KMS (dev mode) for the key-authority tests"
-    },
-    {
       "ref": "pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb",
       "roles": [
         "direct"
