@@ -79,8 +79,11 @@ for k in database dbsetting extension schema role member relation index constrai
   log "## $k: $(grep -c "^$k	" "$DIR/manifest_$WANT.tsv") in backup, $(grep -c "^$k	" "$W/after.tsv") restored"
 done
 log "## rows total: $(awk -F'\t' '$1=="rows"{s+=$3} END{print s+0}' "$DIR/manifest_$WANT.tsv") in backup, $(awk -F'\t' '$1=="rows"{s+=$3} END{print s+0}' "$W/after.tsv") restored"
-if ! diff "$DIR/manifest_$WANT.tsv" "$W/after.tsv" > "$W/diff"; then
-  head -n 20 "$W/diff" | sed 's/^/  /' >> "$R"; finish FAILED "manifest differs ($(grep -c '^[<>]' "$W/diff") lines)"
+# unified format on purpose: GNU diff and BusyBox diff (agos-offsite, Alpine) print the same thing for -u, while
+# BusyBox has no "normal" format (its default is unified, so counting "<"/">" lines reported 0). Differing facts =
+# the -/+ lines after the two file headers.
+if ! diff -u "$DIR/manifest_$WANT.tsv" "$W/after.tsv" > "$W/diff"; then
+  head -n 20 "$W/diff" | sed 's/^/  /' >> "$R"; finish FAILED "manifest differs ($(sed 1,2d "$W/diff" | grep -c '^[-+]') lines)"
 fi
 log "## manifest: identical ($(wc -l < "$W/after.tsv") facts)"
 finish OK

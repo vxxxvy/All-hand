@@ -27,10 +27,10 @@
       "why": "base of agos-browser"
     },
     {
-      "ref": "postgres:17-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
-      "roles": ["base"],
-      "consumers": ["deploy/pgvector/Dockerfile"],
-      "why": "base and pgvector build stage of agos-pgvector (PostgreSQL 17 + pgvector v1.0.0 built from source, gosu rebuilt with Go 1.27.5, busybox floor); the offsite round-trip database and the restore drill"
+      "ref": "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
+      "roles": ["base", "direct"],
+      "consumers": [".github/workflows/offsite-backup.yml", "deploy/pgvector/Dockerfile", "tests/integration/offsite_roundtrip.sh", "tests/integration/pg_collation_parity.sh"],
+      "why": "the documented production db image (deploy/BACKUPS.md); base of agos-pgvector (owner decision 2026-12-18, option 1: Debian/glibc with collation identical to production; glibc/locales held at the production version, gosu rebuilt with Go 1.27.5, perl removed, shadow fix); run as is by the cross-image round trips and the collation parity check (workflow offsite-backup records its digest)"
     },
     {
       "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",

@@ -51,8 +51,13 @@ cd /opt/agos-project
 sudo bash app-src/deploy/restore-check.sh                 # latest set in backups/db
 sudo bash app-src/deploy/restore-check.sh backups/db 20261201T051348Z
 ```
-It builds `agos-pgvector` from `deploy/pgvector/Dockerfile` (PostgreSQL 17.12 on Alpine 3.25 + pgvector v1.0.0, the
-version in the db image above; `RESTORE_IMAGE=` overrides) and starts it empty with **no network**, checks every sha256, applies the roles,
+It builds `agos-pgvector` from `deploy/pgvector/Dockerfile`: FROM the db image above, pinned
+`pgvector/pgvector:pg17@sha256:5b07d56d…` (Debian 13, glibc/locales 2.41-12+deb13u5, PostgreSQL 17.12, pgvector
+v1.0.0), with gosu rebuilt, perl removed and the shadow fix; glibc, the locale data and the compiled locale archive
+are held at the production bytes, so text sorts exactly as in production (owner decision 2026-12-18, option 1: the
+earlier Alpine/musl build sorted differently and the per-table row hashes did not match). `RESTORE_IMAGE=` overrides.
+The parity is checked on every CI run by `tests/integration/pg_collation_parity.sh` and by the round trip in both
+directions (production image -> agos-pgvector and back). It starts the image empty with **no network**, checks every sha256, applies the roles,
 runs `pg_restore --create --exit-on-error`, recomputes the manifest on the copy and `diff`s it with the set's own.
 Receipt: `receipts/restore_<set>_<UTC>.txt` (it names the image and its ID) and its `.sha256`; exit 0 only on `RESULT OK`. The container is removed.
 Tested in CI by `tests/test_backup_restore_postgres.py` (good set, set without roles, flipped byte, existing target

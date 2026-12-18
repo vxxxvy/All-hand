@@ -9,8 +9,9 @@
 # Touches only: one container named agos-restore-check-<pid> (removed on exit) and the receipts directory.
 # The backup directory is mounted read-only. No secret is printed (the manifest holds counts and hashes).
 #
-# Database image: agos-pgvector, built here from deploy/pgvector/Dockerfile (pinned postgres:17-alpine3.25 digest,
-# checksummed pgvector v1.0.0 + gosu sources; docker caches it after the first build, which needs network).
+# Database image: agos-pgvector, built here from deploy/pgvector/Dockerfile FROM the documented db image itself
+# (pinned digest; Debian/glibc, so collation equals production; gosu rebuilt from checksummed source; docker caches it
+# after the first build, which needs network).
 # pgvector v1.0.0 = the version in the documented db image pgvector/pgvector:pg17 (deploy/BACKUPS.md), so the
 # manifest's extversion matches. Setting RESTORE_IMAGE to another ref overrides it (the operator's explicit choice, e.g. the db image
 # itself if production runs another pgvector version: a version mismatch fails the drill, by design).
