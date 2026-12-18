@@ -42,11 +42,17 @@ RUN dir=$(go mod download -json "github.com/rclone/rclone@${SRC_RCLONE_TAG}" | s
  && go version -m /out/rclone | grep -E "^[[:space:]]+path[[:space:]]+github.com/rclone/rclone$" \
  && /out/rclone version | head -n 1 | grep -Fx "rclone ${SRC_RCLONE_TAG}"
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # The test sandbox cannot reach https package mirrors through its proxy; apk verifies package signatures either way.
 ARG APK_REPO_SCHEME=https
 RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/apk/repositories; fi \
  && apk add --no-cache postgresql17-client ca-certificates tzdata \
+ && if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^http://#https://#' /etc/apk/repositories; fi
+# Alpine 3.25's base digest still ships busybox 1.38.0-r9 (CVE-2026-38753 and later busybox CVEs, fixed by
+# 1.38.0-r13 in v3.25/main). A versioned apk add upgrades in place and fails the build if the fix is unavailable.
+RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/apk/repositories; fi \
+ && apk add --no-cache 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
+ && for p in busybox busybox-binsh ssl_client; do apk info -e "$p>=1.38.0-r13" > /dev/null || exit 1; done \
  && if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^http://#https://#' /etc/apk/repositories; fi
 COPY --from=age /out/age /out/age-keygen /usr/local/bin/
 COPY --from=rclone /out/rclone /usr/local/bin/

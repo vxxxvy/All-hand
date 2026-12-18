@@ -15,10 +15,10 @@
       "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied"
     },
     {
-      "ref": "alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
-      "roles": ["base", "direct"],
-      "consumers": ["deploy/offsite/Dockerfile", "tests/integration/offsite_roundtrip.sh"],
-      "why": "base of agos-offsite; run directly by the offsite-backup integration test"
+      "ref": "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
+      "roles": ["base"],
+      "consumers": ["deploy/offsite/Dockerfile"],
+      "why": "base of agos-offsite (busybox >= 1.38.0-r13 floor in its final stage)"
     },
     {
       "ref": "mcr.microsoft.com/playwright/python:v1.49.1-noble@sha256:42e251ec3238672c931be6c3565ff279690ae072c3e22058128d0412494f6866",
@@ -45,7 +45,7 @@
       "why": "S3 endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan (BASELINE 5.1)"
     },
     {
-      "ref": "atmoz/sftp:alpine@sha256:a4d5c4c5d7e43148f42ff049af68258f6b0a9dadacccd279bc6ef66de5ab680d",
+      "ref": "atmoz/sftp:alpine@sha256:ae60bfbc20f971533cc91149c6fb25edc0eb1410d00d6280a315871dbbcc8b8e",
       "roles": ["direct"],
       "consumers": ["tests/integration/offsite_roundtrip.sh"],
       "why": "sftp endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan"

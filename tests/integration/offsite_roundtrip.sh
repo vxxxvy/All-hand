@@ -18,10 +18,18 @@ ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
-  $DOCKER run --rm --network none -v "$W:/w" alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc rm -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  # The built agos-offsite:test image (busybox floor applied) removes the root-owned files: no separate alpine pull.
+  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
+wait_s3() {  # fail closed with the server's own output: a silent timeout here surfaced later as a CreateBucket error
+  for _ in $(seq 120); do curl -fs http://127.0.0.1:59000/minio/health/ready >/dev/null && return 0; sleep 1; done
+  echo "S3 server (Silo) not ready after 120 s on 127.0.0.1:59000" >&2
+  $DOCKER ps -a --filter "name=$P-minio" --format '{{.Names}} {{.Status}}' >&2 || true
+  $DOCKER logs --tail 50 $P-minio >&2 || true
+  exit 1
+}
 mkdir -p "$W"/{backups,state,status,config,out,vault}
 echo '{"v":1,"items":{"FAKE":"ciphertext-only-test-value"}}' > "$W/vault/vault.json"
 
@@ -87,8 +95,8 @@ $DOCKER run -d --name $P-minio --network host -e MINIO_ROOT_USER=fakeminio -e MI
 mkdir -p "$W/sftp"
 printf 'Port 52222\nListenAddress 127.0.0.1\nProtocol 2\nHostKey /etc/ssh/ssh_host_ed25519_key\nUseDNS no\nPermitRootLogin no\nX11Forwarding no\nAllowTcpForwarding no\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\nChrootDirectory %%h\nPasswordAuthentication no\n' > "$W/sftp/sshd_config"
 $DOCKER run -d --name $P-sftp --network host -v "$W/sftp/sshd_config:/etc/ssh/sshd_config:ro" \
-  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp:alpine@sha256:a4d5c4c5d7e43148f42ff049af68258f6b0a9dadacccd279bc6ef66de5ab680d agos::1001:1001:upload >/dev/null
-for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
+  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp:alpine@sha256:ae60bfbc20f971533cc91149c6fb25edc0eb1410d00d6280a315871dbbcc8b8e agos::1001:1001:upload >/dev/null
+wait_s3
 sleep 2
 
 S3ENV=(-e OFFSITE_REMOTE=offsite:agos-backups/agos -e RCLONE_CONFIG_OFFSITE_TYPE=s3 -e RCLONE_CONFIG_OFFSITE_PROVIDER=Minio
@@ -155,7 +163,7 @@ if offsite s3 "${S3ENV[@]}" -- once > "$W/n.log" 2>&1; then bad "upload succeede
 else grep -q "^FAILED .* upload:" "$W/state/s3/STATUS" && ok "network failure reported: $(cut -c1-110 "$W/state/s3/STATUS")" || bad "net: $(cat "$W/state/s3/STATUS")"; fi
 grep -q "fake-minio-secret-123" "$W/n.log" "$W/state/s3/STATUS" && bad "credential in failure log" || ok "no credential in failure output"
 $DOCKER start $P-minio >/dev/null
-for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
+wait_s3
 offsite s3 "${S3ENV[@]}" -- once > "$W/n2.log" 2>&1 && grep -q "uploaded=$TS2" "$W/state/s3/STATUS" \
   && ok "next cycle uploads after recovery" || bad "recovery: $(cat "$W/n2.log")"
 
