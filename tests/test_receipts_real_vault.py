@@ -13,6 +13,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
+import threading
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -23,6 +26,97 @@ from tests.test_receipts_integrity import _consistent, _fresh, _lines, _sys, dat
 
 pytestmark = pytest.mark.skipif(not (VAULT_ADDR and VAULT_ROOT) and os.environ.get("AGOS_REQUIRE_KMS_IT") != "1",
                                 reason="needs the sandbox Vault (AGOS_TEST_VAULT_ADDR/ROOT_TOKEN)")
+
+
+class PortOutage:
+    """A real TCP forwarder between AGOS and the sandbox Vault (review 581-LOW: no monkeypatched outage). stop()
+    closes the listening socket and every open connection, so the anchor's next request gets a real connection
+    refusal from the kernel; start() listens on the same port again."""
+
+    def __init__(self, target: str):
+        u = urlsplit(target)
+        self.target = (u.hostname, u.port or 80)
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        self.addr = f"http://127.0.0.1:{self.port}"
+        self.lsock, self.conns, self.refused_seen = None, [], 0
+
+    def start(self):
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", self.port))
+        ls.listen(16)
+        self.lsock = ls
+        threading.Thread(target=self._accept, args=(ls,), daemon=True).start()
+        return self
+
+    def _accept(self, ls):
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            try:
+                u = socket.create_connection(self.target, timeout=10)
+            except OSError:
+                c.close()
+                continue
+            self.conns += [c, u]
+            for a, b in ((c, u), (u, c)):
+                threading.Thread(target=self._pipe, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def _pipe(a, b):
+        try:
+            while True:
+                d = a.recv(65536)
+                if not d:
+                    break
+                b.sendall(d)
+        except OSError:
+            pass
+        finally:
+            for x in (a, b):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def stop(self):
+        try:
+            self.lsock.shutdown(socket.SHUT_RDWR)  # wakes the accept() thread (Linux), then the port is released
+        except OSError:
+            pass
+        self.lsock.close()
+        for c in self.conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+                c.close()
+            except OSError:
+                pass
+        self.conns = []
+
+    def down(self) -> bool:
+        try:
+            socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
+            return False
+        except ConnectionRefusedError:
+            return True
+
+
+def _broken_reason(L) -> str:
+    """Why the ledger is refused, as the ledger states it (verify() itself returns only the position)."""
+    sg = receipts.signer()
+    try:
+        head, seq, _n, pending = L._anchor(use_cache=False, repair=False, sg=sg)
+        active = [] if pending else receipts._read_chain(L.path, prev=head, seq0=seq + 1, signer=sg)
+        receipts.reconcile(L.stream, L.head_path, receipts.read_head(L.stream, L.head_path),
+                           receipts._tail(active, head, seq), repair=False)
+    except receipts.LedgerBroken as e:
+        return str(e)
+    return ""
 
 
 @pytest.fixture
@@ -74,26 +168,61 @@ def test_1_advance_then_check_follows_the_head_and_survives_a_restart(real, monk
     assert _vault_rec(kv, stream)[0] == ver  # a check reads, it does not write
 
 
-def test_2_transient_outage_during_advance_is_repaired_exactly_once(real, monkeypatch):
+def _through(fwd, monkeypatch, kv):
+    monkeypatch.setenv("AGOS_KMS_ADDR", fwd.addr)
+    kv.addr = fwd.addr
+
+
+def test_2_vault_port_closed_during_the_cas_is_repaired_exactly_once(real, monkeypatch):
+    """The anchor read succeeds, then the Vault port really closes before the check-and-set (kernel refusal, no
+    monkeypatched error): the receipt is stored, the anchor is one step behind, and the next check repairs it."""
     _, kv = real
+    fwd = PortOutage(VAULT_ADDR).start()
+    _through(fwd, monkeypatch, kv)
     seen = _spy(monkeypatch, kv)
     _sys().add("note", None, True)
     stream = _stream_of(seen)
     ver1, rec1 = _vault_rec(kv, stream)
-    real_adv = anchor.advance
+    spied = kv.cas
 
-    def down(*a):
-        raise anchor.AnchorError("anchor_unavailable")
-    monkeypatch.setattr(anchor, "advance", down)
+    def cas_after_outage(stream_, version, record):
+        fwd.stop()  # the port closes now: the CAS below meets a real connection refusal
+        assert fwd.down()
+        return spied(stream_, version, record)
+    monkeypatch.setattr(kv, "cas", cas_after_outage)
     out = _sys().add("note", None, True)  # transient (anchor_unavailable): stored, the anchor one step behind
     assert out["seq"] == 2
-    monkeypatch.setattr(anchor, "advance", real_adv)
+    monkeypatch.setattr(kv, "cas", spied)
+    fwd.start()
+    assert not fwd.down()
     assert _vault_rec(kv, stream)[1]["seq"] == rec1["seq"]  # Vault did not move
     _fresh()
     anchor.clear_cache()
     assert _sys().verify() == (True, None)  # the check repairs the single missing step on the real anchor
     ver2, rec2 = _vault_rec(kv, stream)
     assert rec2["seq"] == rec1["seq"] + 1 and ver2 == ver1 + 1
+
+
+def test_2b_vault_port_closed_for_the_whole_write_refuses_it_and_nothing_is_stored(real, monkeypatch):
+    """The port is closed before the write starts: the ledger cannot check its anchor, so the receipt is refused
+    (fail closed, ReceiptNotPersisted) and the ledger does not grow; once the port is back, writing resumes."""
+    _, kv = real
+    fwd = PortOutage(VAULT_ADDR).start()
+    _through(fwd, monkeypatch, kv)
+    _sys().add("note", None, True)
+    n = len(_lines(receipts.system_path()))
+    fwd.stop()
+    assert fwd.down()
+    _fresh()
+    anchor.clear_cache()
+    with pytest.raises(receipts.ReceiptNotPersisted, match="anchor_unavailable"):
+        _sys().add("note", None, True)
+    assert len(_lines(receipts.system_path())) == n  # nothing was appended
+    fwd.start()
+    _fresh()
+    anchor.clear_cache()
+    assert _sys().add("note", None, True)["seq"] == 2
+    assert _sys().verify() == (True, None)
 
 
 def test_3a_rollback_of_the_ledger_files_is_refused_by_the_real_anchor(real, monkeypatch, tmp_path):
@@ -110,6 +239,7 @@ def test_3a_rollback_of_the_ledger_files_is_refused_by_the_real_anchor(real, mon
     anchor.clear_cache()
     ok, why = _sys().verify()
     assert ok is False and why
+    assert "refused by the anchor: rollback" in _broken_reason(_sys())  # this refusal, not any failure
 
 
 def test_3b_a_cloned_instance_that_advances_first_makes_the_original_refuse(real, monkeypatch, tmp_path):

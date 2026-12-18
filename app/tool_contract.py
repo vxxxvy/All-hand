@@ -708,7 +708,7 @@ async def run(spec, args, runner) -> str:
                     await effects.finish(led["key"], "error", "")  # "failed": definite, nothing ran
                 except Exception:  # noqa: BLE001  stays "started": later treated as unknown (never repeats)
                     effects.STATE["errors"] += 1
-            return done("refused", f"{ERROR_MARK}: تعذّر حفظ إيصال بدء الأداة {spec.name} ({e})، فلم تُنفَّذ "
+            return done("refused", f"{ERROR_MARK}: تعذّر حفظ إيصال بدء الأداة {spec.name}، فلم تُنفَّذ "
                         "(لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipt start: {e}"[:240])
         state["started"] = True
     else:
