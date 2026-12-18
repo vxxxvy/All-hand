@@ -68,6 +68,14 @@ RUN deb_pin sources trixie 20261215T000000Z \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
         libgmp10=2:6.3.0+dfsg-3 libmpfr6=4.2.2-1 libreadline8t64=8.2-6 \
     && rm -rf /var/lib/apt/lists/*
+# perl-base 5.40.1 carries CVE-2026-151128/151129 (Module::Load; Debian: unfixed in every release, no fix to pin).
+# perl-base does not ship Module/Load.pm, nothing in this image runs perl, and no Debian package is installed after this
+# point, so the Essential package is removed instead of excepted: the CVEs then have no component to match.
+# The check fails the build if perl or perl-base's files survive.
+RUN dpkg --purge --force-remove-essential --force-depends perl-base \
+ && ! command -v perl \
+ && ! dpkg-query -W -f '${db:Status-Abbrev}' perl-base 2>/dev/null | grep -q '^ii' \
+ && ! ls /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/aarch64-linux-gnu/perl-base >/dev/null 2>&1
 # gawk, awk -> gawk, the extensions (/usr/local/lib/gawk), the awk library (/usr/local/share/awk), its helpers
 # (/usr/local/libexec/awk) and its translations. The scanner sees it through the gate's gawk component (both CPEs).
 COPY --from=gawk /out/usr/local/ /usr/local/
