@@ -6,6 +6,12 @@
 #
 # Run:  sudo bash tests/integration/offsite_roundtrip.sh   (backup files are root-owned, mode 600, like production)
 # Uses host networking (works where the docker bridge is unavailable) on ports 55432, 55433, 59000, 52222.
+#
+# Cross-image directions (owner decision 2026-12-18, collation compatibility): the database images are chosen with
+#   SRC_PG=built|prod   source server + the real deploy/db-backup.sh (pg_dump of the same image, as in compose)
+#   DST_PG=built|prod   restore target + the restore drill (deploy/restore-check.sh; with RESTORE_IMAGE set to the production ref if prod)
+# built = agos-pgvector (deploy/pgvector/Dockerfile), prod = the documented production db image (deploy/BACKUPS.md).
+# Default built/built. CI runs prod->built and built->prod as well (workflow offsite-backup).
 set -euo pipefail
 DOCKER="${DOCKER:-docker}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -13,6 +19,11 @@ W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
 MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
 PG_BUILT=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (never pulled), like agos-offsite:test
+PG_PROD="pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"   # deploy/BACKUPS.md
+pick() { case "$1" in built) echo "$PG_BUILT" ;; prod) echo "$PG_PROD" ;; *) echo "SRC_PG/DST_PG must be built or prod, got '$1'" >&2; exit 2 ;; esac; }
+SRC_PG="${SRC_PG:-built}"; DST_PG="${DST_PG:-built}"
+PG_SRC="$(pick "$SRC_PG")"; PG_DST="$(pick "$DST_PG")"
+RECEIPT_OUT="${RECEIPT_OUT:-}"   # if set, receipts + manifests are copied here (CI uploads them)
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
@@ -36,8 +47,11 @@ echo '{"v":1,"items":{"FAKE":"ciphertext-only-test-value"}}' > "$W/vault/vault.j
 echo "== build offsite and pgvector images"
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
   -t agos-offsite:test -f "$ROOT/deploy/offsite/Dockerfile" "$ROOT/deploy" >/dev/null
-$DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
-  -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
+$DOCKER build --progress=plain --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" \
+  > "${TMPDIR:-/tmp}/agos-pgvector.build.log" 2>&1 || { tail -n 80 "${TMPDIR:-/tmp}/agos-pgvector.build.log" >&2; exit 1; }
+if [ "$SRC_PG" = prod ] || [ "$DST_PG" = prod ]; then $DOCKER pull -q "$PG_PROD" >/dev/null; fi
+echo "direction: source=$SRC_PG ($PG_SRC $($DOCKER image inspect --format '{{.Id}}' "$PG_SRC"))"
+echo "direction: target=$DST_PG ($PG_DST $($DOCKER image inspect --format '{{.Id}}' "$PG_DST"))"
 
 echo "== keys (fake, test only)"
 $DOCKER run --rm --network none -v "$W/config:/c" --entrypoint sh agos-offsite:test -c \
@@ -47,9 +61,9 @@ chmod 644 "$W/config/ssh_key"
 
 echo "== source database with data (pgvector, 6 tables incl. a vector column)"
 $DOCKER run -d --name $P-src --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=agos \
-  -e PGPORT=55432 $PG_BUILT >/dev/null
+  -e PGPORT=55432 "$PG_SRC" >/dev/null
 $DOCKER run -d --name $P-dst --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=scratch \
-  -e PGPORT=55433 $PG_BUILT >/dev/null
+  -e PGPORT=55433 "$PG_DST" >/dev/null
 for port in 55432 55433; do
   for _ in $(seq 60); do $DOCKER exec $P-src pg_isready -q -h 127.0.0.1 -p $port && break; sleep 1; done
 done
@@ -82,7 +96,7 @@ run_backup() {  # the real deploy/db-backup.sh, as in production compose; one du
     -e PGPASSWORD=fakepw -e PGDATABASE=agos -e BACKUP_INTERVAL_S=3600 -e BACKUP_KEEP=14 \
     -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$ROOT/deploy/backup-manifest.sql:/script/backup-manifest.sql:ro" \
     -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
-    --entrypoint sh $PG_BUILT /script/db-backup.sh >/dev/null
+    --entrypoint sh "$PG_SRC" /script/db-backup.sh >/dev/null
   for _ in $(seq 60); do
     cur=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
     [ -n "$cur" ] && [ "$cur" != "$old" ] && break; sleep 1
@@ -193,14 +207,38 @@ mkdir -p "$W/status-off"
 $DOCKER run --rm --network host -v "$W/backups/db:/backups/db:ro" -v "$W/status-off:/status" agos-offsite:test once >/dev/null
 grep -q '^DISABLED' "$W/status-off/OFFSITE_STATUS" && ok "no OFFSITE_REMOTE -> DISABLED, nothing uploaded" || bad "disabled mode"
 
-echo "== 8. restore drill: the real deploy/restore-check.sh with its default image (agos-pgvector, built from deploy/pgvector)"
-if AGOS_DIR="$W" bash "$ROOT/deploy/restore-check.sh" "$W/backups/db" latest > "$W/rc.log" 2>&1 \
+echo "== 8. restore drill: the real deploy/restore-check.sh on the target image ($DST_PG)"
+if [ "$DST_PG" = prod ]; then RC_ENV=(env RESTORE_IMAGE="$PG_PROD"); RC_IMG="$PG_PROD"; else RC_ENV=(env -u RESTORE_IMAGE); RC_IMG=agos-pgvector:restore-check; fi
+if AGOS_DIR="$W" "${RC_ENV[@]}" bash "$ROOT/deploy/restore-check.sh" "$W/backups/db" latest > "$W/rc.log" 2>&1 \
    && grep -q '^RESULT OK$' "$W"/receipts/restore_"$TS4"_*.txt; then
   ok "restore-check.sh: $(grep -E '^## (image|server|manifest):' "$W"/receipts/restore_"$TS4"_*.txt | tr '\n' ' ')"
 else bad "restore-check.sh: $(tail -n 20 "$W/rc.log")"; fi
-grep -q '^## image: agos-pgvector:restore-check (sha256:' "$W"/receipts/restore_"$TS4"_*.txt \
+grep -qF "## image: $RC_IMG (sha256:" "$W"/receipts/restore_"$TS4"_*.txt \
   && ok "receipt names the drill image and its ID" || bad "receipt has no image ID"
 (cd "$W/receipts" && sha256sum -c restore_"$TS4"_*.txt.sha256 >/dev/null) && ok "receipt checksum verifies" || bad "receipt checksum"
+
+echo "== 9. row hashes: every table restored on the target ($DST_PG) equals the backup's manifest (source $SRC_PG)"
+# step 6 restored set $TS4 into scratch on the target server; run the unchanged deploy/backup-manifest.sql there
+$DOCKER exec -i -e PGPASSWORD=fakepw $P-dst psql -X -At -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55433 -U agos_admin -d scratch \
+  < "$ROOT/deploy/backup-manifest.sql" > "$W/dst_manifest.tsv"
+grep $'^rows\t' "$W/backups/db/manifest_$TS4.tsv" > "$W/rows_src"; grep $'^rows\t' "$W/dst_manifest.tsv" > "$W/rows_dst"
+for t in public.it_blob public.it_requests public.it_vectors; do
+  s=$(grep -F $'rows\t'"$t"$'\t' "$W/rows_src" | cut -f3,4); d=$(grep -F $'rows\t'"$t"$'\t' "$W/rows_dst" | cut -f3,4)
+  if [ -n "$s" ] && [ "$s" = "$d" ]; then ok "row hash $t: source $s = restored $d"; else bad "row hash $t: source '$s' restored '$d'"; fi
+done
+if [ -s "$W/rows_src" ] && diff -u "$W/rows_src" "$W/rows_dst" > "$W/rows.diff"; then
+  ok "row count + hash identical in all $(wc -l < "$W/rows_src") tables"
+else bad "row hashes differ: $(head -n 20 "$W/rows.diff")"; fi
+echo "== 10. restore-verify counts manifest differences with BusyBox diff (agos-offsite runs it via RESTORE_VERIFY=yes)"
+if $DOCKER run --rm --network none -v "$ROOT/tests/sh:/t:ro" --entrypoint sh agos-offsite:test \
+     /t/restore_verify_diff_count.sh /script/restore-verify.sh > "$W/rvd.log" 2>&1 \
+   && grep -q '^ALL PASS$' "$W/rvd.log" && grep -q 'diff -> /bin/busybox' "$W/rvd.log"; then
+  ok "intentional differences counted exactly under busybox diff ($(grep -c '^PASS' "$W/rvd.log") cases)"
+else bad "restore-verify diff count under busybox: $(cat "$W/rvd.log")"; fi
+
+if [ -n "$RECEIPT_OUT" ]; then
+  mkdir -p "$RECEIPT_OUT"; cp "$W"/receipts/* "$W/backups/db/manifest_$TS4.tsv" "$W/dst_manifest.tsv" "$W/rc.log" "$RECEIPT_OUT"/ 2>/dev/null || true
+fi
 
 echo "RESULT: $PASS passed, $FAILN failed"
 [ "$FAILN" -eq 0 ]
