@@ -66,7 +66,7 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 # Alpine 3.25's base digest still ships busybox 1.38.0-r9 (CVE-2026-38753 and later busybox CVEs, fixed by
 # 1.38.0-r13 in v3.25/main). A versioned apk add upgrades in place and fails the build if the fix is unavailable.
 RUN apk add --no-cache 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
- && apk version -t "$(apk info -v busybox 2>/dev/null | sed -n 's/^busybox-//p' | head -n1)" 1.38.0-r13 | grep -qE '^[>=]$'
+ && for p in busybox busybox-binsh ssl_client; do apk info -e "$p>=1.38.0-r13" > /dev/null || exit 1; done
 RUN addgroup -S -g 10001 vault && adduser -S -D -H -u 10001 -G vault -h /vault -s /sbin/nologin vault \
  && mkdir -p /vault/config /vault/data /vault/logs && chown -R vault:vault /vault
 COPY --from=build /out/vault /bin/vault

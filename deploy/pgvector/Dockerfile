@@ -42,7 +42,7 @@ ARG APK_REPO_SCHEME=https
 # busybox 1.38.0-r9 in the base (CVE-2026-38753 and later busybox CVEs) -> >=1.38.0-r13 from v3.25/main, asserted.
 RUN if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^https://#http://#' /etc/apk/repositories; fi \
  && apk add --no-cache 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
- && apk version -t "$(apk info -v busybox 2>/dev/null | sed -n 's/^busybox-//p' | head -n1)" 1.38.0-r13 | grep -qE '^[>=]$' \
+ && for p in busybox busybox-binsh ssl_client; do apk info -e "$p>=1.38.0-r13" > /dev/null || exit 1; done \
  && if [ "$APK_REPO_SCHEME" = http ]; then sed -i 's#^http://#https://#' /etc/apk/repositories; fi
 COPY --from=gosu /out/gosu /usr/local/bin/gosu
 COPY --from=pgvector /out/usr/local/ /usr/local/
