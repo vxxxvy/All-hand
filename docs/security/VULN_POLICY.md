@@ -62,8 +62,10 @@ An entry in `security/vuln-exceptions.json` waives one finding only if **all** h
 - `scope` lists the environments it applies to (`ci`, `staging`, `production`); the gate runs with `--scope`
   (default `ci`) and an exception outside that scope does not apply;
 - `reason`, `compensating_controls` and `owner` are non-empty;
-- `approved_by` is a login listed in `security/vuln-approvers.json` (today: the owner `reeveero-tech` only;
-  an automation account must never be listed), and `approval_ref` is `owner/repo#N`, the reviewed PR that added it;
+- `approved_by` is a login listed in `security/vuln-approvers.json` (today: the owner `vxxxvy` only). That file also
+  lists, under `never_approve`, the execution account `reeveero-tech` (it writes the changes, including exception
+  entries) and any automation account; the gate refuses to run if a login is in both lists (case-insensitive), so
+  the author of a change can never approve its exception. `approval_ref` is `owner/repo#N`, the reviewed PR that added it;
 - `created <= review_by <= expires`, `expires - created <= 90` days, `created <= today <= expires`, and
   `today <= review_by` (an overdue review deactivates it).
 
