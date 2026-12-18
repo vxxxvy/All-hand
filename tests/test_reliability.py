@@ -25,6 +25,14 @@ def _net_admitted():
 
 
 
+@pytest.fixture(autouse=True)
+def _model_hosts(monkeypatch):
+    """The fictitious model hosts these tests talk to (through mock transports) are on the owner's server-side list,
+    exactly as a real extra provider would be (app/llm.py model_destination)."""
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "x")
+
+
+
 class _Resp:
     def __init__(self, code, text=""):
         self.status_code, self.text = code, text

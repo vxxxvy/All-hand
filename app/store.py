@@ -11,6 +11,8 @@ import time
 
 import httpx
 
+from . import egress
+
 URL = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
 KEY = os.environ.get("SUPABASE_SERVICE_KEY") or ""
 TABLE = "runs"
@@ -36,7 +38,7 @@ async def save(run: dict) -> bool:
     row = {"id": run["id"], "goal": run["goal"], "status": run["status"], "result": run["result"],
            "data": run, "agents_spawned": run["agents_spawned"]}
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.post(f"{URL}/rest/v1/{TABLE}", headers=_h(), json=row)
         return r.status_code < 300
     except httpx.HTTPError:
@@ -47,7 +49,7 @@ async def load(run_id: str) -> dict | None:
     if not enabled():
         return None
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"id": f"eq.{run_id}", "select": "data"})
         rows = r.json() if r.status_code == 200 else []
         return rows[0]["data"] if rows else None
@@ -65,7 +67,7 @@ async def load_checked(run_id: str) -> dict | None:
     if not enabled():
         return None
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"id": f"eq.{run_id}", "select": "data"})
         if r.status_code != 200:
             raise Unreachable(f"HTTP {r.status_code}")
@@ -81,7 +83,7 @@ async def list_for_owner(owner: str, limit: int = LIST_LIMIT) -> list[dict] | No
         return []
     select = "id,goal,status,agents_spawned," + ",".join(f"{k}:data->{k}" for k in SUMMARY[4:])
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(),
                             params={"select": select, "data->>owner": f"eq.{owner}",
                                     "order": "data->created_at.desc", "limit": str(limit)})
@@ -103,7 +105,7 @@ async def list_paused(limit: int = 20, interrupted: bool = False) -> list[dict] 
         "source:data->source")
     statuses = "paused_quota,paused_provider" + (",interrupted,running" if interrupted else "")
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(),
                             params={"select": select, "status": f"in.({statuses})",
                                     "order": "data->created_at.desc", "limit": str(limit)})
@@ -135,7 +137,7 @@ async def claim_continuation(prior_id: str, new_id: str) -> bool:
                "reason": f"continued by {new_id}"})
     data = {**data, "resumed_by": new_id, "transitions": tr[-200:]}
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with egress.infra_client(timeout=15) as c:
             r = await c.patch(f"{URL}/rest/v1/{TABLE}", headers={**_h(), "Prefer": "return=representation"},
                               params={"id": f"eq.{prior_id}", "select": "id", "data->>resumed_by": "is.null"},
                               json={"data": data})
@@ -158,7 +160,7 @@ async def ping() -> bool:
     if not enabled():
         return False
     try:
-        async with httpx.AsyncClient(timeout=8) as c:
+        async with egress.infra_client(timeout=8) as c:
             r = await c.get(f"{URL}/rest/v1/{TABLE}", headers=_h(), params={"select": "id", "limit": "1"})
         return r.status_code == 200
     except httpx.HTTPError:

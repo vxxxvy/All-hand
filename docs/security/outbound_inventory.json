@@ -1,383 +1,418 @@
 {
- "schema": "agos-outbound-inventory-v1",
- "note": "Generated and checked by tests/test_outbound_inventory.py; see OUTBOUND_CALL_INVENTORY.md",
- "sites": {
-  "app/accounts.py::_probe": {
-   "class": "gated",
-   "dest": "the fixed official endpoint in accounts.VERIFIERS",
-   "reason": "Refuses unless GATEWAY == credential_probe_read (contract POLICY: an official check exists for the stored secret)."
-  },
-  "app/admin.py::_http": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API (oauth2.googleapis.com, gmail.googleapis.com, accounts.google.com)",
-   "reason": "The one Google client factory: refuses unless GATEWAY is one of admin.GOOGLE_GATEWAY_TOOLS (owner mail tools, google_account_admin, owner_mailbox_read)."
-  },
-  "app/admin.py::_inbox": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): inbox metadata read for owner_mailbox_read (method inbox)."
-  },
-  "app/admin.py::access_token": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): access-token refresh; runs only inside the Google builtin that needs it."
-  },
-  "app/admin.py::gmail_find_sent": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): sent-message lookup inside approved_mail_send / owner_mail_self_test / monitor_alert_mail / owner_mailbox_read."
-  },
-  "app/admin.py::gmail_labels": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): label read of one message (currently no caller); refuses outside a Google builtin."
-  },
-  "app/admin.py::gmail_mailbox": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): mailbox identity read inside the same builtins."
-  },
-  "app/admin.py::gmail_metadata": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): message metadata read inside the same builtins."
-  },
-  "app/admin.py::gmail_send": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): the send itself: inside a ledger slot (effects) of approved_mail_send / owner_mail_self_test / monitor_alert_mail."
-  },
-  "app/admin.py::google_account_effect": {
-   "class": "gated",
-   "dest": "Google OAuth / Gmail API",
-   "reason": "Uses admin._http (guarded factory): code exchange + userinfo (connect) and revoke (disconnect) of google_account_admin."
-  },
-  "app/anchor.py::VaultKV._send": {
-   "class": "infra_backend",
-   "dest": "Vault KV v2 (receipt anchor)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/anchor.py::VaultKV.cas": {
-   "class": "infra_backend",
-   "dest": "Vault KV v2 (receipt anchor)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/anchor.py::VaultKV.read": {
-   "class": "infra_backend",
-   "dest": "Vault KV v2 (receipt anchor)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/browser_sessions.py::_worker": {
-   "class": "internal_worker",
-   "dest": "BROWSER_WORKER_URL (AGOS browser worker, signed requests)",
-   "reason": "Transport to AGOS's own worker. The only call that makes it open a third-party page (/login/start) is in start_login, which asserts GATEWAY in LOGIN_OPEN_TOOLS (test_only_start_login_opens_a_page); the others act on an already opened context (frame, input via owner_browser_input/fill, save, cancel, revoke, sweep)."
-  },
-  "app/effects.py::PostgrestLedger._req": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (effects ledger)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/effects.py::PostgrestLedger.begin": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (effects ledger)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/effects.py::PostgrestLedger.probe": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (effects ledger)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/key_authority.py::_Transit.post": {
-   "class": "infra_backend",
-   "dest": "Vault Transit (signing key authority)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/llm.py::LLM.__init__": {
-   "class": "model_egress",
-   "dest": "the configured model provider (OpenRouter / OpenAI-compatible base URL)",
-   "reason": "Model inference egress (review M2): classified, not a tool effect. The prompt is the run's own context; the registry governs what tools the model may call, not the inference call itself. Owner decision recorded in DECISIONS_REQUIRED."
-  },
-  "app/mail_otp.py::_gmail_find": {
-   "class": "gated",
-   "dest": "Gmail API",
-   "reason": "OTP candidate read; uses admin._http (guarded) and runs inside owner_mailbox_read (method otp_find) via find_candidates."
-  },
-  "app/mail_otp.py::_imap_connect": {
-   "class": "gated",
-   "dest": "IMAP_HOST:993 (implicit TLS)",
-   "reason": "Refuses unless GATEWAY == owner_mailbox_read, before any connection."
-  },
-  "app/mcp_client.py::_HttpSession.__aenter__": {
-   "class": "gated",
-   "dest": "the owner-configured MCP server URL (pinned resolved address)",
-   "reason": "Constructed only in _http_ops, which asserts _admitted (RUN = mcp:<server>.<tool> for tools/call, or GATEWAY = mcp_server_admin for tools/list)."
-  },
-  "app/mcp_client.py::_resolve_checked": {
-   "class": "dns_validation",
-   "dest": "system resolver",
-   "reason": "DNS resolution of an owner-supplied MCP URL to refuse blocked addresses (add_server pre-check and the pinned connection); no request to the server."
-  },
-  "app/memory.py::MemoryStore.add": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory.py::MemoryStore.by_run": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory.py::MemoryStore.clear": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory.py::MemoryStore.delete": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory.py::MemoryStore.list_hashed": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory.py::MemoryStore.update": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory_hybrid.py::PostgrestBackend._req": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (hybrid memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory_hybrid.py::PostgrestBackend.probe": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (hybrid memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/memory_hybrid.py::backfill": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (hybrid memory)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/monitor.py::_browser": {
-   "class": "internal_worker",
-   "dest": "BROWSER_WORKER_URL /health",
-   "reason": "Health probe of AGOS's own worker; no third party."
-  },
-  "app/oss_mirror.py::_git": {
-   "class": "offline_cli",
-   "dest": "git remote of the mirrored project",
-   "reason": "Operator CLI (python -m app.oss_mirror); not imported by the server (test_offline_cli_is_not_imported_by_the_server)."
-  },
-  "app/oss_mirror.py::check_destination": {
-   "class": "offline_cli",
-   "dest": "DNS of the mirrored project's host",
-   "reason": "Same operator CLI: destination check before a clone."
-  },
-  "app/providers.py::free_openrouter_models": {
-   "class": "model_egress",
-   "dest": "openrouter.ai/api/v1/models (catalog read)",
-   "reason": "Model catalog read for routing (no credential sent beyond the provider's own); same classification as LLM egress."
-  },
-  "app/research/browser.py::BrowserClient.render": {
-   "class": "gated",
-   "dest": "the browser worker rendering a public URL",
-   "reason": "BrowserClient is built only in tools.fetch_raw (gated by _net_gate) and browser_sessions._render_with_session (reached only from browser_sessions.use, which asserts GATEWAY in SESSION_USE_TOOLS)."
-  },
-  "app/research/documents.py::_run_worker": {
-   "class": "local_process",
-   "dest": "local python -I parser worker",
-   "reason": "Document parsing in an isolated local interpreter (PATH only); no network."
-  },
-  "app/research/specialized.py::arxiv": {
-   "class": "gated",
-   "dest": "export.arxiv.org",
-   "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
-  },
-  "app/research/specialized.py::crossref": {
-   "class": "gated",
-   "dest": "api.crossref.org",
-   "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
-  },
-  "app/research/specialized.py::github_repos": {
-   "class": "gated",
-   "dest": "api.github.com (search)",
-   "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
-  },
-  "app/research/specialized.py::open_access": {
-   "class": "gated",
-   "dest": "api.unpaywall.org",
-   "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
-  },
-  "app/research/specialized.py::openalex": {
-   "class": "gated",
-   "dest": "api.openalex.org",
-   "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
-  },
-  "app/research/specialized.py::searxng": {
-   "class": "gated",
-   "dest": "SEARXNG_URL (owner-configured)",
-   "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
-  },
-  "app/sandbox.py::call": {
-   "class": "internal_worker",
-   "dest": "SANDBOX_URL (AGOS sandbox worker, no network inside)",
-   "reason": "Transport to the isolated sandbox used by run_python / run_shell / toolsmith / MCP stdio, each of which is reached only inside its admitted builtin or _admitted (MCP)."
-  },
-  "app/sandbox.py::mock_sandbox.handler": {
-   "class": "local_process",
-   "dest": "local subprocess (test double of the sandbox)",
-   "reason": "The in-process mock transport for tests and local development; runs a local command, no network."
-  },
-  "app/sandbox.py::status": {
-   "class": "internal_worker",
-   "dest": "SANDBOX_URL /health",
-   "reason": "Health probe of AGOS's own sandbox worker."
-  },
-  "app/store.py::claim_continuation": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/store.py::list_for_owner": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/store.py::list_paused": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/store.py::load": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/store.py::load_checked": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/store.py::ping": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/store.py::save": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (AGOS run store)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/telegram.py::call": {
-   "class": "gated",
-   "dest": "api.telegram.org (Bot API)",
-   "reason": "Asserts GATEWAY in (telegram_owner_send, telegram_owner_chat, telegram_bot_admin) itself, independently of its callers (review M1)."
-  },
-  "app/tg_state.py::PostgRESTBackend._req": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (Telegram durable state)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/tg_state.py::PostgRESTBackend.scan.fingerprint": {
-   "class": "infra_backend",
-   "dest": "Supabase PostgREST (Telegram durable state)",
-   "reason": "AGOS's own persistence / key authority: the substrate the gateway writes its usage lines, ledger rows and receipts to. Routing it through the registry would be circular. Owner-configured URL only; no third-party effect. Needs reviewer sign-off (DECISIONS_REQUIRED)."
-  },
-  "app/tools.py::_brave": {
-   "class": "gated",
-   "dest": "Brave Search API",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::_ddg": {
-   "class": "gated",
-   "dest": "DuckDuckGo instant answers",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::_ddg_html": {
-   "class": "gated",
-   "dest": "DuckDuckGo HTML",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::_gnews": {
-   "class": "gated",
-   "dest": "Google News RSS",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::_gnews_decode": {
-   "class": "gated",
-   "dest": "news.google.com",
-   "reason": "Uses the client passed by _gnews (gated); reached only from _gnews."
-  },
-  "app/tools.py::_resolve_public": {
-   "class": "dns_validation",
-   "dest": "system resolver",
-   "reason": "DNS resolution used to refuse non-public targets and pin the address (fetch_url, browser render, hand-off URL check); no request to the target."
-  },
-  "app/tools.py::_run_local": {
-   "class": "local_process",
-   "dest": "local subprocess (run_python fallback)",
-   "reason": "Local, resource-limited process inside run_python (builtin, gated by call_builtin); no network contact of its own."
-  },
-  "app/tools.py::_tavily": {
-   "class": "gated",
-   "dest": "Tavily API",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::_wikipedia": {
-   "class": "gated",
-   "dest": "Wikipedia API",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::fetch_raw_httpx": {
-   "class": "gated",
-   "dest": "the requested public URL (fetch_url)",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/tools.py::world_bank": {
-   "class": "gated",
-   "dest": "api.worldbank.org",
-   "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
-  },
-  "app/toolsmith.py::_run_docker": {
-   "class": "local_process",
-   "dest": "local docker run --network none",
-   "reason": "Isolated test run of a generated tool inside the toolsmith builtin; --network none."
-  },
-  "app/whatsapp.py::execute": {
-   "class": "gated",
-   "dest": "WhatsApp Cloud API (graph.facebook.com)",
-   "reason": "approvals.require_gateway('whatsapp.send'): only inside approved_whatsapp_send."
+  "schema": "agos-outbound-inventory-v1",
+  "note": "Generated and checked by tests/test_outbound_inventory.py; see OUTBOUND_CALL_INVENTORY.md",
+  "sites": {
+    "app/accounts.py::_probe": {
+      "class": "gated",
+      "dest": "the fixed official endpoint in accounts.VERIFIERS",
+      "reason": "Refuses unless GATEWAY == credential_probe_read (contract POLICY: an official check exists for the stored secret)."
+    },
+    "app/admin.py::_http": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API (oauth2.googleapis.com, gmail.googleapis.com, accounts.google.com)",
+      "reason": "The one Google client factory: refuses unless GATEWAY is one of admin.GOOGLE_GATEWAY_TOOLS (owner mail tools, google_account_admin, owner_mailbox_read)."
+    },
+    "app/admin.py::_inbox": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): inbox metadata read for owner_mailbox_read (method inbox)."
+    },
+    "app/admin.py::access_token": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): access-token refresh; runs only inside the Google builtin that needs it."
+    },
+    "app/admin.py::gmail_find_sent": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): sent-message lookup inside approved_mail_send / owner_mail_self_test / monitor_alert_mail / owner_mailbox_read."
+    },
+    "app/admin.py::gmail_labels": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): label read of one message (currently no caller); refuses outside a Google builtin."
+    },
+    "app/admin.py::gmail_mailbox": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): mailbox identity read inside the same builtins."
+    },
+    "app/admin.py::gmail_metadata": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): message metadata read inside the same builtins."
+    },
+    "app/admin.py::gmail_send": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): the send itself: inside a ledger slot (effects) of approved_mail_send / owner_mail_self_test / monitor_alert_mail."
+    },
+    "app/admin.py::google_account_effect": {
+      "class": "gated",
+      "dest": "Google OAuth / Gmail API",
+      "reason": "Uses admin._http (guarded factory): code exchange + userinfo (connect) and revoke (disconnect) of google_account_admin."
+    },
+    "app/anchor.py::VaultKV._send": {
+      "class": "infra_backend",
+      "dest": "Vault KV v2 (receipt anchor)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED. URL wrapped in egress.check_infra(...)."
+    },
+    "app/browser_sessions.py::_worker": {
+      "class": "internal_worker",
+      "dest": "BROWSER_WORKER_URL (AGOS browser worker, signed requests)",
+      "reason": "Transport to AGOS's own worker. The only call that makes it open a third-party page (/login/start) is in start_login, which asserts GATEWAY in LOGIN_OPEN_TOOLS (test_only_start_login_opens_a_page); the others act on an already opened context (frame, input via owner_browser_input/fill, save, cancel, revoke, sweep)."
+    },
+    "app/effects.py::PostgrestLedger._req": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (effects ledger)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/effects.py::PostgrestLedger.begin": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (effects ledger)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/effects.py::PostgrestLedger.probe": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (effects ledger)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/effects.py::key_inventory.fingerprint": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST rpc agos_scan_fingerprint (AGOS effects ledger)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/egress.py::infra_client": {
+      "class": "infra_backend",
+      "dest": "the configured substrate hosts only (SUPABASE_URL, AGOS_KMS_ADDR, INFRA_EGRESS_HOSTS)",
+      "reason": "The one substrate client factory: a request event hook runs egress.check_infra on every request before it is sent; refusal raises EgressRefused (nothing sent)."
+    },
+    "app/key_authority.py::_Transit.post": {
+      "class": "infra_backend",
+      "dest": "Vault Transit (signing key authority)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED. URL wrapped in egress.check_infra(...)."
+    },
+    "app/llm.py::LLM.__init__": {
+      "class": "model_egress",
+      "dest": "model providers in llm.MODEL_HOSTS / MODEL_EGRESS_HOSTS (OpenRouter, text.pollinations.ai, Gemini, Groq, BYOK)",
+      "reason": "Model inference egress: llm.model_destination checks every request URL before sending (https, no URL credentials, host in llm.MODEL_HOSTS {openrouter.ai, text.pollinations.ai, generativelanguage.googleapis.com, api.groq.com} or the owner's MODEL_EGRESS_HOSTS); a BYOK base_url or FREE_LLM_BASE override to another host is refused. The free provider (text.pollinations.ai) is on by default (FREE_LLM_ENABLED=1): owner decision D9."
+    },
+    "app/mail_otp.py::_gmail_find": {
+      "class": "gated",
+      "dest": "Gmail API",
+      "reason": "OTP candidate read; uses admin._http (guarded) and runs inside owner_mailbox_read (method otp_find) via find_candidates."
+    },
+    "app/mail_otp.py::_imap_connect": {
+      "class": "gated",
+      "dest": "IMAP_HOST:993 (implicit TLS)",
+      "reason": "Refuses unless GATEWAY == owner_mailbox_read, before any connection."
+    },
+    "app/mcp_client.py::_HttpSession.__aenter__": {
+      "class": "gated",
+      "dest": "the owner-configured MCP server URL (pinned resolved address)",
+      "reason": "Constructed only in _http_ops, which asserts _admitted (RUN = mcp:<server>.<tool> for tools/call, or GATEWAY = mcp_server_admin for tools/list)."
+    },
+    "app/mcp_client.py::_resolve_checked": {
+      "class": "dns_validation",
+      "dest": "system resolver",
+      "reason": "DNS resolution of an owner-supplied MCP URL to refuse blocked addresses (add_server pre-check and the pinned connection); no request to the server."
+    },
+    "app/memory.py::MemoryStore.add": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory.py::MemoryStore.by_run": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory.py::MemoryStore.clear": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory.py::MemoryStore.delete": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory.py::MemoryStore.list_hashed": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory.py::MemoryStore.update": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory_hybrid.py::PostgrestBackend._req": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (hybrid memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory_hybrid.py::PostgrestBackend.probe": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (hybrid memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/memory_hybrid.py::backfill": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (hybrid memory)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/monitor.py::_browser": {
+      "class": "internal_worker",
+      "dest": "BROWSER_WORKER_URL /health",
+      "reason": "Health probe of AGOS's own worker; no third party."
+    },
+    "app/oss_mirror.py::_git": {
+      "class": "offline_cli",
+      "dest": "git remote of the mirrored project",
+      "reason": "Operator CLI (python -m app.oss_mirror); not imported by the server (test_offline_cli_is_not_imported_by_the_server)."
+    },
+    "app/oss_mirror.py::check_destination": {
+      "class": "offline_cli",
+      "dest": "DNS of the mirrored project's host",
+      "reason": "Same operator CLI: destination check before a clone."
+    },
+    "app/providers.py::free_openrouter_models": {
+      "class": "model_egress",
+      "dest": "openrouter.ai/api/v1/models (via llm.model_destination)",
+      "reason": "Model inference egress: llm.model_destination checks every request URL before sending (https, no URL credentials, host in llm.MODEL_HOSTS {openrouter.ai, text.pollinations.ai, generativelanguage.googleapis.com, api.groq.com} or the owner's MODEL_EGRESS_HOSTS); a BYOK base_url or FREE_LLM_BASE override to another host is refused. The free provider (text.pollinations.ai) is on by default (FREE_LLM_ENABLED=1): owner decision D9."
+    },
+    "app/research/browser.py::BrowserClient.render": {
+      "class": "gated",
+      "dest": "the browser worker rendering a public URL",
+      "reason": "BrowserClient is built only in tools.fetch_raw (gated by _net_gate) and browser_sessions._render_with_session (reached only from browser_sessions.use, which asserts GATEWAY in SESSION_USE_TOOLS)."
+    },
+    "app/research/documents.py::_run_worker": {
+      "class": "local_process",
+      "dest": "local python -I parser worker",
+      "reason": "Document parsing in an isolated local interpreter (PATH only); no network."
+    },
+    "app/research/specialized.py::arxiv": {
+      "class": "gated",
+      "dest": "export.arxiv.org",
+      "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
+    },
+    "app/research/specialized.py::crossref": {
+      "class": "gated",
+      "dest": "api.crossref.org",
+      "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
+    },
+    "app/research/specialized.py::github_repos": {
+      "class": "gated",
+      "dest": "api.github.com (search)",
+      "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
+    },
+    "app/research/specialized.py::open_access": {
+      "class": "gated",
+      "dest": "api.unpaywall.org",
+      "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
+    },
+    "app/research/specialized.py::openalex": {
+      "class": "gated",
+      "dest": "api.openalex.org",
+      "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
+    },
+    "app/research/specialized.py::searxng": {
+      "class": "gated",
+      "dest": "SEARXNG_URL (owner-configured)",
+      "reason": "Research provider: _net_gate asserts GATEWAY in tools.NET_TOOLS."
+    },
+    "app/sandbox.py::call": {
+      "class": "internal_worker",
+      "dest": "SANDBOX_URL (AGOS sandbox worker, no network inside)",
+      "reason": "Transport to the isolated sandbox used by run_python / run_shell / toolsmith / MCP stdio, each of which is reached only inside its admitted builtin or _admitted (MCP)."
+    },
+    "app/sandbox.py::mock_sandbox.handler": {
+      "class": "local_process",
+      "dest": "local subprocess (test double of the sandbox)",
+      "reason": "The in-process mock transport for tests and local development; runs a local command, no network."
+    },
+    "app/sandbox.py::status": {
+      "class": "internal_worker",
+      "dest": "SANDBOX_URL /health",
+      "reason": "Health probe of AGOS's own sandbox worker."
+    },
+    "app/store.py::claim_continuation": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/store.py::list_for_owner": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/store.py::list_paused": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/store.py::load": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/store.py::load_checked": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/store.py::ping": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/store.py::save": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (AGOS run store)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/telegram.py::call": {
+      "class": "gated",
+      "dest": "api.telegram.org (Bot API)",
+      "reason": "Asserts GATEWAY in (telegram_owner_send, telegram_owner_chat, telegram_bot_admin) itself, independently of its callers (review M1)."
+    },
+    "app/tg_state.py::PostgRESTBackend._req": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (Telegram durable state)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/tg_state.py::PostgRESTBackend.scan.fingerprint": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST (Telegram durable state)",
+      "reason": "AGOS's own persistence / key authority, which the gateway writes its usage lines, ledger rows and receipts to (routing it through the registry would be circular). Every request is checked by app/egress.py before sending: host = SUPABASE_URL / AGOS_KMS_ADDR / INFRA_EGRESS_HOSTS, https (http only to loopback), no URL credentials. Pinned in tests/test_outbound_inventory.py::PINNED."
+    },
+    "app/tools.py::_brave": {
+      "class": "gated",
+      "dest": "Brave Search API",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::_ddg": {
+      "class": "gated",
+      "dest": "DuckDuckGo instant answers",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::_ddg_html": {
+      "class": "gated",
+      "dest": "DuckDuckGo HTML",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::_gnews": {
+      "class": "gated",
+      "dest": "Google News RSS",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::_gnews_decode": {
+      "class": "gated",
+      "dest": "news.google.com",
+      "reason": "Uses the client passed by _gnews (gated); reached only from _gnews."
+    },
+    "app/tools.py::_resolve_public": {
+      "class": "dns_validation",
+      "dest": "system resolver",
+      "reason": "DNS resolution used to refuse non-public targets and pin the address (fetch_url, browser render, hand-off URL check); no request to the target."
+    },
+    "app/tools.py::_run_local": {
+      "class": "local_process",
+      "dest": "local subprocess (run_python fallback)",
+      "reason": "Local, resource-limited process inside run_python (builtin, gated by call_builtin); no network contact of its own."
+    },
+    "app/tools.py::_tavily": {
+      "class": "gated",
+      "dest": "Tavily API",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::_wikipedia": {
+      "class": "gated",
+      "dest": "Wikipedia API",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::fetch_raw_httpx": {
+      "class": "gated",
+      "dest": "the requested public URL (fetch_url)",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/tools.py::world_bank": {
+      "class": "gated",
+      "dest": "api.worldbank.org",
+      "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
+    },
+    "app/toolsmith.py::_run_docker": {
+      "class": "local_process",
+      "dest": "local docker run --network none",
+      "reason": "Isolated test run of a generated tool inside the toolsmith builtin; --network none."
+    },
+    "app/whatsapp.py::execute": {
+      "class": "gated",
+      "dest": "WhatsApp Cloud API (graph.facebook.com)",
+      "reason": "approvals.require_gateway('whatsapp.send'): only inside approved_whatsapp_send."
+    },
+    "browser_worker/safety.py::host_is_public": {
+      "class": "worker_service",
+      "dest": "DNS lookup (public-address check)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "browser_worker/sessions.py::login_input": {
+      "class": "worker_service",
+      "dest": "the login page the owner opened (owner_browser_login)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "browser_worker/sessions.py::login_start": {
+      "class": "worker_service",
+      "dest": "the login page the owner opened (owner_browser_login)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "browser_worker/worker.py::_render": {
+      "class": "worker_service",
+      "dest": "the page requested by fetch_url / research (gated in the app)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "browser_worker/worker.py::_startup": {
+      "class": "worker_service",
+      "dest": "local Chromium (Playwright)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "sandbox_worker/mcp_stdio.py::run_session": {
+      "class": "worker_service",
+      "dest": "local MCP stdio server process inside the sandbox",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "sandbox_worker/server.py::exec_": {
+      "class": "worker_service",
+      "dest": "local sandboxed process (no network)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    }
+  },
+  "reach": {
+    "app/tools.py::_gnews_decode": {
+      "via": "_gnews_decode",
+      "from": [
+        "app/tools.py::_gnews"
+      ]
+    },
+    "app/mcp_client.py::_HttpSession.__aenter__": {
+      "via": "_HttpSession",
+      "from": [
+        "app/mcp_client.py::_http_ops"
+      ]
+    },
+    "app/research/browser.py::BrowserClient.render": {
+      "via": "BrowserClient",
+      "from": [
+        "app/tools.py::fetch_raw",
+        "app/browser_sessions.py::_render_with_session"
+      ]
+    },
+    "app/browser_sessions.py::_render_with_session": {
+      "via": "_render_with_session",
+      "from": [
+        "app/browser_sessions.py::use"
+      ]
+    }
   }
- },
- "reach": {
-  "app/tools.py::_gnews_decode": {
-   "via": "_gnews_decode",
-   "from": [
-    "app/tools.py::_gnews"
-   ]
-  },
-  "app/mcp_client.py::_HttpSession.__aenter__": {
-   "via": "_HttpSession",
-   "from": [
-    "app/mcp_client.py::_http_ops"
-   ]
-  },
-  "app/research/browser.py::BrowserClient.render": {
-   "via": "BrowserClient",
-   "from": [
-    "app/tools.py::fetch_raw",
-    "app/browser_sessions.py::_render_with_session"
-   ]
-  },
-  "app/browser_sessions.py::_render_with_session": {
-   "via": "_render_with_session",
-   "from": [
-    "app/browser_sessions.py::use"
-   ]
-  }
- }
 }

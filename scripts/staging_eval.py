@@ -34,6 +34,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import time
@@ -106,7 +107,7 @@ def guard(model: str, out: Path, env=os.environ, exists=os.path.exists, read=Non
     production credential may be in the environment. No software check can prove a host is not production; these
     make a run on the production host or with its configuration refuse instead of relying on one variable."""
     read = read or (lambda p: Path(p).read_text(encoding="utf-8"))
-    hostname = hostname or (lambda: __import__("socket").gethostname())
+    hostname = hostname or socket.gethostname
     name = (env.get("AGOS_ENV") or "").strip().lower()
     if name in PROD_ENVS:
         raise Refused("refused: AGOS_ENV is production; this harness runs on staging only")

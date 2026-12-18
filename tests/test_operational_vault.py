@@ -14,6 +14,14 @@ from ops_env import H, setup
 VALUE = "sk-live-VALUE-0123456789abcdef"
 
 
+@pytest.fixture(autouse=True)
+def _model_hosts(monkeypatch):
+    """The fictitious model hosts these tests talk to (through mock transports) are on the owner's server-side list,
+    exactly as a real extra provider would be (app/llm.py model_destination)."""
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "example.invalid")
+
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     setup(tmp_path, monkeypatch)

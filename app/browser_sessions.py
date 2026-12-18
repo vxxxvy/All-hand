@@ -21,6 +21,7 @@ Rules:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import functools
 import json
@@ -1011,7 +1012,7 @@ async def wait_handoff(op_id: str, timeout_s: float) -> dict:
             return expire_handoff(op_id)
         if time.monotonic() >= end:
             return ops.public(op)
-        await __import__("asyncio").sleep(HANDOFF_POLL_S)
+        await asyncio.sleep(HANDOFF_POLL_S)
 
 
 def handoff_wait_s() -> float:

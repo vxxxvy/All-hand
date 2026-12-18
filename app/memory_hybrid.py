@@ -38,6 +38,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import egress
+
 from . import store as sb
 
 DIM = 384
@@ -402,7 +404,7 @@ class PostgrestBackend:
 
     async def _req(self, method, path, ok=(200, 201, 204), **kw):
         try:
-            async with httpx.AsyncClient(timeout=15) as c:
+            async with egress.infra_client(timeout=15) as c:
                 r = await c.request(method, self._u(path), **kw)
         except httpx.HTTPError as e:
             raise Unavailable(f"{type(e).__name__}") from e
@@ -412,7 +414,7 @@ class PostgrestBackend:
 
     async def probe(self) -> tuple[bool, str]:
         try:
-            async with httpx.AsyncClient(timeout=8) as c:
+            async with egress.infra_client(timeout=8) as c:
                 r = await c.get(self._u("memory_vectors"), headers=self._h(), params={"limit": "0"})
                 if r.status_code == 200:
                     r2 = await c.get(self._u("memories"), headers=self._h(), params={"limit": "0", "select": "status"})
@@ -753,7 +755,7 @@ async def backfill(space: str | None = None) -> dict:
         return {"error": "no database configured"}
     if await HYBRID.ready() is None:
         return {"error": HYBRID.status()["reason"]}
-    async with httpx.AsyncClient(timeout=30) as c:
+    async with egress.infra_client(timeout=30) as c:
         r = await c.get(f"{sb.URL}/rest/v1/memories", headers=HYBRID._pg._h(),
                         params={"select": "space", "status": "eq.active", "limit": "100000"})
     spaces = sorted({x["space"] for x in r.json()}) if space is None else [space]

@@ -152,7 +152,8 @@ class _Transit:
         self.check()
         url = f"{self.addr}/v1/{self.mount}/{op}/{self.key}"
         try:
-            r = httpx.post(url, json=body, headers={"X-Vault-Token": self._token()}, timeout=self.timeout,
+            from . import egress  # noqa: PLC0415
+            r = httpx.post(egress.check_infra(url), json=body, headers={"X-Vault-Token": self._token()}, timeout=self.timeout,
                            verify=self.cacert or True, follow_redirects=False)
         except httpx.HTTPError as e:
             raise KeyAuthorityError("kms_unavailable") from e

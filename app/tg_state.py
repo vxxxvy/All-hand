@@ -63,6 +63,8 @@ import time
 
 import httpx
 
+from . import egress
+
 TABLE = "telegram_state"
 KINDS = ("update", "pair", "pending", "ask", "plan", "clarify", "watch", "outbox")
 COLS = ("key", "kind", "owner", "chat_id", "run_id", "status", "payload", "sealed", "rev", "attempts", "next_at",
@@ -412,7 +414,7 @@ class PostgRESTBackend:
     async def _req(self, method: str, params: dict | None = None, json_body=None, prefer: str = "return=representation"):
         kw = {"transport": TRANSPORT} if TRANSPORT else {}
         try:
-            async with httpx.AsyncClient(timeout=10, **kw) as c:
+            async with egress.infra_client(timeout=10, **kw) as c:
                 r = await c.request(method, f"{self.url}/rest/v1/{TABLE}", headers=self._h(prefer), params=params,
                                     json=json_body)
         except httpx.HTTPError as e:
@@ -449,7 +451,7 @@ class PostgRESTBackend:
         async def fingerprint():
             kw = {"transport": TRANSPORT} if TRANSPORT else {}
             try:
-                async with httpx.AsyncClient(timeout=key_authority.fp_timeout(), **kw) as c:
+                async with egress.infra_client(timeout=key_authority.fp_timeout(), **kw) as c:
                     return await c.get(f"{self.url}/rest/v1/rpc/agos_scan_fingerprint", headers=self._h(),
                                        params={"p_table": TABLE})
             except httpx.HTTPError as e:

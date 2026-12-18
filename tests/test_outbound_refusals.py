@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import imaplib
+import smtplib
 import socket
+import subprocess
 
 import httpx
 import pytest
 
 from gateway_helper import admitted, run_as
 
-from app import accounts, admin, browser_sessions, mail_otp, mcp_client, telegram, tools
+from app import accounts, admin, anchor, browser_sessions, egress, key_authority, llm, mail_otp, mcp_client, \
+    providers, store, telegram, tools, whatsapp
 from app.research import specialized
 
 WRONG = "web_search"  # a real, admitted-elsewhere builtin: admission is per tool, not "any gateway"
@@ -25,6 +28,7 @@ WRONG = "web_search"  # a real, admitted-elsewhere builtin: admission is per too
 def sent(monkeypatch):
     calls: list[str] = []
 
+    # at the transport: below httpx's request event hooks (egress.infra_client), where bytes would leave
     async def asend(self, request, *a, **k):
         calls.append(f"httpx-async {request.method} {request.url.host}")
         raise AssertionError("network reached")
@@ -41,11 +45,28 @@ def sent(monkeypatch):
         calls.append("socket")
         raise AssertionError("network reached")
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", asend)
-    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", asend)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
     monkeypatch.setattr(imaplib, "IMAP4_SSL", imap)
     monkeypatch.setattr(imaplib, "IMAP4", imap)
     monkeypatch.setattr(socket, "create_connection", sock)
+    monkeypatch.setattr(socket.socket, "connect", lambda self, *a, **k: sock())
+    monkeypatch.setattr(smtplib, "SMTP", sock)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", sock)
+
+    def proc(*a, **k):
+        calls.append("subprocess")
+        raise AssertionError("process started")
+
+    async def aproc(*a, **k):
+        proc()
+
+    async def aconn(*a, **k):
+        sock()
+    monkeypatch.setattr(subprocess, "run", proc)
+    monkeypatch.setattr(subprocess, "Popen", proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", aproc)
+    monkeypatch.setattr(asyncio, "open_connection", aconn)
     monkeypatch.setenv("IMAP_HOST", "imap.example.com")
     monkeypatch.setenv("BROWSER_WORKER_URL", "https://worker.example.com")
     monkeypatch.setenv("BROWSER_WORKER_SECRET", "x" * 32)
@@ -223,3 +244,138 @@ async def _swallow(coro):
         await coro
     except BaseException:  # noqa: BLE001
         pass
+
+
+# WhatsApp send (approvals.require_gateway)
+
+def test_whatsapp_execute_refused(sent, monkeypatch):
+    read = []
+    monkeypatch.setattr(whatsapp, "_secret", lambda n: read.append(n) or "x")
+    req = {"payload": {"type": "text", "to": "966500000000", "text": "x", "cost": {"paid": False}}}
+    _both(_arun(lambda: whatsapp.execute(req), Exception))
+    assert sent == [] and read == []
+
+
+# Browser session use (an owner session rendered outside its read builtins)
+
+def test_browser_session_use_refused(sent, monkeypatch):
+    rendered = []
+
+    async def rec(*a, **k):
+        rendered.append(a)
+    monkeypatch.setattr(browser_sessions, "_render_with_session", rec)
+    monkeypatch.setattr(browser_sessions, "_load", lambda: {"sessions": {}, "audit": []})
+    monkeypatch.setattr(browser_sessions, "_save", lambda d: None)
+    monkeypatch.setattr(browser_sessions, "_audit", lambda *a, **k: None)
+
+    def go():
+        r = asyncio.run(browser_sessions.use("sid", "https://example.com/"))
+        assert not r.ok and r.failure == "session_not_through_gateway"
+    go()
+    with admitted(admin.MAILBOX_TOOL):
+        go()
+    assert rendered == [] and sent == []
+
+
+# D6: model destinations (llm.model_destination before every request)
+
+@pytest.mark.parametrize("base", [
+    "http://openrouter.ai/api/v1",                 # plain http
+    "https://attacker.example.com/v1",             # BYOK base_url to an unlisted host
+    "https://user:pw@openrouter.ai/api/v1",        # credentials in the URL
+    "https://text.pollinations.ai.attacker.example/openai",  # suffix trick
+])
+def test_model_destination_refused_before_sending(sent, monkeypatch, base):
+    monkeypatch.delenv("MODEL_EGRESS_HOSTS", raising=False)
+    cfg = llm.LLMConfig(provider="byok", base_url=base, model="m", api_key="k")
+
+    async def go():
+        c = llm.LLM(cfg)
+        try:
+            await c.chat([{"role": "user", "content": "x"}])
+        finally:
+            await c.close() if hasattr(c, "close") else None
+    with pytest.raises(llm.LLMError, match="model_egress"):
+        asyncio.run(go())
+    assert sent == []
+
+
+def test_model_destination_free_base_override_refused(sent, monkeypatch):
+    """FREE_LLM_BASE is read from the environment; an unlisted override is refused like any other base."""
+    monkeypatch.delenv("MODEL_EGRESS_HOSTS", raising=False)
+    with pytest.raises(llm.LLMError, match="host_not_allowed"):
+        llm.model_destination("https://free-llm.attacker.example/openai/chat/completions")
+    assert llm.model_destination("https://text.pollinations.ai/openai") == "https://text.pollinations.ai/openai"
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "llm.owner.example")
+    assert llm.model_destination("https://llm.owner.example/v1/chat/completions")
+    assert sent == []
+
+
+def test_provider_model_list_refused_when_unlisted(sent, monkeypatch):
+    monkeypatch.setattr(providers, "MODELS_URL", "https://attacker.example.com/models")
+    monkeypatch.setattr(providers, "_MODELS", {"at": 0.0, "free": []})
+    asyncio.run(providers.free_openrouter_models())
+    assert sent == []
+
+
+# D6: AGOS's own substrate (egress.infra_client / egress.check_infra)
+
+@pytest.mark.parametrize("url,why", [
+    ("https://attacker.example.com/rest/v1/runs", "host_not_allowed"),
+    ("http://db.example.com/rest/v1/runs", "https_required"),
+    ("https://u:p@db.example.com/rest/v1/runs", "bad_url"),
+])
+def test_infra_client_refused_before_sending(sent, monkeypatch, url, why):
+    monkeypatch.setattr(store, "URL", "https://db.example.com")
+    monkeypatch.delenv("INFRA_EGRESS_HOSTS", raising=False)
+
+    async def go():
+        async with egress.infra_client(timeout=5) as c:
+            await c.get(url)
+    with pytest.raises(egress.EgressRefused, match=why):
+        asyncio.run(go())
+    assert sent == []
+
+
+def test_infra_client_allows_only_configured_hosts(sent, monkeypatch):
+    monkeypatch.setattr(store, "URL", "https://db.example.com")
+    monkeypatch.setenv("AGOS_KMS_ADDR", "https://vault.example.com")
+    monkeypatch.setenv("INFRA_EGRESS_HOSTS", "pg.owner.example")
+    for u in ("https://db.example.com/x", "https://vault.example.com/v1/x", "https://pg.owner.example/x",
+              "http://127.0.0.1:3000/x"):
+        monkeypatch.setenv("INFRA_EGRESS_HOSTS", "pg.owner.example,127.0.0.1")
+        assert egress.check_infra(u) == u
+    assert sent == []
+
+
+def test_vault_anchor_and_transit_check_the_destination(sent, monkeypatch, tmp_path):
+    tok = tmp_path / "t"
+    tok.write_text("x")
+    monkeypatch.setenv("AGOS_KMS_ADDR", "https://vault.example.com")
+    monkeypatch.setenv("AGOS_ANCHOR_TOKEN_FILE", str(tok))
+    monkeypatch.setenv("AGOS_KMS_TOKEN_FILE", str(tok))
+    monkeypatch.delenv("INFRA_EGRESS_HOSTS", raising=False)
+    kv = anchor.VaultKV()
+    kv.addr = "https://attacker.example.com"  # changed after configuration: still refused before sending
+    with pytest.raises(anchor.AnchorError):
+        kv._send("GET", "s")
+    tr = key_authority._Transit("AGOS_KMS_KEY", "k", "AGOS_KMS_TOKEN_FILE")
+    tr.addr = "https://attacker.example.com"
+    with pytest.raises(key_authority.KeyAuthorityError):
+        tr.post("encrypt", {})
+    assert sent == []
+
+
+# gated choke point -> refusal tests (tests/test_outbound_inventory.py checks this covers every one)
+COVERS = {
+    "app/admin.py::_http": ["test_google_client_refused_outside_its_builtins"],
+    "app/admin.py::google_account_effect": ["test_google_builtins_answer_not_admitted"],
+    "app/mail_otp.py::_imap_connect": ["test_imap_refused_before_connecting"],
+    "app/accounts.py::_probe": ["test_credential_probe_refused"],
+    "app/telegram.py::call": ["test_telegram_call_refused_and_token_unread"],
+    "app/whatsapp.py::execute": ["test_whatsapp_execute_refused"],
+    **{f"app/tools.py::{n}": ["test_net_leaves_refused"] for n in
+       ("_brave", "_ddg", "_ddg_html", "_gnews", "_tavily", "_wikipedia", "fetch_raw_httpx", "world_bank")},
+    **{f"app/research/specialized.py::{n}": ["test_net_leaves_refused"] for n in
+       ("arxiv", "crossref", "github_repos", "open_access", "openalex", "searxng")},
+}
