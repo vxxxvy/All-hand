@@ -401,6 +401,21 @@
       "class": "worker_service",
       "dest": "local sandboxed process (no network)",
       "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "scripts/f4_staging_receipt.py::_git_head": {
+      "class": "offline_cli",
+      "dest": "local process (no network)",
+      "reason": "Owner-run staging receipt (#580 E1): git rev-parse HEAD of the checkout (local). Not imported by the server."
+    },
+    "scripts/f4_staging_receipt.py::_http": {
+      "class": "infra_backend",
+      "dest": "Supabase PostgREST staging run store; optional staging AGOS /ready",
+      "reason": "Owner-run staging receipt (#580 E1). Every request goes through _checked(url) = app/egress.py check_infra (substrate hosts / INFRA_EGRESS_HOSTS, https, no URL credentials). Not imported by the server."
+    },
+    "scripts/f4_staging_receipt.py::_run_child": {
+      "class": "offline_cli",
+      "dest": "local process (no network)",
+      "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
     }
   },
   "reach": {

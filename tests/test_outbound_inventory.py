@@ -59,6 +59,8 @@ PINNED = {
     "app/egress.py::infra_client": ("infra_backend", {"factory", "httpx.AsyncClient"}, set()),
     "app/anchor.py::VaultKV._send": ("infra_backend", {"httpx.request"}, {"egress.check_infra(self._url(stream))"}),
     "app/key_authority.py::_Transit.post": ("infra_backend", {"httpx.post"}, {"egress.check_infra(url)"}),
+    # #580 operator script: _checked(url) is egress.check_infra(url) in this build (it falls back only without app/egress.py)
+    "scripts/f4_staging_receipt.py::_http": ("infra_backend", {"httpx.request"}, {"_checked(url)"}),
     "app/effects.py::PostgrestLedger._req": ("infra_backend", {INFRA}, {"f'{sb.URL}/rest/v1/run_effects'"}),
     "app/effects.py::PostgrestLedger.begin": ("infra_backend", {INFRA}, {"f'{sb.URL}/rest/v1/rpc/run_effects_begin'"}),
     "app/effects.py::PostgrestLedger.probe": ("infra_backend", {INFRA}, {"f'{sb.URL}/rest/v1/run_effects'"}),
@@ -99,6 +101,8 @@ PINNED = {
     "app/sandbox.py::call": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox' + path"}),
     "app/sandbox.py::status": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox/health'"}),
     # local_process / dns_validation / offline_cli
+    "scripts/f4_staging_receipt.py::_git_head": ("offline_cli", {"subprocess.run"}, set()),
+    "scripts/f4_staging_receipt.py::_run_child": ("offline_cli", {"subprocess.run"}, set()),
     "app/research/documents.py::_run_worker": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
     "app/sandbox.py::mock_sandbox.handler": ("local_process", {"subprocess.run"}, set()),
     "app/tools.py::_run_local": ("local_process", {"asyncio.create_subprocess_exec"}, set()),

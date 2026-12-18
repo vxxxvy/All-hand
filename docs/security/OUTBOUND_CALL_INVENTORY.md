@@ -108,6 +108,9 @@
 | `browser_worker/worker.py::_startup` | worker_service | local Chromium (Playwright) | A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED. |
 | `sandbox_worker/mcp_stdio.py::run_session` | worker_service | local MCP stdio server process inside the sandbox | A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED. |
 | `sandbox_worker/server.py::exec_` | worker_service | local sandboxed process (no network) | A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED. |
+| `scripts/f4_staging_receipt.py::_git_head` | offline_cli | local process (no network) | Owner-run staging receipt (#580 E1): git rev-parse HEAD of the checkout (local). Not imported by the server. |
+| `scripts/f4_staging_receipt.py::_http` | infra_backend | Supabase PostgREST staging run store; optional staging AGOS /ready | Owner-run staging receipt (#580 E1). Every request goes through _checked(url) = app/egress.py check_infra (substrate hosts / INFRA_EGRESS_HOSTS, https, no URL credentials). Not imported by the server. |
+| `scripts/f4_staging_receipt.py::_run_child` | offline_cli | local process (no network) | Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server. |
 
 ## ما يحتاج قرار المراجع أو المالك
 
