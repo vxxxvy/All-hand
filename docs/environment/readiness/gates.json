@@ -6,7 +6,9 @@
       {
         "item": "Runner host specs documented and verified",
         "status": "UNVERIFIED",
-        "evidence": [],
+        "evidence": [
+          "docs/environment/RUNNER_OPTIONS.md"
+        ],
         "note": "no dedicated runner host exists yet; RUNNER_OPTIONS.md is a recommendation awaiting owner approval"
       },
       {
@@ -178,7 +180,7 @@
         "item": "restore drill to a separate space succeeds",
         "status": "UNVERIFIED",
         "evidence": [
-          "PR (oss bundle backup) tests/test_oss_bundle_backup.py"
+          "PR #544 tests/test_oss_bundle_backup.py"
         ],
         "note": "CI drill only; not on the runner host"
       },
@@ -302,7 +304,7 @@
         "item": "Security/Policy before execution",
         "status": "UNVERIFIED",
         "evidence": [
-          "PR (controller/workers) app/oss_controller.py"
+          "PR #543 app/oss_controller.py"
         ]
       },
       {
