@@ -83,7 +83,7 @@ RUN set -eux \
  && gosu postgres psql -X -q -h "$d" -U postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION vector;" \
  && test "$(gosu postgres psql -X -At -h "$d" -U postgres -c "SELECT '[1,2,3]'::vector <-> '[1,2,5]'::vector")" = 2 \
  && gosu postgres psql -X -At -h "$d" -U postgres -c "SELECT extversion FROM pg_extension WHERE extname='vector'" | grep -Fx "1.0.0" \
- && gosu postgres psql -X -At -h "$d" -U postgres -c "SELECT datcollate||' '||datctype||' '||datlocprovider FROM pg_database WHERE datname='postgres'" | grep -Fx "en_US.utf8 en_US.utf8 c" \
+ && gosu postgres psql -X -At -h "$d" -U postgres -c "SELECT datcollate||' '||datctype||' '||datlocprovider::text FROM pg_database WHERE datname='postgres'" | grep -Fx "en_US.utf8 en_US.utf8 c" \
  && gosu postgres pg_ctl -D "$d/db" -m fast -w stop > /dev/null \
  && rm -rf "$d" \
  && postgres --version

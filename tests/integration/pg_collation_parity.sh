@@ -36,8 +36,8 @@ FILES="/usr/lib/locale/locale-archive /usr/share/i18n/locales/en_US /usr/share/i
 
 SQL=$(cat <<'SQL'
 select 'pg server_version '||current_setting('server_version');
-select 'pg server_encoding '||current_setting('server_encoding')||' lc_collate '||datcollate||' lc_ctype '||datctype||' provider '||datlocprovider||' datcollversion '||coalesce(datcollversion,'-')||' actual '||coalesce(pg_database_collation_actual_version(oid),'-') from pg_database where datname=current_database();
-select 'pg template1 '||datcollate||' '||datctype||' '||datlocprovider||' '||coalesce(datcollversion,'-') from pg_database where datname='template1';
+select 'pg server_encoding '||current_setting('server_encoding')||' lc_collate '||datcollate||' lc_ctype '||datctype||' provider '||datlocprovider::text||' datcollversion '||coalesce(datcollversion,'-')||' actual '||coalesce(pg_database_collation_actual_version(oid),'-') from pg_database where datname=current_database();
+select 'pg template1 '||datcollate||' '||datctype||' '||datlocprovider::text||' '||coalesce(datcollversion,'-') from pg_database where datname='template1';
 select 'pg libc collations '||count(*)||' md5 '||md5(string_agg(collname||'|'||coalesce(collcollate,'')||'|'||coalesce(collctype,'')||'|'||coalesce(collversion,'')||'|'||coalesce(pg_collation_actual_version(oid),''), E'\n' order by collname collate "C")) from pg_collation where collprovider='c';
 select 'pg collation en_US.utf8 version '||coalesce(collversion,'-')||' actual '||coalesce(pg_collation_actual_version(oid),'-') from pg_collation where collname='en_US.utf8';
 create temp table cp as select chr(g) as s from generate_series(1, 1114111) g where g not between 55296 and 57343;
