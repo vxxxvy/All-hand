@@ -24,9 +24,10 @@
       ],
       "consumers": [
         "deploy/offsite/Dockerfile",
+        "deploy/pgvector/Dockerfile",
         "deploy/vault/Dockerfile"
       ],
-      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied; build stage of agos-vault-v2 (Vault 2.2.2 from source); only the static vault binary and its licence leave it"
+      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied; build stage of agos-vault-v2 (Vault 2.2.2 from source); only the static vault binary and its licence leave it; build stage of agos-pgvector: rebuilds gosu 1.20 from source with Go 1.27.5; only the gosu binary leaves it"
     },
     {
       "ref": "alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
@@ -66,10 +67,19 @@
         "direct"
       ],
       "consumers": [
-        "deploy/restore-check.sh",
-        "tests/integration/offsite_roundtrip.sh"
+        "deploy/restore-check.sh"
       ],
-      "why": "restore drill and offsite round-trip database; production digest is UNVERIFIED (BASELINE 5.6)"
+      "why": "restore drill default database image (deploy/restore-check.sh, RESTORE_IMAGE overrides); switching it to agos-pgvector is an owner decision; production digest is UNVERIFIED (BASELINE 5.6)"
+    },
+    {
+      "ref": "postgres:17-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
+      "roles": [
+        "base"
+      ],
+      "consumers": [
+        "deploy/pgvector/Dockerfile"
+      ],
+      "why": "base and pgvector build stage of agos-pgvector (PostgreSQL 17 + pgvector v0.8.7 built from source, gosu rebuilt with Go 1.27.5, busybox floor); the offsite round-trip database"
     },
     {
       "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",
@@ -127,6 +137,12 @@
       "name": "agos-offsite",
       "context": "deploy",
       "dockerfile": "offsite/Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-pgvector",
+      "context": "deploy/pgvector",
+      "dockerfile": "Dockerfile",
       "build_args": []
     },
     {

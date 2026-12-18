@@ -12,7 +12,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
 MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
-PG_IMAGE=pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+PG_IMAGE=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (PostgreSQL 17 + pgvector v0.8.7)
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
@@ -26,9 +26,11 @@ trap cleanup EXIT
 mkdir -p "$W"/{backups,state,status,config,out,vault}
 echo '{"v":1,"items":{"FAKE":"ciphertext-only-test-value"}}' > "$W/vault/vault.json"
 
-echo "== build offsite image"
+echo "== build offsite and pgvector images"
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
   -t agos-offsite:test -f "$ROOT/deploy/offsite/Dockerfile" "$ROOT/deploy" >/dev/null
+$DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
+  -t $PG_IMAGE -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
 
 echo "== keys (fake, test only)"
 $DOCKER run --rm --network none -v "$W/config:/c" --entrypoint sh agos-offsite:test -c \

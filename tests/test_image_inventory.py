@@ -36,7 +36,8 @@ def test_baseline_gaps_are_now_targets():
     refs = {t["ref"].split("@")[0] for t in data["registry_images"]}
     assert {"pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless", "atmoz/sftp:alpine"} <= refs  # used by workflow offsite-backup
     assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite",
-                                                          "agos-toolsmith", "agos-vault-v2", "agos-vault-v1"}
+                                                          "agos-toolsmith", "agos-vault-v2", "agos-vault-v1",
+                                                          "agos-pgvector"}
 
 
 def test_every_built_image_is_built_in_ci():
@@ -163,10 +164,26 @@ def test_new_consumer_must_be_declared(repo):
     assert any(e.startswith("consumers:") for e in ii.check(repo))
 
 
+# split so this file is not itself a consumer of the refs (the inventory reads every scanned file)
+_ALPINE_DIGEST = "sha256:" + "deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
+_GOLANG_DIGEST = "sha256:" + "8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"
+
+
 def test_removed_consumer_must_be_recorded(repo):
+    # alpine:3.25 has several consumers; dropping it from one Dockerfile must be recorded in scan-targets.json
+    df = repo / "deploy/vault/Dockerfile"  # its only alpine use is the runtime stage
+    df.write_text(df.read_text().replace(
+        "FROM alpine:3.25@" + _ALPINE_DIGEST + "\n",
+        "FROM golang:1.27.5-alpine3.25@" + _GOLANG_DIGEST + "\n"))
+    errors = ii.check(repo)
+    assert any(e.startswith("consumers: alpine:3.25") for e in errors), errors
+
+
+def test_last_consumer_removed_makes_target_orphan(repo):
+    # pgvector/pgvector:pg17 is now used only by the restore drill
     (repo / "deploy/restore-check.sh").write_text("#!/bin/sh\necho moved\n")
     errors = ii.check(repo)
-    assert any(e.startswith("consumers: pgvector/pgvector") for e in errors), errors
+    assert any(e.startswith("orphan: pgvector/pgvector") for e in errors), errors
 
 
 def test_built_image_without_dockerfile_fails(repo):
