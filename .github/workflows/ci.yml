@@ -342,6 +342,7 @@ jobs:
           python -m app.vuln_gate --commit "${{ github.sha }}" \
             --scanner-version "$GRYPE_VERSION" --scanner-db "$RUNNER_TEMP/sc/db-status.json" \
             --require-targets "$GITHUB_WORKSPACE/security/scan-targets.json" \
+            --base-policy "$GITHUB_WORKSPACE" \
             --target "source@${{ github.sha }}=source=$RUNNER_TEMP/sc/source.grype.json" \
             $(cat "$RUNNER_TEMP/sc/images.args") \
             --summary-json "$RUNNER_TEMP/sc/summary.json" --summary-md "$RUNNER_TEMP/sc/summary.md" \

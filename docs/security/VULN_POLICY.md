@@ -60,6 +60,38 @@ from the targets, a target used nowhere, declared consumers that differ from the
 is not a `base` target, or a built image without a Dockerfile. `vuln_gate --require-targets` then refuses a run in
 which any target was not scanned.
 
+## 3a. Base images: build-only versus run directly (owner decision 2026-12-16)
+
+A base image is **never** removed from the scan: it keeps its own SBOM and Grype report, and its counts and blocking
+list stay in every summary (column `counted`, section "base images"). Its blocking findings are left out of the
+verdict **only** when the gate proves all of the following in the same run (`app/base_policy.py`, enabled in CI by
+`vuln_gate --base-policy <repo root>`, which requires `--require-targets`; without the flag every finding counts):
+
+1. **Never run directly.** Its role in `scan-targets.json` is exactly `["base"]`, `python -m app.image_inventory` is
+   clean, and a search of every tracked file finds the image (its `@sha256:` ref, or its `repository:tag` with or
+   without a `docker.io/` / `docker.io/library/` prefix) only in Dockerfiles of declared built images, and there
+   only as the image of a `FROM` line or the source of `COPY/ADD --from=`. Any other mention is a direct use, reported
+   as `path:line`: Python (e.g. `app/toolsmith.py` `DEFAULT_IMAGE`), workflows (`docker run`, `docker pull`,
+   `services:`), shell and restore scripts, compose files, tests (including `tests/integration/`), a `RUN` or
+   continuation line of a Dockerfile, or a Dockerfile that is not a declared built image. Comment lines run nothing
+   and are ignored (the inventory's rule). In Markdown, a line counts when it looks like a command or config
+   (`docker`, `podman`, `nerdctl`, `kubectl`, `image:`, `FROM`, `services:`); prose does not.
+2. **Every final image built from it proves it.** Each declared built image whose Dockerfile builds on it is in this
+   run, bound to its image id (`NAME@sha256:<id>`, `bind_image`), with **0 blocking and 0 waived** findings (a final
+   image that is clean only through an exception does not count as clean).
+3. **The affected packages are gone.** No (package, version) of the base's blocking findings is in any of those final
+   images' SBOMs.
+
+If any point is not proven the base's findings stay blocking and the summary lists why. This does not change a
+threshold (section 2), create an exception (section 4) or remove a target (section 3). Negative tests:
+`tests/test_base_policy.py` (direct use by digest, by tag, with a registry prefix, in Python, a workflow step, a
+workflow service, a restore script, compose, an integration test, a Markdown command, a Dockerfile `RUN` or
+continuation line, an undeclared Dockerfile; a final image not scanned, not bound to its digest, with blocking
+findings, clean only by an exception, without SBOM, or still containing the affected package; a `direct` role).
+
+Today `python:3.12-slim` is run directly (`app/toolsmith.py:53`, `.github/workflows/ci.yml` `docker pull`), and
+`alpine:3.22` too (`tests/integration/offsite_roundtrip.sh`): both stay counted whatever their final images show.
+
 ## 4. Exceptions (time-bound, human-approved, one finding on one image)
 
 An entry in `security/vuln-exceptions.json` waives one finding only if **all** hold (enforced by
