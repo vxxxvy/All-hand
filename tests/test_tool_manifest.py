@@ -380,12 +380,12 @@ def test_573_f2_an_unreadable_mcp_servers_file_is_an_error_and_a_missing_one_is_
     mod = _script("tool_manifest_f2b")
     path = tmp_path / "mcp_servers.json"
     monkeypatch.setattr(mcp_client, "servers_path", lambda: str(path))
-    st = mod._store_status()
+    st = mod._store_status()[0]
     assert st["mcp_servers"]["status"] == "absent" and st["mcp_servers"]["path"] == str(path)
     path.write_text("{not json")
-    assert mod._store_status()["mcp_servers"]["status"] == "error"
+    assert mod._store_status()[0]["mcp_servers"]["status"] == "error"
     path.write_text(json.dumps({"servers": []}))
-    assert mod._store_status()["mcp_servers"] == {"path": str(path), "status": "error", "error": "malformed"}
+    assert mod._store_status()[0]["mcp_servers"] == {"path": str(path), "status": "error", "error": "malformed"}
 
 
 def test_573_f2_a_missing_tools_dir_makes_the_inventory_incomplete(world, monkeypatch, tmp_path):
@@ -408,3 +408,57 @@ def test_573_f3_a_malformed_port_is_refused_at_config_and_does_not_abort_the_inv
     assert by["bad"]["error"] == "bad_port" and by["ok"].get("error") is None
     assert inv["complete"] is False and "server:bad:bad_port" in inv["problems"]
     assert mcp_client.server_identity(srv["bad"]) != mcp_client.server_identity(srv["ok"])
+
+
+def test_573_f2_the_tool_list_comes_from_the_same_read_as_the_status(world, monkeypatch, tmp_path):
+    """Review 573 (43a3f739) F2 repro: operations.find succeeds once, then raises. The inventory reads each store ONCE,
+    so a failure can only make it incomplete; it can never report complete with an empty list from a second read."""
+    from app import operations
+    _servers(monkeypatch, tmp_path, {})
+    real, calls = operations.find, []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("second read")
+        return real(*a, **k)
+    monkeypatch.setattr(operations, "find", flaky)
+    monkeypatch.setattr(toolsmith, "registered_tools", lambda: (_ for _ in ()).throw(AssertionError("second read")))
+    monkeypatch.setattr(mcp_client, "registered_tools", lambda: (_ for _ in ()).throw(AssertionError("second read")))
+    monkeypatch.setattr(mcp_client, "load", lambda: (_ for _ in ()).throw(AssertionError("second read")))
+    inv = _script("tool_manifest_f2d").inventory(allow_default_store=True)
+    assert len(calls) == 1 and inv["stores"]["toolsmith"] == {"status": "ok"}
+
+    calls.clear()
+    monkeypatch.setattr(operations, "find", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    inv = _script("tool_manifest_f2e").inventory(allow_default_store=True)
+    assert inv["complete"] is False and inv["tools"] == [] and "toolsmith:OSError" in inv["problems"]
+
+
+def test_573_f2_a_malformed_record_makes_the_inventory_incomplete_not_empty(world, monkeypatch, tmp_path):
+    from app import operations
+    _servers(monkeypatch, tmp_path, {})
+    monkeypatch.setattr(operations, "find", lambda *a, **k: [{"id": "op_1", "data": {}}])  # no name / sha
+    inv = _script("tool_manifest_f2f").inventory(allow_default_store=True)
+    assert inv["complete"] is False and inv["stores"]["toolsmith"]["error"] == "specs:KeyError"
+
+
+def test_573_mcp_servers_are_listed_from_the_same_read_as_their_tools(world, monkeypatch, tmp_path):
+    _servers(monkeypatch, tmp_path, _http("https://mcp.trusted.example/rpc"))
+    monkeypatch.setattr(mcp_client, "load", lambda: (_ for _ in ()).throw(AssertionError("second read")))
+    monkeypatch.setattr(mcp_client, "registered_tools", lambda: (_ for _ in ()).throw(AssertionError("second read")))
+    inv = _script("tool_manifest_f2g").inventory(allow_default_store=True)
+    assert [s["name"] for s in inv["mcp_servers"]] == ["mail"] and [t["tool"] for t in inv["tools"]] == ["mcp:mail.send"]
+
+
+def test_573_low_an_unset_store_environment_makes_the_inventory_incomplete(world, monkeypatch, tmp_path, capsys):
+    """Review 573 LOW: with neither AGOS_TOOLS_DIR nor AGOS_VAULT_PATH set, the default directory may not be the
+    deployment's store: incomplete unless the owner passes --allow-default-store."""
+    monkeypatch.delenv("AGOS_TOOLS_DIR", raising=False)
+    monkeypatch.delenv("AGOS_VAULT_PATH", raising=False)
+    mod = _script("tool_manifest_env")
+    inv = mod.inventory()
+    assert inv["complete"] is False and "store_env_unset" in inv["problems"]
+    assert "store_env_unset" not in mod.inventory(allow_default_store=True)["problems"]
+    monkeypatch.setattr(sys, "argv", ["tool_manifest.py", "--inventory"])
+    assert mod.main() == 2

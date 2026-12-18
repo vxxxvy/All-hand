@@ -345,12 +345,24 @@ def registered_tools() -> list:
     """The promoted tools as registry specs (app/tool_registry.py merges them, like MCP tools). The hashed spec
     carries the FULL approved sha256 of the code (review 573-L1), so the manifest entry pins the exact code; a
     promotion only proposes the tool: it runs once app/tool_manifest.json lists it (review 573-H1)."""
-    from .tool_registry import ToolSpec  # noqa: PLC0415
-    out = []
     try:
         ops = promoted()
     except Exception:  # noqa: BLE001  the operations store unavailable: no generated tools, never a crash
-        return out
+        return []  # serving path only; the inventory reads promoted() itself and reports the error (573 F2)
+    return specs_from(ops)
+
+
+def specs_from(ops: list[dict]) -> list:
+    """Registry specs from one read of the promoted operations (the inventory builds its list and its store
+    status from the SAME read, review 573 F2)."""
+    from .tool_registry import ToolSpec  # noqa: PLC0415
+    out = []
+    for o in ops:
+        d = o["data"]
+        out.append(ToolSpec(PREFIX + d["name"], f"[أداة مولّدة، sha256 {d['approved_sha']}] {d['description']}",
+                            d.get("schema") or {"type": "object"}, "generated", "approval", "compute",
+                            frozenset(d.get("roles") or []), server="generated", remote_name=o["id"]))
+    return out
     for o in ops:
         d = o["data"]
         out.append(ToolSpec(PREFIX + d["name"], f"[أداة مولّدة، sha256 {d['approved_sha']}] {d['description']}",

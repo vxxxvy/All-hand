@@ -383,21 +383,28 @@ def registered_tools() -> list:
     except OSError:
         return []
     if _CACHE.get("key") != key:
-        specs = []
-        for s in load()["servers"].values():
-            if not s.get("enabled", True) or not SERVER_NAME.match(str(s.get("name", ""))):
-                continue
-            for t in s.get("tools") or []:
-                if not isinstance(t, dict) or not TOOL_NAME.match(str(t.get("name", ""))):
-                    continue
-                side = t.get("side_effect") if t.get("side_effect") in reg.SIDE_EFFECTS else "write_external"
-                specs.append(reg.ToolSpec(
-                    name=f"{reg.MCP_PREFIX}{s['name']}.{t['name']}", description=str(t.get("description", "")),
-                    schema=t.get("schema") or {"type": "object"}, source=f"{reg.MCP_PREFIX}{s['name']}",
-                    tier="approval", side_effect=side, roles=frozenset(s.get("roles") or []), server=s["name"],
-                    remote_name=t["name"], side_floor=str(t.get("side_floor") or ""), endpoint=server_identity(s)))
+        specs = specs_from(load()["servers"])
         _CACHE.update(key=key, specs=specs)
     return list(_CACHE["specs"])
+
+
+def specs_from(servers: dict) -> list:
+    """Registry specs from one read of the servers document (the inventory reads the file once and builds its status,
+    its server list and its tool list from that read, review 573 F2)."""
+    specs = []
+    for s in servers.values():
+        if not s.get("enabled", True) or not SERVER_NAME.match(str(s.get("name", ""))):
+            continue
+        for t in s.get("tools") or []:
+            if not isinstance(t, dict) or not TOOL_NAME.match(str(t.get("name", ""))):
+                continue
+            side = t.get("side_effect") if t.get("side_effect") in reg.SIDE_EFFECTS else "write_external"
+            specs.append(reg.ToolSpec(
+                name=f"{reg.MCP_PREFIX}{s['name']}.{t['name']}", description=str(t.get("description", "")),
+                schema=t.get("schema") or {"type": "object"}, source=f"{reg.MCP_PREFIX}{s['name']}",
+                tier="approval", side_effect=side, roles=frozenset(s.get("roles") or []), server=s["name"],
+                remote_name=t["name"], side_floor=str(t.get("side_floor") or ""), endpoint=server_identity(s)))
+    return specs
 
 
 # ------------------------------------------------------------------ calling a tool

@@ -81,40 +81,50 @@ def _public_server(s: dict) -> dict:
     return out
 
 
-def _store_status() -> dict:
+def _store_status() -> tuple[dict, dict, list]:
     """Where this inventory read from and whether each store was actually read (review 573 finding 2). An empty
     `tools` list means "no tools" only when every status here is ok/absent and `complete` is true."""
     from app import mcp_client, toolsmith, tool_registry as reg  # noqa: PLC0415
     d = reg._dir()  # noqa: SLF001
     st = {"env_set": {k: bool(os.environ.get(k)) for k in ("AGOS_TOOLS_DIR", "AGOS_VAULT_PATH")},
           "tools_dir": d, "tools_dir_exists": os.path.isdir(d)}
+    if not any(st["env_set"].values()):  # 573 LOW: never read a default directory as if it were the deployment's
+        st["env_problem"] = "store_env_unset"
+    # ONE read per store; the status, the server list and the tool lists below all come from that read (573 F2)
     p = mcp_client.servers_path()
-    m = {"path": p, "status": "ok"}
+    m, servers = {"path": p, "status": "ok"}, {}
     try:
         with open(p, encoding="utf-8") as f:
             doc = json.load(f)
         if not isinstance(doc, dict) or not isinstance(doc.get("servers", {}), dict):
             m.update(status="error", error="malformed")
+        else:
+            servers = doc.get("servers") or {}
     except FileNotFoundError:
         m["status"] = "absent"
     except (OSError, ValueError) as e:
         m.update(status="error", error=type(e).__name__)
     st["mcp_servers"] = m
     try:
-        toolsmith.promoted()
+        ops = toolsmith.promoted()
         st["toolsmith"] = {"status": "ok"}
     except Exception as e:  # noqa: BLE001
-        st["toolsmith"] = {"status": "error", "error": type(e).__name__}
-    return st
+        ops, st["toolsmith"] = [], {"status": "error", "error": type(e).__name__}
+    return st, servers, ops
 
 
-def inventory() -> dict:
+def inventory(allow_default_store: bool = False) -> dict:
     """What the manifest would refuse on THIS instance (review 573-B1). Read-only; prints no secret (header values
     stay in the vault; server_listing gives header names only). `complete` is false, and main() exits 2, when a
     store could not be read, so a failed read is never mistaken for an empty installation."""
     from app import approvals, mcp_client, toolsmith, tool_registry as reg  # noqa: PLC0415
-    stores = _store_status()
-    tools = [*mcp_client.registered_tools(), *toolsmith.registered_tools()]
+    stores, servers_doc, ops = _store_status()
+    tools = []
+    for k, build, src in (("mcp_servers", mcp_client.specs_from, servers_doc), ("toolsmith", toolsmith.specs_from, ops)):
+        try:
+            tools += build(src)
+        except Exception as e:  # noqa: BLE001  a malformed record makes the read incomplete, never an empty list
+            stores[k] = {**stores[k], "status": "error", "error": f"specs:{type(e).__name__}"}
     pend = []
     try:
         rows = approvals.listing("pending")
@@ -130,10 +140,18 @@ def inventory() -> dict:
         pend.append({"id": r.get("id"), "tool": p.get("tool"), "has_spec_sha": bool(p.get("spec_sha")),
                      "spec_matches": bool(now) and p.get("spec_sha") == now,
                      "tool_listed": bool(spec) and reg.listed(spec) is None})
-    servers = [_public_server(s) for s in mcp_client.server_listing()]
+    servers = []
+    for s in servers_doc.values():  # same read as the tool list (573 F2)
+        try:
+            servers.append(_public_server(mcp_client._public(s)))  # noqa: SLF001
+        except Exception as e:  # noqa: BLE001
+            servers.append({"name": str((s or {}).get("name", ""))[:64] if isinstance(s, dict) else "",
+                            "error": f"listing_failed:{type(e).__name__}"})
     problems = [f"{k}:{v.get('error', '')}" for k, v in stores.items() if isinstance(v, dict) and v.get("status") == "error"]
     if not stores["tools_dir_exists"]:
         problems.append("tools_dir_missing")
+    if stores.get("env_problem") and not allow_default_store:
+        problems.append(stores["env_problem"])
     problems += [f"server:{s.get('name')}:{s['error']}" for s in servers if s.get("error")]
     return {"manifest_version": reg.manifest().get("version"), "stores": stores, "complete": not problems,
             "problems": problems, "mcp_servers": servers,
@@ -151,6 +169,9 @@ def main() -> int:
     g.add_argument("--write-builtins", action="store_true")
     g.add_argument("--unlisted", action="store_true")
     g.add_argument("--inventory", action="store_true")
+    ap.add_argument("--allow-default-store", action="store_true",
+                    help="--inventory: accept reading the default store directory when neither AGOS_TOOLS_DIR nor "
+                         "AGOS_VAULT_PATH is set (otherwise the inventory is incomplete)")
     a = ap.parse_args()
     doc = _load(reg.MANIFEST_PATH)
     if a.check:
@@ -168,7 +189,7 @@ def main() -> int:
         print(f"wrote manifest v{new['version']}: {len(tools)} tools")
         return 0
     if a.inventory:
-        inv = inventory()
+        inv = inventory(allow_default_store=a.allow_default_store)
         print(json.dumps(inv, ensure_ascii=False, indent=1, sort_keys=True))
         if not inv["complete"]:
             print("inventory INCOMPLETE: " + ", ".join(inv["problems"]), file=sys.stderr)
