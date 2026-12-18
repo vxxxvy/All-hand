@@ -42,14 +42,34 @@ changed, and how to verify it. No secrets or personal data in this public reposi
                   "required_status_checks": [{"context": "test", "integration_id": 15368}]}}
   ```
 - **Source of the check:** job `test` in `.github/workflows/ci.yml` (workflow `ci`, id 307665230),
-  run on every `pull_request` without path filters. `integration_id 15368` is the `github-actions`
-  app, so a `test` status from a user token or another app does not count.
+  run on every `pull_request` without path filters. The rule binds the check by **name + app**
+  (context `test`, `integration_id 15368` = the `github-actions` app), **not** by workflow file.
+  A `test` status from a user token or another app does not count, but any job named `test` in
+  any workflow run by GitHub Actions, including a new workflow file added by a PR, produces a
+  `test` check from app 15368 that satisfies the rule. On 2026-12-18 only `ci.yml` has a job named
+  `test` (main and all open PRs checked). The remaining control is the code-owner review of
+  `/.github/workflows/` (G1).
 - **`strict: true`:** a PR must be up to date with main. Updating the branch is a push, so it voids
-  earlier approvals; the other account then approves again (G1).
-- **Probe results:** see `docs/operations/CI_GATE_PROBES_2026-12-18.md`. That file is added in a
-  follow-up PR, once all probes have finished.
-- **Open, not closed by G2:** a workflow inside this repository that is given `statuses: write` or
-  `checks: write` can publish `test` through `GITHUB_TOKEN`, attributed to app 15368. Today no
-  workflow on main or in an open PR has these permissions, and `/.github/workflows/` needs a
-  code-owner review. A CI guard against such permissions is a separate PR.
+  earlier approvals and makes the updater the last pusher (`require_last_push_approval`).
+  Therefore **only the PR author updates the branch** (merge or rebase from main); the `test`
+  check must pass again on the new HEAD, and then the other account approves that exact HEAD.
+  The reviewer must not click "Update branch": the author cannot approve their own PR and the
+  reviewer cannot approve their own push, so nobody could approve (deadlock).
+- **Probe results:** pending. A probe report is planned for a follow-up PR; no probe file exists on
+  main yet, and this record will link it only once that PR is merged.
+- **`GITHUB_TOKEN` scope (evidence, 2026-12-18):** `GET /repos/vxxxvy/All-hand/actions/permissions/workflow`
+  returns `default_workflow_permissions: "read"` and `can_approve_pull_request_reviews: false`;
+  the "Set up job" log of CI run 50209692504 shows `Contents: read, Metadata: read, Packages: read`.
+  On main, `ci.yml` and `offsite-backup.yml` had no `permissions:` block, so they relied entirely
+  on that repository default. Across all open PRs the only explicit write scopes were
+  `id-token: write` and `attestations: write` (job `evidence-attest`, #568 and #578); no workflow
+  had `statuses`, `checks` or `write-all`, and none used `pull_request_target`, `workflow_run` or
+  `repository_dispatch`.
+- **Open, not closed by G2:** a workflow given `statuses: write` or `checks: write` can publish
+  `test` through `GITHUB_TOKEN`, attributed to app 15368. Either repository admin can switch the
+  repository default to `write` without any PR or code-owner review, and every workflow without
+  a `permissions:` block would then get those scopes; the code-owner review of
+  `/.github/workflows/` does not cover that path. Mitigation is a separate PR that pins an
+  explicit top-level `permissions: contents: read` in every workflow (so the repository default
+  no longer matters) and adds a CI guard against `statuses`/`checks`/`write-all`.
 - **Rollback:** remove only this rule from the current ruleset (do not restore an older copy).
