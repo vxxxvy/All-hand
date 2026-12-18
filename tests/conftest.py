@@ -1,3 +1,4 @@
+import os
 import pytest
 
 from app import tools
@@ -33,9 +34,24 @@ def _ephemeral_tool_log(monkeypatch):
     """Most tests have no data directory: the tool usage log may stay in memory here, and only here (the flag is
     honoured inside a pytest process only; app/tool_contract.py ephemeral_log_allowed). Tests of the fail-closed
     rule delete it."""
-    from app import tool_contract
+    from app import receipts, tool_contract
     monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    # durable receipts are keyed (review 581-H2): without an integrity key none is written (fail closed). Tests that
+    # do not configure a key sign with a fixed test key (app/receipts.py _test_signer: honoured only together with
+    # tool_contract.ephemeral_log_allowed()); tests of a missing key unset this.
+    monkeypatch.setenv(receipts.TEST_KEY_ENV, "1")
+    receipts._MAC_OK.clear()
+    # unit tests that set a run id without an orchestrator run get an in-memory run ledger (app/receipts.py
+    # _test_run_ledger); tests/test_central_receipts.py unsets this to test the fail-closed rule itself
+    monkeypatch.setenv(receipts.TEST_AUTO_LEDGER_ENV, "1")
+    receipts._TEST_RUN_LEDGERS.clear()
+    from app import approvals
+    # no run ledger or run id left over from an earlier test (it would be another run's)
+    ltok, rtok = receipts.LEDGER.set(None), approvals.RUN_ID.set("")
     yield
+    approvals.RUN_ID.reset(rtok)
+    receipts.LEDGER.reset(ltok)
+    receipts._TEST_RUN_LEDGERS.clear()
 
 
 @pytest.fixture(autouse=True)

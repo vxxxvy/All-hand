@@ -54,6 +54,7 @@ elif mode == "fail":  # the requests store fails at that moment
 async def go():
     effects.start(chain)
     approvals.RUN_ID.set("run-%d" % os.getpid())
+    receipts.LEDGER.set(receipts.run_ledger(approvals.RUN_ID.get()))  # a run records into its durable ledger (F2)
     receipts.TASK.set(task)
     for _ in range(skip):
         effects.next_slot(task, spec.name)

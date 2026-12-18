@@ -43,7 +43,7 @@ INFRA = "factory:app/egress.py::infra_client"
 CLASS_KINDS = {
     "dns_validation": {"socket.getaddrinfo", "socket.gethostbyname"},
     "local_process": {"subprocess.run", "asyncio.create_subprocess_exec"},
-    "offline_cli": {"subprocess.run", "socket.getaddrinfo"},
+    "offline_cli": {"subprocess.run", "socket.getaddrinfo", "subprocess.Popen"},  # Popen: #581 volume check
     # the factory (app/egress.py) and the two sync Vault calls, whose URL is wrapped in egress.check_infra(...)
     "infra_backend": {INFRA, "factory", "httpx.AsyncClient", "httpx.request", "httpx.post"},
     "model_egress": {"httpx.AsyncClient"},
@@ -101,6 +101,9 @@ PINNED = {
     "app/sandbox.py::call": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox' + path"}),
     "app/sandbox.py::status": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox/health'"}),
     # local_process / dns_validation / offline_cli
+    "scripts/receipts_volume_check.py::check_app": ("offline_cli", {"subprocess.Popen"}, set()),
+    "scripts/receipts_volume_check.py::check_appenders": ("offline_cli", {"subprocess.Popen"}, set()),
+    "scripts/receipts_volume_check.py::check_flock": ("offline_cli", {"subprocess.Popen"}, set()),
     "scripts/f4_staging_receipt.py::_git_head": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/f4_staging_receipt.py::_run_child": ("offline_cli", {"subprocess.run"}, set()),
     "app/research/documents.py::_run_worker": ("local_process", {"asyncio.create_subprocess_exec"}, set()),

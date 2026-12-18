@@ -416,6 +416,21 @@
       "class": "offline_cli",
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
+    },
+    "scripts/receipts_volume_check.py::check_app": {
+      "class": "offline_cli",
+      "dest": "local child Python processes (no network)",
+      "reason": "Operator check of the receipts volume (#581): spawns local python -c children that lock/append to a temp ledger. Not imported by the server."
+    },
+    "scripts/receipts_volume_check.py::check_appenders": {
+      "class": "offline_cli",
+      "dest": "local child Python processes (no network)",
+      "reason": "Operator check of the receipts volume (#581): spawns local python -c children that lock/append to a temp ledger. Not imported by the server."
+    },
+    "scripts/receipts_volume_check.py::check_flock": {
+      "class": "offline_cli",
+      "dest": "local child Python processes (no network)",
+      "reason": "Operator check of the receipts volume (#581): spawns local python -c children that lock/append to a temp ledger. Not imported by the server."
     }
   },
   "reach": {

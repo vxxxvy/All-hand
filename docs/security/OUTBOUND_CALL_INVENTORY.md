@@ -111,6 +111,9 @@
 | `scripts/f4_staging_receipt.py::_git_head` | offline_cli | local process (no network) | Owner-run staging receipt (#580 E1): git rev-parse HEAD of the checkout (local). Not imported by the server. |
 | `scripts/f4_staging_receipt.py::_http` | infra_backend | Supabase PostgREST staging run store; optional staging AGOS /ready | Owner-run staging receipt (#580 E1). Every request goes through _checked(url) = app/egress.py check_infra (substrate hosts / INFRA_EGRESS_HOSTS, https, no URL credentials). Not imported by the server. |
 | `scripts/f4_staging_receipt.py::_run_child` | offline_cli | local process (no network) | Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server. |
+| `scripts/receipts_volume_check.py::check_app` | offline_cli | local child Python processes (no network) | Operator check of the receipts volume (#581): spawns local `python -c` children that lock/append to a temp ledger. Not imported by the server. |
+| `scripts/receipts_volume_check.py::check_appenders` | offline_cli | local child Python processes (no network) | Operator check of the receipts volume (#581): spawns local `python -c` children that lock/append to a temp ledger. Not imported by the server. |
+| `scripts/receipts_volume_check.py::check_flock` | offline_cli | local child Python processes (no network) | Operator check of the receipts volume (#581): spawns local `python -c` children that lock/append to a temp ledger. Not imported by the server. |
 
 ## ما يحتاج قرار المراجع أو المالك
 

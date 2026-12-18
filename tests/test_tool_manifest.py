@@ -221,7 +221,13 @@ def test_orchestrator_agent_registry_contract_execution_receipt_for_a_listed_too
     assert res and "echo: x" in res[0]["preview"]
     led = run._ledger
     recs = [r for r in led.all() if r.get("tool") == "mcp:t.echo"]
-    assert recs and all(r["ok"] for r in recs) and led.verify() == (True, None)
+    # #581: a tool that may act writes a start (intent, ok=False) and an end receipt; the end receipt is the result,
+    # and both carry the spec_sha the manifest lists (one hash for grants and receipts)
+    ends = [r for r in recs if (r.get("facts") or {}).get("phase") == "end"]
+    assert ends and all(r["ok"] for r in ends) and led.verify() == (True, None)
+    listed = reg.spec_sha(reg.get("mcp:t.echo"))
+    calls = [r for r in recs if (r.get("facts") or {}).get("phase") in ("start", "end")]  # the central receipts
+    assert len(calls) == 2 and all((r.get("facts") or {}).get("spec_sha") == listed for r in calls)
 
 
 def test_orchestrator_agent_registry_refuses_an_unlisted_tool_with_no_execution(world):
