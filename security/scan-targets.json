@@ -4,73 +4,151 @@
   "registry_images": [
     {
       "ref": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
-      "roles": ["base", "direct"],
-      "consumers": [".github/workflows/ci.yml", "Dockerfile", "app/toolsmith.py", "sandbox_worker/Dockerfile", "toolsmith_runtime/Dockerfile"],
+      "roles": [
+        "base",
+        "direct"
+      ],
+      "consumers": [
+        ".github/workflows/ci.yml",
+        "Dockerfile",
+        "app/toolsmith.py",
+        "sandbox_worker/Dockerfile",
+        "toolsmith_runtime/Dockerfile"
+      ],
       "why": "base of all-hand, agos-sandbox and agos-toolsmith; run directly by the toolsmith sandbox (app/toolsmith.py DEFAULT_IMAGE) and pulled in CI"
     },
     {
-      "ref": "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
-      "roles": ["base", "direct"],
-      "consumers": ["deploy/offsite/Dockerfile", "tests/integration/offsite_roundtrip.sh"],
-      "why": "base of agos-offsite; run directly by the offsite-backup integration test"
+      "ref": "golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
+      "roles": [
+        "base"
+      ],
+      "consumers": [
+        "deploy/offsite/Dockerfile",
+        "deploy/vault/Dockerfile"
+      ],
+      "why": "build stage of agos-offsite: builds age v1.4.0 with a fixed golang.org/x/crypto and rclone v1.76.0 with Go 1.27.5 and a fixed golang.org/x/net; only the age and rclone binaries are copied; build stage of agos-vault-v2 (Vault 2.2.2 from source); only the static vault binary and its licence leave it"
+    },
+    {
+      "ref": "alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
+      "roles": [
+        "base",
+        "direct"
+      ],
+      "consumers": [
+        "deploy/offsite/Dockerfile",
+        "deploy/vault/Dockerfile",
+        "deploy/vault/Dockerfile.v1",
+        "tests/integration/offsite_roundtrip.sh"
+      ],
+      "why": "base of agos-offsite; run directly by the offsite-backup integration test; runtime base of agos-vault-v2 and agos-vault-v1; signature-check stage of agos-vault-v1 (docs/security/VAULT_V2.md)"
     },
     {
       "ref": "mcr.microsoft.com/playwright/python:v1.66.0-noble@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0",
-      "roles": ["base"],
-      "consumers": ["browser_worker/Dockerfile"],
+      "roles": [
+        "base"
+      ],
+      "consumers": [
+        "browser_worker/Dockerfile"
+      ],
       "why": "build stage of agos-browser: only /ms-playwright/chromium-1259 is copied into the final image (WebKit, Firefox, FFmpeg and the headless shell are not shipped)"
     },
     {
       "ref": "ubuntu:noble@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
-      "roles": ["base"],
-      "consumers": ["browser_worker/Dockerfile"],
+      "roles": [
+        "base"
+      ],
+      "consumers": [
+        "browser_worker/Dockerfile"
+      ],
       "why": "base of agos-browser (Chromium only)"
     },
     {
       "ref": "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
-      "roles": ["direct"],
-      "consumers": ["deploy/restore-check.sh", "tests/integration/offsite_roundtrip.sh"],
+      "roles": [
+        "direct"
+      ],
+      "consumers": [
+        "deploy/restore-check.sh",
+        "tests/integration/offsite_roundtrip.sh"
+      ],
       "why": "restore drill and offsite round-trip database; production digest is UNVERIFIED (BASELINE 5.6)"
     },
     {
-      "ref": "golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
-      "roles": ["base"],
-      "consumers": ["deploy/vault/Dockerfile"],
-      "why": "build stage of agos-vault-v2 (Vault 2.2.2 from source); only the static vault binary and its licence leave it"
-    },
-    {
-      "ref": "alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
-      "roles": ["base"],
-      "consumers": ["deploy/vault/Dockerfile", "deploy/vault/Dockerfile.v1"],
-      "why": "runtime base of agos-vault-v2 and agos-vault-v1; signature-check stage of agos-vault-v1 (docs/security/VAULT_V2.md)"
-    },
-    {
       "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",
-      "roles": ["direct"],
-      "consumers": [".github/workflows/ci.yml"],
+      "roles": [
+        "direct"
+      ],
+      "consumers": [
+        ".github/workflows/ci.yml"
+      ],
       "why": "CI-only sandbox KMS (dev mode) for the key-authority tests"
     },
     {
-      "ref": "pgsty/minio:latest@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372",
-      "roles": ["direct"],
-      "consumers": ["tests/integration/offsite_roundtrip.sh"],
+      "ref": "pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb",
+      "roles": [
+        "direct"
+      ],
+      "consumers": [
+        "tests/integration/offsite_roundtrip.sh"
+      ],
       "why": "S3 endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan (BASELINE 5.1)"
     },
     {
-      "ref": "atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475",
-      "roles": ["direct"],
-      "consumers": ["tests/integration/offsite_roundtrip.sh"],
+      "ref": "atmoz/sftp:alpine@sha256:a4d5c4c5d7e43148f42ff049af68258f6b0a9dadacccd279bc6ef66de5ab680d",
+      "roles": [
+        "direct"
+      ],
+      "consumers": [
+        "tests/integration/offsite_roundtrip.sh"
+      ],
       "why": "sftp endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan"
     }
   ],
   "built_images": [
-    {"name": "all-hand", "context": ".", "dockerfile": "Dockerfile", "build_args": ["AGOS_BUILD_COMMIT"]},
-    {"name": "agos-sandbox", "context": "sandbox_worker", "dockerfile": "Dockerfile", "build_args": []},
-    {"name": "agos-browser", "context": "browser_worker", "dockerfile": "Dockerfile", "build_args": []},
-    {"name": "agos-offsite", "context": "deploy", "dockerfile": "offsite/Dockerfile", "build_args": []},
-    {"name": "agos-toolsmith", "context": ".", "dockerfile": "toolsmith_runtime/Dockerfile", "build_args": []},
-    {"name": "agos-vault-v2", "context": "deploy/vault", "dockerfile": "Dockerfile", "build_args": []},
-    {"name": "agos-vault-v1", "context": "deploy/vault", "dockerfile": "Dockerfile.v1", "build_args": []}
+    {
+      "name": "all-hand",
+      "context": ".",
+      "dockerfile": "Dockerfile",
+      "build_args": [
+        "AGOS_BUILD_COMMIT"
+      ]
+    },
+    {
+      "name": "agos-sandbox",
+      "context": "sandbox_worker",
+      "dockerfile": "Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-browser",
+      "context": "browser_worker",
+      "dockerfile": "Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-offsite",
+      "context": "deploy",
+      "dockerfile": "offsite/Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-toolsmith",
+      "context": ".",
+      "dockerfile": "toolsmith_runtime/Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-vault-v2",
+      "context": "deploy/vault",
+      "dockerfile": "Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-vault-v1",
+      "context": "deploy/vault",
+      "dockerfile": "Dockerfile.v1",
+      "build_args": []
+    }
   ],
   "reference_scan": {
     "_doc": "Files searched for image references: all Git-tracked and untracked-not-ignored files. Each exclusion must say why it cannot hold a used image.",
