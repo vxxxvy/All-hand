@@ -16,6 +16,14 @@ RUN deb_pin sources trixie 20261215T210359Z \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
         passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/* /usr/local/sbin/deb_pin
+# perl-base 5.40.1 carries CVE-2026-151128/151129 (Module::Load; Debian: unfixed in every release, no fix to pin).
+# perl-base does not ship Module/Load.pm, nothing in this image runs perl, and no Debian package is installed after this
+# point, so the Essential package is removed instead of excepted: the CVEs then have no component to match.
+# The check fails the build if perl or perl-base's files survive.
+RUN dpkg --purge --force-remove-essential --force-depends perl-base \
+ && ! command -v perl \
+ && ! dpkg-query -W -f '${db:Status-Abbrev}' perl-base 2>/dev/null | grep -q '^ii' \
+ && ! ls /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/aarch64-linux-gnu/perl-base >/dev/null 2>&1
 # pip is not used at run time (no package is ever installed into a tool's container); removing it removes its
 # findings from the runtime image. The build fails if it is still importable.
 RUN python -m pip uninstall -y -q pip \
