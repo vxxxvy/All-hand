@@ -64,6 +64,7 @@ def test_history_rows_checked_for_owner(client, monkeypatch):
     async def load(run_id):
         return dict(rows[run_id]) if run_id in rows else None
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     assert c.get("/api/runs/aaaaaaaaaaaa", headers=A).json()["goal"] == "g"
     assert "owner" not in c.get("/api/runs/aaaaaaaaaaaa", headers=A).json()
     assert c.get("/api/runs/aaaaaaaaaaaa", headers=B).status_code == 404

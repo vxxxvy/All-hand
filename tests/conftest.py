@@ -39,6 +39,24 @@ def _ephemeral_tool_log(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _ephemeral_runs(monkeypatch):
+    """Most tests have no run store: runs may stay in memory here, and only here, labelled "ephemeral"
+    (app/store.py ephemeral_allowed: flag + pytest + non-production AGOS_ENV). Tests of the fail-closed rule
+    (tests/test_f4_durability.py) delete it. Store health counters start clean for every test."""
+    from app import store
+    monkeypatch.setenv(store.EPHEMERAL_ENV, "1")
+    monkeypatch.setattr(store, "RETRY_DELAY", 0)
+    monkeypatch.setattr(store, "PROBE_TTL", 0)  # every readiness check probes; tests of the cache set it
+    monkeypatch.setattr(store, "STATE", {**store.STATE, "writes_ok": 0, "writes_failed": 0,
+                                         "consecutive_write_failures": 0, "last_write_ok_at": None,
+                                         "last_write_error": "", "last_write_failed_at": None,
+                                         "stale_probes_removed": 0, "reads_failed": 0, "last_read_error": "",
+                                         "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0,
+                                         "probe_cleanup_error": ""})
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _research_manager_off(monkeypatch):
     """Older tests drive agents with scripted models; the research manager is enabled only by tests that test it."""
     from app.research import manager
@@ -53,9 +71,11 @@ def _own_run_effects(tmp_path, monkeypatch):
     monkeypatch.setenv("AGOS_EFFECTS_PATH", str(tmp_path / "effects" / "run_effects.sqlite3"))
     effects.reset()
     store._CLAIMS.clear()
+    store.reset_writers()
     yield
     effects.reset()
     store._CLAIMS.clear()
+    store.reset_writers()
 
 
 @pytest.fixture(autouse=True)

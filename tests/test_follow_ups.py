@@ -22,6 +22,7 @@ def _client(monkeypatch, prev):
     async def load(run_id):
         return dict(prev) if run_id == prev["id"] else None
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     monkeypatch.setattr(main, "resolve_config", lambda *a: type("C", (), {"provider": "free", "public": lambda s: {}})())
     made = []
 
