@@ -179,10 +179,18 @@ def test_removed_consumer_must_be_recorded(repo):
 
 
 def test_last_consumer_removed_makes_target_orphan(repo):
-    # pgvector/pgvector:pg17 is now used only by the restore drill
-    (repo / "deploy/restore-check.sh").write_text("#!/bin/sh\necho moved\n")
+    # atmoz/sftp:alpine is used only by the offsite round trip
+    p = repo / "tests/integration/offsite_roundtrip.sh"
+    p.write_text("\n".join(ln for ln in p.read_text().splitlines() if "atmoz/sftp" not in ln) + "\n")
     errors = ii.check(repo)
-    assert any(e.startswith("orphan: pgvector/pgvector") for e in errors), errors
+    assert any(e.startswith("orphan: atmoz/sftp") for e in errors), errors
+
+
+def test_the_restore_drill_image_is_no_longer_a_registry_target():
+    # owner decision 2026-12-18: deploy/restore-check.sh builds agos-pgvector; the official image is not run by the repo
+    refs = [t["ref"] for t in _targets(ROOT)["registry_images"]]
+    assert not any(r.startswith("pgvector/pgvector") for r in refs), refs
+    assert any(b["name"] == "agos-pgvector" for b in _targets(ROOT)["built_images"])
 
 
 def test_built_image_without_dockerfile_fails(repo):

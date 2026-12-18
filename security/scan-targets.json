@@ -62,16 +62,6 @@
       "why": "base of agos-browser (Chromium only)"
     },
     {
-      "ref": "pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061",
-      "roles": [
-        "direct"
-      ],
-      "consumers": [
-        "deploy/restore-check.sh"
-      ],
-      "why": "restore drill default database image (deploy/restore-check.sh, RESTORE_IMAGE overrides); switching it to agos-pgvector is an owner decision; production digest is UNVERIFIED (BASELINE 5.6)"
-    },
-    {
       "ref": "postgres:17-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
       "roles": [
         "base"
@@ -79,7 +69,7 @@
       "consumers": [
         "deploy/pgvector/Dockerfile"
       ],
-      "why": "base and pgvector build stage of agos-pgvector (PostgreSQL 17 + pgvector v0.8.7 built from source, gosu rebuilt with Go 1.27.5, busybox floor); the offsite round-trip database"
+      "why": "base and pgvector build stage of agos-pgvector (PostgreSQL 17 + pgvector v1.0.0 built from source, gosu rebuilt with Go 1.27.5, busybox floor); the offsite round-trip database"
     },
     {
       "ref": "hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6",

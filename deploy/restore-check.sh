@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Restore drill on the server, without touching production: start an EMPTY PostgreSQL (same image as the db
-# service) in a throwaway container with NO network, restore a backup set into it with deploy/restore-verify.sh,
+# Restore drill on the server, without touching production: start an EMPTY PostgreSQL in a throwaway container
+# with NO network, restore a backup set into it with deploy/restore-verify.sh,
 # compare it fact by fact with the set's manifest, write the receipt, remove the container.
 #
 #   sudo bash app-src/deploy/restore-check.sh [backup_dir] [ts|latest]      (from /opt/agos-project)
@@ -8,13 +8,26 @@
 # Defaults: backups/db, latest complete set. Receipt: receipts/restore_<ts>_<UTC>.txt (+ .sha256).
 # Touches only: one container named agos-restore-check-<pid> (removed on exit) and the receipts directory.
 # The backup directory is mounted read-only. No secret is printed (the manifest holds counts and hashes).
+#
+# Database image: agos-pgvector, built here from deploy/pgvector/Dockerfile (pinned postgres:17-alpine3.25 digest,
+# checksummed pgvector v1.0.0 + gosu sources; docker caches it after the first build, which needs network).
+# pgvector v1.0.0 = the version in the documented db image pgvector/pgvector:pg17 (deploy/BACKUPS.md), so the
+# manifest's extversion matches. Setting RESTORE_IMAGE to another ref overrides it (the operator's explicit choice, e.g. the db image
+# itself if production runs another pgvector version: a version mismatch fails the drill, by design).
+# The image ID used is written into the receipt.
 set -euo pipefail
 cd "${AGOS_DIR:-/opt/agos-project}"
 DIR="$(realpath "${1:-backups/db}")"
 WANT="${2:-latest}"
-IMAGE="${RESTORE_IMAGE:-pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061}"
 NAME="agos-restore-check-$$"
 SCRIPTS="$(realpath "$(dirname "$0")")"
+if [ -n "${RESTORE_IMAGE:-}" ]; then
+  IMAGE="$RESTORE_IMAGE"
+else
+  IMAGE=agos-pgvector:restore-check
+  docker build -q -t "$IMAGE" -f "$SCRIPTS/pgvector/Dockerfile" "$SCRIPTS/pgvector" >/dev/null
+fi
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
 mkdir -p receipts
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -28,4 +41,4 @@ for _ in $(seq 1 90); do
   fi
   sleep 1
 done
-docker exec -e PGUSER=agos_admin -e RESTORE_RECEIPT_DIR=/receipts "$NAME" sh /script/restore-verify.sh /in "$WANT"
+docker exec -e PGUSER=agos_admin -e RESTORE_RECEIPT_DIR=/receipts -e RESTORE_IMAGE_ID="$IMAGE ($IMAGE_ID)" "$NAME" sh /script/restore-verify.sh /in "$WANT"

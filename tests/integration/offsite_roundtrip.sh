@@ -19,7 +19,7 @@ bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
   # The built agos-offsite:test image (busybox floor applied) removes the root-owned files: no separate alpine pull.
-  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out /w/receipts >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
@@ -190,6 +190,15 @@ echo "== 7. disabled by default"
 mkdir -p "$W/status-off"
 $DOCKER run --rm --network host -v "$W/backups/db:/backups/db:ro" -v "$W/status-off:/status" agos-offsite:test once >/dev/null
 grep -q '^DISABLED' "$W/status-off/OFFSITE_STATUS" && ok "no OFFSITE_REMOTE -> DISABLED, nothing uploaded" || bad "disabled mode"
+
+echo "== 8. restore drill: the real deploy/restore-check.sh with its default image (agos-pgvector, built from deploy/pgvector)"
+if AGOS_DIR="$W" bash "$ROOT/deploy/restore-check.sh" "$W/backups/db" latest > "$W/rc.log" 2>&1 \
+   && grep -q '^RESULT OK$' "$W"/receipts/restore_"$TS4"_*.txt; then
+  ok "restore-check.sh: $(grep -E '^## (image|server|manifest):' "$W"/receipts/restore_"$TS4"_*.txt | tr '\n' ' ')"
+else bad "restore-check.sh: $(tail -n 20 "$W/rc.log")"; fi
+grep -q '^## image: agos-pgvector:restore-check (sha256:' "$W"/receipts/restore_"$TS4"_*.txt \
+  && ok "receipt names the drill image and its ID" || bad "receipt has no image ID"
+(cd "$W/receipts" && sha256sum -c restore_"$TS4"_*.txt.sha256 >/dev/null) && ok "receipt checksum verifies" || bad "receipt checksum"
 
 echo "RESULT: $PASS passed, $FAILN failed"
 [ "$FAILN" -eq 0 ]

@@ -42,6 +42,7 @@ finish() {  # finish OK|FAILED reason
 
 : > "$R"
 log "# AGOS restore verification set=$WANT at=$NOW target=${PGHOST:-local}:${PGPORT:-5432}"
+log "## image: ${RESTORE_IMAGE_ID:-not recorded (run outside deploy/restore-check.sh)}"
 log "## server: $(psql -X -At -d postgres -c 'show server_version' 2>&1 | head -n 1)"
 
 # 1. integrity
