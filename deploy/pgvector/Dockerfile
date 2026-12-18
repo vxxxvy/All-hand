@@ -73,7 +73,7 @@ RUN set -eu \
  && for c in psql pg_dump pg_restore pg_dumpall pg_isready; do \
       [ "$(readlink -f "$(command -v $c)")" = "/usr/lib/postgresql/17/bin/$c" ] || { echo "$c not direct" >&2; exit 1; }; done
 COPY --from=gosu /out/gosu /usr/local/bin/gosu
-RUN set -eu \
+RUN set -eux \
  && gosu --version | grep -F "1.20 (go1.27.5 on linux/" \
  && agos-pin require $PARITY_PINS passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
  && test "$LANG" = en_US.utf8 && locale -a | grep -Fx en_US.utf8 \

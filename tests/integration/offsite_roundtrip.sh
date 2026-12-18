@@ -47,7 +47,8 @@ echo '{"v":1,"items":{"FAKE":"ciphertext-only-test-value"}}' > "$W/vault/vault.j
 echo "== build offsite and pgvector images"
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
   -t agos-offsite:test -f "$ROOT/deploy/offsite/Dockerfile" "$ROOT/deploy" >/dev/null
-$DOCKER build -q --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
+$DOCKER build --progress=plain --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" \
+  > "${TMPDIR:-/tmp}/agos-pgvector.build.log" 2>&1 || { tail -n 80 "${TMPDIR:-/tmp}/agos-pgvector.build.log" >&2; exit 1; }
 if [ "$SRC_PG" = prod ] || [ "$DST_PG" = prod ]; then $DOCKER pull -q "$PG_PROD" >/dev/null; fi
 echo "direction: source=$SRC_PG ($PG_SRC $($DOCKER image inspect --format '{{.Id}}' "$PG_SRC"))"
 echo "direction: target=$DST_PG ($PG_DST $($DOCKER image inspect --format '{{.Id}}' "$PG_DST"))"

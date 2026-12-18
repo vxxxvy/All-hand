@@ -28,7 +28,8 @@ cleanup() { $DOCKER rm -f $P-prod $P-built >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 $DOCKER pull -q "$PG_PROD" >/dev/null
-$DOCKER build -q --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" >/dev/null
+$DOCKER build --progress=plain --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" \
+  > "${TMPDIR:-/tmp}/agos-pgvector.build.log" 2>&1 || { tail -n 80 "${TMPDIR:-/tmp}/agos-pgvector.build.log" >&2; exit 1; }
 
 PKGS="libc6 libc-bin locales libc-l10n libicu76 tzdata postgresql-17 postgresql-client-17 postgresql-common libpq5"
 FILES="/usr/lib/locale/locale-archive /usr/share/i18n/locales/en_US /usr/share/i18n/locales/iso14651_t1_common /usr/share/i18n/locales/i18n_ctype /usr/share/i18n/locales/translit_combining /usr/share/i18n/charmaps/UTF-8.gz"
