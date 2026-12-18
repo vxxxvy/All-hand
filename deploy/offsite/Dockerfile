@@ -12,7 +12,7 @@
 # pinned Go 1.27.5 toolchain; only x/net (and the x/ modules it requires) raised, verified exactly like age. Built
 # in the module's own tree, so `go version -m` reports the main module as (devel); the release identity is checked
 # via `rclone version` (fs.VersionTag of the downloaded v1.76.0 module, empty VersionSuffix as in release builds).
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS age
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS age
 ARG AGE_VERSION=v1.4.0
 ARG AGE_XCRYPTO=v0.61.0
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-trimpath GOSUMDB=sum.golang.org
@@ -25,7 +25,7 @@ RUN dir=$(go mod download -json "filippo.io/age@${AGE_VERSION}" | sed -n 's/^\t"
  && go version -m /out/age | grep -E "golang.org/x/crypto[[:space:]]+${AGE_XCRYPTO}[[:space:]]" \
  && /out/age --version
 
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS rclone
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS rclone
 # Not RCLONE_*-prefixed names rclone would read: rclone maps every RCLONE_<FLAG> environment variable to a flag, and
 # build ARGs are in the RUN environment (RCLONE_VERSION=v1.76.0 broke `rclone version` in run 49801214614).
 ARG SRC_RCLONE_TAG=v1.76.0
