@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -122,3 +123,74 @@ def test_proxy_is_gone_after_the_task(env):
                         "import socket;s=socket.socket();s.settimeout(2);s.connect(('10.203.0.1',3128))"],
                        capture_output=True, text=True)
     assert r.returncode != 0  # nothing listens between tasks: the namespace has no way out at all
+
+
+# ---- per-task cgroups (systemd scope): the limits are real, and nothing of a step outlives it ----------------
+
+from app import oss_runner as orun  # noqa: E402
+
+CG = {"cpus": 2, "memory_mb": 192, "pids": 64, "disk_mb": 256, "wall_seconds": 60}
+
+
+def sandboxed(cmd, unit, limits=CG):
+    return ["sudo", "-n"] + orun.sandbox_argv(cmd, limits, home="/tmp", unit=unit)
+
+
+def show(unit, *props):
+    r = subprocess.run(["systemctl", "show", f"{unit}.scope"] + [f"-p{p}" for p in props], capture_output=True, text=True)
+    return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+
+
+def test_cgroups_are_available_on_the_runner(env):
+    assert orun.cgroup_available(), "the CI runner must provide systemd + cgroup v2 (the runner host must too)"
+
+
+def test_the_step_scope_carries_the_signed_limits(env):
+    unit = f"agos-oss-it-probe-{os.getpid()}"
+    p = subprocess.Popen(sandboxed(["sleep", "8"], unit))
+    try:
+        for _ in range(50):
+            got = show(unit, "CPUQuotaPerSecUSec", "MemoryMax", "MemorySwapMax", "TasksMax", "ActiveState")
+            if got.get("ActiveState") == "active":
+                break
+            time.sleep(0.1)
+        assert got["CPUQuotaPerSecUSec"] == "2s", got
+        assert got["MemoryMax"] == str(192 * 1024 * 1024) and got["MemorySwapMax"] == "0", got
+        assert got["TasksMax"] == "64", got
+    finally:
+        subprocess.run(["sudo", "-n", "systemctl", "kill", "--signal=SIGKILL", f"{unit}.scope"], capture_output=True)
+        p.wait(10)
+
+
+def test_a_setsid_escape_does_not_survive_the_step(env):
+    unit = f"agos-oss-it-escape-{os.getpid()}"
+    marker = f"agos-escape-{os.getpid()}"
+    # the step exits at once and leaves a daemon behind in its own session: the process-group kill cannot see it
+    r = subprocess.run(sandboxed(["sh", "-c", f"setsid python3 -c 'import time; time.sleep(300)' {marker} "
+                                  "</dev/null >/dev/null 2>&1 & sleep 1; exit 0"], unit),
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+
+    def alive():
+        return subprocess.run(["pgrep", "-u", "65534", "-f", marker], capture_output=True).returncode == 0
+    assert alive(), "control: the escaped daemon is running before the reap"
+    subprocess.run(["sudo", "-n", sys.executable, "-c", f"from app import oss_runner as o; o.reap_unit('{unit}')"],
+                   cwd=ROOT, check=True)
+    for _ in range(50):
+        if not alive():
+            break
+        time.sleep(0.1)
+    assert not alive(), "a process that left the process group survived the step"
+
+
+def test_memory_is_bounded_for_the_whole_task_not_per_process(env):
+    """Four processes of 80 MiB each stay under the per-process rlimit (192 MiB) but not under the task's cgroup."""
+    unit = f"agos-oss-it-mem-{os.getpid()}"
+    hog = "import time; b = bytearray(80 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096]); time.sleep(4); print('ok')"
+    r = subprocess.run(sandboxed(["sh", "-c", " ".join([f"python3 -c \"{hog}\" &"] * 4) + " wait"], unit),
+                       capture_output=True, text=True, timeout=60)
+    subprocess.run(["sudo", "-n", "systemctl", "stop", f"{unit}.scope"], capture_output=True)
+    assert r.stdout.count("ok") < 4, ("320 MiB fitted in a 192 MiB task", r.returncode, r.stderr[-300:])
+    # control: one process of 80 MiB fits
+    r1 = subprocess.run(sandboxed(["python3", "-c", hog], unit + "-one"), capture_output=True, text=True, timeout=60)
+    assert r1.stdout.strip() == "ok", (r1.returncode, r1.stderr[-300:])
