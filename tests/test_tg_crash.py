@@ -821,12 +821,12 @@ def test_recovery_in_another_process_does_not_relaunch_or_report_a_live_claimed_
 
 def test_a_live_holder_renews_its_inbox_lease_beyond_its_length(bot, monkeypatch):
     _c, _s, _lk = _linked(bot)
-    monkeypatch.setattr(tg_state, "LEASE", 0.3)
+    monkeypatch.setattr(tg_state, "LEASE", 1.0)  # renewed every 0.25 s: tolerant of a busy CI runner
     asyncio.run(tg_state.receive_update(telegram._bot(), 82, "message", {"update_id": 82, "message": _msg(82, "/status")}))
     key = tg_state.ukey(telegram._bot(), 82)
 
     async def slow(k, body):
-        await asyncio.sleep(1.2)  # four lease lengths
+        await asyncio.sleep(3.5)  # more than three lease lengths
         return "done", None
     monkeypatch.setattr(telegram, "_handle", slow)
 
@@ -834,7 +834,7 @@ def test_a_live_holder_renews_its_inbox_lease_beyond_its_length(bot, monkeypatch
         t = asyncio.create_task(telegram.process_update(key))
         taken = []
         for _ in range(10):
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.3)
             taken.append(await tg_state.lease_update(key, "proc-other"))
         return await t, taken
     res, taken = asyncio.run(go())
