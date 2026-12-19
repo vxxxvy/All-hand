@@ -87,6 +87,26 @@
       "dest": "the configured substrate hosts only (SUPABASE_URL, AGOS_KMS_ADDR, INFRA_EGRESS_HOSTS)",
       "reason": "The one substrate client factory: a request event hook runs egress.check_infra on every request before it is sent; refusal raises EgressRefused (nothing sent)."
     },
+    "app/egress_proxy.py::EgressProxy.serve": {
+      "class": "egress_proxy",
+      "dest": "listening socket on the worker namespace's proxy address (deploy/netns)",
+      "reason": "Deny-by-default CONNECT proxy (#540): the only route out of an isolated OSS worker namespace. Separate process, never imported by the server."
+    },
+    "app/egress_proxy.py::system_resolver": {
+      "class": "egress_proxy",
+      "dest": "system DNS resolver for an allowlisted host name",
+      "reason": "Egress proxy (#540) resolves an allowlisted DNS name once; every returned address must be public before any connection."
+    },
+    "app/egress_proxy.py::tcp_opener": {
+      "class": "egress_proxy",
+      "dest": "vetted public address of an allowlisted host, port 443",
+      "reason": "Egress proxy (#540) opens the upstream socket to the vetted address only after allowlist, port, DNS and SNI checks."
+    },
+    "app/image_inventory.py::_files": {
+      "class": "offline_cli",
+      "dest": "local git binary (git ls-files, no network)",
+      "reason": "Supply-chain image inventory CLI (python -m app.image_inventory) lists tracked files. Not imported by the server."
+    },
     "app/key_authority.py::_Transit.post": {
       "class": "infra_backend",
       "dest": "Vault Transit (signing key authority)",
@@ -166,6 +186,16 @@
       "class": "internal_worker",
       "dest": "BROWSER_WORKER_URL /health",
       "reason": "Health probe of AGOS's own worker; no third party."
+    },
+    "app/oss_bundle_backup.py::backup": {
+      "class": "offline_cli",
+      "dest": "local tar/age/git binaries (no network)",
+      "reason": "Operator CLI for encrypted OSS bundle backup (#544, Gate D). Runs local tools only; not imported by the server."
+    },
+    "app/oss_bundle_backup.py::restore": {
+      "class": "offline_cli",
+      "dest": "local tar/age/git binaries (no network)",
+      "reason": "Operator CLI for the OSS bundle restore drill (#544, Gate D). Runs local tools only; not imported by the server."
     },
     "app/oss_mirror.py::_git": {
       "class": "offline_cli",
@@ -357,6 +387,11 @@
       "dest": "api.worldbank.org",
       "reason": "Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank)."
     },
+    "app/toolsmith.py::_docker_rm": {
+      "class": "local_process",
+      "dest": "local docker CLI (docker rm -f of the tool container)",
+      "reason": "Toolsmith removes its own timed-out tool container; killing the docker client does not stop the container."
+    },
     "app/toolsmith.py::_run_docker": {
       "class": "local_process",
       "dest": "local docker run --network none",
@@ -391,6 +426,11 @@
       "class": "worker_service",
       "dest": "local Chromium (Playwright)",
       "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "sandbox_worker/gawk_compat/run.py::run_case": {
+      "class": "worker_service",
+      "dest": "local gawk binary in the image build stage (no network)",
+      "reason": "gawk compatibility corpus run in the agos-sandbox build stage and CI (#565); spawns the gawk under test only."
     },
     "sandbox_worker/mcp_stdio.py::run_session": {
       "class": "worker_service",

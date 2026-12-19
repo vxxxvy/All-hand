@@ -49,7 +49,10 @@ CLASS_KINDS = {
     "model_egress": {"httpx.AsyncClient"},
     "internal_worker": {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"},  # UDS transport to the local sandbox
     "worker_service": {"socket.getaddrinfo", "*.goto", "playwright.async_api.async_playwright",
-                       "asyncio.create_subprocess_exec"},
+                       "asyncio.create_subprocess_exec", "subprocess.run"},  # subprocess.run: gawk corpus (#565)
+    # the deny-by-default CONNECT proxy (#540): a separate process in front of the worker namespace, never imported
+    # by the server (test_egress_proxy_is_not_imported_by_the_server)
+    "egress_proxy": {"asyncio.start_server", "*.getaddrinfo", "asyncio.open_connection"},
 }
 
 SB = "f'{sb.URL}/rest/v1/{TABLE}'"
@@ -122,6 +125,14 @@ PINNED = {
     "browser_worker/worker.py::_startup": ("worker_service", {"playwright.async_api.async_playwright"}, set()),
     "sandbox_worker/mcp_stdio.py::run_session": ("worker_service", {"asyncio.create_subprocess_exec"}, set()),
     "sandbox_worker/server.py::exec_": ("worker_service", {"asyncio.create_subprocess_exec"}, set()),
+    "sandbox_worker/gawk_compat/run.py::run_case": ("worker_service", {"subprocess.run"}, set()),
+    "app/toolsmith.py::_docker_rm": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
+    "app/image_inventory.py::_files": ("offline_cli", {"subprocess.run"}, set()),
+    "app/oss_bundle_backup.py::backup": ("offline_cli", {"subprocess.run"}, set()),
+    "app/oss_bundle_backup.py::restore": ("offline_cli", {"subprocess.run"}, set()),
+    "app/egress_proxy.py::EgressProxy.serve": ("egress_proxy", {"asyncio.start_server"}, set()),
+    "app/egress_proxy.py::system_resolver": ("egress_proxy", {"*.getaddrinfo"}, set()),
+    "app/egress_proxy.py::tcp_opener": ("egress_proxy", {"asyncio.open_connection"}, set()),
 }
 
 VIOLATIONS = {
@@ -338,8 +349,16 @@ def test_model_calls_pass_model_destination(ix):
 
 
 def test_offline_cli_is_not_imported_by_the_server(ix):
-    bad = [rel for rel, m in ix.mods.items() if rel != "app/oss_mirror.py" and rel.startswith("app/")
-           and any(v.endswith("oss_mirror") for v in m.aliases.values())]
+    # app/oss_bundle_backup.py is itself an offline operator CLI (#544): it verifies restored mirror bundles
+    offline = {"app/oss_mirror.py", "app/oss_bundle_backup.py"}
+    bad = [rel for rel, m in ix.mods.items() if rel not in offline and rel.startswith("app/")
+           and any(v.endswith(("oss_mirror", "oss_bundle_backup")) for v in m.aliases.values())]
+    assert not bad, bad
+
+
+def test_egress_proxy_is_not_imported_by_the_server(ix):
+    bad = [rel for rel, m in ix.mods.items() if rel != "app/egress_proxy.py" and rel.startswith("app/")
+           and any(v.endswith("egress_proxy") for v in m.aliases.values())]
     assert not bad, bad
 
 

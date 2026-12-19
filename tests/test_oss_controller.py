@@ -9,7 +9,7 @@ from app import oss_controller as oc
 from app.receipts import Ledger
 
 NOW = 1_800_000_000
-IMG = "python:3.12-slim@sha256:" + "5" * 64
+IMG = "agos-oss-worker:1@sha256:" + "5" * 64
 LIM = {"cpus": 2, "memory_mb": 2048, "pids": 256, "disk_mb": 4096, "wall_seconds": 900}
 
 
@@ -53,7 +53,7 @@ def test_every_refusal_is_receipted_too():
 
 
 @pytest.mark.parametrize("field,value", [("source", "https://evil.example/x.git"), ("allow_hosts", ["evil.example"]),
-                                         ("image", "python:3.12-slim"), ("limits", {**LIM, "cpus": 64}),
+                                         ("image", "agos-oss-worker:1"), ("limits", {**LIM, "cpus": 64}),
                                          ("nonce", "nonce-9999999999999999")])
 def test_tampering_with_any_field_breaks_the_signature(field, value):
     ctl, w, _ = setup()
@@ -103,7 +103,7 @@ def test_lifetime_over_one_hour_is_refused():
     ({"source": "http://github.com/x.git"}, "source-not-https"),
     ({"source": "git://github.com/x.git"}, "source-not-https"),
     ({"source": "file:///etc/passwd"}, "source-not-https"),
-    ({"image": "python:3.12-slim"}, "image-not-pinned"),
+    ({"image": "agos-oss-worker:1"}, "image-not-pinned"),
     ({"image": "python@sha256:abc"}, "image-not-pinned"),
     ({"allow_hosts": []}, "bad-allowlist"),
     ({"allow_hosts": ["127.0.0.1"]}, "source-host-not-allowlisted"),

@@ -115,7 +115,7 @@ main
 | # | القرار | الأثر | البدائل |
 |---|---|---|---|
 | D1 | تفعيل `supply-chain` كـrequired check على main، أو تأكيد إعداده الحالي | شرط READY رقم 13 | لا بديل، فبدونه لا READY |
-| D2 | هل يُقبل تبديل `toolsmith.DEFAULT_IMAGE` من `python:3.12-slim` الرسمي إلى صورة snapshot مبنية؟ | يزيل 31 blocking من مسار runtime حي | (أ) التبديل، (ب) إبقاؤه حتى يصدر Docker Official digest مُصلَح |
+| D2 (حُسم 2026-12-18: agos-toolsmith) | هل يُقبل تبديل `toolsmith.DEFAULT_IMAGE` من صورة Python 3.12-slim الرسمية إلى صورة snapshot مبنية؟ | يزيل 31 blocking من مسار runtime حي | (أ) التبديل، (ب) إبقاؤه حتى يصدر Docker Official digest مُصلَح |
 | D3 | هل يُقبل أن يعامل الـgate الـbase images التي لا تُشغَّل مباشرة كـ"informational" إذا كانت الصورة النهائية المبنية منها 0 blocking؟ | يفصل base عن final كما تطلب المادة 4، ويُعدّ تغيير policy | (أ) الموافقة مع بقاء الهدف في الفحص والتقرير، (ب) إبقاؤها blocking |
 | D4 | pgvector: البناء من المصدر، أو انتظار digest رسمي مُصلَح | 44 blocking، صورة قاعدة البيانات | يحتاج أولًا دليل digest الإنتاج |
 

@@ -114,6 +114,14 @@
 | `scripts/receipts_volume_check.py::check_app` | offline_cli | local child Python processes (no network) | Operator check of the receipts volume (#581): spawns local `python -c` children that lock/append to a temp ledger. Not imported by the server. |
 | `scripts/receipts_volume_check.py::check_appenders` | offline_cli | local child Python processes (no network) | Operator check of the receipts volume (#581): spawns local `python -c` children that lock/append to a temp ledger. Not imported by the server. |
 | `scripts/receipts_volume_check.py::check_flock` | offline_cli | local child Python processes (no network) | Operator check of the receipts volume (#581): spawns local `python -c` children that lock/append to a temp ledger. Not imported by the server. |
+| `app/egress_proxy.py::EgressProxy.serve` | egress_proxy | listening socket on the worker namespace's proxy address (deploy/netns) | Deny-by-default CONNECT proxy (#540): the only route out of an isolated OSS worker namespace. Separate process, never imported by the server. |
+| `app/egress_proxy.py::system_resolver` | egress_proxy | system DNS resolver for an allowlisted host name | Egress proxy (#540) resolves an allowlisted DNS name once; every returned address must be public before any connection. |
+| `app/egress_proxy.py::tcp_opener` | egress_proxy | vetted public address of an allowlisted host, port 443 | Egress proxy (#540) opens the upstream socket to the vetted address only after allowlist, port, DNS and SNI checks. |
+| `app/image_inventory.py::_files` | offline_cli | local git binary (git ls-files, no network) | Supply-chain image inventory CLI (python -m app.image_inventory) lists tracked files. Not imported by the server. |
+| `app/oss_bundle_backup.py::backup` | offline_cli | local tar/age/git binaries (no network) | Operator CLI for encrypted OSS bundle backup (#544, Gate D). Runs local tools only; not imported by the server. |
+| `app/oss_bundle_backup.py::restore` | offline_cli | local tar/age/git binaries (no network) | Operator CLI for the OSS bundle restore drill (#544, Gate D). Runs local tools only; not imported by the server. |
+| `app/toolsmith.py::_docker_rm` | local_process | local docker CLI (docker rm -f of the tool container) | Toolsmith removes its own timed-out tool container; killing the docker client does not stop the container. |
+| `sandbox_worker/gawk_compat/run.py::run_case` | worker_service | local gawk binary in the image build stage (no network) | gawk compatibility corpus run in the agos-sandbox build stage and CI (#565); spawns the gawk under test only. |
 
 ## ما يحتاج قرار المراجع أو المالك
 
