@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -46,6 +47,10 @@ LAST_STATUS: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_las
 # Recorded on the usage line; per-run limits are counted per caller so the manager's own budget and the agents'
 # contract limit stay separate (as before), while every call of both is checked, limited and logged here.
 CALLER: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_caller", default="agent")
+# The registry's policy decision for the call it admits (tool_registry.call / call_data / execute_approved /
+# run_owner_action): "allow" (auto tier), "approval_required" (an approval request is filed instead), "native_approval",
+# "owner_approved", "owner_action". Recorded on the call's receipt.
+DECISION: contextvars.ContextVar[str] = contextvars.ContextVar("agos_tool_decision", default="")
 # Set only by the registry while it runs a tool it has admitted (tool_registry.execute / call_data). The builtin
 # implementations refuse to run without it: there is no path to a tool that skips the registry and this contract.
 
@@ -224,6 +229,121 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  auth={"kind": "owner_standing", "names": ["Google account in the vault (self-addressed only)"]},
                  output={"type": "text", "verifier": "text_not_error",
                          "note": "receipt: alert_id, effect_key, Message-ID, accepted or confirmed"})),
+    # the approved AGOS Requests run by app/admin.py _gateway_run (browser.session_read, account.register,
+    # tool.promote, whatsapp.send): the stored payload of one executing request, by id and payload hash, through the
+    # effects ledger under a key derived from the request id; never retried, never offered to an agent
+    **{name: ({"type": "object", "required": ["request_id", "payload_sha"], "properties": {
+        "request_id": {"type": "string", "pattern": r"^[A-Za-z0-9_.-]{6,120}$"},
+        "payload_sha": {"type": "string", "pattern": r"^[0-9a-f]{64}$"}}},
+        Contract("1", timeout_s=t, idempotent=False, limits=Limits(1_000, 8_000, 3),
+                 auth={"kind": "owner_approval", "names": ["owner approval (AGOS Requests)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: request_id, kind, effect_key, the executor's result"}))
+       for name, t in (("approved_session_read", 180), ("approved_account_register", 180),
+                       ("approved_tool_promote", 60), ("approved_whatsapp_send", 60))},
+    # the verification read of an owner-reported registration (app/admin.py run_registration_verify): by op id only
+    # (the endpoint and the session come from the stored registration and ACCOUNT_VERIFIERS, never from the caller);
+    # never retried (one session use per attempt), never offered to an agent
+    "registration_verify_read": ({"type": "object", "required": ["op_id", "actor"], "properties": {
+        "op_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=150, idempotent=False, limits=Limits(1_000, 8_000, 3),
+                 auth={"kind": "owner_session", "names": ["the registration's captured browser session"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: op_id, ok, why, facts (endpoint, final URL, body hash, matched field)"})),
+    # F3: the owner's own input into a live login / hand-off browser context (app/admin.py run_owner_effect). The
+    # typed values are never inputs of the contract: the owner's events are staged in memory under a one-time nonce
+    # (browser_sessions.stage_input), the filled values are read from the vault / sealed copy inside the builtin. The
+    # schema, the usage line's keyed fingerprint, the receipt and the audit therefore never see a value.
+    "owner_browser_input": ({"type": "object", "required": ["target", "login_id", "stage", "events", "actor"],
+                             "properties": {
+        "target": {"type": "string", "enum": ["login", "handoff"]},
+        "login_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{8,64}$"},
+        "op_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"},
+        "stage": {"type": "string", "pattern": r"^[0-9a-f]{32}$"},
+        "events": {"type": "integer", "minimum": 0, "maximum": 60}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=75, idempotent=False, limits=Limits(1_000, 4_000, 5_000),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + the live login / hand-off context"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: target, login, events relayed / failed; the typed value is never in it"})),
+    "owner_browser_fill": ({"type": "object", "required": ["source", "login_id", "enter", "actor"], "properties": {
+        "source": {"type": "string", "enum": ["account_identifier", "account_secret", "registration_password",
+                                              "handoff_otp"]},
+        "login_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{8,64}$"},
+        "account_id": {"type": "string", "pattern": r"^ac_[A-Za-z0-9]{8,16}$"},
+        "secret_n": {"type": "integer", "minimum": 0, "maximum": 1000},
+        "op_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"},
+        "challenge_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"},
+        "enter": {"type": "boolean"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=75, idempotent=False, limits=Limits(1_000, 4_000, 200),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + the vault / the sealed code"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: source, login, typed or not; the value is never in it"})),
+    # F3: every Telegram Bot API call (app/telegram.py): the delivery of one durable outbox row to the owner's chat,
+    # an action in the owner's chat (delete his message holding a secret, acknowledge his button), and the bot's own
+    # configuration from the owner's settings. The recipient rule is a contract policy (POLICIES below).
+    "telegram_owner_send": ({"type": "object", "required": ["key", "chat_id", "retry"], "properties": {
+        "key": {"type": "string", "pattern": r"^out:\S{1,300}$"}, "chat_id": {"type": "integer"},
+        "retry": {"type": "boolean"}}},
+        Contract("1", timeout_s=240, idempotent=False, limits=Limits(1_000, 4_000, 20),
+                 auth={"kind": "owner_channel", "names": ["TELEGRAM_BOT_TOKEN", "the linked owner chat"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: outbox key, recipient class, Telegram's answer; never the text"})),
+    "telegram_owner_chat": ({"type": "object", "required": ["method", "chat_id"], "properties": {
+        "method": {"type": "string", "enum": ["deleteMessage", "answerCallbackQuery"]},
+        "chat_id": {"type": "integer"}, "message_id": {"type": "integer"},
+        "callback_query_id": {"type": "string", "pattern": r"^[0-9A-Za-z_-]{1,80}$"}}},
+        Contract("1", timeout_s=40, idempotent=False, limits=Limits(1_000, 4_000, 20),
+                 auth={"kind": "owner_channel", "names": ["TELEGRAM_BOT_TOKEN", "the linked owner chat"]},
+                 output={"type": "text", "verifier": "text_not_error", "note": "receipt: method, Telegram's answer"})),
+    "telegram_bot_admin": ({"type": "object", "required": ["method", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["getMe", "getWebhookInfo", "setWebhook", "setMyCommands",
+                                              "deleteWebhook"]}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=40, idempotent=False, limits=Limits(1_000, 8_000, 20),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + TELEGRAM_BOT_TOKEN"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: method, ok, the public fields of Telegram's answer"})),
+    # F3 (#579): the owner's own service calls. No caller supplies a destination, a token or a code: the exchange
+    # code and PKCE verifier are staged under a one-time handle (admin.stage_google_exchange), the request / challenge /
+    # account / server is looked up by id inside the builtin, and each destination is fixed by the code.
+    "google_account_admin": ({"type": "object", "required": ["method", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["exchange", "revoke"]},
+        "handle": {"type": "string", "pattern": r"^[0-9a-f]{32}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=60, idempotent=False, limits=Limits(1_000, 4_000, 3),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate or OAuth state) + GOOGLE_OAUTH_CLIENT_*"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: method, outcome, revoked; never a token or the code"})),
+    "owner_mailbox_read": ({"type": "object", "required": ["method", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["inbox", "sent_lookup", "otp_find"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 25}, "q": _s(200, 0),
+        "request_id": {"type": "string", "pattern": r"^req_[0-9a-f]{12}$"},
+        "challenge_id": {"type": "string", "pattern": r"^op_[0-9a-f]{16}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=90, idempotent=False, limits=Limits(2_000, 20_000, 20),
+                 auth={"kind": "owner_session", "names": ["GOOGLE_REFRESH_TOKEN or IMAP_PASSWORD"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: method, ok, the public fields read (inbox metadata, lookup proof, "
+                                 "candidate codes for the server only)"})),
+    "credential_probe_read": ({"type": "object", "required": ["account_id", "n", "actor"], "properties": {
+        "account_id": {"type": "string", "pattern": r"^ac_[A-Za-z0-9]{8,16}$"},
+        "n": {"type": "integer", "minimum": 1, "maximum": 1000}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=30, idempotent=False, limits=Limits(1_000, 2_000, 5),
+                 auth={"kind": "owner_session", "names": ["the stored account secret (read inside the builtin)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: verdict (true/false/null), detail; never the secret"})),
+    "mcp_server_admin": ({"type": "object", "required": ["method", "server", "actor"], "properties": {
+        "method": {"type": "string", "enum": ["refresh"]},
+        "server": {"type": "string", "pattern": r"^[a-z][a-z0-9_-]{0,31}$"}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=90, idempotent=False, limits=Limits(1_000, 20_000, 5),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate) + the server's stored header names"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: server, ok, error code, accepted / rejected tool counts"})),
+    "owner_browser_login": ({"type": "object", "required": ["start_url", "actor"], "properties": {
+        "start_url": {"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
+        "label": _s(80, 0), "allowed_domains": {"type": "array", "maxItems": 20, "items": _s(253, 1)},
+        "ttl_days": {"type": "integer", "minimum": 1, "maximum": 365}, "actor": _s(40, 1)}},
+        Contract("1", timeout_s=90, idempotent=False, limits=Limits(4_000, 4_000, 5),
+                 auth={"kind": "owner_session", "names": ["owner (admin gate)"]},
+                 output={"type": "text", "verifier": "text_not_error",
+                         "note": "receipt: login id, allowed domains, label; nothing the page showed"})),
     "read_with_session": ({"type": "string", "minLength": 8, "maxLength": 2048, "pattern": r"^https?://"},
                           Contract("1", timeout_s=150, idempotent=True, limits=Limits(4_000, 60_000, 10),
                                    auth={"kind": "owner_session", "names": ["browser session approved per domain"]},
@@ -546,6 +666,62 @@ def backoff_scale() -> float:
         return 1.0
 
 
+# ------------------------------------------------------------------ security policy (F3)
+# A tool's own security rule, decided by the contract before anything runs (after the schema, before the limit and
+# the runner): "" admits, any other answer is the refusal code (never a value of the input). The table is fixed here;
+# each rule lives next to the state it reads. A rule that fails is a refusal (fail closed).
+POLICIES: dict[str, tuple[str, str]] = {
+    "owner_browser_input": ("app.browser_sessions", "input_policy"),
+    "owner_browser_fill": ("app.browser_sessions", "fill_policy"),
+    "telegram_owner_send": ("app.telegram", "send_policy"),
+    "telegram_owner_chat": ("app.telegram", "chat_policy"),
+    "telegram_bot_admin": ("app.telegram", "bot_admin_policy"),
+    "google_account_admin": ("app.admin", "google_account_policy"),
+    "owner_mailbox_read": ("app.admin", "mailbox_policy"),
+    "credential_probe_read": ("app.accounts", "probe_policy"),
+    "mcp_server_admin": ("app.mcp_client", "admin_policy"),
+    "owner_browser_login": ("app.browser_sessions", "login_policy"),
+}
+POLICY_CODE = re.compile(r"^[a-z][a-z0-9_:]{0,79}$")
+
+
+def policy_check(spec, args) -> str:
+    ref = POLICIES.get(getattr(spec, "name", ""))
+    if ref is None or getattr(spec, "source", "builtin") != "builtin":
+        return ""
+    import importlib  # noqa: PLC0415
+    try:
+        why = getattr(importlib.import_module(ref[0]), ref[1])(args if isinstance(args, dict) else {})
+    except Exception as e:  # noqa: BLE001  a rule that cannot decide refuses
+        return f"policy_error:{type(e).__name__.lower()}"[:80]
+    why = str(why or "")
+    return "" if not why else (why if POLICY_CODE.match(why) else "policy_refused")
+
+
+def spec_sha(spec) -> str:
+    """sha256 of the canonical JSON of the tool spec as it runs, recorded on every receipt: one definition,
+    `tool_registry.spec_sha` (the same function #573 binds approvals to; review 581-L1)."""
+    from . import tool_registry as reg  # noqa: PLC0415
+    return reg.spec_sha(spec)
+
+
+def _registered(spec):
+    """The registered spec (before the owner's overrides), as #573 binds approvals: one tool definition, one hash.
+    The effective tier and decision are recorded separately (policy). An unregistered spec (tests) is used as is."""
+    from . import tool_registry as reg  # noqa: PLC0415
+    try:
+        return reg.get(spec.name) or spec
+    except Exception:  # noqa: BLE001  the registry cannot be read: the spec as run
+        return spec
+
+
+NO_RECEIPT_TEXT = ("{err}: {what} {tool} ({why})، فلا تُعدّ نتيجتها نجاحًا. {effect}"
+                   "لا تدّعِ أنها نُفّذت ولا أنها لم تُنفَّذ، ولا تكررها؛ اذكر ذلك في إجابتك.")
+NO_RECEIPT_WHAT = "لم يُحفظ إيصال تنفيذ الأداة"
+# the receipt is on disk and named by its head, but the anchor refused it (receipts.ReceiptUnanchored): not proof
+UNANCHORED_WHAT = "حُفظ إيصال تنفيذ الأداة على القرص لكن الـanchor رفض تثبيته، فهو ليس دليلًا، للأداة"
+
+
 async def run(spec, args, runner) -> str:
     """Validate, limit, run with timeout and retry, verify, log. `runner(spec, args)` is the tier decision already
     made by the registry (execute or file an approval)."""
@@ -559,10 +735,57 @@ async def run(spec, args, runner) -> str:
     if caller != "agent":
         entry["caller"] = caller[:64]
     t0 = time.monotonic()
+    # the central receipt of this call (F2): decided before anything runs; every exit below writes its end receipt
+    effect_possible = not c.idempotent
+    rcpt = {"call_id": secrets.token_hex(8), "run_id": run_id[:64], "agent_id": entry["agent"], "task": entry["task"],
+            "tool": spec.name, "source": spec.source, "spec_sha": spec_sha(_registered(spec)), "contract_version": c.version,
+            "policy": {"decision": DECISION.get() or "unset", "tier": spec.tier, "side_effect": spec.side_effect},
+            "caller": caller[:64], "started_at": entry["at"], "idempotent": c.idempotent}
+    try:
+        rled, rscope = receipts.ledger_for_call(run_id)
+        rcpt["scope"] = rscope
+    except receipts.ReceiptUnavailable as e:
+        rled, rwhy = None, str(e)[:200]
+    state: dict = {"started": False, "effect": ""}
+
+    def receipt_end(status: str, text: str) -> str | None:
+        """Write the end receipt. None when kept; else why it could not be (the caller then claims no success)."""
+        if rled is None:
+            return rwhy
+        rs = "cancelled" if state.get("cancelled") else ("in_doubt" if state.get("ambiguous") else status)
+        outcome = receipts.outcome_of(rs, effect_possible=effect_possible and state["started"])
+        extra: dict = {}
+        if outcome == "success":  # the deterministic post-tool check (non-zero exit, no write confirmation...)
+            from . import gates  # noqa: PLC0415
+            try:
+                post = gates.post_tool(spec.name, args, text)
+            except Exception:  # noqa: BLE001  a verifier that cannot decide is not a success
+                post = {"ok": False}
+            extra["verified"] = bool(post.get("ok"))
+            if not extra["verified"]:
+                outcome = "failure"
+        try:
+            receipts.write_call(rled, "end", spec.name, outcome == "success", args, text, {
+                **rcpt, "outcome": outcome, "status": status, "ended_at": round(time.time(), 3),
+                "attempts": entry.get("attempts", 0), "effect_key": state["effect"], **extra})
+        except receipts.ReceiptNotPersisted as e:
+            state["unanchored"] = isinstance(e, receipts.ReceiptUnanchored)
+            return str(e)[:200] or "not persisted"
+        return None
 
     def done(status, text, **kw):
         from . import vault  # noqa: PLC0415  what reaches the model never carries a vault value
         text = vault.redact(text)
+        why = receipt_end(status, text)
+        if why is not None and status in ("ok", "replayed", "pending"):  # no receipt, no claim
+            unknown = state["started"] and effect_possible
+            kw = {**kw, "receipt_error": why}
+            text = NO_RECEIPT_TEXT.format(err=ERROR_MARK, tool=spec.name, why=why,
+                                          what=UNANCHORED_WHAT if state.get("unanchored") else NO_RECEIPT_WHAT,
+                                          effect="قد يكون أثرها حدث (النتيجة غير مؤكدة). " if unknown else "")
+            status = "in_doubt" if unknown else "error"
+        elif why is not None:
+            kw = {**kw, "receipt_error": why}
         entry.update(status=status, ms=int((time.monotonic() - t0) * 1000), out_sha=_sha(text), out_chars=len(text), **kw)
         log_usage(entry)
         LAST_STATUS.set(status)
@@ -575,6 +798,13 @@ async def run(spec, args, runner) -> str:
     if err:
         return done("invalid_input", f"{ERROR_MARK}: مدخل الأداة {spec.name} لا يطابق مخططها ({err}). لم يُنفَّذ شيء؛ "
                     "صحّح المدخل وفق وصف الأداة.", error=err)
+    why = policy_check(spec, args)
+    if why:  # the tool's security policy refused this very input: nothing ran (F3, POLICIES)
+        from . import tool_registry  # noqa: PLC0415
+        tool_registry.audit("refused_policy", spec.name, caller, why, None)
+        code = re.sub(r"[^a-z0-9_]", "_", why)[:60]
+        return done("refused", f"{ERROR_MARK}: رفضت سياسة الأمان تشغيل الأداة {spec.name} ({why}). لم يُنفَّذ شيء. "
+                    f"[403|policy:{code}]", error=f"policy: {why}")
     n = count_call(run_id, spec.name, caller)
     if n > c.limits.max_calls_per_run:
         return done("limit", f"{ERROR_MARK}: بلغت الأداة {spec.name} حدها في هذه المهمة ({c.limits.max_calls_per_run} "
@@ -585,7 +815,23 @@ async def run(spec, args, runner) -> str:
         USAGE_STATE["last_error"] = why
         return done("refused", f"{ERROR_MARK}: سجل استخدام الأدوات غير قابل للكتابة الآن ({why})، فلم تُنفَّذ الأداة "
                     f"{spec.name} (لا تنفيذ دون سجل). أكمل دونها واذكر ذلك.", error=f"usage log: {why}")
-    from . import effects  # noqa: PLC0415
+    if rled is None:  # no ledger can take this call's receipt: it does not run (fail closed)
+        USAGE_STATE["refused_no_log"] += 1
+        try:  # the refusal itself is kept in the system ledger when that one is writable
+            receipts.write_call(receipts.system_ledger(), "end", spec.name, False, args, "", {
+                **rcpt, "scope": "missing_run_ledger", "outcome": "denial", "status": "refused",
+                "ended_at": round(time.time(), 3), "attempts": 0, "effect_key": "", "reason": rwhy})
+        except (receipts.ReceiptNotPersisted, receipts.ReceiptUnavailable):
+            pass
+        return done("refused", f"{ERROR_MARK}: لا يوجد سجل إيصالات يحفظ تنفيذ الأداة {spec.name} ({rwhy})، فلم تُنفَّذ "
+                    "(لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipts: {rwhy}")
+
+    from . import effects, store  # noqa: PLC0415
+    blocked = store.effects_blocked(run_id) if getattr(spec, "side_effect", "") in effects.GUARDED else ""
+    if blocked:  # review 580-M3: no external action on a run state that is not durably saved (fail closed)
+        return done("refused", f"{ERROR_MARK}: لم يُنفَّذ الإجراء الخارجي {spec.name}: حالة المهمة غير محفوظة في المخزن الدائم الآن "
+                    f"({blocked})، ولا يُنفَّذ أثر خارجي على حالة لا يمكن استعادتها. أكمل دونه واذكر ذلك.",
+                    error=f"run state: {blocked}")
     led = None
     if effects.guarded(spec):  # an external action inside a run chain: at most once across resumes (app/effects.py)
         try:
@@ -611,12 +857,28 @@ async def run(spec, args, runner) -> str:
                         held_by=led["row"]["key"][:16])
     attempts = max(1, c.retry.attempts if c.idempotent else 1)
     text, status, facts = "", "error", {}
+    state["effect"] = led["key"][:16] if led else ""
+    if effect_possible:  # the intent receipt: a tool that may act runs only once its start is on record
+        try:
+            receipts.write_call(rled, "start", spec.name, False, args, "", {**rcpt, "effect_key": state["effect"]})
+        except receipts.ReceiptNotPersisted as e:
+            if led:  # nothing ran: the recorded intent is released as a definite failure (it may run again)
+                try:
+                    await effects.finish(led["key"], "error", "")  # "failed": definite, nothing ran
+                except Exception:  # noqa: BLE001  stays "started": later treated as unknown (never repeats)
+                    effects.STATE["errors"] += 1
+            return done("refused", f"{ERROR_MARK}: تعذّر حفظ إيصال بدء الأداة {spec.name}، فلم تُنفَّذ "
+                        "(لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipt start: {e}"[:240])
+        state["started"] = True
+    else:
+        state["started"] = True  # idempotent: re-running it is harmless, its end receipt is its record
     active = effects.ACTIVE.set((led["key"], spec.name) if led else None)  # the recorded slot, for this call only
     try:
         text, status, facts = await _attempts(spec, c, args, runner, entry, attempts)
     except asyncio.CancelledError:
         if led:  # stopped mid-call: whether it happened is unknown
             await asyncio.shield(effects.finish(led["key"], "cancelled", ""))
+        state["cancelled"] = True
         done("error", "", error="cancelled")
         raise
     finally:
@@ -627,6 +889,8 @@ async def run(spec, args, runner) -> str:
             await effects.finish(led["key"], "unknown" if ambiguous else status, text)
         except Exception:  # noqa: BLE001  the row stays "started": a later attempt treats it as unknown (never repeats)
             effects.STATE["errors"] += 1
+    if status == "error" and effect_possible and (bool(facts.get("exception")) or spec.is_mcp):
+        state["ambiguous"] = True  # a tool that may act failed ambiguously: its receipt says in_doubt
     return done(status, text, **({"facts": facts} if facts else {}),
                 **({"error": text[:240]} if status not in ("ok", "pending") else {}))
 

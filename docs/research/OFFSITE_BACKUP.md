@@ -61,5 +61,5 @@ Cloudflare R2: لوحة Cloudflare → R2 → إضافة اشتراك R2 (يطل
 
 - `tests/test_offsite_backup.py`: 11 اختبارًا (rclone وage حقيقيان، وجهة محلية).
 - `tests/integration/offsite_roundtrip.sh`: 21 فحصًا في docker: `db-backup.sh` الحقيقي على pgvector → MinIO (S3) وsftp → سرد → تنزيل → تحقق → فك → `pg_restore` في قاعدة مؤقتة → تطابق عدد الصفوف، مع المفتاح الخطأ والملف المقطوع وانقطاع الشبكة والتنظيف.
-- ملاحظة: صور `minio/minio` لم تعد متاحة على Docker Hub ورابط الملف التنفيذي في dl.min.io أعاد 410 وقت الاختبار، فاستُخدمت النسخة المجتمعية `pgsty/minio` (MinIO RELEASE.2026-08-04).
+- ملاحظة: صور `minio/minio` لم تعد متاحة على Docker Hub ورابط الملف التنفيذي في dl.min.io أعاد 410 وقت الاختبار، فاستُخدمت النسخة المجتمعية `pgsty/minio` (MinIO RELEASE.2026-08-04)، ثم في 2026-12-15 خلفها المُصان `pgsty/silo` (RELEASE.2026-12-07، distroless) بالواجهات ومتغيرات `MINIO_*` نفسها.
 - **لم يُختبر** على R2 أو B2 أو Drive الحقيقية (يحتاج حساب المالك). هذا "يحتاج اختبار إنتاج" بعد إنشاء الحساب.

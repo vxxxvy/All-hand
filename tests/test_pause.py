@@ -15,6 +15,14 @@ SPACING = '{"error":{"message":"Free limit reached. Retry after 31s, or get a ke
 
 
 @pytest.fixture(autouse=True)
+def _model_hosts(monkeypatch):
+    """The fictitious model hosts these tests talk to (through mock transports) are on the owner's server-side list,
+    exactly as a real extra provider would be (app/llm.py model_destination)."""
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "q.invalid,rl.invalid,to.invalid,br.invalid,or.invalid")
+
+
+
+@pytest.fixture(autouse=True)
 def _no_holds():
     L._HOLDS.clear()
     yield

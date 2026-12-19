@@ -1,3 +1,4 @@
+import os
 import pytest
 
 from app import tools
@@ -33,8 +34,41 @@ def _ephemeral_tool_log(monkeypatch):
     """Most tests have no data directory: the tool usage log may stay in memory here, and only here (the flag is
     honoured inside a pytest process only; app/tool_contract.py ephemeral_log_allowed). Tests of the fail-closed
     rule delete it."""
-    from app import tool_contract
+    from app import receipts, tool_contract
     monkeypatch.setenv(tool_contract.EPHEMERAL_ENV, "1")
+    # durable receipts are keyed (review 581-H2): without an integrity key none is written (fail closed). Tests that
+    # do not configure a key sign with a fixed test key (app/receipts.py _test_signer: honoured only together with
+    # tool_contract.ephemeral_log_allowed()); tests of a missing key unset this.
+    monkeypatch.setenv(receipts.TEST_KEY_ENV, "1")
+    receipts._MAC_OK.clear()
+    # unit tests that set a run id without an orchestrator run get an in-memory run ledger (app/receipts.py
+    # _test_run_ledger); tests/test_central_receipts.py unsets this to test the fail-closed rule itself
+    monkeypatch.setenv(receipts.TEST_AUTO_LEDGER_ENV, "1")
+    receipts._TEST_RUN_LEDGERS.clear()
+    from app import approvals
+    # no run ledger or run id left over from an earlier test (it would be another run's)
+    ltok, rtok = receipts.LEDGER.set(None), approvals.RUN_ID.set("")
+    yield
+    approvals.RUN_ID.reset(rtok)
+    receipts.LEDGER.reset(ltok)
+    receipts._TEST_RUN_LEDGERS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _ephemeral_runs(monkeypatch):
+    """Most tests have no run store: runs may stay in memory here, and only here, labelled "ephemeral"
+    (app/store.py ephemeral_allowed: flag + pytest + non-production AGOS_ENV). Tests of the fail-closed rule
+    (tests/test_f4_durability.py) delete it. Store health counters start clean for every test."""
+    from app import store
+    monkeypatch.setenv(store.EPHEMERAL_ENV, "1")
+    monkeypatch.setattr(store, "RETRY_DELAY", 0)
+    monkeypatch.setattr(store, "PROBE_TTL", 0)  # every readiness check probes; tests of the cache set it
+    monkeypatch.setattr(store, "STATE", {**store.STATE, "writes_ok": 0, "writes_failed": 0,
+                                         "consecutive_write_failures": 0, "last_write_ok_at": None,
+                                         "last_write_error": "", "last_write_failed_at": None,
+                                         "stale_probes_removed": 0, "reads_failed": 0, "last_read_error": "",
+                                         "probe_ok": None, "probe_at": None, "probe_error": "", "probe_failures": 0,
+                                         "probe_cleanup_error": ""})
     yield
 
 
@@ -53,9 +87,11 @@ def _own_run_effects(tmp_path, monkeypatch):
     monkeypatch.setenv("AGOS_EFFECTS_PATH", str(tmp_path / "effects" / "run_effects.sqlite3"))
     effects.reset()
     store._CLAIMS.clear()
+    store.reset_writers()
     yield
     effects.reset()
     store._CLAIMS.clear()
+    store.reset_writers()
 
 
 @pytest.fixture(autouse=True)
@@ -112,3 +148,13 @@ def _tool_contract_isolated(monkeypatch):
     tool_contract.reset_counts()
     yield
     tool_contract.reset_counts()
+
+
+@pytest.fixture
+def manifest_lists_external_tools(monkeypatch):
+    """For tests of the layers AFTER registration (MCP protocol, grant binding, toolsmith lifecycle): their MCP and
+    generated tools count as listed in app/tool_manifest.json, as if a reviewed PR had added them. Builtins are still
+    checked against the real manifest. The manifest itself is tested without this, in tests/test_tool_manifest.py."""
+    from app import tool_registry as reg
+    orig = reg.listed
+    monkeypatch.setattr(reg, "listed", lambda spec: None if spec.is_external else orig(spec))

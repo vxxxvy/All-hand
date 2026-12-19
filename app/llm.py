@@ -21,6 +21,10 @@ from dataclasses import dataclass, field
 import httpx
 
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+# F3 (#579 review D6): every host a model call may reach. Fixed here (a reviewed code change) plus the owner's own
+# server-side list MODEL_EGRESS_HOSTS (environment, never a request field or an agent): a BYOK base_url, FREE_LLM_BASE
+# or a provider constant outside these is refused before any connection, and only https is accepted.
+MODEL_HOSTS = frozenset({"openrouter.ai", "text.pollinations.ai", "generativelanguage.googleapis.com", "api.groq.com"})
 FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://text.pollinations.ai/openai")
 FREE_MODEL = os.environ.get("FREE_LLM_MODEL", "openai")
 MAX_OUTPUT_TOKENS = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", "12000"))  # ceiling when a reply runs out of tokens
@@ -130,6 +134,22 @@ def _clip(text: str, n: int) -> str:
         return text[:n]
     head = int(n * 0.6)
     return text[:head] + "\n[...اختُصر هنا لحدود طول الطلب؛ ليس نقصًا في الأصل...]\n" + text[-(n - head - 70):]
+
+
+def scrub_messages(messages: list[dict]) -> list[dict]:
+    """Every string content passed through sensitive.scrub_for_model; non-string content (multimodal parts) has its
+    text parts scrubbed too. Pure, deterministic, applied to every provider right before the request is built."""
+    from .sensitive import scrub_for_model  # noqa: PLC0415
+    out = []
+    for m in messages:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, str):
+            m = {**m, "content": scrub_for_model(c)[0]}
+        elif isinstance(c, list):
+            m = {**m, "content": [{**p, "text": scrub_for_model(p["text"])[0]}
+                                  if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in c]}
+        out.append(m)
+    return out
 
 
 def fit_messages(messages: list[dict], budget: int) -> list[dict]:
@@ -252,6 +272,24 @@ def resolve_config(provider: str, api_key: str | None, model: str | None,
     raise LLMError(f"مزود غير معروف: {provider}")
 
 
+def model_hosts() -> frozenset[str]:
+    extra = {h.strip().lower() for h in os.environ.get("MODEL_EGRESS_HOSTS", "").split(",") if h.strip()}
+    return MODEL_HOSTS | extra
+
+
+def model_destination(url: str) -> str:
+    """The URL a model call goes to, or LLMError before anything is sent: https only, no credentials in the URL, and
+    the host in MODEL_HOSTS or the owner's MODEL_EGRESS_HOSTS. A configuration refusal, so it never retries."""
+    from urllib.parse import urlsplit  # noqa: PLC0415
+    p = urlsplit(url or "")
+    host = (p.hostname or "").lower()
+    if p.scheme != "https" or not host or p.username or p.password:
+        raise LLMError("model_egress:https_required", kind="unknown_provider_error")
+    if host not in model_hosts():
+        raise LLMError(f"model_egress:host_not_allowed:{host[:60]}", kind="unknown_provider_error")
+    return url
+
+
 RETRY_CAP = 75.0  # never wait longer than this for one retry
 
 
@@ -323,7 +361,7 @@ class LLM:
 
     def _url(self) -> str:
         b = self.cfg.base_url
-        return b if b.endswith("/openai") or b.endswith("/chat/completions") else b + "/chat/completions"
+        return model_destination(b if b.endswith("/openai") or b.endswith("/chat/completions") else b + "/chat/completions")
 
     def _pause(self, kind: str, message: str, status: int | None = None, resume_after: float | None = None):
         self.usage.errors += 1
@@ -347,6 +385,7 @@ class LLM:
         from . import vault  # noqa: PLC0415  a vault value is never sent to a model provider
         messages = [{**m, "content": vault.redact(m["content"])} if isinstance(m.get("content"), str) else m
                     for m in messages]
+        messages = scrub_messages(messages)  # D9: no credential reaches any model provider (Pollinations included)
         body = {"model": self.cfg.model, "messages": messages,
                 "temperature": temperature, "max_tokens": max_tokens}
         last, attempt, limited, kind, sent = "", 0, 0, "unknown_provider_error", 0

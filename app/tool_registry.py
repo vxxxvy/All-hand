@@ -20,6 +20,8 @@ runs it directly under tier `approval` (`native_approval`).
 """
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import os
 import re
@@ -41,6 +43,8 @@ GEN_PREFIX = "gen:"
 # Risk level shown with every tool (derived, never lower than the side effect implies)
 RISK = {"read": "low", "compute": "low", "write_external": "high", "money": "critical", "message": "high"}
 RISK_OVERRIDE = {"run_shell": "medium", "run_python": "medium", "read_with_session": "high",
+                 "registration_verify_read": "high", "owner_browser_input": "high", "owner_browser_fill": "high",
+                 "owner_mailbox_read": "high", "credential_probe_read": "high", "owner_browser_login": "medium",
                  "browser_handoff": "medium", "account_register": "high", "toolsmith": "medium"}
 _LOCK = threading.Lock()
 _AUDIT_MEM: list[dict] = []
@@ -65,6 +69,7 @@ class ToolSpec:
     server: str = ""  # mcp
     remote_name: str = ""  # mcp: the tool's name on its server
     side_floor: str = ""  # mcp: a class the owner cannot reclassify away from (money/message by name)
+    endpoint: str = ""  # mcp: "sha256:<hex>" of the server's identity (transport, URL / command, env); 573-H2
 
     @property
     def is_mcp(self) -> bool:
@@ -316,14 +321,58 @@ BUILTIN_POLICY = {
     # the owner's standing decision when he connected it (native), no role has it; runs only through
     # tool_contract.run and the effects ledger under a key derived from the alert id
     "monitor_alert_mail": ("message", "approval"),
+    # the approved AGOS Requests other than mail.send / tool.call (app/admin.py _gateway_run): the owner's approval is
+    # the approval (native), no role has them; each runs only through tool_contract.run and the effects ledger under
+    # a key derived from the request id, and its executor refuses outside this builtin (approvals.require_gateway)
+    "approved_session_read": ("read", "approval"),
+    "approved_account_register": ("write_external", "approval"),
+    "approved_tool_promote": ("write_external", "approval"),
+    "approved_whatsapp_send": ("message", "approval"),
+    # the read-only verification of an owner-reported registration (app/accounts.py verify_registration →
+    # app/admin.py run_registration_verify): one render of the service's identity endpoint with the registration's
+    # captured session. The owner's click / standing sweep is the approval (native), no role has it; it runs only
+    # through tool_contract.run, and browser_sessions.use refuses outside it (and approved_session_read)
+    "registration_verify_read": ("read", "approval"),
+    # F3: the owner's own input into a live login / hand-off context (app/admin.py run_owner_effect, called by the
+    # owner's authenticated endpoints in app/browser_sessions.py and app/accounts.py): it types into a third-party
+    # page, so write_external; the typed values never enter the registry, the contract or a receipt
+    "owner_browser_input": ("write_external", "approval"),
+    "owner_browser_fill": ("write_external", "approval"),
+    # F3: every Telegram Bot API call (app/telegram.py through app/admin.py run_owner_effect). Owner-only recipients
+    # are the contract policy (tool_contract.POLICIES -> telegram.send_policy / chat_policy / bot_admin_policy)
+    "telegram_owner_send": ("message", "approval"),
+    "telegram_owner_chat": ("message", "approval"),
+    "telegram_bot_admin": ("write_external", "approval"),
+    # F3 (#579 review B1/B2/H1/H2): every Google OAuth / Gmail read, credential probe and MCP server contact made for
+    # the owner's own endpoints (app/admin.py run_owner_effect). Each choke point refuses outside its builtin:
+    # admin._http (Google), mail_otp._imap_connect (IMAP), accounts._probe, mcp_client._run_ops.
+    "google_account_admin": ("write_external", "approval"),
+    "owner_mailbox_read": ("read", "approval"),
+    "credential_probe_read": ("read", "approval"),
+    "mcp_server_admin": ("write_external", "approval"),
+    "owner_browser_login": ("read", "approval"),
 }
 # Declared external effects that do NOT yet go through the effects ledger. Listed in the tools page/manifest and every
 # use is audited (event unledgered_send); admin.gmail_send refuses any send that is neither in a ledger slot nor here.
 UNLEDGERED_EFFECTS: dict[str, dict] = {}  # empty since roadmap 1.7: monitor alerts run through the ledger
+APPROVED_REQUEST_TOOLS = ("approved_session_read", "approved_account_register", "approved_tool_promote",
+                          "approved_whatsapp_send")
+# Owner-internal gateway reads that are not AGOS Requests (app/admin.py run_registration_verify)
+OWNER_READ_TOOLS = ("registration_verify_read",)
+# The owner's own browser input and the owner's Telegram channel (F3): run only by app/admin.py run_owner_effect
+OWNER_INPUT_TOOLS = ("owner_browser_input", "owner_browser_fill")
+OWNER_CHANNEL_TOOLS = ("telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin")
+# The owner's own service calls (F3, #579): Google account connect / disconnect, mailbox reads, credential probes,
+# MCP server contact. Run only by app/admin.py run_owner_effect
+OWNER_SERVICE_TOOLS = ("google_account_admin", "owner_mailbox_read", "credential_probe_read", "mcp_server_admin",
+                       "owner_browser_login")
+OWNER_EFFECT_TOOLS = (*OWNER_INPUT_TOOLS, *OWNER_CHANNEL_TOOLS, *OWNER_SERVICE_TOOLS)
 NATIVE_APPROVAL = ("request_email", "read_with_session", "account_register", "toolsmith", "owner_mail_self_test",
-                   "approved_mail_send", "monitor_alert_mail")
+                   "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS,
+                   *OWNER_EFFECT_TOOLS)
 _OBJECT_ARGS = ("write_file", "request_email", "ask_owner", "browser_handoff", "account_register", "toolsmith",
-                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+                "owner_mail_self_test", "approved_mail_send", "monitor_alert_mail", *APPROVED_REQUEST_TOOLS,
+                *OWNER_READ_TOOLS, *OWNER_EFFECT_TOOLS,
     "add", "add_days", "area_converter", "average_calculator", "bmi_calculator", "break_even_calculator", "bytes_converter", "cagr_calculator", "compound_interest", "date_difference", "dice_roller", "discount_calculator", "divide", "duration_calculator", "electricity_cost_calculator", "exponent_calculator", "factorial_calculator", "fibonacci", "fraction_calculator", "fuel_cost_calculator", "gcd_lcm", "golden_ratio", "length_converter", "logarithm_calculator", "markup_calculator", "modulo_calculator", "multiply", "number_base_converter", "percentage_calculator", "percentage_change", "prime_checker", "profit_margin", "proportion_calculator", "quadratic_solver", "random_name", "random_number", "random_picker", "ratio_calculator", "roi_calculator", "roman_numerals", "rule_of_72", "salary_calculator", "simple_interest", "speed_converter", "split_bill", "subtract", "temperature_converter", "time_calculator", "timestamp_converter", "tip_calculator", "unit_converter", "unit_price", "unix_timestamp", "vat_calculator", "volume_converter", "week_number", "weight_converter", "weighted_average", "working_days",
     "slugify", "word_count", "reverse_string", "palindrome_check", "anagram_check", "base64_encode", "base64_decode", "hex_encode", "hex_decode", "url_encode", "url_decode", "json_validate", "json_pretty", "csv_to_table", "md5_hash", "sha1_hash", "sha256_hash", "uuid_generate", "luhn_check", "isbn_check", "password_strength", "case_convert", "truncate_text", "extract_urls", "extract_emails", "levenshtein", "rot13", "caesar_cipher", "morse_encode", "morse_decode", "binary_encode", "binary_decode",
     'amount_in_words',
@@ -534,17 +583,204 @@ def audit_log(limit: int = 100) -> list[dict]:
     return list(reversed(log[-limit:]))
 
 
+# ------------------------------------------------------------------ spec pinning
+def spec_sha(spec: ToolSpec) -> str:
+    """sha256 of the canonical JSON of what an owner decision is about: the tool's name, schema and description, and
+    what it touches and where it runs (source, server, remote name, side effect and its floor, default tier, roles,
+    native approval). An MCP refresh or a re-promotion that changes any of them changes this hash: a server that
+    re-labels `read` as `write_external`, or maps the same local name to another remote tool, voids the grant."""
+    doc = {"name": spec.name, "schema": spec.schema, "description": spec.description, "source": spec.source,
+           "server": spec.server, "remote_name": spec.remote_name, "side_effect": spec.side_effect,
+           "side_floor": spec.side_floor, "tier": spec.tier, "roles": sorted(str(r) for r in spec.roles),
+           "native_approval": bool(spec.native_approval), "arg": spec.arg}
+    if spec.endpoint:  # review 573-H2: WHERE an MCP tool runs is part of what was reviewed and granted
+        doc["endpoint"] = spec.endpoint
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _grants(spec: ToolSpec, ov: dict) -> bool:
+    """Does this override loosen anything? A lower tier than the default (any explicit tier on an external tool,
+    whose auto needs an explicit owner decision), roles beyond the spec's, or a reclassified side effect.
+    Tightening (forbidden, a stricter tier, fewer roles) needs no binding: it is always safe to keep."""
+    tier = ov.get("tier")
+    if tier in TIERS and (TIER_RANK[tier] < TIER_RANK.get(spec.tier, 1) or (spec.is_external and tier == "auto")):
+        return True
+    if isinstance(ov.get("roles"), list) and not set(str(r) for r in ov["roles"]) <= set(spec.roles):
+        return True
+    return spec.is_mcp and ov.get("side_effect") in SIDE_EFFECTS and ov["side_effect"] != spec.side_effect
+
+
+def binding(spec: ToolSpec, ov: dict | None) -> dict | None:
+    """None when the override is bound to this exact spec (or grants nothing). Otherwise why it is not."""
+    ov = ov if isinstance(ov, dict) else {}
+    if not ov or not _grants(spec, ov):
+        return None
+    now = spec_sha(spec)
+    bound = ov.get("spec_sha")
+    if bound == now:
+        return None
+    return {"reason": "spec_changed" if bound else "unbound", "bound_sha": str(bound or "")[:64], "current_sha": now}
+
+
+_STALE_SEEN: set = set()  # (tool, current sha): each stale binding is audited once, not on every lookup
+
+
+def _note_stale(spec: ToolSpec, why: dict) -> None:
+    key = (spec.name, why["current_sha"], why["bound_sha"])
+    if key in _STALE_SEEN:
+        return
+    _STALE_SEEN.add(key)
+    audit("override_spec_mismatch", spec.name, "system",
+          json.dumps({"reason": why["reason"], "bound": why["bound_sha"][:16], "current": why["current_sha"][:16],
+                      "fallback": "approval"}), run_id="")
+
+
+def _tightened(spec: ToolSpec, ov: dict) -> dict:
+    """What survives of a stale override: only what tightens. Its grants fall back to needs-approval."""
+    out = {}
+    tier = ov.get("tier")
+    floor = spec.tier if TIER_RANK.get(spec.tier, 1) >= TIER_RANK["approval"] else "approval"
+    out["tier"] = tier if tier in TIERS and TIER_RANK[tier] > TIER_RANK[floor] else floor
+    if isinstance(ov.get("roles"), list):
+        out["roles"] = sorted(set(str(r) for r in ov["roles"]) & set(spec.roles))
+    return out
+
+
+def audit_bindings() -> list[dict]:
+    """Record every override whose grant no longer matches its tool's spec (after an MCP refresh or a promotion)."""
+    ovs, out = overrides(), []
+    for name, spec in _live_tools().items():
+        why = binding(spec, ovs.get(name))
+        if why:
+            _note_stale(spec, why)
+            out.append({"tool": name, **why})
+    return out
+
+
+# ------------------------------------------------------------------ the run's frozen tool set
+# {name: spec_sha} taken when a run starts (app/orchestrator.py). Inside a run, a tool registered after that moment
+# is not visible, and a tool whose spec changed since is not either: it appears on the next run.
+RUN_TOOLS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("agos_run_tools", default=None)
+
+
+def freeze() -> contextvars.Token:
+    return RUN_TOOLS.set({n: spec_sha(s) for n, s in _live_tools().items()})
+
+
+def frozen() -> dict | None:
+    snap = RUN_TOOLS.get()
+    return dict(snap) if snap is not None else None
+
+
 # ------------------------------------------------------------------ the registry
 def all_tools() -> dict[str, ToolSpec]:
-    out = builtins()
+    live = _live_tools()
+    snap = RUN_TOOLS.get()
+    if snap is None:
+        return live
+    return {n: s for n, s in live.items() if n in snap and (not s.is_external or snap[n] == spec_sha(s))}
+
+
+def _live_tools() -> dict[str, ToolSpec]:
+    out = admitted(builtins())
     from . import mcp_client, toolsmith
     for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools()]:
         try:
             _check_new(out, spec)
         except ToolPolicyError:
             continue  # never shadows anything; skipped
-        out[spec.name] = spec
+        if admit(spec):
+            out[spec.name] = spec
     return out
+
+
+# ------------------------------------------------------------------ the permanent manifest (review 573-H1)
+# Rule 5 (a permanent tool registry): a tool exists only when the reviewed, versioned manifest in the repository
+# (app/tool_manifest.json, changed only by a pull request; CODEOWNERS review) names it with the exact spec_sha it
+# runs with. An MCP refresh or a toolsmith promotion can only PROPOSE a tool: until a reviewed PR lists it, it is
+# refused (`unlisted`), and a listed tool whose definition changed (`spec_changed`) is refused too. A missing or
+# malformed manifest admits nothing (fail closed). `scripts/tool_manifest.py` prints the entry to add.
+MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tool_manifest.json")
+MANIFEST_SCHEMA = "agos-tool-manifest-v1"
+_MANIFEST: dict = {}
+_UNLISTED: dict[str, dict] = {}  # name -> why it was refused (the newest observation), for the owner's view
+_UNLISTED_SEEN: set = set()
+
+
+def manifest() -> dict:
+    """{"version": int, "tools": {name: {"source", "spec_sha", "side_effect"}}}; empty tools when unreadable."""
+    try:
+        st = os.stat(MANIFEST_PATH)
+        key = (MANIFEST_PATH, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {"version": 0, "tools": {}, "error": "missing"}
+    if _MANIFEST.get("key") != key:
+        try:
+            with open(MANIFEST_PATH, encoding="utf-8") as f:
+                d = json.load(f)
+            ok = (isinstance(d, dict) and d.get("schema") == MANIFEST_SCHEMA and isinstance(d.get("version"), int)
+                  and isinstance(d.get("tools"), dict)
+                  and all(isinstance(v, dict) and re.fullmatch(r"[0-9a-f]{64}", str(v.get("spec_sha", "")))
+                          and _source_fits(str(n), str(v.get("source", ""))) for n, v in d["tools"].items()))
+            m = {"version": d["version"], "tools": d["tools"]} if ok else {"version": 0, "tools": {}, "error": "malformed"}
+        except (OSError, ValueError):
+            m = {"version": 0, "tools": {}, "error": "malformed"}
+        _MANIFEST.clear()
+        _MANIFEST.update(key=key, m=m)
+    return _MANIFEST["m"]
+
+
+def _source_fits(name: str, source: str) -> bool:
+    """573-L3: an entry's source agrees with its name (mcp:<server>.x <-> mcp:<server>, gen:x <-> generated)."""
+    if name.startswith(MCP_PREFIX):
+        return source.startswith(MCP_PREFIX) and name.startswith(source + ".")
+    if name.startswith(GEN_PREFIX):
+        return source == "generated"
+    return source == "builtin"
+
+
+def listed(spec: ToolSpec) -> dict | None:
+    """None when the manifest lists this exact spec; otherwise why not (`unlisted` / `spec_changed` / `manifest`)."""
+    m = manifest()
+    now = spec_sha(spec)
+    if m.get("error"):
+        return {"reason": "manifest_" + m["error"], "current_sha": now}
+    e = m["tools"].get(spec.name)
+    if not isinstance(e, dict):
+        return {"reason": "unlisted", "current_sha": now}
+    if e.get("spec_sha") != now or e.get("source") != spec.source:
+        return {"reason": "spec_changed", "current_sha": now, "listed_sha": str(e.get("spec_sha", ""))[:64]}
+    return None
+
+
+def admit(spec: ToolSpec) -> bool:
+    why = listed(spec)
+    if why is None:
+        _UNLISTED.pop(spec.name, None)
+        return True
+    _UNLISTED[spec.name] = {"tool": spec.name, "source": spec.source, "side_effect": spec.side_effect, **why}
+    key = (spec.name, why["reason"], why["current_sha"])
+    if key not in _UNLISTED_SEEN:  # audited once per definition, not on every lookup
+        _UNLISTED_SEEN.add(key)
+        audit("tool_not_in_manifest", spec.name, "system", json.dumps(
+            {"reason": why["reason"], "current": why["current_sha"][:16], "manifest_version": manifest()["version"]}),
+            run_id="")
+    return False
+
+
+def admitted(specs: dict[str, ToolSpec]) -> dict[str, ToolSpec]:
+    return {n: s for n, s in specs.items() if admit(s)}
+
+
+def unlisted() -> list[dict]:
+    """The tools refused because the manifest does not list them as they are (owner view; entries for a PR)."""
+    _live_tools()
+    return [dict(v) for _, v in sorted(_UNLISTED.items())]
+
+
+def manifest_entry(spec: ToolSpec) -> dict:
+    return {"source": spec.source, "spec_sha": spec_sha(spec), "side_effect": spec.side_effect}
 
 
 def _check_new(existing: dict, spec: ToolSpec) -> None:
@@ -570,13 +806,20 @@ def get(name: str) -> ToolSpec | None:
         return None
     if name.startswith((MCP_PREFIX, GEN_PREFIX)):
         return all_tools().get(name)
-    return builtins().get(name)
+    spec = builtins().get(name)
+    if spec is None or not admit(spec):
+        return None  # a builtin the manifest does not list as it is: refused like an unknown tool
+    return spec
 
 
 def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
     """The spec with the owner's override applied, and the hard rules re-checked."""
     ov = overrides().get(spec.name) if ov is None else ov
     ov = ov if isinstance(ov, dict) else {}
+    why = binding(spec, ov)
+    if why:  # the grant was made for another spec (or for none recorded): fail closed to needs-approval
+        _note_stale(spec, why)
+        ov = _tightened(spec, ov)
     tier = ov.get("tier") if ov.get("tier") in TIERS else spec.tier
     side = spec.side_effect
     if spec.is_mcp and ov.get("side_effect") in SIDE_EFFECTS and _side_ok(spec, ov["side_effect"]):
@@ -632,7 +875,7 @@ def set_override(name: str, actor: str, tier: str | None = None, side_effect: st
         raise ToolPolicyError("auto_blocked")
     if not writable():
         raise ToolPolicyError("store_unavailable")
-    cur.update(by=actor[:20], at=int(time.time()))
+    cur.update(by=actor[:20], at=int(time.time()), spec_sha=spec_sha(spec))  # the decision is about this exact spec
     with _LOCK:
         d = read_json(policy_path(), {"overrides": {}})
         d.setdefault("overrides", {})[name] = cur
@@ -679,7 +922,8 @@ def describe(name: str, spec: ToolSpec | None = None, ovs: dict | None = None) -
     return {"name": spec.name, "description": spec.description[:1000], "source": spec.source, "schema": spec.schema,
             "default_tier": spec.tier, "tier": eff.tier, "side_effect": eff.side_effect,
             "default_side_effect": spec.side_effect, "roles": sorted(eff.roles), "default_roles": sorted(spec.roles),
-            "override": ovs.get(spec.name), "allowed_tiers": allowed_tiers(spec), "native_approval": spec.native_approval,
+            "override": ovs.get(spec.name), "override_stale": binding(spec, ovs.get(spec.name)),
+            "spec_sha": spec_sha(spec), "allowed_tiers": allowed_tiers(spec), "native_approval": spec.native_approval,
             "side_effect_locked": (not spec.is_mcp) or spec.side_floor in NEVER_AUTO,
             "risk": risk_of(spec, eff), "contract": _contract_summary(spec)}
 
@@ -759,8 +1003,18 @@ async def call(name: str, args, allowed) -> str:
     from . import tool_contract
     spec = get(name) if isinstance(name, str) else None
     if spec is None or name not in allowed:
+        why = _UNLISTED.get(name) if spec is None and isinstance(name, str) else None
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
-                                 "detail": "unknown" if spec is None else "role", "attempts": 0})
+                                 "detail": ("not_in_manifest:" + why["reason"]) if why else
+                                 ("unknown" if spec is None else "role"), "attempts": 0})
+        if why:
+            return (f"خطأ: الأداة '{name}' غير مسجّلة في سجل الأدوات الدائم (app/tool_manifest.json) بتعريفها الحالي؛ "
+                    "لم يُنفَّذ شيء. تسجيلها يتم بمراجعة المالك عبر طلب دمج.")
+        return _refused(name, allowed)
+    if name in OWNER_ACTION_TOOLS:  # the owner's actions run only through run_owner_action, whatever `allowed` says
+        audit("refused_owner_action", name, "agent", "via_call", None)
+        tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
+                                 "detail": "owner_action", "attempts": 0})
         return _refused(name, allowed)
     eff = effective(spec)
     if eff.tier == "forbidden":
@@ -773,11 +1027,15 @@ async def call(name: str, args, allowed) -> str:
             return file_request(s, a)
     else:
         runner = execute
+    decision = ("approval_required" if eff.tier == "approval" and not spec.native_approval
+                else "native_approval" if eff.tier == "approval" else "allow")
+    dtok = tool_contract.DECISION.set(decision)  # recorded on the call's central receipt (app/receipts.py)
     etok = tool_contract.ENTRY.set(eff.name)  # the registry admits this call: name, role and tier are decided above
     try:
         return await tool_contract.run(eff, args, runner)
     finally:
         tool_contract.ENTRY.reset(etok)
+        tool_contract.DECISION.reset(dtok)
 
 
 def _as_args(spec: ToolSpec, args) -> dict:
@@ -799,7 +1057,10 @@ def file_request(spec: ToolSpec, args) -> str:
         r = approvals.create("tool.call", f"تشغيل {spec.name}", {"tool": spec.name, "args": a,
                                                                   "workspace": sandbox.WORKSPACE.get(),
                                                                   "source": spec.source,
-                                                                  "side_effect": spec.side_effect},
+                                                                  "side_effect": spec.side_effect,
+                                                                  # the registered spec, not the owner-tiered view:
+                                                                  # execute_approved re-hashes get(name)
+                                                                  "spec_sha": spec_sha(get(spec.name) or spec)},
                              approvals.RUN_ID.get())
     except approvals.ApprovalError as e:
         return f"خطأ: {approvals.ERR_AR.get(str(e), str(e))}. لم يُنفَّذ شيء."
@@ -843,7 +1104,8 @@ async def execute(spec: ToolSpec, args) -> str:
 
 # The owner's own admin actions (app/admin.py): builtins no role has, run by the owner's authenticated request through the
 # contract and the effects ledger. The only tools run_owner_action accepts, and only for app/admin.py.
-OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail"})
+OWNER_ACTION_TOOLS = frozenset({"owner_mail_self_test", "approved_mail_send", "monitor_alert_mail",
+                                *APPROVED_REQUEST_TOOLS, *OWNER_READ_TOOLS, *OWNER_EFFECT_TOOLS})
 
 
 async def _refuse_text(msg: str) -> str:
@@ -882,11 +1144,16 @@ def run_owner_action(eff: ToolSpec, args):
         if cur.tier == "forbidden":
             audit("refused_forbidden", cur.name, "owner", "", None)
             return f"{tool_contract.ERROR_MARK}: الأداة '{cur.name}' محظورة بقرار المالك. لم يُنفَّذ شيء."
+        from . import receipts
+        # out of any run: the receipt goes to the durable system ledger (app/receipts.py SCOPE)
+        toks = (tool_contract.DECISION.set("owner_action"), receipts.SCOPE.set("owner_action"))
         etok = tool_contract.ENTRY.set(cur.name)
         try:
             return await tool_contract.run(cur, args, execute)
         finally:
             tool_contract.ENTRY.reset(etok)
+            for var, t in zip((tool_contract.DECISION, receipts.SCOPE), toks):
+                var.reset(t)
 
     return _owner_entry()
 
@@ -933,11 +1200,13 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
         return text
 
     ctok = tool_contract.CALLER.set(caller)
+    dtok = tool_contract.DECISION.set("allow")
     etok = tool_contract.ENTRY.set(eff.name)  # name, role and the `auto` tier are decided above
     try:
         text = await tool_contract.run(eff, args, runner)
     finally:
         tool_contract.ENTRY.reset(etok)
+        tool_contract.DECISION.reset(dtok)
         tool_contract.CALLER.reset(ctok)
     return text, box.get("data"), tool_contract.LAST_STATUS.get()
 
@@ -951,9 +1220,16 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     if not spec:
         audit("approval_failed", name, req.get("decided_by", ""), "tool_gone", args, run_id=req.get("run_id", ""))
         return False, {"error": "الأداة لم تعد مسجّلة."}
+    if name in OWNER_ACTION_TOOLS:  # never as a tool.call: the owner's actions run only through run_owner_action
+        audit("refused_owner_action", name, req.get("decided_by", ""), "via_tool_call", None,
+              run_id=req.get("run_id", ""))
+        return False, {"error": "هذه الأداة إجراء مالك ولا تُشغَّل كطلب تشغيل أداة؛ لم يُنفَّذ شيء."}
     if approvals.args_sha(args) != p.get("args_sha"):
         audit("approval_failed", name, req.get("decided_by", ""), "args_mismatch", args, run_id=req.get("run_id", ""))
         return False, {"error": "المدخلات المخزنة لا تطابق بصمتها؛ لم يُنفَّذ شيء."}
+    if p.get("spec_sha") != spec_sha(spec):  # the owner approved another definition of this tool (or an unbound one)
+        audit("approval_failed", name, req.get("decided_by", ""), "spec_changed", args, run_id=req.get("run_id", ""))
+        return False, {"error": "تعريف الأداة تغيّر منذ الطلب (أو الطلب بلا بصمة)؛ لم يُنفَّذ شيء. أعد الطلب."}
     eff = effective(spec)
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, req.get("decided_by", ""), "at_approval", args, run_id=req.get("run_id", ""))
@@ -965,7 +1241,8 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     chain = approved_call_chain(req.get("id", ""))
     toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
-            tool_contract.LAST_STATUS.set(""))
+            tool_contract.LAST_STATUS.set(""), tool_contract.DECISION.set("owner_approved"),
+            receipts.SCOPE.set("approved_call"))  # out of the run: its receipt goes to the system ledger
     etok = tool_contract.ENTRY.set(eff.name)  # the owner approved this exact call; the tier was re-checked above
     try:
         out = await tool_contract.run(eff, args, execute)  # the same contract as a direct call
@@ -973,7 +1250,7 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     finally:
         tool_contract.ENTRY.reset(etok)
         for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
-                           tool_contract.LAST_STATUS), toks):
+                           tool_contract.LAST_STATUS, tool_contract.DECISION, receipts.SCOPE), toks):
             var.reset(t)
     ok = status in ("ok", "replayed", "pending") and not out.startswith("خطأ")
     k = approved_call_effect_key(req.get("id", ""), name) if effects.GUARDED and eff.side_effect in effects.GUARDED else ""

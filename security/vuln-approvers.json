@@ -1,0 +1,9 @@
+{
+  "_doc": "Humans who may approve a vulnerability exception (docs/security/VULN_POLICY.md section 4). Only the repository owner. The execution account and any automation account are listed under never_approve: the gate refuses this file if a login appears in both, so the account that writes the change can never also approve its own exception. Changing this file requires code-owner review.",
+  "approvers": [
+    "vxxxvy"
+  ],
+  "never_approve": [
+    "reeveero-tech"
+  ]
+}

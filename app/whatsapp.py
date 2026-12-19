@@ -423,7 +423,9 @@ TRANSPORT = None  # tests may inject an httpx transport; the default talks to WH
 
 
 async def execute(req: dict) -> dict:
-    """Sends the stored payload of one claimed request, once. No retries. Errors never contain the token."""
+    """Sends the stored payload of one claimed request, once. No retries. Errors never contain the token. Only inside
+    its gateway builtin (approvals.require_gateway): called directly it refuses and sends nothing."""
+    approvals.require_gateway("whatsapp.send")
     p = req["payload"]
     precheck(p)
     token, pnid = _secret("WHATSAPP_TOKEN"), _secret("WHATSAPP_PHONE_NUMBER_ID")

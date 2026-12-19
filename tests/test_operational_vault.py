@@ -14,6 +14,14 @@ from ops_env import H, setup
 VALUE = "sk-live-VALUE-0123456789abcdef"
 
 
+@pytest.fixture(autouse=True)
+def _model_hosts(monkeypatch):
+    """The fictitious model hosts these tests talk to (through mock transports) are on the owner's server-side list,
+    exactly as a real extra provider would be (app/llm.py model_destination)."""
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "example.invalid")
+
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     setup(tmp_path, monkeypatch)
@@ -114,6 +122,7 @@ def test_values_masked_in_receipts_telegram_model_and_tool_output(env, monkeypat
         return {"ok": True}
     monkeypatch.setattr(tg_state, "enqueue", enqueue)
     monkeypatch.setattr(telegram, "_send_out", send_out)
+    monkeypatch.setenv("AGOS_OWNER_TELEGRAM_ID", "1")  # F3: a Telegram message goes to the owner's chat only
     asyncio.run(telegram.send(1, f"leaked? {VALUE}"))
     assert sent and all(VALUE not in x for x in sent) and "[vault:SUPPLIER_API_KEY]" in sent[0]
 

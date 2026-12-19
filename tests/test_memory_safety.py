@@ -203,6 +203,7 @@ def test_resumed_scenario_run_stays_a_scenario(monkeypatch):
     async def load(run_id):
         return dict(prior)
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     monkeypatch.setattr(main, "resolve_config", lambda *a: type("C", (), {"provider": "free", "public": lambda s: {}})())
     seen = []
 

@@ -168,7 +168,8 @@ def test_recovery_step_open_is_in_doubt_in_both(env):  # noqa: F811
 def test_recovery_after_the_handoff_opened_is_done(env):  # noqa: F811
     op_id, req_id = _pending(env)
     r = _claim_start(req_id)
-    run(accounts.execute_registration(r, "owner"))  # completed, then the process stopped before finish()
+    from app import admin
+    run(admin._gateway_run(r, "owner"))  # completed (through the gateway), then the process stopped before finish()
     approvals.recover_stale(now=time.time() + FAR)
     assert _state(op_id, req_id) == ("done", "awaiting_owner")
     assert approvals.get(req_id)["result"]["executed"] is True

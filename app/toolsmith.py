@@ -48,11 +48,14 @@ ALLOWED_IMPORTS = frozenset({"math", "json", "re", "statistics", "datetime", "de
 FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile", "open", "__import__", "globals", "locals", "vars", "getattr",
                              "setattr", "delattr", "input", "breakpoint", "memoryview", "exit", "quit", "help",
                              "classmethod", "staticmethod", "super", "type", "object"})
-# The one-shot isolation image, pinned by digest (multi-arch index of python:3.12-slim): a moving tag would let the
-# registry change what runs. Bump it in a reviewed PR together with sandbox_worker/Dockerfile and the root Dockerfile.
-DEFAULT_IMAGE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
-DOCKER_FLAGS = ("--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt",
-                "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--memory-swap", "256m", "--cpus", "1",
+# The one-shot isolation image: agos-toolsmith, built locally from toolsmith_runtime/Dockerfile (owner decision
+# 2026-12-18; docs/security/TOOLSMITH_RUNTIME.md): the digest-pinned python:3.12-slim interpreter with the Debian
+# packages of the same snapshot as all-hand, pip and perl-base removed. The host builds it
+# (`docker build -t agos-toolsmith -f toolsmith_runtime/Dockerfile .`); `--pull never` makes a missing image fail
+# closed instead of fetching anything named agos-toolsmith from a registry.
+DEFAULT_IMAGE = "agos-toolsmith"
+DOCKER_FLAGS = ("--rm", "--pull", "never", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--memory-swap", "256m", "--cpus", "1",
                 "--user", "65534:65534", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m", "--ipc", "none")
 TIMEOUT_S = 60
 SANDBOX_TRANSPORT = None  # tests: a stand-in for the sandbox worker
@@ -139,13 +142,24 @@ def isolation() -> str:
     return ""
 
 
-def docker_cmd() -> list[str]:
+def docker_cmd(name: str | None = None) -> list[str]:
     image = os.environ.get("AGOS_TOOLSMITH_IMAGE", DEFAULT_IMAGE)
-    return ["docker", "run", *DOCKER_FLAGS, image, "python", "-I", "-"]
+    named = ["--name", name] if name else []
+    return ["docker", "run", *DOCKER_FLAGS, *named, image, "python", "-I", "-"]
+
+
+async def _docker_rm(name: str) -> None:
+    """Remove the container itself. Killing the docker client does not stop the container it started: measured in CI
+    run 49757589561 (a timed-out `while True` tool was still running 20 s after the timeout)."""
+    p = await asyncio.create_subprocess_exec("docker", "rm", "-f", name, stdout=asyncio.subprocess.DEVNULL,
+                                             stderr=asyncio.subprocess.DEVNULL,
+                                             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+    await p.wait()
 
 
 async def _run_docker(program: str) -> dict:
-    p = await asyncio.create_subprocess_exec(*docker_cmd(), stdin=asyncio.subprocess.PIPE,
+    name = "agos-tool-" + secrets.token_hex(8)
+    p = await asyncio.create_subprocess_exec(*docker_cmd(name), stdin=asyncio.subprocess.PIPE,
                                              stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
     try:
@@ -153,6 +167,7 @@ async def _run_docker(program: str) -> dict:
     except asyncio.TimeoutError:
         p.kill()
         await p.wait()
+        await _docker_rm(name)
         return {"exit": -1, "stdout": "", "stderr": "timeout", "timed_out": True}
     return {"exit": p.returncode, "stdout": out.decode("utf-8", "replace")[-60_000:],
             "stderr": err.decode("utf-8", "replace")[-4_000:], "timed_out": False}
@@ -306,7 +321,10 @@ def validate_request(payload: dict) -> dict:
 
 
 def promote(req: dict, actor: str) -> dict:
-    """The owner approved `req` (claimed once by app/admin.py). Re-verify the hash, then register."""
+    """The owner approved `req` (claimed once by app/admin.py). Re-verify the hash, then register. Only inside its
+    gateway builtin (approvals.require_gateway): called directly it refuses and changes nothing."""
+    from . import approvals  # noqa: PLC0415
+    approvals.require_gateway("tool.promote")
     p = req.get("payload") or {}
     op = _op(p.get("op_id", ""))
     d = op["data"]
@@ -324,6 +342,7 @@ def promote(req: dict, actor: str) -> dict:
                                     "tested": d["results"], "request": req.get("id", "")})
     from . import tool_registry  # noqa: PLC0415
     tool_registry.audit("generated_promoted", PREFIX + d["name"], actor, now_sha[:16], run_id="")
+    tool_registry.audit_bindings()
     return {"tool": PREFIX + d["name"], "sha256": now_sha}
 
 
@@ -341,16 +360,30 @@ def promoted() -> list[dict]:
 
 
 def registered_tools() -> list:
-    """The promoted tools as registry specs (app/tool_registry.py merges them, like MCP tools)."""
-    from .tool_registry import ToolSpec  # noqa: PLC0415
-    out = []
+    """The promoted tools as registry specs (app/tool_registry.py merges them, like MCP tools). The hashed spec
+    carries the FULL approved sha256 of the code (review 573-L1), so the manifest entry pins the exact code; a
+    promotion only proposes the tool: it runs once app/tool_manifest.json lists it (review 573-H1)."""
     try:
         ops = promoted()
     except Exception:  # noqa: BLE001  the operations store unavailable: no generated tools, never a crash
-        return out
+        return []  # serving path only; the inventory reads promoted() itself and reports the error (573 F2)
+    return specs_from(ops)
+
+
+def specs_from(ops: list[dict]) -> list:
+    """Registry specs from one read of the promoted operations (the inventory builds its list and its store
+    status from the SAME read, review 573 F2)."""
+    from .tool_registry import ToolSpec  # noqa: PLC0415
+    out = []
     for o in ops:
         d = o["data"]
-        out.append(ToolSpec(PREFIX + d["name"], f"[أداة مولّدة، sha256 {d['approved_sha'][:12]}] {d['description']}",
+        out.append(ToolSpec(PREFIX + d["name"], f"[أداة مولّدة، sha256 {d['approved_sha']}] {d['description']}",
+                            d.get("schema") or {"type": "object"}, "generated", "approval", "compute",
+                            frozenset(d.get("roles") or []), server="generated", remote_name=o["id"]))
+    return out
+    for o in ops:
+        d = o["data"]
+        out.append(ToolSpec(PREFIX + d["name"], f"[أداة مولّدة، sha256 {d['approved_sha']}] {d['description']}",
                             d.get("schema") or {"type": "object"}, "generated", "approval", "compute",
                             frozenset(d.get("roles") or []), server="generated", remote_name=o["id"]))
     return out

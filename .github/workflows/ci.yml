@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+# Least privilege, pinned in the file (docs/security/DECISIONS.md, G2): the token gets read access to the
+# repository contents and nothing else, whatever the repository default is. Guarded by tests/test_workflow_permissions.py.
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -86,24 +90,29 @@ jobs:
         with:
           path: ${{ runner.temp }}/models
           key: fastembed-paraphrase-multilingual-MiniLM-L12-v2-0.9.1
-      # Sandbox key authority for tests/test_key_authority.py: a throwaway HashiCorp Vault dev server (official image,
-      # pinned by digest), random root token made here and masked, loopback only. No repository secret is used, so
+      # Sandbox key authority for tests/test_key_authority.py: a throwaway Vault dev server on agos-vault-v2 (Vault
+      # 2.2.2 built here from the pinned source, docs/security/VAULT_V2.md; owner decision 2026-12-18, BUSL-1.1 note in
+      # section 9), random root token made here and masked, loopback only. No repository secret is used, so
       # this is safe on pull requests from forks. It proves the Transit integration and the token policies; it is
       # NOT the production authority (docs/architecture/ADR-0001-EXTERNAL-KEY-AUTHORITY.md).
-      - name: start the sandbox key authority (Vault Transit, dev mode, pinned digest)
+      - name: start the sandbox key authority (Vault Transit, dev mode, agos-vault-v2 built from source)
         run: |
           set -euo pipefail
+          docker build --progress=plain -t agos-vault-v2 deploy/vault > vault-v2.build.log 2>&1 \
+            || { tail -n 100 vault-v2.build.log; exit 1; }
+          grep -F "reproducible-build:" vault-v2.build.log
+          docker image inspect --format 'agos-vault-v2 image id {{.Id}}' agos-vault-v2
           tok="sbx-$(openssl rand -hex 16)"
           echo "::add-mask::${tok}"
           echo "AGOS_TEST_VAULT_ROOT_TOKEN=${tok}" >> "$GITHUB_ENV"
-          docker run -d --name agos-kms-sbx --network host --cap-add=IPC_LOCK \
-            -e VAULT_DEV_ROOT_TOKEN_ID="${tok}" -e VAULT_DEV_LISTEN_ADDRESS=127.0.0.1:8200 \
-            hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569 server -dev
+          VAULT_DEV_ROOT_TOKEN_ID="${tok}" docker run -d --name agos-kms-sbx --network host --cap-drop ALL \
+            --security-opt no-new-privileges -e VAULT_DEV_ROOT_TOKEN_ID -e VAULT_DEV_LISTEN_ADDRESS=127.0.0.1:8200 \
+            agos-vault-v2 server -dev > /dev/null
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health >/dev/null && break; sleep 1; done
-          curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"1.21.4"'
-      # the toolsmith's real isolation container (app/toolsmith.py AGOS_TOOLSMITH_IMAGE default): without the image
-      # tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped in every CI run (TOOL_AUDIT T-8)
-      - run: docker pull -q python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"2.2.2"'
+      # the toolsmith's real isolation container (app/toolsmith.py DEFAULT_IMAGE agos-toolsmith, run with --pull never):
+      # without the image tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped (TOOL_AUDIT T-8)
+      - run: docker build -q -t agos-toolsmith -f toolsmith_runtime/Dockerfile .
       - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200
@@ -124,4 +133,411 @@ jobs:
       - name: the image loads the baked embedding model offline (vector memory)
         run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
+      - name: agos-browser ships Chromium only (no WebKit, Firefox, FFmpeg or headless shell)
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --user 0 --entrypoint sh agos-browser -c '
+            set -eu
+            test "$(ls -A /ms-playwright)" = "chromium-1259"
+            found=$(find / -xdev -type f \( -name "ffmpeg*" -o -name "MiniBrowser" -o -name "firefox" -o -name "chrome-headless-shell" \) -print)
+            if [ -n "$found" ]; then echo "unexpected browser binaries: $found" >&2; exit 1; fi
+            /ms-playwright/chromium-1259/chrome-linux64/chrome --version'
+      # The real worker container (Chromium + Playwright from the base image) must pass the authorized-session
+      # end-to-end scenario: building the image alone proves nothing about the browser inside it.
+      - name: browser worker container end to end (tests/integration/test_browser_sessions_docker.py)
+        run: pytest -q -rs tests/integration/test_browser_sessions_docker.py
+        env:
+          AGOS_DOCKER_E2E: "1"
+          AGOS_BROWSER_IMAGE: agos-browser
       - run: docker build -t agos-sandbox sandbox_worker
+
+  # agos-toolsmith (toolsmith_runtime/Dockerfile, docs/security/TOOLSMITH_RUNTIME.md): app/toolsmith.py DEFAULT_IMAGE
+  # since the owner decision of 2026-12-18. Built here and tested with the toolsmith's own docker flags against the
+  # base digest's recorded interpreter facts (same CPython bytes, ABI, imports; network none, limits, timeout, cleanup).
+  toolsmith-runtime:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: build agos-toolsmith (context = repository root)
+        run: |
+          set -euo pipefail
+          docker build --progress=plain -t agos-toolsmith -f toolsmith_runtime/Dockerfile . > toolsmith.build.log 2>&1 \
+            || { tail -n 100 toolsmith.build.log; exit 1; }
+          docker image inspect --format 'agos-toolsmith image id {{.Id}}' agos-toolsmith
+      - name: runtime tests on agos-toolsmith, through app/toolsmith.py's docker command line
+        env:
+          AGOS_TOOLSMITH_RUNTIME_IMAGE: agos-toolsmith
+          AGOS_REQUIRE_TOOLSMITH_RUNTIME: "1"
+        run: pytest -q -rs tests/test_toolsmith_runtime.py
+      - name: the toolsmith's existing real-isolation test, on its default image agos-toolsmith
+        env:
+          AGOS_TOOLSMITH_IMAGE: agos-toolsmith
+          AGOS_REQUIRE_DOCKER_IT: "1"
+        run: pytest -q -rs "tests/test_operational_toolsmith.py::test_real_docker_isolation"
+
+  # Kernel-level egress enforcement (docs/environment/NETNS_NFTABLES.md): a worker network namespace whose only
+  # reachable endpoint is app/egress_proxy.py, nftables policy drop, IPv6 off. Runs on the ephemeral GitHub runner
+  # (root via sudo), never on the production server. AGOS_REQUIRE_NETNS=1: a missing prerequisite fails, never skips.
+  egress-netns:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 util-linux curl git
+      - run: pip install -r requirements-dev.txt
+      - name: worker namespace bypass tests (as uid 65534, no capabilities)
+        run: pytest -q -rs -s tests/test_netns_egress.py tests/test_egress_proxy.py
+        env:
+          AGOS_REQUIRE_NETNS: "1"
+      - name: tear down (always)
+        if: always()
+        run: sudo deploy/netns/agos-netns.sh down
+
+  # Supply chain (docs/security/VULN_POLICY.md): CycloneDX SBOM + deterministic Critical/High gate, no model.
+  # Separate job so the existing required check `test` is unchanged until the owner adds this one to the rules.
+  # Only the REDACTED summary leaves this job (job summary). Detailed SBOMs and scanner reports are never uploaded
+  # from this public repository: the private evidence repository regenerates and archives them per commit SHA.
+  supply-chain:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # what evidence-attest needs to fetch and check exactly the artifact this job uploaded
+    outputs:
+      evidence-id: ${{ steps.evidence.outputs.artifact-id }}
+      evidence-digest: ${{ steps.evidence.outputs.artifact-digest }}
+    env:
+      # pinned scanners: one version, one SHA-256 each (<tool>_<version>_linux_amd64.tar.gz in the release's
+      # <tool>_<version>_checksums.txt from github.com/anchore/<tool>/releases)
+      SYFT_VERSION: "1.57.2"
+      SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+      GRYPE_VERSION: "0.122.1"
+      GRYPE_SHA256: "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
+      # one DB for the whole job: `grype db update` once, then no silent refresh between scans (the gate checks
+      # every report against db-status.json and fails closed on a mismatch)
+      GRYPE_DB_AUTO_UPDATE: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: install syft and grype (pinned version, checksum verified)
+        run: |
+          set -euo pipefail
+          for t in syft grype; do
+            up=$(echo "$t" | tr a-z A-Z); v="${up}_VERSION"; s="${up}_SHA256"
+            mkdir -p "$RUNNER_TEMP/$t" && cd "$RUNNER_TEMP/$t"
+            curl -fsSL -o "$t.tar.gz" "https://github.com/anchore/$t/releases/download/v${!v}/${t}_${!v}_linux_amd64.tar.gz"
+            echo "${!s}  $t.tar.gz" | sha256sum -c -
+            tar -xzf "$t.tar.gz" "$t"
+            ./"$t" version | grep -E "^Version:\s+${!v}$"
+            echo "$RUNNER_TEMP/$t" >> "$GITHUB_PATH"
+          done
+      - name: every image the repository uses is a scan target (python -m app.image_inventory)
+        run: |
+          pip install -q pyyaml==6.0.5
+          python -m app.image_inventory
+      - name: SBOM of the source dependencies (CycloneDX JSON)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sc"
+          syft scan dir:. -q --exclude './.git/**' --exclude './ui/node_modules/**' \
+            -o cyclonedx-json="$RUNNER_TEMP/sc/source.cdx.json"
+      # syft#5600: Syft does not catalog Chrome >= 153, so a Playwright image would look clean. The gate refuses an SBOM
+      # with an uncataloged browser binary unless a --component covers it: evidence read from that very image (image id,
+      # the binary's sha256, its raw --version output, no network) and the Grype scan of the CPE of that version. The
+      # gate binds the evidence to the SBOM (image id, file sha256) and the CPE to the version. No version: step fails.
+      # The same for gawk built from the GNU release (agos-sandbox), under both CPEs NVD uses for it (gnu, fossies).
+      # Per CPE, a canary: the scan of a version with known CVEs must match, or the CPE scan proves nothing.
+      - name: helper for binaries Syft does not catalog (browsers, gawk from source)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sc"
+          cat > "$RUNNER_TEMP/sc/components.sh" <<'SH'
+          set -euo pipefail
+          run_ref="$1"; gate_name="$2"; sbom="$3"
+          PYTHONPATH="$GITHUB_WORKSPACE" python -m app.vuln_gate --print-gaps "$sbom" > "$sbom.gaps"
+          n=0
+          while read -r path vendor product canary; do
+            n=$((n+1))
+            # One container of that image, never given a network: its image id, the binary's bytes, its --version.
+            cid=$(docker create --network none --entrypoint "$path" "$run_ref" --version)
+            image_id=$(docker inspect --format '{{.Image}}' "$cid")
+            sha=$(docker cp "$cid:$path" - | tar -xO | sha256sum | cut -d' ' -f1)
+            out=$(docker start -a "$cid" < /dev/null)
+            docker rm -f "$cid" > /dev/null
+            evidence="$sbom.component$n.evidence.json"
+            python - "$evidence" "$image_id" "$path" "$sha" "$out" <<'PY'
+          import json, sys
+          f, image_id, path, sha, out = sys.argv[1:]
+          json.dump({"schema": "agos.component-evidence/v1", "imageID": image_id, "path": path, "sha256": sha,
+                     "version_output": out}, open(f, "w", encoding="utf-8"), indent=2, sort_keys=True)
+          PY
+            # the version is the gate's own parse of the raw output (no separate regex here)
+            if ! ver=$(PYTHONPATH="$GITHUB_WORKSPACE" python -m app.vuln_gate --parse-version "$vendor:$product" "$evidence")
+            then echo "no $vendor:$product version from $path in $run_ref: $out" >&2; exit 2; fi
+            report="$sbom.component$n.json"
+            grype "cpe:2.3:a:${vendor}:${product}:${ver}:*:*:*:*:*:*:*" -q -o json > "$report"
+            echo "component of $gate_name: $path = ${vendor}:${product} ${ver} sha256:${sha} (image ${image_id})"
+            echo "--component ${gate_name}=${path}=$RUNNER_TEMP/sc/$evidence=$RUNNER_TEMP/sc/$report" >> images.args
+            can="$sbom.canary.$vendor.$product.json"
+            if [ ! -f "$can" ]; then
+              grype "cpe:2.3:a:${vendor}:${product}:${canary}:*:*:*:*:*:*:*" -q -o json > "$can"
+              echo "canary of $gate_name: ${vendor}:${product} ${canary}"
+              echo "--canary ${gate_name}=${vendor}:${product}=$RUNNER_TEMP/sc/$can" >> images.args
+            fi
+          done < "$sbom.gaps"
+          SH
+      - name: per-image SBOM, then scan of that SBOM (registry images, by digest)
+        env:
+          # sha256 of every regular file, also those no package owns: the gate binds component evidence to it.
+          SYFT_FILE_METADATA_SELECTION: all
+          SYFT_FILE_METADATA_DIGESTS: sha256
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc"
+          grype db update -q
+          grype db status -o json > db-status.json
+          grype "sbom:source.cdx.json" -q -o json > source.grype.json
+          python - <<'PY' "$GITHUB_WORKSPACE/security/scan-targets.json" > images.txt
+          import json, sys
+          print("\n".join(t["ref"] for t in json.load(open(sys.argv[1]))["registry_images"]))
+          PY
+          i=0; : > images.args
+          while read -r img; do
+            i=$((i+1))
+            syft scan "registry:${img}" --platform linux/amd64 -q -o syft-json="img${i}.syft.json"
+            grype "sbom:img${i}.syft.json" -q -o json > "img${i}.grype.json"
+            grype "registry:${img}" --platform linux/amd64 -q -o json > "img${i}.direct.json"
+            echo "--image ${img}=$RUNNER_TEMP/sc/img${i}.syft.json=$RUNNER_TEMP/sc/img${i}.grype.json=$RUNNER_TEMP/sc/img${i}.direct.json" >> images.args
+            bash "$RUNNER_TEMP/sc/components.sh" "$img" "$img" "img${i}.syft.json" < /dev/null
+          done < images.txt
+      - name: build every image this repository declares, SBOM bound to the local image id
+        env:
+          # sha256 of every regular file, also those no package owns: the gate binds component evidence to it.
+          SYFT_FILE_METADATA_SELECTION: all
+          SYFT_FILE_METADATA_DIGESTS: sha256
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc"
+          python - <<'PY' "$GITHUB_WORKSPACE/security/scan-targets.json" > built.txt
+          import json, sys
+          for b in json.load(open(sys.argv[1]))["built_images"]:
+              print(b["name"], b["context"], b["dockerfile"], " ".join(b["build_args"]) or "-")
+          PY
+          while read -r name ctx df bargs; do
+            extra=()
+            if [ "$bargs" != "-" ]; then
+              for a in $bargs; do
+                case "$a" in AGOS_BUILD_COMMIT) extra+=(--build-arg "AGOS_BUILD_COMMIT=${{ github.sha }}");;
+                  *) echo "unknown build arg $a" >&2; exit 2;; esac
+              done
+            fi
+            # the full build log is kept; on failure its tail is shown (the failing step's own output)
+            if ! docker build --progress=plain "${extra[@]}" -t "$name" -f "$GITHUB_WORKSPACE/$ctx/$df" \
+                "$GITHUB_WORKSPACE/$ctx" > "$name.build.log" 2>&1; then
+              tail -n 150 "$name.build.log"; echo "build of $name failed" >&2; exit 1
+            fi
+            id=$(docker image inspect --format '{{.Id}}' "$name")
+            syft scan "docker:$name" -q -o syft-json="$name.syft.json"
+            grype "sbom:$name.syft.json" -q -o json > "$name.grype.json"
+            grype "docker:$name" -q -o json > "$name.direct.json"
+            echo "--image ${name}@${id}=$RUNNER_TEMP/sc/$name.syft.json=$RUNNER_TEMP/sc/$name.grype.json=$RUNNER_TEMP/sc/$name.direct.json" >> images.args
+            bash "$RUNNER_TEMP/sc/components.sh" "$name" "${name}@${id}" "$name.syft.json" < /dev/null
+          done < built.txt
+      # gawk's test "pma" is left out of the build's make check (Docker's default seccomp profile denies the
+      # personality(ADDR_NO_RANDOMIZE) call gawk's persistent memory needs) and runs here on the shipped binary:
+      # seccomp unconfined for this one test container only, no network, no capabilities, read-only root, as nobody.
+      # Under the DEFAULT profile (what a sandbox job gets) persistent memory is not offered (owner decision): the
+      # shipped binary must refuse GAWK_PERSIST_FILE with exit 2 and a clear message on every path a job can use,
+      # never crash, and keep the rest of gawk working (gawk_compat/pma_refusal_check.sh). Both are gating here.
+      - name: "agos-sandbox: gawk persistent memory (gawk's test pma) on the shipped binary"
+        run: |
+          set -euo pipefail
+          opts=(--rm --network none --cap-drop ALL --read-only --tmpfs /tmp --user 65534:65534
+                -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat:/gawk_compat:ro" --entrypoint sh)
+          docker run --security-opt seccomp=unconfined "${opts[@]}" agos-sandbox /gawk_compat/pma_check.sh /usr/local/bin/gawk
+          docker run "${opts[@]}" agos-sandbox /gawk_compat/pma_refusal_check.sh
+      - name: deterministic Critical/High gate (python -m app.vuln_gate)
+        run: |
+          set -euo pipefail
+          python -m app.vuln_gate --commit "${{ github.sha }}" \
+            --scanner-version "$GRYPE_VERSION" --scanner-db "$RUNNER_TEMP/sc/db-status.json" \
+            --require-targets "$GITHUB_WORKSPACE/security/scan-targets.json" \
+            --base-policy "$GITHUB_WORKSPACE" \
+            --target "source@${{ github.sha }}=source=$RUNNER_TEMP/sc/source.grype.json" \
+            $(cat "$RUNNER_TEMP/sc/images.args") \
+            --summary-json "$RUNNER_TEMP/sc/summary.json" --summary-md "$RUNNER_TEMP/sc/summary.md" \
+            && rc=0 || rc=$?
+          if [ -f "$RUNNER_TEMP/sc/summary.md" ]; then cat "$RUNNER_TEMP/sc/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          {
+            echo ""; echo "| SBOM | sha256 |"; echo "|---|---|"
+            cd "$RUNNER_TEMP/sc"; for f in source.cdx.json *.syft.json; do echo "| \`$f\` | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"; done
+            echo ""; echo "grype db built: $(python -c "import json;print(json.load(open('db-status.json'))['built'])")"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      # Measurement only (directive 8.2): does gawk's persistent memory work under Docker's DEFAULT seccomp profile, for
+      # the shipped gawk 5.4.2 and for Debian's gawk 5.2.1 (the version the image shipped before)? 5.4.x calls
+      # personality(PER_LINUX|ADDR_NO_RANDOMIZE) = personality(0x0040000) and re-execs itself; 5.2.1 never calls it.
+      # The reference container installs Debian gawk from the same snapshot inside the already-built all-hand image
+      # (no new image reference). It never changes the gate result (it runs after the gate, which already decided) and its
+      # outcome is kept as pma-study.json in the evidence artifact. No profile other than Docker's default is used.
+      - name: "study: gawk persistent memory under Docker's default seccomp profile (5.4.2 shipped vs Debian 5.2.1)"
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc"
+          docker run --name pma521 --user 0 --entrypoint sh all-hand -c \
+            'apt-get update -qq && apt-get install -y -qq --no-install-recommends gawk=1:5.2.1-2+b1 >/dev/null && dpkg-query -W gawk'
+          docker commit pma521 pma-ref-gawk521 > /dev/null && docker rm pma521 > /dev/null
+          opts=(--rm --network none --cap-drop ALL --read-only --tmpfs /tmp --user 65534:65534
+                -v "$GITHUB_WORKSPACE/sandbox_worker/gawk_compat/pma_check.sh:/pma_check.sh:ro" --entrypoint sh)
+          # the PMA outcome is the measurement (recorded, not a failure); a setup error above still fails the step
+          if docker run "${opts[@]}" agos-sandbox /pma_check.sh /usr/local/bin/gawk > pma.gawk542.default.log 2>&1
+          then a=pass; else a="refused-or-failed rc=$?"; fi
+          if docker run "${opts[@]}" pma-ref-gawk521 /pma_check.sh /usr/bin/gawk > pma.gawk521.default.log 2>&1
+          then b=pass; else b="fail rc=$?"; fi
+          python - "$a" "$b" <<'PY'
+          import json, os, sys
+          json.dump({"schema": "agos.pma-study/v1", "commit": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+                     "seccomp": "docker default", "syscall": "personality(PER_LINUX|ADDR_NO_RANDOMIZE=0x0040000)",
+                     "gawk_5.4.2_shipped": sys.argv[1], "gawk_5.2.1_debian": sys.argv[2]},
+                    open("pma-study.json", "w"), indent=2, sort_keys=True)
+          PY
+          cat pma-study.json; tail -n 5 pma.*.log
+          { echo ""; echo "PMA study (default seccomp): 5.4.2 shipped: $a; Debian 5.2.1: $b"; } >> "$GITHUB_STEP_SUMMARY"
+      # Vault V1 (official signed release binary on alpine:3.25) and V2 (built above from the v2.2.2 source with thrift
+      # 0.25.0 and consul-template 0.43.0), docs/security/VAULT_V2.md: functional tests on the very images this job just
+      # built and scanned; then the key-authority tests against V2. They run whatever the gate decided (if: always())
+      # and each fails the job on its own; they never change the gate result. Since the owner decision of 2026-12-18
+      # no CI step runs the official image (the `test` job uses agos-vault-v2 too); V1 stays built, scanned and tested
+      # until rebuilt or removed (docs/security/VAULT_V2.md section 10). Every token is generated by the throwaway
+      # servers of these steps and masked; no repository secret is involved.
+      - name: "vault: V2 binary built twice with the same sha256 (from the build log)"
+        if: always()
+        run: grep -F "reproducible-build:" "$RUNNER_TEMP/sc/agos-vault-v2.build.log"
+      - name: "vault functional: V2 (source build, agos-vault-v2)"
+        if: always()
+        run: bash tests/integration/vault_functional.sh agos-vault-v2 V2
+      - name: "vault functional: V1 (official release binary on Alpine 3.25, agos-vault-v1)"
+        if: always()
+        run: bash tests/integration/vault_functional.sh agos-vault-v1 V1
+      # The same sandbox key authority as the `test` job's step, served by agos-vault-v2: dev mode, loopback only,
+      # root token made here and masked (handed to docker by name, never on a command line).
+      - name: "vault: key-authority tests against agos-vault-v2 (tests/test_key_authority.py)"
+        if: always()
+        run: |
+          set -euo pipefail
+          pip install -q -r requirements-dev.txt
+          tok="sbx-$(openssl rand -hex 16)"
+          echo "::add-mask::${tok}"
+          VAULT_DEV_ROOT_TOKEN_ID="${tok}" docker run -d --name agos-kms-v2 --network host --cap-drop ALL \
+            --security-opt no-new-privileges -e VAULT_DEV_ROOT_TOKEN_ID -e VAULT_DEV_LISTEN_ADDRESS=127.0.0.1:8200 \
+            agos-vault-v2 server -dev > /dev/null
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health >/dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:8200/v1/sys/health | grep -F '"version":"2.2.2"'
+          AGOS_TEST_VAULT_ROOT_TOKEN="${tok}" AGOS_TEST_VAULT_ADDR=http://127.0.0.1:8200 AGOS_REQUIRE_KMS_IT=1 \
+            pytest -q -rs tests/test_key_authority.py
+          docker rm -f agos-kms-v2 > /dev/null
+      # Evidence retention (directive 5, 9): the raw SBOMs, every Grype report (SBOM, direct, component, canary), the
+      # component evidence, db-status.json, the gate summaries and the build logs are kept as one downloadable
+      # artifact named after commit + run, with run-manifest.json (commit, run, attempt, time, tool versions, image
+      # ids, sha256 of every file). Residual risk: this is not a signature; a step of this same job could forge
+      # files before upload. It binds evidence to the run, nothing more.
+      - name: evidence manifest (commit, run, image ids, sha256 of every file)
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sc" 2>/dev/null || { echo "no evidence directory"; exit 0; }
+          export PR_HEAD_SHA="${{ github.event.pull_request.head.sha }}" EVENT_NAME="${{ github.event_name }}"
+          ids=$(for n in all-hand agos-sandbox agos-browser agos-offsite agos-vault-v2 agos-vault-v1; do
+                  echo "$n $(docker image inspect --format '{{.Id}}' "$n" 2>/dev/null || echo missing)"; done)
+          python - "$ids" <<'PY'
+          import datetime, hashlib, json, os, sys
+          files = {}
+          for f in sorted(os.listdir(".")):
+              if os.path.isfile(f) and f != "run-manifest.json":
+                  files[f] = hashlib.sha256(open(f, "rb").read()).hexdigest()
+          refs = open("images.txt").read().split() if os.path.exists("images.txt") else []
+          json.dump({"schema": "agos.supply-chain-evidence/v1", "commit": os.environ["GITHUB_SHA"],
+                     "ref": os.environ.get("GITHUB_REF", ""), "event": os.environ["EVENT_NAME"],
+                     # on a pull_request run, commit is GitHub's merge commit; this is the PR head it was made from
+                     "pr_head_sha": os.environ["PR_HEAD_SHA"] or None, "run_id": os.environ["GITHUB_RUN_ID"],
+                     "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "workflow": os.environ["GITHUB_WORKFLOW"],
+                     "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                     "syft": os.environ["SYFT_VERSION"], "grype": os.environ["GRYPE_VERSION"],
+                     "registry_images": {f"img{i}": r for i, r in enumerate(refs, 1)},
+                     "built_images": dict(l.split(" ", 1) for l in sys.argv[1].splitlines() if l),
+                     "files_sha256": files, "note": "bound to this run; not a signature"},
+                    open("run-manifest.json", "w"), indent=2, sort_keys=True)
+          print(len(files), "files")
+          PY
+      - name: keep the evidence (downloadable artifact)
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: supply-chain-evidence-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          # the whole evidence directory, so every file run-manifest.json lists is in the artifact (the job has no secret)
+          path: ${{ runner.temp }}/sc/
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 9
+
+  # Provenance for the evidence (directive 2.6). A separate job, so the privilege to sign is not held by the job that
+  # builds images and runs scanners and repository code: supply-chain keeps contents: read and no OIDC token; this job
+  # runs no repository code (no checkout), only pinned actions and the shell below. It fetches the artifact
+  # supply-chain uploaded, checks its digest and every file against run-manifest.json, checks the manifest names this
+  # run and commit, then signs build provenance for each file with GitHub's OIDC identity (Sigstore; public repository:
+  # the public Rekor transparency log). It proves which workflow run, commit and job produced the files. It does not
+  # prove the files are true: a writer of this repository can change the workflow, so it is not independent of
+  # repository writers. Fork pull requests get no OIDC token, so the job is skipped there.
+  evidence-attest:
+    needs: supply-chain
+    if: >-
+      always() && needs.supply-chain.outputs.evidence-digest != '' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: fetch the evidence artifact and re-verify digest, manifest and binding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVIDENCE_ID: ${{ needs.supply-chain.outputs.evidence-id }}
+          EVIDENCE_DIGEST: ${{ needs.supply-chain.outputs.evidence-digest }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${EVIDENCE_ID}/zip" > evidence.zip
+          echo "${EVIDENCE_DIGEST}  evidence.zip" | sha256sum -c -
+          mkdir ev
+          unzip -q evidence.zip -d ev
+          python3 - <<'PY'
+          import hashlib, json, os
+          os.chdir("ev")
+          m = json.load(open("run-manifest.json"))
+          assert m["schema"] == "agos.supply-chain-evidence/v1"
+          assert (m["commit"], m["run_id"], m["run_attempt"]) == (
+              os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]), "not this run"
+          have = sorted(f for f in os.listdir(".") if f != "run-manifest.json")
+          assert have == sorted(m["files_sha256"]), "files differ from the manifest"
+          for f in have:
+              assert hashlib.sha256(open(f, "rb").read()).hexdigest() == m["files_sha256"][f], f
+          print(len(have), "files match run-manifest.json")
+          PY
+      - name: sign build provenance for every evidence file (Sigstore, GitHub OIDC)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/ev/*

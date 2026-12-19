@@ -48,6 +48,7 @@ async def runner(spec, a):
 async def go():
     effects.start(chain)
     approvals.RUN_ID.set("run-%d" % os.getpid())
+    receipts.LEDGER.set(receipts.run_ledger(approvals.RUN_ID.get()))  # a run records into its durable ledger (F2)
     receipts.TASK.set(task)
     for _ in range(skip):  # this launch's earlier calls of the tool: its call is slot skip+1
         effects.next_slot(task, spec.name)
@@ -112,14 +113,14 @@ def sqlite_world(tmp_path, monkeypatch):
     monkeypatch.setenv("AGOS_VAULT_PATH", str(data / "vault.json"))
     monkeypatch.setenv("AGOS_EFFECTS_PATH", str(data / "run_effects.sqlite3"))
     monkeypatch.delenv("AGOS_REQUESTS_PATH", raising=False)
-    monkeypatch.delenv("AGOS_BYOK_KEK", raising=False)
+    # one key for every process: the effects input-MAC and the receipts (keyed since review 581-H2) are signed with it
+    monkeypatch.setenv("AGOS_BYOK_KEK", "e" * 48)
     monkeypatch.setattr(store, "URL", "")
     monkeypatch.setattr(store, "KEY", "")
     effects.reset()
     effects._MAC.clear()
     env = {**os.environ, "AGOS_VAULT_PATH": str(data / "vault.json"), "AGOS_EFFECTS_PATH": str(data / "run_effects.sqlite3"),
            "SUPABASE_URL": "", "SUPABASE_SERVICE_KEY": "", "PYTHONPATH": ROOT}
-    env.pop("AGOS_BYOK_KEK", None)
     yield env, str(tmp_path / "world.jsonl")
     effects.BEGIN_HOOK = None
     effects._MAC.clear()

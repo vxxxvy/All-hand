@@ -4,6 +4,15 @@ import asyncio
 import httpx
 
 from app import llm as L
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _model_hosts(monkeypatch):
+    """The fictitious model hosts these tests talk to (through mock transports) are on the owner's server-side list,
+    exactly as a real extra provider would be (app/llm.py model_destination)."""
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "example.invalid,pace-0.2.invalid,pace-0.001.invalid,tokens.invalid")
+
 
 
 def test_retry_after_parsing():

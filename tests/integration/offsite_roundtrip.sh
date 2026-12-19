@@ -6,28 +6,52 @@
 #
 # Run:  sudo bash tests/integration/offsite_roundtrip.sh   (backup files are root-owned, mode 600, like production)
 # Uses host networking (works where the docker bridge is unavailable) on ports 55432, 55433, 59000, 52222.
+#
+# Cross-image directions (owner decision 2026-12-18, collation compatibility): the database images are chosen with
+#   SRC_PG=built|prod   source server + the real deploy/db-backup.sh (pg_dump of the same image, as in compose)
+#   DST_PG=built|prod   restore target + the restore drill (deploy/restore-check.sh; with RESTORE_IMAGE set to the production ref if prod)
+# built = agos-pgvector (deploy/pgvector/Dockerfile), prod = the documented production db image (deploy/BACKUPS.md).
+# Default built/built. CI runs prod->built and built->prod as well (workflow offsite-backup).
 set -euo pipefail
 DOCKER="${DOCKER:-docker}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
-MINIO_IMAGE="${MINIO_IMAGE:-pgsty/minio:latest@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372}"   # MinIO community build (minio/minio images are no longer published)
-PG_IMAGE=pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
+PG_BUILT=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (never pulled), like agos-offsite:test
+PG_PROD="pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"   # deploy/BACKUPS.md
+pick() { case "$1" in built) echo "$PG_BUILT" ;; prod) echo "$PG_PROD" ;; *) echo "SRC_PG/DST_PG must be built or prod, got '$1'" >&2; exit 2 ;; esac; }
+SRC_PG="${SRC_PG:-built}"; DST_PG="${DST_PG:-built}"
+PG_SRC="$(pick "$SRC_PG")"; PG_DST="$(pick "$DST_PG")"
+RECEIPT_OUT="${RECEIPT_OUT:-}"   # if set, receipts + manifests are copied here (CI uploads them)
 PASS=0; FAILN=0
 ok()   { echo "PASS: $*"; PASS=$((PASS + 1)); }
 bad()  { echo "FAIL: $*"; FAILN=$((FAILN + 1)); }
 cleanup() {
   $DOCKER rm -f $P-src $P-dst $P-minio $P-sftp $P-backup >/dev/null 2>&1 || true
-  $DOCKER run --rm --network none -v "$W:/w" alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f rm -rf /w/backups /w/state /w/status /w/out >/dev/null 2>&1 || true
+  # The built agos-offsite:test image (busybox floor applied) removes the root-owned files: no separate alpine pull.
+  $DOCKER run --rm --network none -v "$W:/w" --entrypoint rm agos-offsite:test -rf /w/backups /w/state /w/status /w/out /w/receipts >/dev/null 2>&1 || true
   rm -rf "$W"
 }
 trap cleanup EXIT
+wait_s3() {  # fail closed with the server's own output: a silent timeout here surfaced later as a CreateBucket error
+  for _ in $(seq 120); do curl -fs http://127.0.0.1:59000/minio/health/ready >/dev/null && return 0; sleep 1; done
+  echo "S3 server (Silo) not ready after 120 s on 127.0.0.1:59000" >&2
+  $DOCKER ps -a --filter "name=$P-minio" --format '{{.Names}} {{.Status}}' >&2 || true
+  $DOCKER logs --tail 50 $P-minio >&2 || true
+  exit 1
+}
 mkdir -p "$W"/{backups,state,status,config,out,vault}
 echo '{"v":1,"items":{"FAKE":"ciphertext-only-test-value"}}' > "$W/vault/vault.json"
 
-echo "== build offsite image"
+echo "== build offsite and pgvector images"
 $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-https}" \
   -t agos-offsite:test -f "$ROOT/deploy/offsite/Dockerfile" "$ROOT/deploy" >/dev/null
+$DOCKER build --progress=plain --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" \
+  > "${TMPDIR:-/tmp}/agos-pgvector.build.log" 2>&1 || { tail -n 80 "${TMPDIR:-/tmp}/agos-pgvector.build.log" >&2; exit 1; }
+if [ "$SRC_PG" = prod ] || [ "$DST_PG" = prod ]; then $DOCKER pull -q "$PG_PROD" >/dev/null; fi
+echo "direction: source=$SRC_PG ($PG_SRC $($DOCKER image inspect --format '{{.Id}}' "$PG_SRC"))"
+echo "direction: target=$DST_PG ($PG_DST $($DOCKER image inspect --format '{{.Id}}' "$PG_DST"))"
 
 echo "== keys (fake, test only)"
 $DOCKER run --rm --network none -v "$W/config:/c" --entrypoint sh agos-offsite:test -c \
@@ -37,9 +61,9 @@ chmod 644 "$W/config/ssh_key"
 
 echo "== source database with data (pgvector, 6 tables incl. a vector column)"
 $DOCKER run -d --name $P-src --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=agos \
-  -e PGPORT=55432 $PG_IMAGE >/dev/null
+  -e PGPORT=55432 "$PG_SRC" >/dev/null
 $DOCKER run -d --name $P-dst --network host -e POSTGRES_PASSWORD=fakepw -e POSTGRES_USER=agos_admin -e POSTGRES_DB=scratch \
-  -e PGPORT=55433 $PG_IMAGE >/dev/null
+  -e PGPORT=55433 "$PG_DST" >/dev/null
 for port in 55432 55433; do
   for _ in $(seq 60); do $DOCKER exec $P-src pg_isready -q -h 127.0.0.1 -p $port && break; sleep 1; done
 done
@@ -70,14 +94,16 @@ run_backup() {  # the real deploy/db-backup.sh, as in production compose; one du
   old=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
   $DOCKER run -d --name $P-backup --network host -e PGHOST=127.0.0.1 -e PGPORT=55432 -e PGUSER=agos_admin \
     -e PGPASSWORD=fakepw -e PGDATABASE=agos -e BACKUP_INTERVAL_S=3600 -e BACKUP_KEEP=14 \
-    -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
-    --entrypoint sh $PG_IMAGE /script/db-backup.sh >/dev/null
+    -v "$ROOT/deploy/db-backup.sh:/script/db-backup.sh:ro" -v "$ROOT/deploy/backup-manifest.sql:/script/backup-manifest.sql:ro" \
+    -v "$W/backups:/backups" -v "$W/status:/status" -v "$W/vault:/vault:ro" \
+    --entrypoint sh "$PG_SRC" /script/db-backup.sh >/dev/null
   for _ in $(seq 60); do
     cur=$(cat "$W/backups/db/STATUS" 2>/dev/null || true)
     [ -n "$cur" ] && [ "$cur" != "$old" ] && break; sleep 1
   done
   $DOCKER rm -f $P-backup >/dev/null
   echo "backup: $(cat "$W/backups/db/STATUS")"
+  grep -q 'manifest=yes' "$W/backups/db/STATUS" || bad "backup made without manifest (compose mounts backup-manifest.sql)"
   sleep 1  # next timestamp must differ (1 s resolution)
 }
 
@@ -87,8 +113,8 @@ $DOCKER run -d --name $P-minio --network host -e MINIO_ROOT_USER=fakeminio -e MI
 mkdir -p "$W/sftp"
 printf 'Port 52222\nListenAddress 127.0.0.1\nProtocol 2\nHostKey /etc/ssh/ssh_host_ed25519_key\nUseDNS no\nPermitRootLogin no\nX11Forwarding no\nAllowTcpForwarding no\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\nChrootDirectory %%h\nPasswordAuthentication no\n' > "$W/sftp/sshd_config"
 $DOCKER run -d --name $P-sftp --network host -v "$W/sftp/sshd_config:/etc/ssh/sshd_config:ro" \
-  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp@sha256:0960390462a4441dbb63698d7c185b76a41ffcee7b78ff4adf275f3e66f9c475 agos::1001:1001:upload >/dev/null
-for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
+  -v "$W/config/ssh_key.pub:/home/agos/.ssh/keys/id.pub:ro" atmoz/sftp:alpine@sha256:ae60bfbc20f971533cc91149c6fb25edc0eb1410d00d6280a315871dbbcc8b8e agos::1001:1001:upload >/dev/null
+wait_s3
 sleep 2
 
 S3ENV=(-e OFFSITE_REMOTE=offsite:agos-backups/agos -e RCLONE_CONFIG_OFFSITE_TYPE=s3 -e RCLONE_CONFIG_OFFSITE_PROVIDER=Minio
@@ -155,7 +181,7 @@ if offsite s3 "${S3ENV[@]}" -- once > "$W/n.log" 2>&1; then bad "upload succeede
 else grep -q "^FAILED .* upload:" "$W/state/s3/STATUS" && ok "network failure reported: $(cut -c1-110 "$W/state/s3/STATUS")" || bad "net: $(cat "$W/state/s3/STATUS")"; fi
 grep -q "fake-minio-secret-123" "$W/n.log" "$W/state/s3/STATUS" && bad "credential in failure log" || ok "no credential in failure output"
 $DOCKER start $P-minio >/dev/null
-for _ in $(seq 60); do curl -fs http://127.0.0.1:59000/minio/health/live >/dev/null && break; sleep 1; done
+wait_s3
 offsite s3 "${S3ENV[@]}" -- once > "$W/n2.log" 2>&1 && grep -q "uploaded=$TS2" "$W/state/s3/STATUS" \
   && ok "next cycle uploads after recovery" || bad "recovery: $(cat "$W/n2.log")"
 
@@ -180,6 +206,39 @@ echo "== 7. disabled by default"
 mkdir -p "$W/status-off"
 $DOCKER run --rm --network host -v "$W/backups/db:/backups/db:ro" -v "$W/status-off:/status" agos-offsite:test once >/dev/null
 grep -q '^DISABLED' "$W/status-off/OFFSITE_STATUS" && ok "no OFFSITE_REMOTE -> DISABLED, nothing uploaded" || bad "disabled mode"
+
+echo "== 8. restore drill: the real deploy/restore-check.sh on the target image ($DST_PG)"
+if [ "$DST_PG" = prod ]; then RC_ENV=(env RESTORE_IMAGE="$PG_PROD"); RC_IMG="$PG_PROD"; else RC_ENV=(env -u RESTORE_IMAGE); RC_IMG=agos-pgvector:restore-check; fi
+if AGOS_DIR="$W" "${RC_ENV[@]}" bash "$ROOT/deploy/restore-check.sh" "$W/backups/db" latest > "$W/rc.log" 2>&1 \
+   && grep -q '^RESULT OK$' "$W"/receipts/restore_"$TS4"_*.txt; then
+  ok "restore-check.sh: $(grep -E '^## (image|server|manifest):' "$W"/receipts/restore_"$TS4"_*.txt | tr '\n' ' ')"
+else bad "restore-check.sh: $(tail -n 20 "$W/rc.log")"; fi
+grep -qF "## image: $RC_IMG (sha256:" "$W"/receipts/restore_"$TS4"_*.txt \
+  && ok "receipt names the drill image and its ID" || bad "receipt has no image ID"
+(cd "$W/receipts" && sha256sum -c restore_"$TS4"_*.txt.sha256 >/dev/null) && ok "receipt checksum verifies" || bad "receipt checksum"
+
+echo "== 9. row hashes: every table restored on the target ($DST_PG) equals the backup's manifest (source $SRC_PG)"
+# step 6 restored set $TS4 into scratch on the target server; run the unchanged deploy/backup-manifest.sql there
+$DOCKER exec -i -e PGPASSWORD=fakepw $P-dst psql -X -At -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55433 -U agos_admin -d scratch \
+  < "$ROOT/deploy/backup-manifest.sql" > "$W/dst_manifest.tsv"
+grep $'^rows\t' "$W/backups/db/manifest_$TS4.tsv" > "$W/rows_src"; grep $'^rows\t' "$W/dst_manifest.tsv" > "$W/rows_dst"
+for t in public.it_blob public.it_requests public.it_vectors; do
+  s=$(grep -F $'rows\t'"$t"$'\t' "$W/rows_src" | cut -f3,4); d=$(grep -F $'rows\t'"$t"$'\t' "$W/rows_dst" | cut -f3,4)
+  if [ -n "$s" ] && [ "$s" = "$d" ]; then ok "row hash $t: source $s = restored $d"; else bad "row hash $t: source '$s' restored '$d'"; fi
+done
+if [ -s "$W/rows_src" ] && diff -u "$W/rows_src" "$W/rows_dst" > "$W/rows.diff"; then
+  ok "row count + hash identical in all $(wc -l < "$W/rows_src") tables"
+else bad "row hashes differ: $(head -n 20 "$W/rows.diff")"; fi
+echo "== 10. restore-verify counts manifest differences with BusyBox diff (agos-offsite runs it via RESTORE_VERIFY=yes)"
+if $DOCKER run --rm --network none -v "$ROOT/tests/sh:/t:ro" --entrypoint sh agos-offsite:test \
+     /t/restore_verify_diff_count.sh /script/restore-verify.sh > "$W/rvd.log" 2>&1 \
+   && grep -q '^ALL PASS$' "$W/rvd.log" && grep -q 'diff -> /bin/busybox' "$W/rvd.log"; then
+  ok "intentional differences counted exactly under busybox diff ($(grep -c '^PASS' "$W/rvd.log") cases)"
+else bad "restore-verify diff count under busybox: $(cat "$W/rvd.log")"; fi
+
+if [ -n "$RECEIPT_OUT" ]; then
+  mkdir -p "$RECEIPT_OUT"; cp "$W"/receipts/* "$W/backups/db/manifest_$TS4.tsv" "$W/dst_manifest.tsv" "$W/rc.log" "$RECEIPT_OUT"/ 2>/dev/null || true
+fi
 
 echo "RESULT: $PASS passed, $FAILN failed"
 [ "$FAILN" -eq 0 ]

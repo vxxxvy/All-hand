@@ -88,6 +88,9 @@ PROTECTED = {"TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "TELEGRAM_LINK", "
 _WAITERS: dict = {}  # question id -> asyncio future of the agent waiting in this process (not the question itself)
 _WATCH: dict = {}  # run id -> watcher task (its durable side is the "watch" row)
 UPDATE: contextvars.ContextVar = contextvars.ContextVar("telegram_update", default=None)  # inbox key being processed
+# The private chat of the inbound message being handled (_on_message): the only non-owner chat a reply may go to
+# (the fixed "this bot is private" answer to someone who pressed Start). Never set outside _on_message.
+INBOUND_CHAT: contextvars.ContextVar = contextvars.ContextVar("telegram_inbound_chat", default=None)
 _BASE: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_base", default=None)  # what replies derive from
 _SEQ: contextvars.ContextVar = contextvars.ContextVar("telegram_reply_seq", default=None)  # position of the reply in it
 INSTANCE = secrets.token_hex(6)  # this process. Another id on a lease does NOT mean a dead process: only an expired
@@ -148,6 +151,12 @@ def _bot() -> str:
 
 # ------------------------------------------------------------------ Bot API
 async def call(method: str, payload: dict | None = None, files: dict | None = None) -> dict:
+    """The Bot API transport. F3 (#579 review M1): it asserts its own admission, independently of its callers: only
+    inside one of the three owner-channel builtins (send_effect / chat_effect / bot_admin_effect) that the registry
+    admitted. Anywhere else nothing is sent and the token is not read."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in (SEND_TOOL, CHAT_TOOL, BOT_TOOL):
+        return {"ok": False, "description": "gateway:not_admitted"}
     tok = _token()
     if not tok:
         raise HTTPException(503, "Telegram غير مهيأ.")
@@ -176,13 +185,33 @@ async def send(chat_id: int, text: str, buttons: list | None = None, idem: str |
     if it cannot be stored: then nothing is sent."""
     from . import vault as _vault
     text = _vault.redact(text)  # a secret value the vault handled never leaves in a message
+    lk0 = link() if enabled() else None
+    if not _recipient_ok(chat_id, lk0):  # F3: the owner's channel only; nothing is stored or sent
+        STATS["refused_recipient"] = STATS.get("refused_recipient", 0) + 1
+        LOG.warning("telegram send refused: recipient is not the owner's chat")
+        return {"ok": False, "description": "recipient_not_owner"}
     if not idem:
         STATS["unkeyed_messages"] += 1  # durable and retried, but not de-duplicated against a caller's retry
         idem = "x:" + secrets.token_hex(8)
-    lk = link() if enabled() else None
+    lk = lk0
     await tg_state.enqueue(idem, (lk or {}).get("owner") or "", chat_id, run_id, "sendMessage",
                            {"text": text, "buttons": buttons})
     return await _send_out(tg_state.okey(idem), retry=retry) or {"ok": None}
+
+
+def _recipient_ok(chat_id, lk: dict | None) -> bool:
+    """F3 classification of Telegram as the owner's own channel (like ask_owner): a message goes only to the linked
+    owner chat, to the configured owner id (login codes, before the chat is linked), or as a reply to the private
+    chat whose inbound message is being handled right now (INBOUND_CHAT). Any other recipient is refused."""
+    if chat_id is None:
+        return False
+    if lk and chat_id == lk.get("chat_id"):
+        return True
+    if INBOUND_CHAT.get() is not None and chat_id == INBOUND_CHAT.get():
+        return True
+    from . import auth  # noqa: PLC0415
+    oid = auth.owner_id()
+    return bool(oid) and str(chat_id) == oid
 
 
 async def notify_owner(text: str, buttons: list | None = None, idem: str | None = None) -> bool:
@@ -241,9 +270,9 @@ async def admin_status(request: Request, x_admin_code: str | None = Header(None)
     _admin(request, x_admin_code)
     st = {"configured": enabled(), "bot": None, "webhook": None, "linked": None}
     if enabled():
-        me = await call("getMe")
+        me = await bot_api("getMe", "owner")
         st["bot"] = {"username": (me.get("result") or {}).get("username")} if me.get("ok") else {"error": me.get("description")}
-        wh = await call("getWebhookInfo")
+        wh = await bot_api("getWebhookInfo", "owner")
         if wh.get("ok"):
             w = wh["result"]
             st["webhook"] = {"set": bool(w.get("url")), "pending": w.get("pending_update_count", 0),
@@ -264,7 +293,7 @@ async def admin_token(body: TokenIn, request: Request, x_admin_code: str | None 
     if not re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{30,80}", tok):
         raise HTTPException(400, "صيغة رمز البوت غير صحيحة (مثل 123456:ABC...).")
     vault.put("TELEGRAM_BOT_TOKEN", tok, actor)
-    me = await call("getMe")
+    me = await bot_api("getMe", actor)
     if not me.get("ok"):
         vault.delete("TELEGRAM_BOT_TOKEN", actor)
         raise HTTPException(400, "رفض Telegram الرمز؛ لم يُحفظ.")
@@ -277,11 +306,11 @@ async def _set_webhook(actor: str) -> dict:
         raise HTTPException(503, "AGOS_PUBLIC_URL غير مضبوط بعنوان https.")
     sec = secrets.token_urlsafe(32)
     vault.put("TELEGRAM_WEBHOOK_SECRET", sec, actor)
-    r = await call("setWebhook", {"url": base + "/api/telegram/webhook", "secret_token": sec,
-                                  "allowed_updates": ["message", "callback_query"], "drop_pending_updates": True})
+    del sec  # the builtin reads it from the vault itself
+    r = await bot_api("setWebhook", actor)
     if not r.get("ok"):
         raise HTTPException(502, "تعذر ضبط Webhook: " + str(r.get("description", ""))[:200])
-    await call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
+    await bot_api("setMyCommands", actor)
     return {"webhook": True}
 
 
@@ -301,7 +330,7 @@ async def admin_pair(body: PairIn, request: Request, x_admin_code: str | None = 
         await tg_state.put_pair(hashlib.sha256(code.encode()).hexdigest(), owner, body.memory_space, PAIR_TTL)
     except tg_state.Unavailable:
         raise HTTPException(503, "تعذر حفظ رمز الربط الآن؛ حاول بعد قليل.") from None
-    me = await call("getMe")
+    me = await bot_api("getMe", "owner")
     user = (me.get("result") or {}).get("username", "")
     return {"code": code, "expires_in": PAIR_TTL, "link": f"https://t.me/{user}?start={code}" if user else None}
 
@@ -331,7 +360,7 @@ async def admin_disconnect(request: Request, x_admin_code: str | None = Header(N
     """Stop the bot talking to AGOS: delete the webhook and forget the token, the secret and the link."""
     actor = _admin(request, x_admin_code)
     if enabled():
-        await call("deleteWebhook", {"drop_pending_updates": True})
+        await bot_api("deleteWebhook", actor)
     for n in ("TELEGRAM_LINK", "TELEGRAM_WEBHOOK_SECRET", "TELEGRAM_BOT_TOKEN"):
         try:
             vault.delete(n, actor)
@@ -564,31 +593,216 @@ def _parts(text: str) -> list[str]:
     return [text[i:i + MSG_LIMIT] for i in range(0, max(1, len(text)), MSG_LIMIT)][:6] or [""]
 
 
-async def _send_out(key: str, retry: bool = True) -> dict | None:
-    """Send one outbox message under a lease. Recorded "sent" only with Telegram's ok in hand; anything else is
-    a retry (backoff) and, after OUT_MAX_ATTEMPTS, "dead" (kept, counted in /health). A long message is sent part by
-    part, each confirmed part recorded before the next: a retry continues after the last confirmed part."""
+# ------------------------------------------------------------------ the owner channel through the gateway (F3)
+# Every Bot API call runs as a registered owner-action builtin through app/admin.py run_owner_effect (the registry
+# tier, tool_contract.run with the recipient POLICY below, the usage line, the receipt verified by the gateway, an audit
+# line): telegram_owner_send (one outbox row to the owner), telegram_owner_chat (delete the owner's message holding a
+# secret, acknowledge his button), telegram_bot_admin (the bot's configuration from the owner's settings). `call` is
+# the transport only; it is reached only from the three builtins below (tests/test_owner_effects_gateway.py).
+SEND_TOOL, CHAT_TOOL, BOT_TOOL = "telegram_owner_send", "telegram_owner_chat", "telegram_bot_admin"
+
+
+def _recipient_class(chat_id, lk: dict | None) -> str:
+    if lk and chat_id == lk.get("chat_id"):
+        return "owner_chat"
+    if INBOUND_CHAT.get() is not None and chat_id == INBOUND_CHAT.get():
+        return "inbound_private"
+    return "owner_id"
+
+
+def send_policy(args: dict) -> str:
+    """tool_contract.POLICIES: telegram_owner_send. Owner-only recipients (_recipient_ok), decided by the contract."""
+    return "" if _recipient_ok(args.get("chat_id"), link() if enabled() else None) else "recipient_not_owner"
+
+
+def chat_policy(args: dict) -> str:
+    """tool_contract.POLICIES: telegram_owner_chat. Only the linked owner chat; a message id / callback id is given."""
+    lk = link() if enabled() else None
+    if not lk or args.get("chat_id") != lk.get("chat_id"):
+        return "recipient_not_owner"
+    if args.get("method") == "deleteMessage" and not isinstance(args.get("message_id"), int):
+        return "message_required"
+    if args.get("method") == "answerCallbackQuery" and not args.get("callback_query_id"):
+        return "callback_required"
+    return ""
+
+
+def bot_admin_policy(args: dict) -> str:
+    """tool_contract.POLICIES: telegram_bot_admin. A configured bot; the webhook only to this server over https."""
+    if not enabled():
+        return "not_configured"
+    if args.get("method") == "setWebhook" and \
+            not (os.environ.get("AGOS_PUBLIC_URL") or "").rstrip("/").startswith("https://"):
+        return "no_tls"
+    return ""
+
+
+def _receipt(tool: str, ok: bool, **facts) -> str:
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": tool, "ok": ok, **facts}, ensure_ascii=False,
+                      sort_keys=True, default=str)
+
+
+def _not_admitted(tool: str) -> str:
+    from . import tool_contract  # noqa: PLC0415
+    return (f"{tool_contract.ERROR_MARK}: {tool} يُشغَّل فقط عبر سجل الأدوات وعقدها؛ لم يُرسل شيء إلى Telegram. "
+            "[403|gateway:not_admitted]")
+
+
+def _answer(r: dict | None) -> dict | None:
+    """What a receipt keeps of Telegram's answer: never a message text."""
+    if r is None:
+        return None
+    res = r.get("result")
+    mid = res.get("message_id") if isinstance(res, dict) else None
+    return {"ok": r.get("ok"), "description": str(r.get("description") or "")[:200], "message_id": mid,
+            "result_true": res is True}
+
+
+async def send_effect(spec: dict) -> str:
+    """The telegram_owner_send builtin (app/tools.py): one outbox row, under a lease, to the chat the policy admitted.
+    The leased row must be for that very chat (else it is cancelled, nothing is sent)."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != SEND_TOOL:
+        return _not_admitted(SEND_TOOL)
+    key, chat, retry = str(spec.get("key") or ""), spec.get("chat_id"), bool(spec.get("retry"))
     me = INSTANCE  # the holder, fixed for the whole lease
     try:
         it = await tg_state.lease_out(key, me)
     except tg_state.Unavailable:
         STATS["state_errors"] += 1
-        return None
+        it = False
     if not it:
-        return None
+        return _receipt(SEND_TOOL, False, key=key[:120], leased=False, answer=None,
+                        state="unavailable" if it is False else "not_due")
+    if it.get("chat_id") != chat:  # the row is not the one the policy admitted: never sent
+        STATS["refused_recipient"] = STATS.get("refused_recipient", 0) + 1
+        await tg_state.out_cancel(key, it["rev"], "recipient_not_owner")
+        return _receipt(SEND_TOOL, False, key=key[:120], leased=True,
+                        answer={"ok": False, "description": "recipient_not_owner"})
     tg_state.crashpoint("outbox.before_send")
     cur = {"rev": it["rev"]}  # the version the lease is renewed on (each confirmed part makes a new one)
     keep = _keeping(lambda: tg_state.renew_out(key, cur["rev"], me))
     try:
-        return await _send_leased(key, it, retry, cur)
+        r = await _send_leased(key, it, retry, cur)
     finally:
         keep.cancel()
+    return _receipt(SEND_TOOL, bool(r and r.get("ok") is True), key=key[:120], leased=True,
+                    recipient=_recipient_class(chat, link() if enabled() else None), answer=_answer(r))
+
+
+async def chat_effect(spec: dict) -> str:
+    """The telegram_owner_chat builtin (app/tools.py): deleteMessage / answerCallbackQuery in the owner's chat."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != CHAT_TOOL:
+        return _not_admitted(CHAT_TOOL)
+    m = spec.get("method")
+    if m == "deleteMessage":
+        r = await call("deleteMessage", {"chat_id": spec["chat_id"], "message_id": spec["message_id"]})
+    else:
+        r = await call("answerCallbackQuery", {"callback_query_id": spec["callback_query_id"]})
+    return _receipt(CHAT_TOOL, r.get("ok") is True, method=m, answer=_answer(r))
+
+
+async def bot_admin_effect(spec: dict) -> str:
+    """The telegram_bot_admin builtin (app/tools.py): the bot's own configuration. Every payload is built here (the
+    webhook URL from AGOS_PUBLIC_URL, its secret from the vault): no caller supplies one."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != BOT_TOOL:
+        return _not_admitted(BOT_TOOL)
+    m = spec.get("method")
+    if m == "setWebhook":
+        base = (os.environ.get("AGOS_PUBLIC_URL") or "").rstrip("/")
+        try:
+            sec = vault.read("TELEGRAM_WEBHOOK_SECRET", "server:telegram", "set webhook")
+        except vault.VaultError:
+            sec = None
+        r = await call("setWebhook", {"url": base + "/api/telegram/webhook", "secret_token": sec or "",
+                                      "allowed_updates": ["message", "callback_query"], "drop_pending_updates": True})
+        del sec
+    elif m == "setMyCommands":
+        r = await call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
+    elif m == "deleteWebhook":
+        r = await call("deleteWebhook", {"drop_pending_updates": True})
+    else:
+        r = await call(m)
+    res = r.get("result") if isinstance(r.get("result"), dict) else {}
+    keep = {"getMe": ("username",), "getWebhookInfo": ("url", "pending_update_count", "last_error_message",
+                                                       "last_error_date")}.get(m, ())
+    pub = {k: res.get(k) for k in keep if k in res}
+    if "url" in pub:
+        pub["url"] = bool(pub["url"])
+    return _receipt(BOT_TOOL, r.get("ok") is True, method=m,
+                    answer={"ok": r.get("ok"), "description": str(r.get("description") or "")[:200], "result": pub})
+
+
+def _refusal(res: dict) -> dict:
+    return {"ok": False, "description": (res.get("code") or "refused").split(":", 1)[-1]}
+
+
+async def _send_out(key: str, retry: bool = True) -> dict | None:
+    """Send one outbox message under a lease, through the telegram_owner_send builtin. Recorded "sent" only with
+    Telegram's ok in hand; anything else is a retry (backoff) and, after OUT_MAX_ATTEMPTS, "dead" (kept, counted in
+    /health). A long message is sent part by part, each confirmed part recorded before the next: a retry continues
+    after the last confirmed part. A row the recipient policy refuses is cancelled (never sent)."""
+    from . import admin  # noqa: PLC0415
+    try:
+        chat = await tg_state.out_chat(key)
+    except tg_state.Unavailable:
+        STATS["state_errors"] += 1
+        return None
+    if chat is None:
+        return None
+    res = await admin.run_owner_effect(SEND_TOOL, {"key": key, "chat_id": chat, "retry": bool(retry)}, "telegram",
+                                       task=SEND_TOOL, chain=key)
+    if res["status"] != "ok":
+        if res.get("code") == "policy:recipient_not_owner":
+            STATS["refused_recipient"] = STATS.get("refused_recipient", 0) + 1
+            try:
+                it = await tg_state.lease_out(key, INSTANCE)
+                if it:
+                    await tg_state.out_cancel(key, it["rev"], "recipient_not_owner")
+            except tg_state.Unavailable:
+                STATS["state_errors"] += 1
+        return _refusal(res)
+    a = res["receipt"].get("answer")
+    if a is None:
+        return None
+    return {"ok": a.get("ok"), "description": a.get("description") or "",
+            "result": {"message_id": a.get("message_id")}}
+
+
+async def chat_action(method: str, chat_id: int, **kw) -> dict:
+    """deleteMessage / answerCallbackQuery in the owner's chat, through the telegram_owner_chat builtin."""
+    from . import admin  # noqa: PLC0415
+    args = {"method": method, "chat_id": chat_id, **{k: v for k, v in kw.items() if v is not None}}
+    res = await admin.run_owner_effect(CHAT_TOOL, args, "telegram", task=CHAT_TOOL, chain=f"{chat_id}")
+    if res["status"] != "ok":
+        return _refusal(res)
+    a = res["receipt"].get("answer") or {}
+    return {"ok": a.get("ok"), "description": a.get("description") or "", "result": True if a.get("result_true")
+            else None}
+
+
+async def bot_api(method: str, actor: str) -> dict:
+    """The bot's configuration call `method`, through the telegram_bot_admin builtin (owner endpoints only)."""
+    from . import admin  # noqa: PLC0415
+    res = await admin.run_owner_effect(BOT_TOOL, {"method": method, "actor": (actor or "owner")[:40]}, actor,
+                                       task=BOT_TOOL, chain=method)
+    if res["status"] != "ok":
+        return _refusal(res)
+    a = res["receipt"].get("answer") or {}
+    return {"ok": a.get("ok"), "description": a.get("description") or "", "result": a.get("result") or {}}
 
 
 async def _send_leased(key: str, it: dict, retry: bool, cur: dict) -> dict | None:
     c = it["content"] or {}
     rev = it["rev"]
     try:
+        if not _recipient_ok(it.get("chat_id"), link() if enabled() else None):  # F3: the last check before Telegram
+            STATS["refused_recipient"] = STATS.get("refused_recipient", 0) + 1
+            await tg_state.out_cancel(key, rev, "recipient_not_owner")
+            return {"ok": False, "description": "recipient_not_owner"}
         if it["method"] == "sendDocument":
             r = await _send_doc(it["chat_id"], c)
         else:
@@ -652,6 +866,14 @@ async def _on_message(m: dict) -> None:
     chat, user, text = m.get("chat") or {}, m.get("from") or {}, (m.get("text") or "").strip()
     if chat.get("type") != "private":
         return
+    tok = INBOUND_CHAT.set(chat.get("id"))
+    try:
+        await _on_private_message(m, chat, user, text)
+    finally:
+        INBOUND_CHAT.reset(tok)
+
+
+async def _on_private_message(m: dict, chat: dict, user: dict, text: str) -> None:
     lk = link()
     if not _is_owner(lk, chat, user):
         from . import auth
@@ -732,7 +954,7 @@ async def _on_message(m: dict) -> None:
 async def _secret_answer(cid: int, lk: dict, m: dict, text: str, route: dict) -> None:
     """The value goes to the vault, the message leaves the chat; then (if an agent asked) the answer is saved, and
     only then is the chat's pending pointer closed. Each step is safe to repeat."""
-    await call("deleteMessage", {"chat_id": cid, "message_id": m.get("message_id")})  # the value leaves the chat
+    await chat_action("deleteMessage", cid, message_id=m.get("message_id"))  # the value leaves the chat
     try:
         d = vault.put(route["name"], text, "telegram")
     except vault.VaultError as e:
@@ -919,7 +1141,7 @@ def _cfg(lk: dict):
 async def _store_sensitive(cid: int, m: dict, found: dict) -> None:
     """Delete the message first, check that Telegram confirmed it, then store each secret on its account."""
     from . import accounts, sensitive
-    r = await call("deleteMessage", {"chat_id": cid, "message_id": m.get("message_id")})
+    r = await chat_action("deleteMessage", cid, message_id=m.get("message_id"))
     deleted = bool(r.get("ok") and r.get("result") is True)
     site = found["site"] or accounts.UNSORTED
     saved, failed, aid = [], [], ""
@@ -1410,7 +1632,7 @@ async def _on_callback(cq: dict) -> None:
     if not _is_owner(lk, msg.get("chat") or {}, cq.get("from") or {}):
         return
     cid, data = msg["chat"]["id"], cq.get("data") or ""
-    await call("answerCallbackQuery", {"callback_query_id": cq.get("id")})
+    await chat_action("answerCallbackQuery", cid, callback_query_id=str(cq.get("id") or "") or None)
     kind, _, ref = data.partition(":")
     if kind in ("pa", "pr"):
         await _plan_button(cid, lk, ref, kind == "pa")

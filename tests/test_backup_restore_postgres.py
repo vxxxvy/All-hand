@@ -290,3 +290,36 @@ def test_public_schema_owned_by_the_admin_compares_equal_to_pg_database_owner_bu
             target.stop()
     finally:
         src.psql("revoke create on schema public from anon; alter schema public owner to pg_database_owner")
+
+
+def test_a_leftover_readiness_probe_row_is_harmless_in_backup_and_restore(src, backup, tmp_path):
+    """F4 readiness probe (app/store.py probe_write): it writes, reads back and deletes one fixed row, so a backup
+    normally holds none. A leftover (a refused delete, or a backup snapshot that lands between write and delete) is
+    backed up like any row: the dump and manifest stay consistent, restore-verify passes, the restored row has only
+    the documented non-sensitive fields and no owner (never in a history), and the manifest carries no content."""
+    import json as _json
+
+    from app import store
+    row = store.probe_row("ab" * 16, at=1.0)
+    src.psql(f"insert into public.runs (id, goal, status, result, data, agents_spawned) values ('{row['id']}', "
+             f"'{row['goal']}', '{row['status']}', '', '{_json.dumps(row['data'])}'::jsonb, 0)")
+    try:
+        r, ts = backup["make"]()
+        assert r.returncode == 0, r.stdout + r.stderr
+        manifest = (backup["dir"] / f"manifest_{ts}.tsv").read_text()
+        assert "ab" * 16 not in manifest and store.PROBE_ID not in manifest  # counts and hashes only
+        target = _bare(tmp_path / "target")
+        try:
+            v = _verify(target, backup["dir"], ts, tmp_path / "receipts")
+            assert v.returncode == 0 and "## manifest: identical" in v.stdout, v.stdout
+            got = _json.loads(target.psql(f"select to_jsonb(r) - 'created_at' from public.runs r "
+                                          f"where id = '{store.PROBE_ID}'"))
+            assert got == {**row, "result": ""}  # exactly what was written: constants, nonce, timestamp
+            assert sorted(got["data"]) == sorted(store.PROBE_DATA_KEYS) and "owner" not in got["data"]
+            assert target.psql("select count(*) from public.runs where status = 'probe'") == "1"
+            assert target.psql("select count(*) from public.runs where data->>'owner' is not null "
+                               "and status = 'probe'") == "0"  # no owner: no history lists it after a restore
+        finally:
+            target.stop()
+    finally:
+        src.psql(f"delete from public.runs where id = '{store.PROBE_ID}'")

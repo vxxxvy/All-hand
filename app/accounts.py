@@ -389,7 +389,46 @@ def log(aid: str, action: str, detail: str = "", ok: bool = True, run: str = "",
 
 
 # ------------------------------------------------------------------ real checks (only where an official endpoint exists)
+PROBE_TOOL = "credential_probe_read"
+
+
+def probe_policy(args: dict) -> str:
+    """tool_contract.POLICIES: credential_probe_read. The account and the secret exist, and an official check exists
+    for that (site, kind): the destination is VERIFIERS' fixed URL, never the caller's."""
+    a = _load()["accounts"].get(args.get("account_id") or "") if ID_RE.match(args.get("account_id") or "") else None
+    s = next((x for x in (a or {}).get("secrets", []) if x.get("n") == args.get("n")), None)
+    if not a or not s:
+        return "secret_not_found"
+    return "" if (a.get("site"), s.get("kind")) in VERIFIERS else "no_official_check"
+
+
+async def probe_effect(spec: dict) -> str:
+    """The credential_probe_read builtin (app/tools.py): reads the secret itself, probes, returns a receipt without it."""
+    from . import tool_contract  # noqa: PLC0415
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != PROBE_TOOL:
+        return (f"{tool_contract.ERROR_MARK}: {PROBE_TOOL} يُشغَّل فقط عبر سجل الأدوات وعقدها؛ لم يُرسل شيء. "
+                "[403|gateway:not_admitted]")
+    aid, n, actor = str(spec.get("account_id")), spec.get("n"), str(spec.get("actor") or "owner")[:40]
+    a = get(aid)
+    s = next((x for x in a["secrets"] if x["n"] == n), None)
+    fn = VERIFIERS.get((a["site"], (s or {}).get("kind")))
+    if not s or not fn:
+        verdict, detail = None, "no_official_check"
+    else:
+        v = secret_value(aid, n, "secret_checked", actor)
+        try:
+            verdict, detail = await fn(v)
+        finally:
+            del v
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": PROBE_TOOL, "ok": True, "verdict": verdict,
+                       "detail": detail}, ensure_ascii=False, sort_keys=True)
+
+
 async def _probe(url: str, headers: dict) -> tuple[bool | None, str]:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != PROBE_TOOL:
+        raise PermissionError("credential probe outside its gateway builtin")  # before any connection
     kw = {"transport": TRANSPORT} if TRANSPORT else {}
     try:
         async with httpx.AsyncClient(timeout=15, **kw) as c:
@@ -429,10 +468,15 @@ async def check(aid: str, n: int, actor: str = "owner") -> dict:
     fn = VERIFIERS.get((a["site"], s["kind"]))
     if not fn:
         ok, detail = None, "لا توجد طريقة رسمية لفحص هذا النوع آليًا؛ يبقى «غير متحقق» حتى يُستخدم بنجاح"
-    else:
-        v = secret_value(aid, n, "secret_checked", actor)
-        ok, detail = await fn(v)
-        del v
+    else:  # F3 (#579 review H2): the probe runs only as the credential_probe_read builtin, through the gateway
+        from . import admin  # noqa: PLC0415
+        res = await admin.run_owner_effect(PROBE_TOOL, {"account_id": aid, "n": int(n), "actor": actor[:40]}, actor,
+                                           task=PROBE_TOOL, chain=f"probe:{aid}:{n}:{_secrets.token_hex(4)}")
+        rec = res.get("receipt") if res.get("status") == "ok" else None
+        if rec and rec.get("ok"):
+            ok, detail = rec.get("verdict"), str(rec.get("detail") or "")[:200]
+        else:
+            ok, detail = None, "رفضت البوابة الفحص أو تعذّر؛ لم يُحسم"
     with _LOCK:
         d = _load()
         acc = d["accounts"][aid]
@@ -591,7 +635,7 @@ async def api_login(aid: str, request: Request, x_admin_code: str | None = Heade
         raise HTTPException(400, "حدد موقع هذا الحساب أولًا.")
     doms = [a["site"]]
     try:
-        out = await bs.start_login(a["login_url"], f"{a['name']} · {a['identifier_masked']}".strip(" ·"), doms, 30, actor)
+        out = await bs.open_login(a["login_url"], f"{a['name']} · {a['identifier_masked']}".strip(" ·"), doms, 30, actor)
     except bs.SessionError as e:
         raise HTTPException(400, bs.ERR_AR.get(str(e), str(e))) from e
     log(aid, "login_opened", a["login_url"], actor=actor)
@@ -600,32 +644,24 @@ async def api_login(aid: str, request: Request, x_admin_code: str | None = Heade
 
 @router.post("/api/accounts/{aid}/login/{lid}/fill")
 async def api_fill(aid: str, lid: str, body: FillIn, request: Request, x_admin_code: str | None = Header(None)):
-    """Types the account's login or a saved secret into the focused field of the live login. The value goes from
-    the vault to the browser worker only; it is not returned, logged or put in an event."""
+    """Types the account's login or a saved secret into the focused field of the live login of this account's site.
+    Runs only as the owner_browser_fill builtin (registry, contract, policy, receipt; browser_sessions.fill_effect):
+    the value goes from the vault to the browser worker only; it is not returned, logged, receipted or put in an event."""
     from . import browser_sessions as bs
     actor = _owner(request, x_admin_code)
+    _call(get, aid)
     if body.what == "identifier":
-        a = _call(get, aid)
-        value = a["identifier"]
-        if not value:
-            raise HTTPException(400, "لا يوجد بريد أو اسم مستخدم محفوظ لهذا الحساب.")
-        log(aid, "login_typed", "البريد / اسم المستخدم", actor=actor)
+        args = {"source": "account_identifier"}
     else:
         try:
-            n = int(body.what)
+            args = {"source": "account_secret", "secret_n": int(body.what)}
         except ValueError:
             raise HTTPException(400, "حقل غير معروف.") from None
-        value = _call(secret_value, aid, n, "login_typed", actor)
-    events = [{"t": "text", "text": value[i:i + 500]} for i in range(0, len(value), 500)]
-    if body.enter:
-        events.append({"t": "key", "key": "Enter"})
     try:
-        r = await bs.login_input(lid, events)
+        r = await bs.owner_fill({**args, "login_id": lid, "account_id": aid, "enter": bool(body.enter)}, actor)
     except bs.SessionError as e:
         raise HTTPException(400, bs.ERR_AR.get(str(e), str(e))) from e
-    finally:
-        del value, events
-    return {"typed": r["failed"] == 0}
+    return {"typed": r["ok"]}
 
 
 @router.post("/api/accounts/{aid}/login/{lid}/save")
@@ -875,8 +911,10 @@ async def execute_registration(req: dict, actor: str) -> dict:
     - AccountError: evidence that nothing (more) was done: the policy changed, the operation is failed/revoked, the
       hand-off was refused (its account record and password are revoked) → the request is failed;
     - RegistrationInDoubt: a step started before and its effect is unknown, or a step stopped with an unexpected
-      error → the operation and the request are in_doubt, nothing is repeated."""
-    from . import browser_sessions as bs, operations  # noqa: PLC0415
+      error → the operation and the request are in_doubt, nothing is repeated.
+    Only inside its gateway builtin (approvals.require_gateway): called directly it refuses and does nothing."""
+    from . import approvals, browser_sessions as bs, operations  # noqa: PLC0415
+    approvals.require_gateway("account.register")
     op = _reg((req.get("payload") or {}).get("op_id", ""))
     if op["status"] != "pending":  # executed before (a restored requests file, a second request): report its state
         outcome, ev = registration_outcome(op["id"])
@@ -1017,10 +1055,11 @@ def _check_identity(op: dict, v: AccountVerifier, res) -> tuple[bool, str, dict]
 
 async def verify_registration(op_id: str, actor: str = "agos") -> dict:
     """The only way to active: the service's verifier (ACCOUNT_VERIFIERS, code only) reads its identity endpoint
-    with the registration's own captured session (one audited read-only render, app/browser_sessions.use) and
+    with the registration's own captured session (one audited read-only render through the registry gateway:
+    admin.run_registration_verify → builtin registration_verify_read → app/browser_sessions.use) and
     _check_identity must pass. No verifier for the service: it stays owner_reported (no claim), nothing is counted.
     A failed check leaves it owner_reported; after VERIFY_MAX_ATTEMPTS it fails and the secret is revoked."""
-    from . import browser_sessions as bs, operations, telegram  # noqa: PLC0415
+    from . import operations, telegram  # noqa: PLC0415
     op = _reg(op_id)
     if op["status"] == "active":
         return operations.public(op)
@@ -1036,8 +1075,22 @@ async def verify_registration(op_id: str, actor: str = "agos") -> dict:
             telegram.notify_event(f"أبلغتَ بإكمال التسجيل في {d['site']}، لكن لا توجد لهذه الخدمة واجهة تحقق موثوقة "
                                   "في AGOS، فلن أعتبر الحساب منشأً.", idem=f"reg:{op_id}:no_verifier")
         return operations.public(operations.get(op_id))
-    res = await bs.use(d.get("session_id") or "", v.endpoint, run_id=op["run_id"], actor=f"{actor[:20]}:verify")
-    ok, why, facts = _check_identity(op, v, res)
+    # The read itself is a side effect on the owner's authorized session: it runs only as the registered builtin
+    # registration_verify_read (app/admin.py run_registration_verify → tool_registry.run_owner_action →
+    # tool_contract.run: classification read, owner policy/tier, schema, per-run limit, usage line), never directly.
+    from . import admin  # noqa: PLC0415
+    g = await admin.run_registration_verify(op_id, actor)
+    if g["status"] == "ok":
+        rec = g["receipt"]
+        ok, why, facts = bool(rec.get("ok")), str(rec.get("why") or ""), dict(rec.get("facts") or {})
+    elif g["status"] in ("refused", "invalid_input", "limit"):  # the contract never ran the read: no attempt used
+        operations.receipt(op_id, "registration.verify", False, input={"endpoint": v.endpoint},
+                           facts={"reason": f"gateway_{g['status']}", "gateway_status": g["status"], "executed": False})
+        operations.update_data(op_id, {"verify_last": f"gateway_{g['status']}"}, note="verification not run")
+        return operations.public(operations.get(op_id))
+    else:  # error / timeout of a read-only render: nothing outside AGOS changed, the attempt counts as failed
+        ok, why, facts = False, f"gateway_{g['status']}", {"verifier": d.get("verifier"), "endpoint": v.endpoint,
+                                                             "gateway_status": g["status"]}
     n = int(d.get("verify_attempts") or 0) + 1
     operations.receipt(op_id, "registration.verify", ok, input={"endpoint": v.endpoint, "attempt": n},
                        facts={**facts, **({"reason": why} if why else {})})
@@ -1061,6 +1114,34 @@ async def verify_registration(op_id: str, actor: str = "agos") -> dict:
     telegram.notify_event(f"اكتمل تسجيل الحساب في {d['site']} ({d['identifier_masked']}): أكدت واجهة الخدمة الرسمية "
                           "هوية الحساب.", idem=f"reg:{op_id}:active")
     return operations.public(op)
+
+
+VERIFY_TOOL = "registration_verify_read"
+
+
+async def registration_verify_effect(spec: dict) -> str:
+    """The registration_verify_read builtin (app/tools.py): reached only from app/admin.py run_registration_verify,
+    through tool_registry.run_owner_action and tool_contract.run. Called any other way (no registry admission) it
+    refuses and reads nothing. One audited read-only render of the verifier endpoint with the registration's own
+    captured session (browser_sessions.use, which itself refuses outside its gateway builtins), then _check_identity.
+    Returns the receipt (JSON: op_id, ok, why, facts; the page body never leaves this function) or an error text
+    (evidence that nothing was read)."""
+    from . import browser_sessions as bs, operations, tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != VERIFY_TOOL:
+        return f"{tool_contract.ERROR_MARK}: التحقق من التسجيل يُشغَّل فقط عبر سجل الأدوات وعقدها. لم يُقرأ شيء."
+    op_id, actor = str(spec.get("op_id") or ""), str(spec.get("actor") or "agos")
+    try:
+        op = _reg(op_id)
+    except AccountError:
+        return f"{tool_contract.ERROR_MARK}: لا يوجد تسجيل بهذا المعرف. لم يُقرأ شيء."
+    d = op["data"]
+    v = ACCOUNT_VERIFIERS.get(d.get("verifier") or "")
+    if op["status"] != "owner_reported" or v is None or d.get("verifier") != d.get("site"):
+        return f"{tool_contract.ERROR_MARK}: التسجيل ليس بانتظار التحقق بواجهة موثوقة. لم يُقرأ شيء."
+    res = await bs.use(d.get("session_id") or "", v.endpoint, run_id=op["run_id"], actor=f"{actor[:20]}:verify")
+    ok, why, facts = _check_identity(op, v, res)
+    return json.dumps({"schema": "agos-registration-verify-v1", "op_id": op_id, "ok": ok, "why": why, "facts": facts},
+                      ensure_ascii=False, sort_keys=True, default=str)
 
 
 async def verify_pending() -> int:

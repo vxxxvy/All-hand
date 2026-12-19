@@ -43,6 +43,10 @@
 | owner_mail_self_test | approval (أصلي) | message | — (المالك) | 40 | لا / 1 | 3/1000/4000 | text_not_error | نعم | Gmail API |
 | approved_mail_send | approval (أصلي) | message | — (المالك) | 140 | لا / 1 | 3/1000/8000 | text_not_error | نعم | Gmail API |
 | monitor_alert_mail | approval (أصلي) | message | — (المالك) | 40 | لا / 1 | 3/6000/4000 | text_not_error | نعم | Gmail API |
+| approved_session_read | approval (أصلي) | read | — (المالك) | 180 | لا / 1 | 3/1000/8000 | text_not_error | — (قراءة) | browser.session_read عبر admin._gateway_run |
+| approved_account_register | approval (أصلي) | write_external | — (المالك) | 180 | لا / 1 | 3/1000/8000 | text_not_error | نعم | account.register عبر admin._gateway_run |
+| approved_tool_promote | approval (أصلي) | write_external | — (المالك) | 60 | لا / 1 | 3/1000/8000 | text_not_error | نعم | tool.promote عبر admin._gateway_run |
+| approved_whatsapp_send | approval (أصلي) | message | — (المالك) | 60 | لا / 1 | 3/1000/8000 | text_not_error | نعم | whatsapp.send عبر admin._gateway_run |
 | mcp:‹server›.‹tool› | approval افتراضيًا؛ message/money لا تصبح auto | حسب الخادم مع حد أدنى بالاسم | حسب سياسة المالك | TIMEOUT_S+15 | لا / 1 | 20/100000/20000 | text_not_error (نص خارجي غير موثوق) | للأثر الخارجي | خادم خارجي |
 | gen:‹name› | بعد موافقة المالك على البصمة | compute | حسب الاعتماد | 90 | لا / 1 | 20/50000/20000 | text_not_error | — | عزل Docker، وتُعاد مقارنة sha256 مع كل تشغيل |
 
@@ -85,7 +89,7 @@
 | T-5 | INFO | app/admin.py:696، :827، :1185 | أدوات المالك البريدية تُشغَّل بـ`tool_contract.run(eff, …, tool_registry.execute)` دون `call` | لا فحص دور، وهذا مقصود: لا دور يملكها، والمستدعي طلب المالك الموثَّق | التصميم سليم: عقد وسجل آثار ومفتاح مشتق من الطلب. الاختبارات: `tests/test_mail_send_ledger.py`، `tests/test_monitor_alert_ledger.py` |
 | T-6 | INFO | app/tool_registry.py:86 `ask_owner` (read/auto) و`browser_handoff` (read/auto) | يرسلان رسالة إلى المالك نفسه عبر Telegram | ليست طرفًا ثالثًا، فلا تحتاج سجل آثار، وحدّها 3 و5 استدعاءات في المهمة | قرار تصنيف موثّق في الكود، ويبقى للمالك أن يغيّره (يمكنه رفعهما إلى approval) |
 | T-7 | INFO | CI `.github/workflows/ci.yml:81` | `pytest -q` لا يطبع أسماء المتخطّى | لا دليل على أي اختبار حقيقي (Docker) تخطّاه CI | أُضيف `-rs` في هذا الـPR |
-| T-8 | MEDIUM | `tests/test_operational_toolsmith.py:133`، `.github/workflows/ci.yml` | `skipif(not _docker_ok())` يفحص وجود الصورة `python:3.12-slim`، وCI لا يسحبها | اختبار العزل الحقيقي لحاوية toolsmith (بلا شبكة، جذر للقراءة، مستخدم غير مميز، بلا بيئة المضيف) لم يعمل في CI قط، وكان يُعدّ دليلًا ضمنيًا | `docker pull python:3.12-slim` قبل الاختبارات، و`AGOS_REQUIRE_DOCKER_IT=1` يحوّل غياب الصورة أو Docker إلى فشل لا تخطٍّ |
+| T-8 | MEDIUM | `tests/test_operational_toolsmith.py:133`، `.github/workflows/ci.yml` | `skipif(not _docker_ok())` يفحص وجود صورة العزل (آنذاك قاعدة Python مباشرة)، وCI لا يسحبها | اختبار العزل الحقيقي لحاوية toolsmith (بلا شبكة، جذر للقراءة، مستخدم غير مميز، بلا بيئة المضيف) لم يعمل في CI قط، وكان يُعدّ دليلًا ضمنيًا | إتاحة الصورة قبل الاختبارات (منذ 2026-12-18: `docker build -t agos-toolsmith`)، و`AGOS_REQUIRE_DOCKER_IT=1` يحوّل غياب الصورة أو Docker إلى فشل لا تخطٍّ |
 
 لا أدوات مكررة. ولا أداة غير قابلة للوصول إلا الأدوات البريدية الثلاث الخاصة بالمالك، ومستدعيها `admin.py` وهي مقصودة. لم أُضف أي أداة.
 
@@ -94,3 +98,33 @@
 - عمل أدوات القراءة حيًّا من الخادم (الإنتاج أو staging).
 - Gmail وBrowser Worker وMCP طرف ثالث، حيًّا.
 - المتخطّى في CI (التشغيل 47455514372، 10 اختبارات): Docker E2E لـBrowser Worker (`AGOS_DOCKER_E2E`)، اختبار Browser Worker الحي (لا Playwright)، 3 اختبارات شبكة، 3 من `test_anchor.py` (Vault KV حقيقي)، واحد من `test_key_authority.py`، و`test_real_docker_isolation` (عولج في T-8).
+
+## آثار المالك وكل اتصال خارجي (F3، PR #579)
+
+قرار المالك: إدخال المالك في المتصفح وإشعارات Telegram آثار، فلا يُستثنى منها شيء. خمس أدوات owner-action مسجّلة دائمًا، يمرّ كل منها بالمسار الكامل: السجل (tool_registry) ← العقد والمخطط (tool_contract) ← سياسة الأمن (`tool_contract.POLICIES` / `policy_check`، والرفض `refused_policy` في سجل التدقيق مع `[403|policy:<code>]`) ← الموافقة (NATIVE_APPROVAL، تنفّذها `admin.run_owner_effect` بمعرّف تشغيل خاص بالسلسلة) ← التنفيذ (GATEWAY) ← الإيصال (`agos-owner-effect-v1`) ← التحقق من الإيصال (المخطط والأداة و`ok`).
+
+| الأداة | التصنيف | السياسة (داخل العقد) | المصدر |
+|---|---|---|---|
+| owner_browser_input | write_external / approval، خطر high | الإدخال مُرحَّل بنونس لمرة واحدة (`stage` 60 ث) ومطابق للهدف؛ عدد الأحداث 1..60؛ لا يُكتب في سياق hand-off من مسار المشرف (`login_is_handoff`)؛ hand-off حيّ ومرتبط بعمليته | browser_sessions.input_policy |
+| owner_browser_fill | write_external / approval، خطر high | سرّ الحساب لا يُكتب إلا في دخول يشمل موقع الحساب (`login_site_mismatch`)؛ كلمة مرور التسجيل لطلبها فقط؛ OTP لتحدٍّ ابنٍ للـhand-off نفسه ولمرة واحدة | browser_sessions.fill_policy |
+| telegram_owner_send | message / approval | المستلم هو محادثة المالك المربوطة فقط (`recipient_not_owner`)؛ ويبقى فحص send/_send_leased دفاعًا ثانيًا | telegram.send_policy |
+| telegram_owner_chat | message / approval | deleteMessage/answerCallbackQuery في محادثة المالك فقط | telegram.chat_policy |
+| telegram_bot_admin | write_external / approval | getMe/getWebhookInfo/setWebhook/setMyCommands/deleteWebhook؛ `not_configured`، و`no_tls` لعنوان webhook غير https؛ سرّ webhook يُقرأ من الخزنة داخل الأثر | telegram.bot_admin_policy |
+
+الحجب: كلمة المرور وOTP وكل نص مكتوب لا يظهر في الإيصال ولا السجل ولا التدقيق ولا سطر الاستخدام ولا الأحداث ولا الاستثناءات. الإيصال يحمل علامة ثابتة `[redacted]` وعدد الأحداث فقط (لا تجزئة قابلة للعكس لرمز قصير)، وأخطاء العامل تُختزل إلى رموز. `tests/test_owner_effects_gateway.py` يزرع سرًّا-كناري ويفحص كل بايت في مجلد البيانات (سجل الآثار والإيصالات وسجل التدقيق وقاعدة العمليات) وسجلات caplog والأحداث وردود HTTP. وفحص AST ثابت يمنع أي `call()` إلى Telegram أو `login_input`/`_fill_value` خارج الأدوات، ومغلّف على `telegram.call` يتحقق من أن كل استدعاء يتم داخل GATEWAY أداته.
+
+### الأدوات الخمس الإضافية (إغلاق B1 وB2 وH1 وH2 في مراجعة #579)
+
+| الأداة | التصنيف | ما كان يتجاوز البوابة | نقطة الاختناق التي ترفض خارجها |
+|---|---|---|---|
+| google_account_admin | write_external | تبادل رمز OAuth وuserinfo (google_callback)، وإلغاء المنحة (google_disconnect) | `admin._http` (المصنع الوحيد لعميل Google) |
+| owner_mailbox_read | read | mail_inbox، والمصالحة reconcile_request، وقراءة OTP عبر Gmail وIMAP؛ الرموز لا تدخل الإيصال (مقبض لمرة واحدة مرتبط بالتحدي) | `admin._http`، `mail_otp._imap_connect` |
+| credential_probe_read | read | accounts.check ← `_probe` | `accounts._probe` |
+| mcp_server_admin | write_external | refresh (initialize + tools/list) عند الإضافة والتحديث، وتشغيل stdio في العزل | `mcp_client._admitted` في `_run_ops` و`_http_ops` و`_stdio_ops` |
+| owner_browser_login | read، خطر medium | start_login من نقاط المالك (فتح صفحة طرف ثالث في العامل) | `browser_sessions.start_login` (LOGIN_OPEN_TOOLS) |
+
+و`telegram.call` يتحقق من قبوله بنفسه (M1)، ولا يُفتح GATEWAY/ENTRY إلا في tool_registry ولا RUN إلا في tool_contract (L1)، وكل ورقة شبكة للبحث والجلب تتحقق من NET_TOOLS.
+
+### جرد كل اتصال خارجي
+
+الجدول اليدوي السابق استُبدل بجرد آلي: `docs/security/OUTBOUND_CALL_INVENTORY.md` و`docs/security/outbound_inventory.json`. الماسح `tests/outbound_scan.py` يغطي `app/` و`browser_worker/` و`sandbox_worker/` و`scripts/` مع حل الأسماء المستعارة والاستيراد المحلي وlambda والأدوات المأخوذة بالمرجع، ويرفض البنى الديناميكية (`__import__`، importlib، getattr على وحدة شبكة، eval). يثبت `tests/test_outbound_inventory.py` الحارس بنيويًا لكل موضع `gated` (قبل أول أداة، بحراس مثبتين بالمفتاح)، ويثبت كل موضع آخر داخل الاختبار نفسه بصنفه وأدواته ووجهته، ويختبر الماسح بمجموعة تهرب وحراس مزيفة. و`tests/test_outbound_refusals.py` يثبت سلوكيًا رفض كل نقطة اختناق، ورفض وجهات النموذج والبنية خارج القوائم، مع مسجل على مستوى النقل (httpx، IMAP، SMTP، socket، subprocess) يبقى فارغًا.
