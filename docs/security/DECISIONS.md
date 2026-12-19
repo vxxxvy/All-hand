@@ -129,5 +129,5 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Procedure (each PR):** the required check `test` passes on the exact HEAD; ruleset 29704624 `enforcement` is set to
   `disabled` only for that merge (`--match-head-commit`), then back to `active`; the before/after JSON is compared.
   Classic branch protection stays on. Each merged PR is listed here.
-- **Merged under G5:** #600, #601 (OSS runner and durable nonces; test, egress-netns and toolsmith-runtime green before merge).
+- **Merged under G5:** #600, #601 (OSS runner and durable nonces; test, egress-netns and toolsmith-runtime green before merge), #602 (agos-sftp-it replaces atmoz/sftp; offsite round trip and test green before merge).
 - **Ends:** with that session. Later PRs follow G1 and G2.

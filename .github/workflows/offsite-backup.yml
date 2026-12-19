@@ -1,13 +1,13 @@
 name: offsite-backup
 on:
   pull_request:
-    paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
+    paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/sftp-it/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
             "deploy/restore-verify.sh", "deploy/backup-manifest.sql", "app/monitor.py",
             "tests/test_offsite_backup.py", "tests/integration/offsite_roundtrip.sh", ".github/workflows/offsite-backup.yml",
             "tests/integration/pg_collation_parity.sh", "tests/sh/**", "tests/test_restore_verify_diff.py"]
   push:
     branches: [main]
-    paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
+    paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/sftp-it/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
             "deploy/restore-verify.sh", "deploy/backup-manifest.sql", "app/monitor.py"]
 # Least privilege, pinned in the file (docs/security/DECISIONS.md, G2): the token gets read access to the
 # repository contents and nothing else, whatever the repository default is. Guarded by tests/test_workflow_permissions.py.

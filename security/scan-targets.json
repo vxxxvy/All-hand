@@ -33,9 +33,10 @@
       ],
       "consumers": [
         "deploy/offsite/Dockerfile",
+        "deploy/sftp-it/Dockerfile",
         "deploy/vault/Dockerfile"
       ],
-      "why": "base of agos-offsite; runtime base of agos-vault-v2 (docs/security/VAULT_V2.md)"
+      "why": "base of agos-offsite; runtime base of agos-vault-v2 (docs/security/VAULT_V2.md); base of agos-sftp-it (test-only sftp endpoint of the offsite round trip)"
     },
     {
       "ref": "mcr.microsoft.com/playwright/python:v1.66.0-noble@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0",
@@ -80,16 +81,6 @@
         "tests/integration/offsite_roundtrip.sh"
       ],
       "why": "S3 endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan (BASELINE 5.1)"
-    },
-    {
-      "ref": "atmoz/sftp:alpine@sha256:ae60bfbc20f971533cc91149c6fb25edc0eb1410d00d6280a315871dbbcc8b8e",
-      "roles": [
-        "direct"
-      ],
-      "consumers": [
-        "tests/integration/offsite_roundtrip.sh"
-      ],
-      "why": "sftp endpoint of the offsite-backup integration test (workflow offsite-backup); was outside the scan"
     }
   ],
   "built_images": [
@@ -134,6 +125,12 @@
     {
       "name": "agos-vault-v2",
       "context": "deploy/vault",
+      "dockerfile": "Dockerfile",
+      "build_args": []
+    },
+    {
+      "name": "agos-sftp-it",
+      "context": "deploy/sftp-it",
       "dockerfile": "Dockerfile",
       "build_args": []
     }
