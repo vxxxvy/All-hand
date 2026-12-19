@@ -9,6 +9,10 @@ on:
     branches: [main]
     paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
             "deploy/restore-verify.sh", "deploy/backup-manifest.sql", "app/monitor.py"]
+# Least privilege, pinned in the file (docs/security/DECISIONS.md, G2): the token gets read access to the
+# repository contents and nothing else, whatever the repository default is. Guarded by tests/test_workflow_permissions.py.
+permissions:
+  contents: read
 jobs:
   offsite:
     runs-on: ubuntu-latest
