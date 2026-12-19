@@ -111,3 +111,13 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Verify:** `gh api repos/vxxxvy/All-hand/rulesets/29704624` shows `enforcement: active` with the same rules as
   before (JSON compared before/after by the executor); the merge commit of #599 on main.
 - **Not a precedent:** every later PR follows G1 and G2 again.
+
+## G4: agos-vault-v1 removed, V2 is the only Vault image (2026-12-19)
+
+- **Decided by:** repository owner, 2026-12-19 (full authority for the launch, executor session), taking the removal
+  path already written in `docs/security/VAULT_V2.md` section 10.
+- **Why:** V1 is HashiCorp's unchanged release binary; its 12 blocking findings (thrift, consul-template, x/net, Go
+  stdlib) are inside that binary and no qualifying Vault CE release exists. While V1 was not clean, `alpine:3.25` was
+  counted as well (9). V2 (source build) passes the same functional suite and is what CI's key authority runs.
+- **Change:** `deploy/vault/Dockerfile.v1`, its `built_images` entry and its CI step removed. No exception, no VEX.
+- **How to reverse:** the rebuild path of `VAULT_V2.md` section 10, in a reviewed PR.

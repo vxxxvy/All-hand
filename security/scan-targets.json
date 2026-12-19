@@ -33,10 +33,9 @@
       ],
       "consumers": [
         "deploy/offsite/Dockerfile",
-        "deploy/vault/Dockerfile",
-        "deploy/vault/Dockerfile.v1"
+        "deploy/vault/Dockerfile"
       ],
-      "why": "base of agos-offsite; runtime base of agos-vault-v2 and agos-vault-v1; signature-check stage of agos-vault-v1 (docs/security/VAULT_V2.md)"
+      "why": "base of agos-offsite; runtime base of agos-vault-v2 (docs/security/VAULT_V2.md)"
     },
     {
       "ref": "mcr.microsoft.com/playwright/python:v1.66.0-noble@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0",
@@ -136,12 +135,6 @@
       "name": "agos-vault-v2",
       "context": "deploy/vault",
       "dockerfile": "Dockerfile",
-      "build_args": []
-    },
-    {
-      "name": "agos-vault-v1",
-      "context": "deploy/vault",
-      "dockerfile": "Dockerfile.v1",
       "build_args": []
     }
   ],
