@@ -99,3 +99,15 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **How to reverse:** set `FREE_LLM_ENABLED=0` in the deployment (no code change), or change the default in code
   through a reviewed PR.
 - **Verify:** `grep -n FREE_LLM_ENABLED app/llm.py app/providers.py`; this entry.
+
+## G3: one-time suspension of ruleset 29704624 for the launch merge (2026-12-19)
+
+- **Decided by:** repository owner, 2026-12-19, in the executor session (explicit choice "suspend the rule
+  temporarily" for release PR #599; full authority to complete the launch and merge all open work into main).
+- **Why:** #599 is opened and pushed by `reeveero-tech`; under G1 only `xuuux-voox` could approve it.
+- **Change:** ruleset 29704624 `enforcement` set to `disabled` only for the merge of #599, after the required check
+  `test` passed on its exact HEAD; then set back to `active`. No rule, condition or bypass actor was edited. Classic
+  branch protection (required `test`, strict, `enforce_admins: true`) stayed on throughout.
+- **Verify:** `gh api repos/vxxxvy/All-hand/rulesets/29704624` shows `enforcement: active` with the same rules as
+  before (JSON compared before/after by the executor); the merge commit of #599 on main.
+- **Not a precedent:** every later PR follows G1 and G2 again.
