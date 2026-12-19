@@ -21,6 +21,7 @@ Controller (AGOS)  ──signed task (Ed25519)──▶  Worker.admit  ──▶
 | Admission | signature under a pinned key, freshness, single-use nonce (durable, atomic), schema and ceilings, `netns-proxy` egress, `import` only when ENVIRONMENT_READY | `tests/test_oss_controller.py`, `tests/test_oss_nonces.py` |
 | Identity | `setpriv` uid/gid 65534, groups cleared, no inheritable or bounding capabilities, `no_new_privs`, `env -i` | `tests/test_oss_runner.py`, `tests/test_netns_egress.py` |
 | Resources | `prlimit` per process: address space = `memory_mb`, processes = `pids`, file size = `disk_mb`, CPU seconds and a wall-clock deadline that kills the process group = `wall_seconds`, no core dumps | `tests/test_oss_runner.py` |
+| Task disk | the work directory is its own ext4 filesystem of `disk_mb` (sparse image, loop mount `nosuid,nodev,noexec`, root owned by the sandbox uid): writing past it is ENOSPC, nothing written by the task can be executed. `python -m app.oss_runner release --state S --task-id T` frees it after the result is collected; `--no-disk-quota` turns it off | `tests/test_oss_runner.py`, `tests/test_oss_runner_netns.py` (64 MiB into 32 MiB fails, exec denied, release) |
 | Task cgroup | each step in its own systemd transient scope: `CPUQuota` = `cpus` × 100 %, `MemoryMax` = `memory_mb` with no swap, `TasksMax` = `pids`, for the whole process tree whatever it forks; the scope is SIGKILLed after the step, so `setsid()` or a daemon does not survive it. The CLI refuses to run without it unless `--allow-no-cgroup` | `tests/test_oss_runner.py`, `tests/test_oss_runner_netns.py` (real limits, setsid escape reaped, 4×80 MiB killed under 192 MiB) |
 | Network | the namespace has no default route and no DNS; nftables drops everything except the proxy port; IPv6 off | `tests/test_netns_egress.py` |
 | Egress | `app/egress_proxy` with exactly the signed `allow_hosts`, started for the network step only: verify and restore run with nothing listening, so there is no way out at all | `tests/test_oss_runner.py`, `tests/test_oss_runner_netns.py` |
@@ -28,8 +29,7 @@ Controller (AGOS)  ──signed task (Ed25519)──▶  Worker.admit  ──▶
 | Evidence | hash-chained receipts: admit, start, each step (rc, result digest, stderr digest), end (bundle digest, head, proxy decision log digest). A failure is a receipt with `ok=false` | all of the above |
 
 Every receipt says what was enforced (`facts.enforced`, `facts.not_enforced`, `facts.cgroup`): without a cgroup
-`cpus` is listed as not enforced. Disk is bounded per file, not per task, until the runner host has a quota per
-task directory (Gate B).
+`cpus` is listed as not enforced. Disk is bounded per task when the runner runs as root (`facts.disk` = `per-task loop-ext4`), per file otherwise.
 
 ## Modes
 
