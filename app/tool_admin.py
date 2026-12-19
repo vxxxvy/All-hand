@@ -125,7 +125,7 @@ async def mcp_add(body: ServerIn, request: Request, x_admin_code: str | None = H
 async def mcp_refresh(name: str, request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
     try:
-        return {"server": await mcp_client.refresh(name, actor)}
+        return {"server": await mcp_client.refresh_via_gateway(name, actor)}
     except mcp_client.McpError as e:
         raise _mcp_http(e) from e
 

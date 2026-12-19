@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app import admin, browser_sessions as bs, mail_otp, operations, vault
 from app.main import app
+from gateway_helper import admitted, run_as  # noqa: F401
 from ops_env import H, run, setup
 
 CODE6 = "482913"
@@ -56,7 +57,7 @@ def env(tmp_path, monkeypatch):
     vault.put("GOOGLE_OAUTH_CLIENT_ID", "cid.apps.googleusercontent.com", "owner")
     vault.put("GOOGLE_OAUTH_CLIENT_SECRET", "client-secret-test", "owner")
     vault.put("GOOGLE_REFRESH_TOKEN", "1//refresh-test-token", "oauth")
-    h = run(bs.request_handoff("https://shop.example/login", "otp", run_id="run1"))
+    h = run_as("browser_handoff", bs.request_handoff("https://shop.example/login", "otp", run_id="run1"))
     return tmp_path, g, h
 
 
@@ -166,7 +167,10 @@ def test_imap_requires_verified_tls_and_reads_readonly(env, monkeypatch):
     assert seen["readonly"] is True and seen["fetch"] == "(BODY.PEEK[])" and "FROM" in seen["search"]
     assert any(e["name"] == "IMAP_PASSWORD" and e["actor"] == "server:mail_otp" for e in vault.access_log())
     monkeypatch.setenv("IMAP_PORT", "143")
-    with pytest.raises(mail_otp.OtpError, match="imap_plaintext_refused"):
+    with pytest.raises(mail_otp.OtpError, match="imap_plaintext_refused"), admitted("owner_mailbox_read"):
+        mail_otp._imap_connect()
+    monkeypatch.setenv("IMAP_PORT", "993")
+    with pytest.raises(mail_otp.OtpError, match="not_admitted"):  # outside its builtin: no connection at all
         mail_otp._imap_connect()
 
 
@@ -198,7 +202,7 @@ def test_google_paths_read_through_audited_access(env, monkeypatch):
     c = TestClient(app)
     seen = len(vault.access_log(100000))
     assert c.get("/api/admin/google", headers=H).json()["connected"] is True  # presence: nothing decrypted
-    run(admin.access_token())
+    run_as("owner_mailbox_read", admin.access_token())  # the refresh happens inside a Google builtin only
     log = vault.access_log(100000)  # newest first
     reads = [e for e in log[:len(log) - seen] if e["action"] == "read"]
     got = {(e["name"], e["actor"], e["purpose"]) for e in reads}
@@ -211,7 +215,7 @@ def test_google_paths_read_through_audited_access(env, monkeypatch):
     monkeypatch.setenv("AGOS_VAULT_AUDIT_PATH", str(blocked))
     n = len(g.queries) + len(g.revoked)
     with pytest.raises(vault.VaultError, match="audit_unavailable"):
-        run(admin.access_token())  # fail closed: no unaudited refresh token
+        run_as("owner_mailbox_read", admin.access_token())  # fail closed: no unaudited refresh token
     r = TestClient(app, raise_server_exceptions=False).post("/api/admin/google/disconnect", headers=H)
     assert r.status_code >= 500 and "1//refresh-test-token" not in r.text
     assert len(g.queries) + len(g.revoked) == n
@@ -223,7 +227,7 @@ def test_two_challenges_racing_for_one_mail_in_threads(env, monkeypatch):
     import threading
 
     _, g, h = env
-    h2 = run(bs.request_handoff("https://shop.example/signin", "otp", run_id="run2"))  # a second, separate request
+    h2 = run_as("browser_handoff", bs.request_handoff("https://shop.example/signin", "otp", run_id="run2"))  # a second, separate request
     a = mail_otp.create_challenge(h["op"]["id"], ["shop.example"])
     b = mail_otp.create_challenge(h2["op"]["id"], ["shop.example"])
     assert a["id"] != b["id"]
@@ -297,7 +301,7 @@ def test_mail_whose_reservation_was_deleted_is_not_reused(env):
     import sqlite3
 
     _, g, h = env
-    h2 = run(bs.request_handoff("https://shop.example/signin", "otp", run_id="run2"))
+    h2 = run_as("browser_handoff", bs.request_handoff("https://shop.example/signin", "otp", run_id="run2"))
     a = mail_otp.create_challenge(h["op"]["id"], ["shop.example"])
     b = mail_otp.create_challenge(h2["op"]["id"], ["shop.example"])
     g.add("m-1", "no-reply@shop.example", f"code: {CODE6}", at=time.time() + 2)
@@ -310,3 +314,25 @@ def test_mail_whose_reservation_was_deleted_is_not_reused(env):
     got = run(mail_otp.check(b["id"]))
     assert got["status"] == "waiting"  # the code of m-1 is not handed to a second challenge
     assert any((r.get("facts") or {}).get("reason") == "claim_tampered" for r in operations.get(b["id"])["receipts"])
+
+
+def test_otp_code_never_enters_the_gateway_receipt(env, monkeypatch):
+    """#579: owner_mailbox_read (otp_find) returns a one-time handle, never the code; the handle serves only the
+    challenge it was read for, once."""
+    tmp, g, h = env
+    seen = []
+    orig = admin.run_owner_effect
+
+    async def spy(*a, **k):
+        r = await orig(*a, **k)
+        seen.append(json.dumps(r, ensure_ascii=False, default=str))
+        return r
+    monkeypatch.setattr(admin, "run_owner_effect", spy)
+    ch = mail_otp.create_challenge(h["op"]["id"], ["shop.example"])
+    g.add("m-1", "Shop <no-reply@shop.example>", f"Your code is {CODE6}")
+    assert run(mail_otp.check(ch["id"]))["status"] == "received"
+    assert seen and all(CODE6 not in s for s in seen)
+    rec = json.loads(seen[0])["receipt"]
+    assert rec["count"] == 1 and admin.take_otp_found(rec["handle"], ch["id"]) == []  # already taken, once
+    admin._OTP_FOUND["hx"] = {"challenge": "op_other", "found": [("m", CODE6)], "at": time.time()}
+    assert admin.take_otp_found("hx", ch["id"]) == [] and "hx" not in admin._OTP_FOUND  # wrong challenge: consumed

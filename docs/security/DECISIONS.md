@@ -27,3 +27,29 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Known gap (open):** the ruleset has no required status checks, so a green CI run is not
   enforced by GitHub. Changing that needs a separate owner decision.
 - **Verify:** `gh api repos/vxxxvy/All-hand/rulesets/29704624` and `.github/CODEOWNERS` on main.
+
+## D9: Pollinations keyless model provider stays default-on (2026-12-18)
+
+- **Decided by:** repository owner, in the executive-agent handover of 2026-12-18 ("Pollinations default-on is
+  explicitly accepted by the owner, including the risk of the external connection. Do not send secrets,
+  credentials or sensitive memory to external services."). Recorded by the executor account `reeveero-tech`;
+  the reviewer should confirm the wording with the owner before approving.
+- **What stays:** `FREE_LLM_ENABLED` defaults to `"1"`, `FREE_BASE` defaults to
+  `https://text.pollinations.ai/openai`, and `text.pollinations.ai` stays in `MODEL_HOSTS`
+  (`app/llm.py:27-28,252`, `app/providers.py:127,152`).
+- **Risk accepted by the owner:** task context, tool results, memory excerpts and documents sent in a prompt
+  reach a keyless third-party service with no data-processing agreement. `model_destination` restricts only the
+  destination, not the content.
+- **Conditions that still apply (not waived):**
+  - no secrets or credentials: every message is passed through `vault.redact` before any provider request
+    (`app/llm.py`, `LLM.chat`);
+  - no credentials in any prompt, whatever their source (task text, memory, tool results): every message is
+    also passed through `sensitive.scrub_for_model` (well-known key shapes, labelled passwords / keys / tokens,
+    one-time codes next to a credential) in `app/llm.py` `scrub_messages`, for every provider; checked on the
+    bytes sent (`tests/test_model_prompt_scrub.py`).
+  - **residual risk, accepted by this decision:** memory has no sensitivity label, so non-credential personal or
+    business content in a prompt (names, emails, documents) still reaches the provider. Closing it needs a
+    memory classification field and a per-provider policy; not implemented.
+- **How to reverse:** set `FREE_LLM_ENABLED=0` in the deployment (no code change), or change the default in code
+  through a reviewed PR.
+- **Verify:** `grep -n FREE_LLM_ENABLED app/llm.py app/providers.py`; this entry.

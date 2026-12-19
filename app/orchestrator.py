@@ -16,7 +16,7 @@ from .research import evidence
 from .research import manager as research_manager
 from .research import quality_gate
 from .research import relevance as research_relevance
-from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts, store
+from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts, store, tool_registry
 from . import verification_chain as chain
 from . import report as report_mod
 from .agents import ROLES, run_agent
@@ -542,6 +542,12 @@ def _total_line_after(rows: list[list[str]], after: list[str]) -> list[dict]:
     return out
 
 
+# Simple one-task plans skip the LLM Supervisor (cost), never the deterministic levels. This stands in for the
+# Supervisor and says so: apply_audit, the Chief Auditor and the Inspector General still decide (VERIFICATION_CHAIN.md).
+SIMPLE_SUPERVISOR = {"pass": True, "score": None, "issues": [], "supervisor": "skipped_simple_plan",
+                     "deterministic_only": True}
+
+
 def apply_audit(v: dict, output: str) -> dict:
     """Arithmetic errors found by the exact audit fail the output whatever the model-verifier said."""
     errs, seen = [], set()
@@ -654,11 +660,16 @@ class Orchestrator:
             run.reviews = {**(prior.get("reviews") or {}), **run.reviews}
         self.ledger_broken: int | None = None  # seq where a stored receipt chain was found broken
         stored = run.receipts or (prior or {}).get("receipts") or []
-        try:  # a resumed run continues the same chain, after checking it
-            run._ledger = receipts.Ledger(run.id, stored)
-        except receipts.LedgerBroken:
-            run._ledger = receipts.Ledger(run.id)
-            self.ledger_broken = next((k for k, x in enumerate(stored, 1) if receipts.digest(x) != x.get("hash")), 1)
+        try:  # a resumed run continues the same chain, after checking it (its durable journal first: app/receipts.py)
+            run._ledger = receipts.run_ledger(run.id, stored, carried_from=None if run.receipts else (prior or {}).get("id"))
+        except receipts.LedgerBroken as e:
+            # the stored chain or its journal was altered: nothing is appended after it, so no tool that may act runs
+            # in this run (fail closed); the broken position is reported
+            run._ledger = receipts.Ledger(run.id, sink=receipts._unavailable_sink(f"receipt chain broken: {e}"[:200]))
+            run._ledger.durable = False
+            at = str(e).rsplit(" ", 1)[-1].rstrip(")")
+            self.ledger_broken = int(at) if at.isdigit() else next(
+                (k for k, x in enumerate(stored, 1) if receipts.digest(x) != x.get("hash")), 1)
         self.ledger = run._ledger
 
     def _run_read(self) -> list[str]:
@@ -749,12 +760,31 @@ class Orchestrator:
 
     async def execute(self):
         r = self.run
-        receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
-        if self.ledger_broken is not None:
-            await r.emit("receipts_broken", {"at": self.ledger_broken})
+        # Every context variable this run sets is reset with its token on every exit path (return, error,
+        # cancellation, a failed save or emit), so a later run in the same context never inherits this run's
+        # receipt ledger or frozen tool set.
+        ledger_tok = receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
         try:
+            tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later one
+            try:
+                await self._execute(r)
+            finally:
+                tool_registry.RUN_TOOLS.reset(tools_tok)
+        finally:
+            receipts.LEDGER.reset(ledger_tok)
+
+    async def _execute(self, r: "Run"):
+        try:
+            if self.ledger_broken is not None:  # inside the try: a failed emit fails the run, and the run is saved
+                await r.emit("receipts_broken", {"at": self.ledger_broken})
             await r.emit("run_started", {"goal": r.goal, "llm": r.llm_public, "max_agents": r.max_agents,
                                          "memory": bool(r.memory_space)})
+            if self.ledger_broken is not None:  # nothing is appended after a broken chain: no tool runs (fail closed)
+                issue = f"سجل الإيصالات المحفوظ تالف عند الإيصال {self.ledger_broken}"
+                r.verdict = {"pass": False, "issues": [issue], "receipts_summary": self.ledger.summary()}
+                r.result = f"لم يُنفَّذ شيء: {issue}، فلا تُشغَّل أي أداة بعده حتى يُراجعه المالك."
+                r.set_status("failed", f"finished: failed (receipt chain broken at seq {self.ledger_broken})")
+                return
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
                 if r.brief is None and not self.prior:  # runs from before the intake step are not re-asked
                     r.brief = intake.brief(r.goal)
@@ -842,6 +872,22 @@ class Orchestrator:
                     with llm_phase("memory"):
                         await self.remember(existing)  # before status flips, so clients see saved memory with the result
             r.set_status(status, f"finished: {status}" + (f" ({'; '.join(map(str, why[:3]))[:200]})" if why else ""))
+        except receipts.ReceiptNotPersisted as e:
+            # a receipt (agent evidence, deliverable, tool call) could not be kept durably: what it would prove is not
+            # proven, so nothing of this run is reported as a success (fail closed); the reason is shown and saved
+            what = ("حُفظ إيصال على القرص لكن الـanchor رفض تثبيته" if isinstance(e, receipts.ReceiptUnanchored)
+                    else "لم يُحفظ إيصال في سجل الإيصالات الدائم")
+            issue = f"{what} ({str(e)[:160]})، فلا تُعدّ نتيجة هذا التشغيل ناجحة ولم يُسلَّم ملف."
+            for t in r.tasks.values():
+                if t.get("status") in ("running", "pending"):
+                    t["status"] = "failed"
+                    t.setdefault("attempts", []).append({"error": issue})
+            r.files, r.deliverable = [f for f in r.files if not f.get("verified")], ""
+            r.verdict = {**(r.verdict or {}), "pass": False, "receipts_not_persisted": str(e)[:200],
+                         "issues": [issue] + list((r.verdict or {}).get("issues") or [])}
+            r.error = issue
+            r.set_status("failed", f"receipt not persisted: {str(e)[:160]}")
+            await r.emit("receipts_not_persisted", {"error": str(e)[:200]})
         except ModelPaused as e:
             await self._paused(e)
         except asyncio.CancelledError:
@@ -858,8 +904,14 @@ class Orchestrator:
             r.usage = self.llm.usage.as_dict()
             r.finished_at = time.time()
             # Save BEFORE announcing the end, so "finished" is never shown for a run that was not stored.
+            # A failed save or emit propagates; execute() resets this run's context variables either way.
             if self.persist:
                 r.saved = await self._persist_final()
+                if not r.saved and r.status == "done":  # F4: not stored = not done (state, result, receipts: one row)
+                    r.set_status("partial", "finished, but the final state could not be saved to the durable store")
+                    r.verdict = {**(r.verdict or {}), "pass": False, "persisted": False, "issues": [
+                        "تعذر حفظ حالة المهمة ونتيجتها وإيصالاتها في المخزن الدائم؛ لا تُعدّ مكتملة."]
+                        + list((r.verdict or {}).get("issues") or [])}
             await r.emit("run_finished", {"status": r.status, "usage": r.usage, "agents_spawned": r.agents_spawned,
                                           "saved": r.saved})
 
@@ -970,7 +1022,7 @@ class Orchestrator:
                     return True
             except Exception:  # noqa: BLE001
                 pass
-            await asyncio.sleep(0.5 * (attempt + 1))
+            await asyncio.sleep(store.RETRY_DELAY * (attempt + 1))
         return False
 
     async def recall(self) -> list[dict]:
@@ -1067,7 +1119,7 @@ class Orchestrator:
 
         if p["simple"] and len(tasks) == 1:
             await self.run_task(tasks[0], goal, verify_it=False)
-            return {"ok": tasks[0]["status"] == "done", "output": tasks[0]["output"]}
+            return self._simple_result(tasks[0])
 
         if depth == 0:
             await self.mark("research", "research")
@@ -1295,13 +1347,20 @@ class Orchestrator:
                                       "directly": aff["direct"], "reused": reused})
         return {"tasks": tasks, "simple": False}
 
+    @staticmethod
+    def _simple_result(t: dict) -> dict:
+        """The final answer of a one-task simple plan is that task's output, so it carries that task's chain
+        verdict: the Inspector General at the end of the run judges it, and an absent chain there is a failure."""
+        last = next((a.get("verdict") for a in reversed(t.get("attempts") or []) if a.get("verdict")), None)
+        return {"ok": t["status"] == "done", "output": t["output"], **({"verdict": dict(last)} if last else {})}
+
     async def _continue(self, goal: str, p: dict) -> dict:
         tasks = p["tasks"]
         if p["simple"]:
             t = tasks[0]
             if t["status"] == "pending":
                 await self.run_task(t, goal, verify_it=False)
-            return {"ok": t["status"] == "done", "output": t["output"]}
+            return self._simple_result(t)
         await self.research(tasks)
         await self.mark("analysis", "analysis")
         await self.run_dag(tasks)
@@ -1395,19 +1454,20 @@ class Orchestrator:
             self.step = f"review:{t['id']}:{attempt}"
             try:
                 with llm_phase("review"):
-                    v = await self.review(t, t["output"], self.anchored(), read, ev_text) if verify_it else {"pass": True, "score": None, "issues": []}
+                    v = await self.review(t, t["output"], self.anchored(), read, ev_text) if verify_it else dict(SIMPLE_SUPERVISOR)
             except ModelPaused:
                 t["status"] = "pending"
                 t["unreviewed"] = {"agent": agent_id, "output": t["output"], "steps": res["steps"], "confidence": res["confidence"],
                                    "sources": res["sources"], "read": res.get("read") or [], "attempt": attempt}
                 raise
-            if verify_it:
-                v = apply_audit(v, t["output"])
-                v = quality.apply_rejected(v, self.reused_rejected(t["output"] + "\n" + "\n".join(calls)))
-                v = self.apply_stale(v, t["output"])
-                if fin:
-                    v = finmodel.verdict(v, fin)
-                v = await self.chain_review(t, v, t["output"], read, agent_id, role)
+            # The deterministic levels run on every path, the simple one included: only the LLM Supervisor is
+            # skipped there, and its place is held by SIMPLE_SUPERVISOR, which these levels can still veto.
+            v = apply_audit(v, t["output"])
+            v = quality.apply_rejected(v, self.reused_rejected(t["output"] + "\n" + "\n".join(calls)))
+            v = self.apply_stale(v, t["output"])
+            if fin:
+                v = finmodel.verdict(v, fin)
+            v = await self.chain_review(t, v, t["output"], read, agent_id, role)
             t["attempts"].append({"agent": agent_id, "steps": res["steps"], "confidence": res["confidence"],
                                   "sources": res["sources"], "read": res.get("read") or [], "verdict": v,
                                   "output": t["output"]})
@@ -1487,8 +1547,8 @@ class Orchestrator:
             async def hook(name, args, allowed, _t=t["id"]):
                 return await self.rm.agent_tool(name, args, allowed, _t)
         self.step = f"agent:{t['id']}:{attempt}"
-        receipts.TASK.set(t["id"])  # every receipt written during this agent's tool calls belongs to this task
-        receipts.AGENT.set(agent_id)
+        task_tok = receipts.TASK.set(t["id"])  # every receipt written during this agent's tool calls is this task's
+        agent_tok = receipts.AGENT.set(agent_id)
         try:
             with llm_phase("analysis"):
                 res = await run_agent(self.llm, role, instr, ctx, emit, r.can_exec, tool=hook)
@@ -1499,6 +1559,9 @@ class Orchestrator:
             t["attempts"].append({"agent": agent_id, "error": str(e)})
             await r.emit("agent_error", {"task": t["id"], "agent": agent_id, "error": str(e)})
             return None
+        finally:  # later receipts in this context are never attributed to a finished agent or task
+            receipts.AGENT.reset(agent_tok)
+            receipts.TASK.reset(task_tok)
         t["output"] = self.rm.link_ids(res["output"]) if self.rm is not None else res["output"]
         return {**res, "_agent": agent_id, "_calls": calls}
 

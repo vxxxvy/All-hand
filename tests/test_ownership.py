@@ -7,9 +7,19 @@ from fastapi.testclient import TestClient
 from app import main, store
 from app.orchestrator import Run
 from app.tools import _is_public_host, fetch_url
+from gateway_helper import admitted  # noqa: E402
 
 A = {"X-Client-Key": "cli_" + "a" * 32}
 B = {"X-Client-Key": "cli_" + "b" * 32}
+
+@pytest.fixture(autouse=True)
+def _net_admitted():
+    """F3 (#579): these unit tests call network leaves (fetch_raw, search providers, research sources) directly; the
+    leaves refuse outside a registry-admitted read builtin, so the test runs as that builtin (tests/gateway_helper.py).
+    The refusal itself is tested in tests/test_outbound_refusals.py."""
+    with admitted('fetch_url'):
+        yield
+
 
 
 @pytest.fixture
@@ -54,6 +64,7 @@ def test_history_rows_checked_for_owner(client, monkeypatch):
     async def load(run_id):
         return dict(rows[run_id]) if run_id in rows else None
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     assert c.get("/api/runs/aaaaaaaaaaaa", headers=A).json()["goal"] == "g"
     assert "owner" not in c.get("/api/runs/aaaaaaaaaaaa", headers=A).json()
     assert c.get("/api/runs/aaaaaaaaaaaa", headers=B).status_code == 404

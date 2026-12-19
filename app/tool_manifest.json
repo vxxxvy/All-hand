@@ -1,0 +1,1171 @@
+{
+ "schema": "agos-tool-manifest-v1",
+ "tools": {
+  "account_register": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "3bd0b8d7a2a3f8aa2f199b7ba819288611f89a1c5145d933b6e3945fc163da7a"
+  },
+  "add": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "21508f3e15b1b92e45a6743c80c497f559f4ad14f33d818fead13084e47a3bf6"
+  },
+  "add_days": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "57b0f79311944d3af9a7060e7d1ebcaa38387f319ac2849831adf3524f289251"
+  },
+  "amount_in_words": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "550dfa30a5b08fbac47a6792c5875451dcb156b8e5bd70adf2a6289f33b42ada"
+  },
+  "anagram_check": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "6fad469e889abab3c350badde9c0d518d97fa56a800171b2c31fcc8d192d54a2"
+  },
+  "approved_account_register": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "d16d486eb436eede840b786a57c9e5cfa529110a2da109177357dd04271e2772"
+  },
+  "approved_mail_send": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "4b7b58aecee7cfcb3274b81cb87348e6ea7e5c82b18b91003ca6c7daa2770ec5"
+  },
+  "approved_session_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "d5c57ad0fed276a906228dc879e0b81282e9e5b922f8df56db346e5ba1535151"
+  },
+  "approved_tool_promote": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "85db3cf8e8fa3b4f6d6ba6d7610ec71afd7cda0efe0feb42424c5758fb6c9bbb"
+  },
+  "approved_whatsapp_send": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "2e77ccd4d21f8ddd1044e624e25332de4b0b4d40012af3f55b0d43b8b2aa8dba"
+  },
+  "area_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ba87bfe40a753bfe5eabbea762d26fedba5133d21b86f9f1bafc80d0cc3191f9"
+  },
+  "ascii_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "68ab7b529bbf1dc7070453788fdb5172e3f9197947ebbda1f5b1e6831e81047c"
+  },
+  "ask_owner": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "824510ef1148bf281a881405932c62162f544bce0f2ad0e9776a533f2ef80eef"
+  },
+  "aspect_ratio_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4607b54c683d6fdc5f78fa77cb5e174e780960131e8e0cf59b952f6eb4e9fe81"
+  },
+  "average_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "578773725daf6aaef1f5907c0ec07278aab025d714d37f8c09b4853440a34182"
+  },
+  "base64_decode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ecea6d82660b48601d88e53170ce2c36c732b06ffa534212b064b5b2f9c46738"
+  },
+  "base64_encode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b4c4eb5ab0a9cb90091c30d293f55716db28999bd58fe681b34b1fd78dbed2d2"
+  },
+  "binary_decode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "023ca4451f045ac7f082f5d866391d7fbde239da12077785c989753e72b2065b"
+  },
+  "binary_encode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f0bdf6aa4c6ffe61138af4620c9e04339ad71b3c4e2b95d8254a5cbc3a3b14c2"
+  },
+  "bmi_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0d9b9b081059da1bec69c0883571766747a1ef396e34edf194e72d91562422bf"
+  },
+  "break_even_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "d0e2c343b5dd5f8634e2ea8b9e3bcaae18550b713930bb7a0bc98708e8ea3fa6"
+  },
+  "browser_handoff": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "3d69594a5dc49b529a509b65c3fdb1d1f9c83509cff5d4dd2ab975326d955b75"
+  },
+  "bytes_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f29c7533fcee59d5d18399b206844cfda6274d96a77867187457094f85232c69"
+  },
+  "caesar_cipher": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0df717f351b8318b39d262a2a6084803dca73a0966dd625ff8a0dffc0e5449cd"
+  },
+  "cagr_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4658c3502a8c57a67b297907b96be697d62b7959e41d0820fd81fa8718457ade"
+  },
+  "calculate": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "bd6bff98ea46efa16cac6557d441ecf1ad3988b12b246bbab34190e0b6e1af0e"
+  },
+  "case_convert": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "249b8e3f18ff6334cfabd4c419eb73885c6203b7e47f6cbb2ab777d59849cabe"
+  },
+  "character_counter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "eaaca743cc39214f959be9a7319e1c7e435a7ccb0ff1e7bbe7f1315dbc891801"
+  },
+  "cidr_splitter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c7399d7b946925d77f79b7db4ad148b2864533f244e8874f5b8475125cc06c86"
+  },
+  "code_point_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "35ded7195244e25151cfc86cdac6cff7d24d5195b340451bd8bdae3fd6957645"
+  },
+  "commission_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "d06a8d2b291cb7baa7de7006ddaec2ae4c2d3d85025be57c76774ec4583a9936"
+  },
+  "compound_interest": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0dd9676586074e98c38fdc584d15693e3dd73e633da36fb270ebe008cdaccfe9"
+  },
+  "conventional_commit": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "19b21e644e27ba56c6fb15c8c4db2429d6edddd5df064706d787fbc5a6f39646"
+  },
+  "conversion_rate_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "a8e0611ae317ab7f54fc6817d9153855933c0ca8a784a0b74790d700fafa665b"
+  },
+  "cpc_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "725428a7ae3ec21e75d8225223791796d1dcbe846d235f6b462704e5f3c4ac90"
+  },
+  "cpm_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "287d2a73174351b30d788ac34232d08822549694390eec295e6447d8723c6001"
+  },
+  "credential_probe_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "be8c55295dc3197b2de87f3d4978373836d0c759880ab6b628f46a68c5fcfc75"
+  },
+  "csv_delimiter_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "46a17c2cec1cbf299022804a537c452ae3828461e420deeed0160bbcb392452a"
+  },
+  "csv_formatter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "49fc40df9d7cf02d988002c24cdcbfa7e8889eb19a0193ecc28f38507099ff31"
+  },
+  "csv_split_column": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "074e22eea11ceee90a59e0e364a43e05f2a476fe9535c12d3b6c6035f1127906"
+  },
+  "csv_to_json": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "db311b0bbda913b5044832ec856037f1a152877a38dd112c05d5f88406d2db7b"
+  },
+  "csv_to_table": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "45056e3ebe96f8e0440bb0481681758173d93b32ae048fa4ad3205e84c046796"
+  },
+  "csv_to_tsv": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e235ebfd058cdd438d90c606bd38ac4c85545edc4f9432606c7f7a15604952e7"
+  },
+  "ctr_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "2f1e055be3435d5b33831a268005b17be90c02112c4816afde0c494029f5b4da"
+  },
+  "date_difference": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ff77dce872eb6e58dcd9a543600c90314eca51e6b6d1557125c56a098b3eba1b"
+  },
+  "dice_roller": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "20dc2c27e321eadf2d2fed75195eb2482e456ee16b7daa7a152a52dfafcbbb2e"
+  },
+  "discount_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7a83ca9ae47a128572c3e1217e198c1ea10818d448b590c6e79290ab6b82be07"
+  },
+  "divide": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "977d72d5b78dd7b6592a3924a6ba1047bf9989398134cd9455832b223de6a092"
+  },
+  "dpi_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "fd631ef0529683cb10ee0321058000bb127e483232f9be47b189bf4b1ac9a766"
+  },
+  "duplicate_word_finder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0ec288e33c37f157284b9becd0ab426e908e6b81aa3ebeb95a3d0398335f348a"
+  },
+  "duration_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ac3705f29ee8d16bafc8b1c5aeac6a4d592fd0c9b7442cbd180f2405fb944c5f"
+  },
+  "electricity_cost_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e3e91c05559376fbdc47676ef811f3526ee6d9b7ce97a3c3bd87303d8a10be66"
+  },
+  "emi_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e336e735af5f4f295f8f14ea6e98d4ac6403c8120a4d423729c91eff890a24ac"
+  },
+  "exponent_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b1f9ebdb5b56ed401532c5cd0d0f806aa2259109796883277b986d0f8430e727"
+  },
+  "extract_emails": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "5a4e1aa54ec218f073f7f4c24776a4c3d1df86f293c1c6ea395244e5c5ab2f32"
+  },
+  "extract_hashtags": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4897d5d6dc7bb723fce5091a3161c17613f547599cd141fc97bb3415ec68c088"
+  },
+  "extract_mentions": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9cae6bf35dd950f1b498f1ea317a56523e5e8956824b4ff1b08db367c812c6bc"
+  },
+  "extract_numbers": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c4be2ae74d6abf8c4bd2aeaa8969fa4aaa746b7b203bef3c7a5c6990ea503603"
+  },
+  "extract_phone_numbers": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7dc4189243b868a7dee0c6ac9cd95bfeb37358880fbcd05e00d7b0e0564a5bae"
+  },
+  "extract_urls": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "8322e3438ea79dc3ee813184c9c8ab85d85645b960d67191f799d2a9b3828039"
+  },
+  "factorial_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "47e814c5d0cfe6b784ec2f578cd91d774a807a1f01f18f5bd8afdea3f4484760"
+  },
+  "fancy_text_generator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "72219365cd17872cf407c80dab1f435668729708d292c716abbb19ddb29ef115"
+  },
+  "fancy_to_plain_text": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "eaaf21841d73dad34222b768bc6bba72bc874113227a8fe553ccb9bc0109da87"
+  },
+  "fetch_url": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "7b56b0a9e364b5f7164053cf65f47e0c0547ab520ae7f913bfc615e76f6c5586"
+  },
+  "fibonacci": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "39a962376f5beb6616bd397816e7289134f4568fef5c429726294f0d36a1479b"
+  },
+  "find_replace": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ba6dea14673367f054030c57322ac3dd80a2fce49f3ad2671fdffe99a102d3f7"
+  },
+  "fraction_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "59566f4816a4f599ab38da350a18447bc6ff52d264ab1cc5da41bae53953b58d"
+  },
+  "freelance_rate_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ebcbaf863b318d54b828d3f14621fc4eed369de7fdecb4f6a6f90f79b5b24408"
+  },
+  "fuel_cost_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "6acc14964d6848581a6084675a106b99706d10a01a0ce52a004e80413b7824e5"
+  },
+  "gcd_lcm": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "16dea5fe3353d2574901f6b4809b01c89a465331c8f97669217eedfc2249c285"
+  },
+  "git_branch_name": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "697b7f7b7957a7d69ee308cf259c09ebc4b859381e4ebc68ef0b0ecbb17d581d"
+  },
+  "github_url_parser": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "46bdf108460a1a5ba44096c9b14b4bb8504ff4f47a68ee4b62fc8b4b5ab512e6"
+  },
+  "golden_ratio": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c5f26f2b68cc744af063f8a0e8c868ce8d49394f3f9bc3461ce7a70940d3671d"
+  },
+  "google_account_admin": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "7647d35ca0daeef16fb4ffc163270da5fa832d6dff280ecf74e7260d585a59ca"
+  },
+  "grid_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "bca7b61f17ead5d57dcd89561d836d46b72e352b81dcba5106262533ac34d86e"
+  },
+  "hashtag_formatter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "14b360afdd5ed0b24245c3b1e665e16dcc70251c4c44f5096f566b80b37fe96a"
+  },
+  "hex_decode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "cbf942b6378a3e15770c6915f7afbe4cb35c4e73bf56eb9c4ffcd25e3978c1ff"
+  },
+  "hex_encode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "1ddef567cd99124d57c1a9dc4f4dec3d2a754f0378863ceb73b725c1aaff336f"
+  },
+  "html_decode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4e1848abc4001789dde2c5a12fbd40e4b06c03a1fc8aefc4542ed16feca0c968"
+  },
+  "html_entities": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9254856c2d646da15facf0a8221c6b8efb326a397b6722f3b044e4c6ca0292b1"
+  },
+  "http_headers_reference": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "1c7fd11a356ed51c7b6616b79871d1561b02bb70155bed08acc4c12904a80dc8"
+  },
+  "http_status": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "100740b41857165a1f9005e519bdbf3610f92529ad2534e2e9ce2eceeef5c045"
+  },
+  "inflation_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "20555d9a2b54eb77bbabd8d498899c766510b5b4c79fe22d9e4010700b16065c"
+  },
+  "ip_range_to_cidr": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "1f98295d4e0c51290d5488074862e1c9aacfc4355cb394d270be64bfdae8ca78"
+  },
+  "isbn_check": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ef0d1bbc71a4c619218104b03edcefe6cd4d6c86d0600cee0f5f1fcc36f840b9"
+  },
+  "json_diff": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "fdb8ddb412f153564929e04e09abb4c73604da5981b0bc26c4bda81fec5a9534"
+  },
+  "json_escape": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "aa318d459e9e09854e025103a3dc6a09f67517db7461fad97a32240ec5d299cd"
+  },
+  "json_flatten": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7a40c2fcfda49ba82cfe0faeac311bd4e47e13d3febb8a27b6de93297a7e685a"
+  },
+  "json_formatter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9715baa039ddedb88a35e3fffb99ec044d90cbfa4a421681de4e9877b5cd3543"
+  },
+  "json_minifier": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4adfb56ec5b2b7b252590eca2f660fe0db2c472afbdf0f3fa5b31ef62f875ef2"
+  },
+  "json_path": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "3a759da88c1d25a5885f58499559f0aef06173653ce00355efd3f0eee51c003f"
+  },
+  "json_pretty": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "3b6d842f9654363785493d33b1d12d94437add1e82505c9dd2de4fcd88b756fb"
+  },
+  "json_sort_keys": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ece00d7708259696252fdc39e23fb2b8f75c91d39598280644ca44a5619314fc"
+  },
+  "json_to_csv": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0c474029e09f2afa4ce9d95442baaac3dcb33a0febcc301fbbed988029602ed4"
+  },
+  "json_to_tsv": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "af9cdbd7c3f516cdb5c2032e1cb20edb60b75d0a4cfdb74456e6c75b341a44e6"
+  },
+  "json_to_yaml": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "70f2e9e59a52581b0ae29084d26a95c33011bbcdacca1d6e822fd0eee6f07e78"
+  },
+  "json_unescape": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "21da04b1f5bc5d190f33815379e5111322e773faca0bc9f2066bd38586ebf44b"
+  },
+  "json_unflatten": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e0a71a559c3dbabd1ba8172a452b845c02342699907430c3bc4d582ec1e18cf7"
+  },
+  "json_validate": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c665536f16a5ccf1aff89bf15183062be7bf09d7b6ac29249c54f91fde6474c4"
+  },
+  "json_validator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7e7584ec311315d794e36a82c5e0766e1a29ad8ae782aa8fe87224b1c22c356c"
+  },
+  "jwt_decoder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ab833625c64109d5284d9dbe9017c750a8721ca1595a77a9fe4a657b50508c31"
+  },
+  "jwt_generator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "18db8a07c0b3abe2c6d11cbd6aa11f962f3af73665ff1079782bec1fa1d697df"
+  },
+  "jwt_inspect": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "09db3f1952ee6376363aab058aa6556eabde6659b8cd8468e4a6079fe75722aa"
+  },
+  "length_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "14d18703c486ce473b6fe4fbfb49d15c5847aecc4cfae3e17adfc4c61489333c"
+  },
+  "levenshtein": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0b70e68b04055a1a8654f3a48b65c0625878e77e539823463ebb4506a1d293e5"
+  },
+  "line_counter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b3de7f0fa117ef23539bf613123b6ab0bd49608ff4aabf4b9c0e8a1953d6ba9d"
+  },
+  "line_numbers": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "3583ff4da97e6687b795a24479d899ec86fdeba104d50792f899aa0247ad261e"
+  },
+  "loan_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "caab00fe2bbddd9f146c81a2be3aa937bb6478b965d30e3d2a8537f0433e8181"
+  },
+  "logarithm_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "60f6d1e899dfd9be2289da85b22ca38fe6d6a6a7df45ce5ec28a104c6f7f06c8"
+  },
+  "lorem_ipsum": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e4e132f6946a55e320862e212e8c2c9d08eac9055882bd2b0d5a987db5c376f1"
+  },
+  "luhn_check": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b50af80d8eb44b1c4aec44ceaba4395dccddeb026dcc03e49367b74505f186ba"
+  },
+  "markdown_toc": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f2ae676c4f06eeb6fcccf19e04981a2ae057c990a740d420c2ce82f73e452aa0"
+  },
+  "markup_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7269a860c28cd9257721dd64664c6ec79fe73370a060bc6720f10339caeb632e"
+  },
+  "mcp_server_admin": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "19e55e0e94f453fc1f38e3f4952a8f757dae2d9ffd4386bd087b186358013017"
+  },
+  "md5_hash": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e3e0e71dee86d639a24154b796de216afae3539dd2c14206ad41aaffa0a17fa5"
+  },
+  "mime_lookup": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "75cd7662a7de878823a7fa1af204ef8dc811f033338fceff2ce91924cb078795"
+  },
+  "modulo_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "50ad5de53f1957700806c48b82586f50de624d7256c8ed9fda45b4fc466214de"
+  },
+  "monitor_alert_mail": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "bb50874e76e961473c19366b0a734a6d7951e0779992238bdaae9bb24649a8aa"
+  },
+  "morse_decode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "193dcdd93f7decf3c43fabfdf5266f7e6a94a76911077f083503fe75b0d7f159"
+  },
+  "morse_encode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "6fdeed69064937850e094e0f875e03490b914cd991ea9f65f06e4ed2fd5d1a50"
+  },
+  "mortgage_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "51a649efd9c44abe2988b9fbbadcca359863e7dea4d997f6fa2df4825b2de628"
+  },
+  "multiply": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e652ea286dd997c85dfa2e02e047ac5748ecedd269ea92832671e38442995705"
+  },
+  "number_base_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "3fa670d8b287f019c8aedb36257700bbf8567aee2de8e4170a2db3d982e470b1"
+  },
+  "number_to_words": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "dfcbffa5b050c10336a029218e3c2dcea7667de203951331d60a8558d64f929f"
+  },
+  "owner_browser_fill": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "026c44f7872f8303083f933da50672255e3929d8011f3477f36fae1f14d18bbb"
+  },
+  "owner_browser_input": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "8dd979531a0f7d3cb70d61bcb8fe52d50ab59127ab5db441d674b548de06f865"
+  },
+  "owner_browser_login": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "c02895e21b0a1e3b97ebb6ad9c36e549bd43f425715b8858d35dc60dfdfbf94d"
+  },
+  "owner_mail_self_test": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "5f2a904b5339726fb41367524ff726238c40aba565d98fe8fced64df31dcd60d"
+  },
+  "owner_mailbox_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "cc8855fdb41558b09bc72a0283368734b837ddd5954ab7e917d2c8ccd042b42d"
+  },
+  "palindrome_check": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b18367a1da3971c080e215913615d116776de12ca0bee13e7a83ef1035d0da34"
+  },
+  "paragraph_counter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "909ed581bdfafffeac4965bfdfd5111d99896861cfccf42d49d7e0cecb5f162d"
+  },
+  "password_strength": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "2fe86e3787147080b1c5468e7b56981bded933d9c2cbe7ec1cb550a5b17edc4e"
+  },
+  "percentage_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "cea08faaecbcae0a7d9efef916bd11c00629d887b7c118488be09e315e2cb4ec"
+  },
+  "percentage_change": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "2ee645f8d6443b1fc65f23038b60f4d46ee3d63443fc5e0be2a220820dcc25e0"
+  },
+  "percentile_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "72c7f0fd2493c17fabdf0ef31c1ac869793e2d85fea2ce094a79da049378b72c"
+  },
+  "prime_checker": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b080dd3f2b5c09ac47006f56f1276af6b1739b755c96d15319602d3789edf03b"
+  },
+  "profit_margin": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "566da427e0de2eb13e128eeae45451da410cf87684ff9ff8b460f87600bfcbba"
+  },
+  "proportion_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "71319f3f3a89aed3954cf52fded9286aa57721a7718efb99a808ef3afbd0fe50"
+  },
+  "px_to_rem": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "bbb6c27fed43eb4ddf68aaed250fa535315abc121b45fbd407df0fd3e0953cad"
+  },
+  "quadratic_solver": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e0091c9375c7b6a8084d4edfd75a3d8d2bfd07e480697cdc1fd9dd275e6a5e8a"
+  },
+  "query_string_builder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9aaed4ece427b0ed00a5b879b09979f83b608807d526121a251e80acee7841f0"
+  },
+  "query_string_parser": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9ec6e3e08ce6b33d5f50a44089c55b10f5ffb27925ce6c1e7ce7506b1b8330dc"
+  },
+  "random_name": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "6e0a5cb226b0a1a78ada0a15eabb4a6f7a6b6825078430aa39872a4b41e30dc2"
+  },
+  "random_number": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "61f99b444bdf2b64a8396d34a7de3fab0df72c33804a8831e8eb58e8a1b35b5a"
+  },
+  "random_picker": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9271c099aa834e87f98276ed9e39082be45c91568771618ec6d438179375952b"
+  },
+  "ratio_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4680a11764c2e1ada2ceeb88935bfdfc6592a40af295e962c97bd78a2dc6a580"
+  },
+  "read_file": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "f1ef087e1d4c7bb97cf8968883d6bb57ab5c0fac34904d587eba0357870c3178"
+  },
+  "read_with_session": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "677e34d4dc8e931e554f53a82093124eda3e63de3570c8ba24007b4a313fc088"
+  },
+  "reading_time": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "59f88e199b77edf16607363e07f0c83fc8f0fb3aad5234e42a48959a7217d828"
+  },
+  "regex_escape": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "8d6f8be0b2e56ebbd08d38b935ad845f0ed72202e28fafbb33d269db2b8271db"
+  },
+  "registration_verify_read": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "ddf9c7265128399b3db555319d71907b26acdeb4abbf2b14c2709882a8eb11f1"
+  },
+  "remove_duplicate_lines": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "135ee19b944c34b7733db772848eb5c666a3f4b615de65e24902b44cec358f93"
+  },
+  "remove_empty_lines": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "195d27695029265f6059aafd5f0b3f8c2d6154c670bc277ae0af20b8af988cc1"
+  },
+  "remove_extra_spaces": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4316e7feaddc31003024f12e0b120d6024dc7f59fb6c1c5627a0f866b576970e"
+  },
+  "repeated_phrase_finder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "2d566bd450ccc70fc3c174877f0d5dd267705372bdeabadd421b882012eb4fd4"
+  },
+  "request_email": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "a0586d0632181de6a27b690c41cf759d0de0c186cb5bdfd95b61917e49ed8de7"
+  },
+  "research_sources": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "115e26625f3dbbd2e5d527c29d50b68e1f18a1e39866bc10d7f1ecfbc5869e57"
+  },
+  "responsive_font_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "abf4a498fac159364a9d964cd76463d7f0db2a0815e45e0dbb8e0a7a2b4e6eff"
+  },
+  "revenue_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "a7483ce4cdaed1b8e693285843d620adb40af99804a3c21b735b0887cdc7d9f1"
+  },
+  "reverse_lines": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "afbc50e859d208b600915059ba714dc9c0945db67533f94c6d2ad09292f65470"
+  },
+  "reverse_string": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ed633cc6f634847c8a4bc8eb556dd5771bbc2c3e01dd4d4088c388f113c08a15"
+  },
+  "roas_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e176c2f5b872882c440f0f671ade06fa275f675f474d648eec59e1254df8271c"
+  },
+  "roi_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "6cd0091082306136270ece8dd5bcb44f525aa1669c48239ae2feb95083d3eae1"
+  },
+  "roman_numerals": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "a43ec1f6059cce665e4320f75d8cedae0f9bec56f622f1c73d9b230dc0fb65e3"
+  },
+  "rot13": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "d3f8b869f4fa8f9a161a2d61ec29ee3d95e212d9a495556a90ac07dee9ac4550"
+  },
+  "rule_of_72": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "26166c85f493fcf51001292f2b70b984f9ea2f84016beeffcdd7c7a9bf89d21e"
+  },
+  "run_python": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "485a6d9fe50d43da9292b261c2dd6061dfd35e0f64a3968e49c19a7c3877f25e"
+  },
+  "run_shell": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f57468e7fc4d5e4b49be5b89d9c71c22149fb31a3d7b84d649186ffb9b0ca03a"
+  },
+  "salary_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "48f6c21e21f079613e16f920390c7479648a197c47a644924f88e8044ce1889e"
+  },
+  "savings_goal": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "75ff1b12f7756663ba0ad4e561a879bc2ad23a94f77afc902fcdf201864a75e8"
+  },
+  "semver_compare": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7f51d56f9721fbe36dba52006c87391e8901cb4e871b904ad2fa0e0f62f72c91"
+  },
+  "sentence_counter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b0ee3c34affc930fb201f95fa867eb2df4df1f26302a681d79bc861203f4ca25"
+  },
+  "sha1_hash": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b03aad743b5c8937ff6df415e820dac2cde45b03318c39c5ff9dba37289a3c09"
+  },
+  "sha256_hash": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "94d6f43da2c4cf447af8128b3316b65665ce1c5eaba0e45290e80c74ca131b8d"
+  },
+  "shuffle_lines": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "25009649fe9cfbe0f67fe4ee27259bbdd7ea8aee3bc5da77575b40983560f420"
+  },
+  "simple_interest": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c0fbf3f6ad2a7435c69cfc399668bcc729b99ce1c24c78e4519e86e4d5d8bf98"
+  },
+  "slugify": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "1ceed7c522399cfe02ea2d1ee2db5b819b21effc00ba9bb8a7bc2b29a907b598"
+  },
+  "small_caps_text": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f11c65e9c3632698710d839204faffb46624ff6b0b149ecfd0e5ebea76037c6e"
+  },
+  "smart_quotes": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "3406af34c6deb3680bcb40b95b4ce26940200b4909877e3448afdb9fbce008c6"
+  },
+  "sort_lines": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "344aac04e32d2cb97322136027ac5abadb60425c902968804dbf3cf18d19ea9a"
+  },
+  "spacing_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "82f3f312bfda3c6f4d3965959db569d55133fc2af7dadf4bcc6a8771a117d54f"
+  },
+  "speed_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "26ced3f89d6a6c0037778651548a32a0db0f5c958fb71c44007cd2b6443911c7"
+  },
+  "split_bill": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "54d500742b702bc8670f79231316af631d3fd22e1428ff8c53069938c395231a"
+  },
+  "sql_formatter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f3d010e38dc1e50137d6004e82c85beb255840adeef0ef05fd69cc16147df5ba"
+  },
+  "sql_in_clause": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4cea009e3d5dfd81684c1fd1e96e17cf7baaaec1e883cd0d9b8fcd8452387370"
+  },
+  "sql_insert_generator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "42056e089510d0d9e2dbe72132c61e5caf184cdf36495638e7984557710cf8eb"
+  },
+  "sql_minifier": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c765d7ec2e07c72d8ffb8947bfdb157d74c8622283689559a14b02e7b2589e3d"
+  },
+  "standard_deviation": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "11b413f8394743d6f64bb157d3f56daf546301a9f20942d75a642311bc97b2b7"
+  },
+  "statistics_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ab86798ad66a872777baa8079e3ef4ab0121d423d8b3fb0a441f8a1b3d656928"
+  },
+  "strip_html_tags": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "35baa23948531d69bd4568bcc57ac450ecd78eb67d1a32b6313624d819c93822"
+  },
+  "subtract": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b16a8c9c441cf9e1ecf2be504a772583a27774dbd66b580d1d2f50353ff1aeec"
+  },
+  "telegram_bot_admin": {
+   "side_effect": "write_external",
+   "source": "builtin",
+   "spec_sha": "7d86a4a4046c54b513a27e3b8a740fd2ef1fdc43433f62ba097592d2ff14777b"
+  },
+  "telegram_owner_chat": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "f7e3cbf8be4e401292a20162702c8011c15a47affec8fb7b6796e5c63b0c7643"
+  },
+  "telegram_owner_send": {
+   "side_effect": "message",
+   "source": "builtin",
+   "spec_sha": "6e4500fc7ad9f1319ef8d439fc38dd29e4b6b82db57ceb48cf3ac22dec295c2e"
+  },
+  "temperature_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "b1e297fae48c7914a78e3065ac4c75f9d9c90db4dc1f086f4b42830f545599c6"
+  },
+  "text_analyzer": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "60e774ced3cb437e31f4c227bdb22342c39fc04be47dd57ac80eddf7786c3dd8"
+  },
+  "text_cleaner": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "51c160167a3158ddec3de25493d3df64645285081c49f87ed9b0eae37afddbc4"
+  },
+  "text_diff": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "fa2d296438cf3685ababa02b2ac265310e0b3f6eb17ea70ac522b8bf40530ba7"
+  },
+  "text_redactor": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "db12e268825b68abd92f8c81a568a4aa26f105d1fdc6ba72cb3c5ac325ac4b0a"
+  },
+  "time_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "26c33b3c68138c82efd307a1cd7a333e7e23f8d5f47e9a5c03d1c4708d1b0fd1"
+  },
+  "timestamp_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "4516478b7eeb1aa8d22e98cb26ae4d107d2c3ef56c2665bf85e64e3ef3ffe4be"
+  },
+  "tip_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "cee07af3ec3536bab9e4553cb6fb729b118b9f1e3d47a95aeaa668ba496955cb"
+  },
+  "toolsmith": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "120f8c8ba045eadc64cf779bdd387abb7be82ce52c010b861e48af2df271474b"
+  },
+  "trim_whitespace": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c355edda6420a88e97b747128bf9987db2dffdbd385570a596ea9d8ef8354a79"
+  },
+  "truncate_text": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0f35a6e4bf93ff10495fdac34f9bcc3334d63d09c40f8af3420ee4bbc5029bb8"
+  },
+  "tsv_to_csv": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "d61a9464d32c24e978e48667d4c0e8015a65e2935f8a228624dc8c846075ccb0"
+  },
+  "unicode_inspector": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "d0a3265003412a390bca310814bb55a4f1808cfb067e3b557ae6a95a7c4219c0"
+  },
+  "unit_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7f4ac876943c3bca285c634373aeb0638ef687d886c02e0fd176bf0c5b0782f7"
+  },
+  "unit_price": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "6bf01b70995ef1a55c821008ba7c2f6b14d7e17e6a1a4fbf85ae8fca37df774b"
+  },
+  "unix_timestamp": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "ca6a4700dc4ec4a07e00f93b5ca2a4b9d3eeae2c7efaec32a068827927b03759"
+  },
+  "upside_down_text": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "94dc14e298b643e2e24fcde40109a5c66a82e5328dcafc6486725db7c0be13b5"
+  },
+  "url_cleaner": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "0d69ad8ca1f19f886210bf45e1f0a449b4fd5289eba034e30f2c38e60c17a2af"
+  },
+  "url_decode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "755e299e2e4b1bf491c0f5d3128175875bc74fbd406a7c55a028586c98da4e54"
+  },
+  "url_decoder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "86aa504331d0e05722d3a48bd466d90427f0ff838c0763db4f8a1058b0e3a18e"
+  },
+  "url_encode": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "64d656df3cb504c95fd69e2c90d6e7be722c7c816bfc543cff2b4a52d0f5f83c"
+  },
+  "url_encoder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "e92d4613ae8e93557557d9e11f04245c3084e321c1c0108aa0756a5beffe248e"
+  },
+  "url_parser": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "f871ccb7189c9dd7468ce4321a2e48e13c3dc8656f1931d41698df7de685307e"
+  },
+  "utm_builder": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "a3e7ec3f84122a420277bc3552aaae6edbaf969b51d8e540fbbb1baa9547ffa6"
+  },
+  "utm_cleaner": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "1e9c6e11ca8d5b76d71fa68764a77b83a5038b8c6337eb9e404d09c737760444"
+  },
+  "uuid_generate": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "50079f34fafee1c51fa7bbebb0d457fe521fbb5b33810219e37468c83ee93399"
+  },
+  "vat_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "d38dc6c27eaee77d0968032543e5afb2ebda34cac2b0454df8ea27b39fd3b627"
+  },
+  "viewport_calculator": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "df313c9d00194d65528ce5e8daf6c436f5d89c3b78d2e0c9dd2e17c83b48fedd"
+  },
+  "volume_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "8a0ac888c1a1a92eacf07ad9fa675b34af8dc6cbe8efed95fe281f64a4583363"
+  },
+  "web_search": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "02057b666e40b48383c742bbda23ae61b4e33f46cc9ba608f9e66912e41df332"
+  },
+  "week_number": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "290d7b3c359714b23b2bcce5d27623207f7cf388589f3c8ac5e7b374add444a9"
+  },
+  "weight_converter": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "76f1ef7210a7e38511c48c32710b0a1bb31129f878ec03a0e1bfd9df23aecb31"
+  },
+  "weighted_average": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "29cd17257bfe679af10f5e1fa4432fb70c961bb401645f627933278f3bc7cd16"
+  },
+  "whitespace_visualizer": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "c3305fed5e18addf2cc4f7201b458590f89bbda92c745fa419443fc0ca177353"
+  },
+  "word_count": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "7e819b8fa0747ca264cb8c66a541afec0ed2f15d70912803d2fe5fd24620ff60"
+  },
+  "working_days": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "9c93c22542001d56578a4d21d4363b49cc30e61c6514d9628e4f9fe33e85712d"
+  },
+  "world_bank": {
+   "side_effect": "read",
+   "source": "builtin",
+   "spec_sha": "ce4b63e590aaf879e92e525d400921a6564aa5ecd708135a4c844e22780ac870"
+  },
+  "write_file": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "5245737e2ccfcdccdbdc9f672d7e143a8f200b1e6fb7e1205624e00d48125b0c"
+  },
+  "yaml_to_json": {
+   "side_effect": "compute",
+   "source": "builtin",
+   "spec_sha": "78423535b875571eaba115620cde4809d454b51c78acaebabf901dc2c5001513"
+  }
+ },
+ "version": 2
+}

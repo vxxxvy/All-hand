@@ -11,11 +11,21 @@ from app.research import browser
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "browser_worker"))
 import safety  # noqa: E402
+from gateway_helper import admitted  # noqa: E402
 
 SECRET = "test-secret-not-real"
 SHELL = b"<html><head><script src='/app.js'></script></head><body><div id='root'></div></body></html>"
 RENDERED = ("<html><head><title>Coffee</title></head><body><h1>Cold brew coffee 250 ml</h1>"
             "<p>Price 9.50 SAR, in stock. " + "Product details and ingredients. " * 12 + "</p></body></html>")
+
+@pytest.fixture(autouse=True)
+def _net_admitted():
+    """F3 (#579): these unit tests call network leaves (fetch_raw, search providers, research sources) directly; the
+    leaves refuse outside a registry-admitted read builtin, so the test runs as that builtin (tests/gateway_helper.py).
+    The refusal itself is tested in tests/test_outbound_refusals.py."""
+    with admitted('fetch_url'):
+        yield
+
 
 
 def run(c):

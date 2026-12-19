@@ -21,6 +21,7 @@ Rules:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import functools
 import json
@@ -279,7 +280,56 @@ def _reap_logins() -> None:
         LOGINS.pop(k, None)
 
 
+# F3 (#579): opening a third-party login page in the worker is an outbound contact. It runs only inside the
+# browser_handoff builtin (an agent's hand-off) or approved_account_register (the owner-approved registration's
+# hand-off), both admitted by the registry, or the owner_browser_login builtin (the
+# owner's endpoints, through app/admin.py run_owner_effect). Anywhere else it refuses before the worker is asked.
+LOGIN_TOOL = "owner_browser_login"
+LOGIN_OPEN_TOOLS = ("browser_handoff", "approved_account_register", LOGIN_TOOL)
+
+
+def login_policy(args: dict) -> str:
+    """tool_contract.POLICIES: owner_browser_login. Sessions enabled; a URL the worker may open (http/https)."""
+    if not enabled():
+        return "not_enabled"
+    return "" if urlparse(str(args.get("start_url") or "")).scheme in ("http", "https") else "bad_url"
+
+
+async def login_effect(spec: dict) -> str:
+    """The owner_browser_login builtin (app/tools.py): opens one login context for the owner."""
+    from . import tool_contract  # noqa: PLC0415
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != LOGIN_TOOL:
+        return f"{tool_contract.ERROR_MARK}: {LOGIN_TOOL} يُشغَّل فقط عبر سجل الأدوات وعقدها. [403|gateway:not_admitted]"
+    try:
+        out = await start_login(spec["start_url"], spec.get("label") or "", spec.get("allowed_domains") or None,
+                                int(spec.get("ttl_days") or DEFAULT_TTL_DAYS), str(spec.get("actor") or "owner"))
+        facts = {"ok": True, "login": out}
+    except SessionError as e:
+        facts = {"ok": False, "error": str(e)[:80]}
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": LOGIN_TOOL, **facts}, ensure_ascii=False, sort_keys=True)
+
+
+async def open_login(start_url: str, label: str, allowed_domains, ttl_days: int, actor: str) -> dict:
+    """The owner's endpoints open a login context only through the gateway. Raises SessionError like start_login."""
+    from . import admin  # noqa: PLC0415
+    args = {"start_url": str(start_url)[:2048], "label": str(label or "")[:80],
+            "allowed_domains": [str(x)[:253] for x in (allowed_domains or [])][:20],
+            "ttl_days": max(1, min(MAX_TTL_DAYS, int(ttl_days or DEFAULT_TTL_DAYS))), "actor": (actor or "owner")[:40]}
+    res = await admin.run_owner_effect(LOGIN_TOOL, args, actor, task=LOGIN_TOOL,
+                                       chain="login:" + secrets.token_hex(8))
+    if res.get("status") != "ok":
+        code = str(res.get("code") or "")
+        raise SessionError(code.split(":", 1)[1] if code.startswith("policy:") else "gateway_refused")
+    if not res["receipt"].get("ok"):
+        raise SessionError(str(res["receipt"].get("error") or "worker_error"))
+    return res["receipt"]["login"]
+
+
 async def start_login(start_url: str, label: str, allowed_domains, ttl_days: int, actor: str) -> dict:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in LOGIN_OPEN_TOOLS:
+        raise SessionError("not_admitted")
     if not enabled():
         raise SessionError("not_enabled")
     await _check_public(start_url)
@@ -402,8 +452,30 @@ async def revoke(sid: str, actor: str) -> dict:
 
 
 # ------------------------------------------------------------------ use (read-only, approved)
+# The only builtins inside which an owner's authorized session may be used (tool_contract.GATEWAY, opened only by
+# app/tool_registry.py while it runs that builtin through tool_contract.run): an approved browser.session_read
+# (app/admin.py _gateway_run) and the verification read of an owner-reported registration (app/admin.py
+# run_registration_verify). Any other caller is refused (audited) before the session blob is opened.
+SESSION_USE_TOOLS = ("approved_session_read", "registration_verify_read")
+
+
 async def use(sid: str, url: str, *, run_id: str = "", request_id: str = "", actor: str = "") -> browser.BrowserResult:
-    """One read-only render with the session. Refusals are audited too."""
+    """One read-only render with the session, only inside one of SESSION_USE_TOOLS (see above). Refusals are
+    audited too."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in SESSION_USE_TOOLS:
+        with _LOCK:
+            d = _load()
+            _audit(d, "refused", sid, actor, reason="not_through_gateway", url=_safe_url(url), run_id=run_id,
+                   request=request_id)
+            _save(d)
+        return browser.BrowserResult(False, url, failure="session_not_through_gateway")
+    return await _render_with_session(sid, url, run_id=run_id, request_id=request_id, actor=actor)
+
+
+async def _render_with_session(sid: str, url: str, *, run_id: str = "", request_id: str = "",
+                               actor: str = "") -> browser.BrowserResult:
+    """The render itself (session policy: active, unexpired, allowed domain, final URL). Reached only from use()."""
     def refuse(why: str) -> browser.BrowserResult:
         with _LOCK:
             d = _load()
@@ -466,7 +538,10 @@ def validate_request(payload: dict) -> dict:
 
 
 async def execute_request(r: dict, actor: str) -> dict:
-    """Called by admin.requests_approve: performs exactly the stored read, stores the text encrypted for the run."""
+    """Called by admin.requests_approve: performs exactly the stored read, stores the text encrypted for the run.
+    Only inside its gateway builtin (approvals.require_gateway): called directly it refuses and reads nothing."""
+    from . import approvals
+    approvals.require_gateway("browser.session_read")
     p = r["payload"]
     res = await use(p["session_id"], p["url"], run_id=r.get("run_id") or "", request_id=r["id"], actor=actor)
     if not res.ok:
@@ -580,7 +655,7 @@ async def api_list(request: Request, x_admin_code: str | None = Header(None)):
 @_http
 async def api_login_start(body: LoginIn, request: Request, x_admin_code: str | None = Header(None)):
     actor = _admin(request, x_admin_code)
-    return await start_login(body.start_url, body.label, body.allowed_domains, body.ttl_days, actor)
+    return await open_login(body.start_url, body.label, body.allowed_domains, body.ttl_days, actor)
 
 
 @router.get("/api/admin/browser-sessions/login/{lid}/frame")
@@ -597,8 +672,8 @@ async def api_login_frame(lid: str, request: Request, x_admin_code: str | None =
 @router.post("/api/admin/browser-sessions/login/{lid}/input")
 @_http
 async def api_login_input(lid: str, body: InputIn, request: Request, x_admin_code: str | None = Header(None)):
-    _admin(request, x_admin_code)
-    return await login_input(lid, body.events)
+    actor = _admin(request, x_admin_code)
+    return await owner_input("login", lid, body.events, actor)
 
 
 @router.post("/api/admin/browser-sessions/login/{lid}/save")
@@ -937,7 +1012,7 @@ async def wait_handoff(op_id: str, timeout_s: float) -> dict:
             return expire_handoff(op_id)
         if time.monotonic() >= end:
             return ops.public(op)
-        await __import__("asyncio").sleep(HANDOFF_POLL_S)
+        await asyncio.sleep(HANDOFF_POLL_S)
 
 
 def handoff_wait_s() -> float:
@@ -1022,8 +1097,8 @@ async def api_handoff_frame(request: Request, x_admin_code: str | None = Header(
 @_http
 async def api_handoff_input(body: HandoffInputIn, request: Request, x_admin_code: str | None = Header(None),
                             x_handoff_token: str | None = Header(None)):
-    _, op = _handoff_auth(request, x_admin_code, x_handoff_token)
-    return await login_input(op["data"]["login_id"], body.events)
+    actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
+    return await owner_input("handoff", op["data"]["login_id"], body.events, actor, op_id=op["id"])
 
 
 @router.post("/api/handoff/fill-otp")
@@ -1031,24 +1106,11 @@ async def api_handoff_input(body: HandoffInputIn, request: Request, x_admin_code
 async def api_handoff_fill_otp(body: HandoffFillIn, request: Request, x_admin_code: str | None = Header(None),
                                x_handoff_token: str | None = Header(None)):
     """The owner asks AGOS to type the code of a challenge bound to this hand-off. The code goes from its sealed
-    copy to the worker only, once; it is not returned or logged."""
-    from . import mail_otp  # noqa: PLC0415
+    copy to the worker only, once, inside the owner_browser_fill builtin; it is not returned, logged or receipted."""
     actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
-    ch = _ops().get(body.challenge_id)
-    if not ch or ch["kind"] != "otp" or ch["data"].get("parent") != op["id"]:
-        raise SessionError("handoff_not_found")
-    try:
-        code = mail_otp.consume(body.challenge_id, "server:browser_handoff")
-    except mail_otp.OtpError as e:
-        raise HTTPException(409, str(e)) from e
-    events = [{"t": "text", "text": code}] + ([{"t": "key", "key": "Enter"}] if body.enter else [])
-    try:
-        r = await login_input(op["data"]["login_id"], events)
-    finally:
-        del code, events
-    _ops().receipt(op["id"], "handoff.otp_typed", r["failed"] == 0, facts={"challenge": body.challenge_id,
-                                                                          "by": actor[:24]})
-    return {"typed": r["failed"] == 0}
+    r = await owner_fill({"source": "handoff_otp", "login_id": op["data"]["login_id"], "op_id": op["id"],
+                          "challenge_id": body.challenge_id, "enter": bool(body.enter)}, actor)
+    return {"typed": r["ok"]}
 
 
 class HandoffOtpIn(BaseModel):
@@ -1077,20 +1139,11 @@ async def api_handoff_otp(body: HandoffOtpIn, request: Request, x_admin_code: st
 async def api_handoff_fill_password(request: Request, x_admin_code: str | None = Header(None),
                                     x_handoff_token: str | None = Header(None)):
     """Signup hand-offs: type the password AGOS generated for this registration (vault only) into the field the
-    owner focused. The value is never returned to the page, the agent or a log."""
-    from . import accounts  # noqa: PLC0415
+    owner focused, inside the owner_browser_fill builtin. The value is never returned to the page, the agent or a log."""
     actor, op = _handoff_auth(request, x_admin_code, x_handoff_token)
-    try:
-        value = accounts.registration_password(op["id"], actor)
-    except accounts.AccountError as e:
-        raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
-    events = [{"t": "text", "text": value[i:i + 500]} for i in range(0, len(value), 500)]
-    try:
-        r = await login_input(op["data"]["login_id"], events)
-    finally:
-        del value, events
-    _ops().receipt(op["id"], "handoff.password_typed", r["failed"] == 0, facts={"by": actor[:24]})
-    return {"typed": r["failed"] == 0}
+    r = await owner_fill({"source": "registration_password", "login_id": op["data"]["login_id"], "op_id": op["id"],
+                          "enter": False}, actor)
+    return {"typed": r["ok"]}
 
 
 @router.post("/api/handoff/done")
@@ -1158,3 +1211,235 @@ async def handoff_page():
         "cache-control": "no-store", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
         "content-security-policy": "default-src 'self'; img-src 'self' blob:; script-src 'unsafe-inline'; "
                                    "style-src 'unsafe-inline'; frame-ancestors 'none'"})
+
+
+# ------------------------------------------------------------------ the owner's input, through the gateway (F3)
+# Every value typed into a live login / hand-off context is a side effect on a third-party page. It runs only as a
+# registered owner-action builtin (owner_browser_input: the owner's own clicks and keys; owner_browser_fill: a saved
+# value AGOS types for him), through app/admin.py run_owner_effect: the registry (tier; forbidden = nothing typed),
+# tool_contract.run (schema, the policy below, limit, usage line, timeout), the builtin, a receipt that never holds a
+# value (REDACTED), the receipt's verification by the gateway, and an audit line.
+# The values never enter the contract: the owner's events wait in memory under a one-time nonce (stage_input, at most
+# STAGE_TTL_S, taken by the builtin and dropped by the endpoint whatever happened); a filled value is read from the
+# vault / the sealed code inside the builtin and deleted after the worker has it. Only the event COUNT is an input.
+REDACTED = "[redacted]"
+STAGE_TTL_S = 60
+_STAGED: dict[str, dict] = {}
+_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,60}$")
+INPUT_TOOL, FILL_TOOL = "owner_browser_input", "owner_browser_fill"
+
+
+def _code(e) -> str:
+    c = str(e)
+    return c if _CODE_RE.match(c) else "input_failed"
+
+
+def stage_input(lid: str, events: list) -> str:
+    now = time.time()
+    for k in [k for k, v in _STAGED.items() if v["exp"] < now]:
+        _STAGED.pop(k, None)
+    nonce = secrets.token_hex(16)
+    _STAGED[nonce] = {"login_id": lid, "events": list(events or []), "exp": now + STAGE_TTL_S}
+    return nonce
+
+
+def discard_input(nonce: str) -> None:
+    _STAGED.pop(nonce, None)
+
+
+def _handoff_policy(op_id, lid) -> str:
+    op = _ops().get(op_id) if isinstance(op_id, str) and op_id else None
+    if not op or op.get("kind") != "handoff":
+        return "handoff_not_found"
+    if op["status"] not in HANDOFF_LIVE:
+        return "handoff_closed"
+    if float(op["data"].get("expires") or 0) <= time.time():
+        return "handoff_expired"
+    if op["data"].get("login_id") != lid:
+        return "login_mismatch"
+    return ""
+
+
+def _login_policy(lid) -> tuple[str, dict | None]:
+    try:
+        L = _live(lid)
+    except SessionError:
+        return "login_not_found", None
+    if L.get("handoff"):  # a hand-off's context takes input only through its own link (token) route
+        return "login_is_handoff", None
+    return "", L
+
+
+def input_policy(args: dict) -> str:
+    """tool_contract.POLICIES: owner_browser_input. The staged events are this call's (same login, same count); the
+    target context is live and is the one named (a plain login, or the hand-off's own login)."""
+    st = _STAGED.get(str(args.get("stage") or ""))
+    lid = args.get("login_id")
+    if not st or st["exp"] < time.time():
+        return "stage_missing"
+    if st["login_id"] != lid or len(st["events"]) != args.get("events"):
+        return "stage_mismatch"
+    if not all(isinstance(e, dict) for e in st["events"]):
+        return "bad_events"
+    if args.get("target") == "handoff":
+        return _handoff_policy(args.get("op_id"), lid)
+    return _login_policy(lid)[0]
+
+
+def fill_policy(args: dict) -> str:
+    """tool_contract.POLICIES: owner_browser_fill. A saved value goes only into the context it belongs to: an
+    account's value into a plain login of that account's own site; a signup password / a mail code only into the
+    live hand-off of its registration / challenge."""
+    from . import accounts  # noqa: PLC0415
+    src, lid = args.get("source"), args.get("login_id")
+    if src in ("account_identifier", "account_secret"):
+        if src == "account_secret" and not isinstance(args.get("secret_n"), int):
+            return "secret_required"
+        try:
+            a = accounts.get(str(args.get("account_id") or ""))
+        except accounts.AccountError:
+            return "account_not_found"
+        why, L = _login_policy(lid)
+        if why:
+            return why
+        site = (a.get("site") or "").lower()
+        if not site or (site not in L["allowed"] and (domains.registrable(site) or "") not in L["allowed"]):
+            return "login_site_mismatch"
+        return ""
+    why = _handoff_policy(args.get("op_id"), lid)
+    if why:
+        return why
+    if src == "registration_password":
+        ops = _ops()
+        if not next(iter(ops.find("registration", status=("awaiting_owner",), handoff_op=args["op_id"])), None):
+            return "registration_not_found"
+        return ""
+    if src == "handoff_otp":
+        ch = _ops().get(str(args.get("challenge_id") or ""))
+        if not ch or ch.get("kind") != "otp" or ch["data"].get("parent") != args["op_id"]:
+            return "handoff_not_found"
+        return ""
+    return "bad_source"
+
+
+def _receipt(tool: str, ok: bool, **facts) -> str:
+    from .admin import OWNER_EFFECT_SCHEMA  # noqa: PLC0415
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": tool, "ok": ok, "value": REDACTED, **facts},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def _fail(http: int, ns: str, code: str, msg: str = "") -> str:
+    from . import tool_contract  # noqa: PLC0415
+    return f"{tool_contract.ERROR_MARK}: {msg or 'لم يُكتب شيء.'} [{http}|{ns}:{code}]"
+
+
+async def input_effect(spec: dict) -> str:
+    """The owner_browser_input builtin (app/tools.py), reached only through the registry and the contract: relays
+    the staged events of this call to the live context. Returns the receipt (no value) or an error text."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != INPUT_TOOL:
+        return _fail(403, "gateway", "not_admitted", "إدخال المالك يُشغَّل فقط عبر سجل الأدوات وعقدها. لم يُكتب شيء.")
+    lid = str(spec.get("login_id") or "")
+    st = _STAGED.pop(str(spec.get("stage") or ""), None)
+    if not st or st["login_id"] != lid or st["exp"] < time.time():
+        return _fail(409, "session", "stage_missing")
+    events = st.pop("events")
+    try:
+        r = await login_input(lid, events)
+    except SessionError as e:
+        return _fail(400, "session", _code(e))
+    finally:
+        del events
+    return _receipt(INPUT_TOOL, r["failed"] == 0, target=spec.get("target"), login=lid[:11],
+                    op_id=spec.get("op_id") or "", events=int(spec.get("events") or 0), done=r["done"],
+                    failed=r["failed"])
+
+
+async def fill_effect(spec: dict) -> str:
+    """The owner_browser_fill builtin (app/tools.py), reached only through the registry and the contract: reads the
+    saved value here, types it, forgets it. Returns the receipt (no value) or an error text (no value)."""
+    from . import accounts, mail_otp, tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != FILL_TOOL:
+        return _fail(403, "gateway", "not_admitted", "الكتابة تُشغَّل فقط عبر سجل الأدوات وعقدها. لم يُكتب شيء.")
+    src, lid, actor = spec.get("source"), str(spec.get("login_id") or ""), str(spec.get("actor") or "owner")
+    aid, op_id = str(spec.get("account_id") or ""), str(spec.get("op_id") or "")
+    value = ""
+    try:
+        if src == "account_identifier":
+            value = accounts.get(aid)["identifier"] or ""
+            if not value:
+                return _fail(400, "account", "no_identifier", "لا يوجد بريد أو اسم مستخدم محفوظ لهذا الحساب.")
+            accounts.log(aid, "login_typed", "البريد / اسم المستخدم", actor=actor)
+        elif src == "account_secret":
+            value = accounts.secret_value(aid, int(spec.get("secret_n")), "login_typed", actor)
+        elif src == "registration_password":
+            value = accounts.registration_password(op_id, actor)
+        elif src == "handoff_otp":
+            value = mail_otp.consume(str(spec.get("challenge_id") or ""), "server:browser_handoff")
+        else:
+            return _fail(400, "gateway", "bad_source")
+    except accounts.AccountError as e:
+        c = _code(e)
+        http = 409 if src == "registration_password" else (404 if c in ("not_found", "secret_not_found") else 400)
+        return _fail(http, "account", c)
+    except mail_otp.OtpError as e:
+        return _fail(409, "otp", _code(e))
+    except vault.VaultError as e:
+        return _fail(503, "vault", _code(e))
+    events = [{"t": "text", "text": value[i:i + 500]} for i in range(0, len(value), 500)]
+    if spec.get("enter"):
+        events.append({"t": "key", "key": "Enter"})
+    try:
+        r = await login_input(lid, events)
+    except SessionError as e:
+        r = None
+        err = _code(e)
+    finally:
+        del value, events
+    if r is None:
+        return _fail(400, "session", err)
+    ok = r["failed"] == 0
+    if src == "handoff_otp":
+        _ops().receipt(op_id, "handoff.otp_typed", ok, facts={"challenge": spec.get("challenge_id"), "by": actor[:24]})
+    elif src == "registration_password":
+        _ops().receipt(op_id, "handoff.password_typed", ok, facts={"by": actor[:24]})
+    return _receipt(FILL_TOOL, ok, source=src, login=lid[:11], op_id=op_id, account_id=aid, done=r["done"],
+                    failed=r["failed"])
+
+
+def _effect_result(res: dict) -> dict:
+    """The verified receipt, or the refusal as the endpoints answered before (SessionError codes keep their status)."""
+    if res.get("status") == "ok":
+        return res["receipt"]
+    ns, _, code = (res.get("code") or "gateway:error").partition(":")
+    if ns in ("session", "policy") and code in ERR_AR or code in ("login_not_found", "handoff_not_found",
+                                                                   "handoff_closed", "handoff_expired"):
+        raise SessionError(code)
+    if ns == "otp":
+        raise HTTPException(409, code)
+    if ns == "account":
+        from . import accounts  # noqa: PLC0415
+        raise HTTPException(int(res.get("http") or 400), accounts.ERR_AR.get(code, code))
+    raise HTTPException(int(res.get("http") or 502), (res.get("error") or code)[:300])
+
+
+async def owner_input(target: str, lid: str, events: list, actor: str, op_id: str | None = None) -> dict:
+    from . import admin  # noqa: PLC0415
+    nonce = stage_input(lid, events)
+    args = {"target": target, "login_id": lid, "stage": nonce, "events": len(events or []), "actor": actor[:40]}
+    if op_id:
+        args["op_id"] = op_id
+    try:
+        res = await admin.run_owner_effect(INPUT_TOOL, args, actor, task=INPUT_TOOL, chain=op_id or lid)
+    finally:
+        discard_input(nonce)
+    r = _effect_result(res)
+    return {"done": int(r.get("done") or 0), "failed": int(r.get("failed") or 0)}
+
+
+async def owner_fill(args: dict, actor: str) -> dict:
+    from . import admin  # noqa: PLC0415
+    args = {k: v for k, v in {**args, "actor": actor[:40]}.items() if v is not None}
+    res = await admin.run_owner_effect(FILL_TOOL, args, actor, task=FILL_TOOL,
+                                       chain=args.get("op_id") or args.get("login_id") or "")
+    return _effect_result(res)

@@ -72,6 +72,30 @@ removed, or which fields changed) is written to the tool audit log (`contract_ad
 A test fails if a builtin has no contract, if any manifest entry misses one of the required fields, or if a
 non-idempotent tool is retried.
 
+## Permanent registration: the tool manifest (review 573-H1)
+
+A tool exists only if `app/tool_manifest.json` lists it with the exact `spec_sha` it runs with
+(`tool_registry.spec_sha`, which hashes name, schema, description, source, server, remote name, side effect and
+its floor, default tier, roles, native approval and arg, and for an MCP tool the server's identity: `endpoint`).
+
+- **What it is.** The manifest is a versioned file in the repository (`{"schema": "agos-tool-manifest-v1", "version": N, "tools": {...}}`) and ships in the image. It changes only through a pull request, reviewed by the Code Owner.
+- **What runtime sources can do.** An MCP refresh (`mcp_client.registered_tools`) or a toolsmith promotion (`toolsmith.registered_tools`) can only propose a tool.
+- **Where the check runs.** `tool_registry._live_tools`, `get`, `all_tools` and `freeze` admit a spec only when the manifest lists it as it is. Every path goes through `get`: an agent call (`call`), a data call (`call_data`), an approved call (`execute_approved`) and a run's frozen tool set.
+- **Refusal reasons.** A tool is refused as:
+  - `unlisted`: the manifest does not name it.
+  - `spec_changed`: the manifest names it, but its definition or source has changed since review.
+  - `manifest_missing` / `manifest_malformed`: the manifest is absent or broken. Nothing is admitted, builtins included (fail closed).
+- **Audit and owner view.** Each refusal is audited once per definition (`tool_not_in_manifest`). The agent gets a message that names the manifest, and no approval is filed. `tool_registry.unlisted()` and `python scripts/tool_manifest.py --unlisted` list the refused tools with their current `spec_sha`, so they can be added in a PR.
+- **Builtins.** Builtins are listed too. `python scripts/tool_manifest.py --check` (also run by `tests/test_tool_manifest.py`) fails when a builtin's definition differs from its entry. Changing a builtin therefore requires `--write-builtins` (which bumps the version) in the same PR.
+- **Owner overrides.** An owner override (tier, roles) applies only to a registered tool. It cannot admit an unlisted one.
+- **Generated tools.** A generated tool's hashed spec carries the full sha256 of its approved code (review 573-L1), so a manifest entry pins the exact code. Execution also re-checks that sha (`toolsmith.execute`).
+- **Server identity (review 573-H2).** An MCP tool's spec carries `endpoint = mcp_client.server_identity(server)`: a sha256 of the transport and the normalized URL (scheme and host lowercased, default port dropped, path and query kept) or of the stdio command and its environment. Removing server `mail` and adding it again with the same name and tools at another URL (or another command) changes every `mcp:mail.*` spec_sha, so the manifest entry no longer matches (`spec_changed`) and every grant or pending approval bound to the old sha is refused. Header values (credentials, kept in the vault) are not part of it, so rotating a token needs no PR. Only the digest is hashed in; the URL itself is never written into the manifest. Builtins and generated tools have no endpoint, and their sha is unchanged.
+- **Entry consistency (review 573-L3).** An entry whose `source` does not fit its name (`mcp:<server>.x` needs `mcp:<server>`, `gen:x` needs `generated`, anything else `builtin`) makes the manifest `manifest_malformed`: nothing is admitted.
+- **Limitation (573-L2).** The hash pins WHERE a server is and what it declares, not how it behaves. A server at the same URL that keeps the same declaration but behaves differently, or whose host now resolves to another machine, is not detected (no TLS fingerprint or `server_info` pinning).
+- **Deployment.** An existing deployment with MCP servers or promoted tools will see them refused until a reviewed PR lists them. This is intended: tools are permanent and reviewed, not added on demand.
+- **Inventory before deploying (review 573-B1).** Run `python scripts/tool_manifest.py --inventory` on the deployed instance first. It is read-only and prints its MCP servers without secrets: header names only, the URL without its query (`?<redacted>`), a stdio command without its arguments and env values, plus the `endpoint` digest the spec pins, every MCP and generated tool with its current `spec_sha` and whether it is listed, and every pending `tool.call` approval. Copy the entries the owner wants to keep into a PR (`--unlisted` prints them in manifest form).
+- **Pending approvals at deploy.** A pending `tool.call` request is not migrated. When the owner approves it after the deploy, `execute_approved` refuses it and runs nothing: `tool_gone` if its tool is not listed, and `spec_changed` if the request has no `spec_sha` or a different one. MCP requests filed before this change always carry the old sha, because the endpoint is new. The agent or the owner has to file it again after the tool is listed. The inventory shows these requests (`has_spec_sha`, `spec_matches`, `tool_listed`).
+
 ## Owner overrides
 
 Stored in `tool_policy.json` next to the vault (`AGOS_TOOLS_DIR`, default `dirname(AGOS_VAULT_PATH)` = `/data/vault`),

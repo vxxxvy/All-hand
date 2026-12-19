@@ -147,8 +147,9 @@ def test_owner_approves_then_completes_signup_in_session(env):
     assert any("اكتمل تسجيل الحساب" in n["text"] and pw not in n["text"] for n in notes)
     # approving the same request again does nothing (claimed once); executing again creates nothing new
     assert _approve(c, req_id).status_code in (400, 409)
-    again = run(accounts.execute_registration({"payload": {"op_id": op["id"]}}, "admin:x"))
-    assert again["already"] is True and len(accounts.listing()) == 1
+    with pytest.raises(approvals.ApprovalError, match="not_through_gateway"):  # no direct path (F3)
+        run(accounts.execute_registration({"payload": {"op_id": op["id"]}}, "admin:x"))
+    assert len(accounts.listing()) == 1
     # persistent: a new process (new connection) sees the same state
     operations.reset()
     assert operations.get(op["id"])["status"] == "active"

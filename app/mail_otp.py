@@ -152,7 +152,7 @@ async def check(challenge_id: str) -> dict:
         return operations.public(_expire(op, "parent_not_active"))
     d = op["data"]
     try:
-        found = await (_gmail_find(d) if d["source"] == "gmail" else asyncio.to_thread(_imap_find, d))
+        found = await _find_via_gateway(op["id"], int(d.get("checks") or 0))
     except OtpError as e:
         operations.receipt(op["id"], "otp.check", False, facts={"error": str(e)})
         raise
@@ -239,6 +239,38 @@ def _gmail_text(payload: dict) -> str:
     return "\n".join(out)
 
 
+# F3 (#579 review B1): the mailbox is read only inside the owner_mailbox_read builtin (app/admin.py mailbox_effect,
+# method otp_find), reached through app/admin.py run_owner_effect: registry tier, contract schema + POLICY
+# (admin.mailbox_policy: a waiting challenge), usage line, receipt. _gmail_find (through admin._http) and
+# _imap_connect both refuse outside it.
+READ_TOOL = "owner_mailbox_read"
+
+
+async def _find_via_gateway(challenge_id: str, checks: int) -> list[tuple[str, str]]:
+    from . import admin  # noqa: PLC0415
+    res = await admin.run_owner_effect(READ_TOOL, {"method": "otp_find", "challenge_id": challenge_id,
+                                                   "actor": "server:mail_otp"}, "server:mail_otp",
+                                       task="mail_otp", chain=f"otp:{challenge_id}:{checks}")
+    if res.get("status") != "ok":
+        raise OtpError("mailbox_refused")
+    rec = res["receipt"]
+    if not rec["ok"]:
+        raise OtpError(str(rec.get("error") or "mailbox_refused")[:80])
+    return admin.take_otp_found(str(rec.get("handle") or ""), challenge_id)
+
+
+async def find_candidates(challenge_id: str) -> list[tuple[str, str]]:
+    """The read of the owner_mailbox_read builtin: candidate (message id, code) pairs for one waiting challenge."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != READ_TOOL:
+        raise OtpError("not_admitted")
+    op = operations.get(challenge_id)
+    if not op or op["kind"] != "otp" or op["status"] != "waiting":
+        raise OtpError("not_found")
+    d = op["data"]
+    return await (_gmail_find(d) if d["source"] == "gmail" else asyncio.to_thread(_imap_find, d))
+
+
 async def _gmail_find(d: dict) -> list[tuple[str, str]]:
     from . import admin  # noqa: PLC0415  the one Google client (OAuth + PKCE, refresh token in the vault)
     try:
@@ -283,6 +315,9 @@ def tls_context() -> ssl.SSLContext:
 
 
 def _imap_connect():
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != READ_TOOL:
+        raise OtpError("not_admitted")  # before any connection
     host = os.environ.get("IMAP_HOST", "")
     port = int(os.environ.get("IMAP_PORT", "993"))
     if port == 143:

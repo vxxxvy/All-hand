@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from .llm import LLM, OPENROUTER_BASE, FREE_BASE, FREE_MODEL, LLMConfig, LLMError, ModelPaused, hold_for, hold_key
+from .llm import LLM, OPENROUTER_BASE, FREE_BASE, FREE_MODEL, LLMConfig, LLMError, ModelPaused, hold_for, hold_key, model_destination
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GROQ_BASE = "https://api.groq.com/openai/v1"
@@ -78,7 +78,7 @@ async def free_openrouter_models(limit: int = 2) -> list[str]:
         try:
             kw = {"transport": TRANSPORT} if TRANSPORT else {}
             async with httpx.AsyncClient(timeout=15, **kw) as c:
-                r = await c.get(MODELS_URL)
+                r = await c.get(model_destination(MODELS_URL))
             rows = r.json().get("data") or [] if r.status_code == 200 else []
             free = []
             for m in rows:
@@ -89,7 +89,7 @@ async def free_openrouter_models(limit: int = 2) -> list[str]:
             if free:
                 rank = lambda i: next((n for n, pre in enumerate(PREFER) if i.startswith(pre)), len(PREFER))  # noqa: E731
                 _MODELS.update(at=now, free=sorted(free, key=rank))
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        except (httpx.HTTPError, LLMError, ValueError, KeyError, TypeError):  # LLMError: model_egress refusal
             pass
     return list(_MODELS["free"] or FALLBACK_FREE)[:limit]
 

@@ -46,6 +46,8 @@ import time
 
 import httpx
 
+from . import egress
+
 from . import store as sb
 
 GUARDED = ("message", "money", "write_external")
@@ -404,7 +406,7 @@ class PostgrestLedger:
                 "Prefer": prefer}
 
     async def _req(self, method: str, params: dict | None = None, json_body=None, prefer: str = "return=representation"):
-        async with httpx.AsyncClient(timeout=10) as c:
+        async with egress.infra_client(timeout=10) as c:
             r = await c.request(method, f"{sb.URL}/rest/v1/run_effects", params=params, json=json_body,
                                 headers=self._h(prefer))
         if r.status_code >= 300:
@@ -413,7 +415,7 @@ class PostgrestLedger:
 
     async def probe(self) -> tuple[bool, str]:
         try:
-            async with httpx.AsyncClient(timeout=10) as c:
+            async with egress.infra_client(timeout=10) as c:
                 r = await c.get(f"{sb.URL}/rest/v1/run_effects", params={"select": "key", "limit": "1"},
                                 headers=self._h())
         except httpx.HTTPError as e:
@@ -443,7 +445,7 @@ class PostgrestLedger:
 
     async def begin(self, p: dict) -> dict:
         """public.run_effects_begin (migration 006): one transaction under an advisory lock on (chain, task, tool)."""
-        async with httpx.AsyncClient(timeout=30) as c:
+        async with egress.infra_client(timeout=30) as c:
             r = await c.post(f"{sb.URL}/rest/v1/rpc/run_effects_begin", json={"p": p}, headers=self._h())
         if r.status_code >= 300:
             raise LedgerUnavailable(f"run_effects_begin: {r.status_code} {r.text[:200]}")
@@ -635,7 +637,7 @@ async def key_inventory() -> dict:
             return await _PG._req("GET", params, prefer=prefer)
 
         async def fingerprint():
-            async with httpx.AsyncClient(timeout=key_authority.fp_timeout()) as c:
+            async with egress.infra_client(timeout=key_authority.fp_timeout()) as c:
                 return await c.get(f"{sb.URL}/rest/v1/rpc/agos_scan_fingerprint", headers=_PG._h(),
                                    params={"p_table": "run_effects"})
         try:

@@ -83,6 +83,7 @@ def test_stored_running_run_without_heartbeat_reads_as_interrupted(monkeypatch):
     async def load(run_id):
         return {"id": run_id, "goal": "g", "status": "running", "owner": OA, "created_at": 1.0, "heartbeat_at": 1.0}
     monkeypatch.setattr(store, "load", load)
+    monkeypatch.setattr(store, "load_checked", load)  # the API reads through load_checked (F4: unreadable != missing)
     got = TestClient(main.app).get("/api/runs/abcdefabcdef", headers=A).json()
     assert got["status"] == "interrupted" and "heartbeat_at" not in got and "owner" not in got
 
@@ -111,7 +112,9 @@ async def test_failed_final_save_is_explicit():
         return True
     await Orchestrator(r, FakeLLM(), persist=persist).execute()
     assert calls.count(True) == 3  # retried
-    assert r.status == "done" and r.saved is False and r.events[-1]["saved"] is False
+    # F4: a run whose final state was not stored is not done (fail closed), and says so
+    assert r.status == "partial" and r.saved is False and r.events[-1]["saved"] is False
+    assert r.verdict["persisted"] is False
     assert r.full()["saved"] is False
 
 

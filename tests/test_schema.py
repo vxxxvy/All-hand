@@ -12,7 +12,7 @@ def _columns(table: str) -> set[str]:
 
 def test_runs_columns_cover_store_save():
     src = (Path(__file__).resolve().parents[1] / "app" / "store.py").read_text()
-    row = re.search(r"row = \{(.*?)\}", src, re.S).group(1)
+    row = re.search(r"def _row\(.*?\n    return \{(.*?)\}\n", src, re.S).group(1)  # the columns every save writes
     keys = set(re.findall(r'"(\w+)":', row))
     assert keys and keys <= _columns("runs")
 

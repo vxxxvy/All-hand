@@ -7,6 +7,16 @@ import pytest
 
 from app import agents, tools
 from app.research import evidence, extract, registry, specialized
+from gateway_helper import admitted  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _net_admitted():
+    """F3 (#579): these unit tests call network leaves (fetch_raw, search providers, research sources) directly; the
+    leaves refuse outside a registry-admitted read builtin, so the test runs as that builtin (tests/gateway_helper.py).
+    The refusal itself is tested in tests/test_outbound_refusals.py."""
+    with admitted('research_sources'):
+        yield
+
 
 
 def run(c):

@@ -200,7 +200,25 @@ def redirect_uri() -> str:
     return os.environ.get("AGOS_PUBLIC_URL", "http://localhost:8000").rstrip("/") + "/api/oauth/google/callback"
 
 
+# F3 (#579 review B1/B2/H2): the one Google client. It is built only inside a registered builtin that the registry
+# admitted (tool_contract.GATEWAY): the owner's mail tools, the account connect / disconnect, the mailbox reads.
+# Anywhere else it refuses before any connection exists (tests/test_outbound_inventory.py proves each caller).
+GOOGLE_ACCOUNT_TOOL, MAILBOX_TOOL = "google_account_admin", "owner_mailbox_read"
+GOOGLE_GATEWAY_TOOLS = ("owner_mail_self_test", "approved_mail_send", "monitor_alert_mail", GOOGLE_ACCOUNT_TOOL,
+                        MAILBOX_TOOL)
+
+
+class OutsideGateway(HTTPException):
+    """A Google call was asked for outside an admitted builtin: nothing was sent."""
+
+    def __init__(self):
+        super().__init__(403, "اتصال Google خارج سجل الأدوات وعقدها مرفوض؛ لم يُرسل شيء. [403|gateway:not_admitted]")
+
+
 def _http(timeout: float = 20) -> httpx.AsyncClient:
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in GOOGLE_GATEWAY_TOOLS:
+        raise OutsideGateway()
     return httpx.AsyncClient(timeout=timeout, transport=GOOGLE_TRANSPORT)
 
 
@@ -239,17 +257,92 @@ async def google_callback(state: str = "", code: str = "", error: str = ""):
         return RedirectResponse("/?google=bad_state#settings", status_code=303)
     if error or not code:
         return RedirectResponse(f"/?google={'denied' if error == 'access_denied' else 'error'}#settings", status_code=303)
+    # the code and the PKCE verifier never become contract inputs: staged here under a one-time handle that only the
+    # google_account_admin builtin consumes (the usage line, the receipt and the audit never see them)
+    h = pysecrets.token_hex(16)
+    _EXCHANGES[h] = {"code": code, "verifier": st["verifier"], "at": time.time()}
+    try:
+        res = await run_owner_effect(GOOGLE_ACCOUNT_TOOL, {"method": "exchange", "handle": h, "actor": "owner"},
+                                     "owner", task=GOOGLE_ACCOUNT_TOOL, chain="exchange:" + h)
+    finally:
+        _EXCHANGES.pop(h, None)
+    outcome = (res.get("receipt") or {}).get("outcome") if res.get("status") == "ok" else None
+    if outcome not in ("connected", "exchange_failed", "no_refresh_token"):
+        outcome = "error"
+    return RedirectResponse(f"/?google={outcome}#settings", status_code=303)
+
+
+_EXCHANGES: dict[str, dict] = {}
+_OTP_FOUND: dict[str, dict] = {}  # one-time handle -> OTP candidates found by owner_mailbox_read (never in a receipt)
+
+
+def take_otp_found(handle: str, challenge_id: str) -> list[tuple[str, str]]:
+    """Once, for the challenge it was read for, within 60 s; anything else gets nothing."""
+    for k in [k for k, v in _OTP_FOUND.items() if time.time() - v["at"] > 60]:
+        _OTP_FOUND.pop(k, None)
+    ex = _OTP_FOUND.pop(handle or "", None)
+    if not ex or ex["challenge"] != challenge_id:
+        return []
+    return [(str(a), str(b)) for a, b in ex["found"]]
+
+
+def google_account_policy(args: dict) -> str:
+    """tool_contract.POLICIES: google_account_admin. A configured OAuth client; an exchange only of a staged handle."""
+    if args.get("method") == "exchange":
+        ex = _EXCHANGES.get(args.get("handle") or "")
+        if not ex or time.time() - ex["at"] > STATE_TTL:
+            return "no_staged_exchange"
+        if not _client_configured():
+            return "not_configured"
+    return ""
+
+
+def _service_receipt(tool: str, ok: bool, **facts) -> str:
+    return json.dumps({"schema": OWNER_EFFECT_SCHEMA, "tool": tool, "ok": ok, **facts}, ensure_ascii=False,
+                      sort_keys=True, default=str)
+
+
+def _not_admitted(tool: str) -> str:
+    from . import tool_contract  # noqa: PLC0415
+    return (f"{tool_contract.ERROR_MARK}: {tool} يُشغَّل فقط عبر سجل الأدوات وعقدها؛ لم يُرسل شيء. "
+            "[403|gateway:not_admitted]")
+
+
+async def google_account_effect(spec: dict) -> str:
+    """The google_account_admin builtin (app/tools.py): the code exchange + userinfo of a connect, or the revoke of a
+    disconnect. Every destination is fixed here (TOKEN_URL, USERINFO_URL, REVOKE_URL); no token is in the receipt."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != GOOGLE_ACCOUNT_TOOL:
+        return _not_admitted(GOOGLE_ACCOUNT_TOOL)
+    if spec.get("method") == "revoke":
+        actor = str(spec.get("actor") or "owner")[:40]
+        refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "revoke at google")
+        revoked = False
+        if refresh:
+            async with _http() as c:
+                r = await c.post(REVOKE_URL, data={"token": refresh})
+            revoked = r.status_code == 200
+        del refresh
+        vault.delete("GOOGLE_REFRESH_TOKEN", actor)
+        vault.delete("GOOGLE_ACCOUNT", actor)
+        _TOKEN.clear()
+        return _service_receipt(GOOGLE_ACCOUNT_TOOL, True, method="revoke", revoked=revoked)
+    ex = _EXCHANGES.pop(str(spec.get("handle") or ""), None)
+    if not ex:
+        return _service_receipt(GOOGLE_ACCOUNT_TOOL, False, method="exchange", outcome="error")
     cid, sec = _client()
     async with _http() as c:
-        r = await c.post(TOKEN_URL, data={"code": code, "client_id": cid, "client_secret": sec,
+        r = await c.post(TOKEN_URL, data={"code": ex["code"], "client_id": cid, "client_secret": sec,
                                           "redirect_uri": redirect_uri(), "grant_type": "authorization_code",
-                                          "code_verifier": st["verifier"]})
+                                          "code_verifier": ex["verifier"]})
+        del ex
         if r.status_code != 200:
-            return RedirectResponse("/?google=exchange_failed#settings", status_code=303)
+            return _service_receipt(GOOGLE_ACCOUNT_TOOL, False, method="exchange", outcome="exchange_failed",
+                                    http=r.status_code)
         tok = r.json()
         refresh = tok.get("refresh_token")
         if not refresh:
-            return RedirectResponse("/?google=no_refresh_token#settings", status_code=303)
+            return _service_receipt(GOOGLE_ACCOUNT_TOOL, False, method="exchange", outcome="no_refresh_token")
         u = await c.get(USERINFO_URL, headers={"authorization": f"Bearer {tok.get('access_token', '')}"})
     email = u.json().get("email", "") if u.status_code == 200 else ""
     vault.put("GOOGLE_REFRESH_TOKEN", refresh, "oauth")
@@ -257,7 +350,8 @@ async def google_callback(state: str = "", code: str = "", error: str = ""):
                                             "connected_at": int(time.time())}), "oauth")
     _TOKEN.clear()
     _TOKEN.update(access=tok.get("access_token", ""), exp=time.time() + int(tok.get("expires_in", 0)) - 60)
-    return RedirectResponse("/?google=connected#settings", status_code=303)
+    return _service_receipt(GOOGLE_ACCOUNT_TOOL, True, method="exchange", outcome="connected",
+                            email_known=bool(email))
 
 
 async def access_token() -> str:
@@ -281,16 +375,11 @@ async def access_token() -> str:
 @router.post("/api/admin/google/disconnect")
 async def google_disconnect(request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
-    refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "revoke at google")
-    revoked = False
-    if refresh:
-        async with _http() as c:
-            r = await c.post(REVOKE_URL, data={"token": refresh})
-        revoked = r.status_code == 200
-    vault.delete("GOOGLE_REFRESH_TOKEN", actor)
-    vault.delete("GOOGLE_ACCOUNT", actor)
-    _TOKEN.clear()
-    return {"ok": True, "revoked_at_google": revoked}
+    res = await run_owner_effect(GOOGLE_ACCOUNT_TOOL, {"method": "revoke", "actor": actor[:40]}, actor,
+                                 task=GOOGLE_ACCOUNT_TOOL, chain="revoke:" + pysecrets.token_hex(8))
+    if res["status"] != "ok":
+        raise HTTPException(res.get("http") or 502, res.get("error") or "gateway")
+    return {"ok": True, "revoked_at_google": res["receipt"].get("revoked") is True}
 
 
 # ------------------------------------------------------------------ AGOS Mail (Gmail API)
@@ -303,7 +392,73 @@ def _hdr(msg: dict, name: str) -> str:
 
 @router.get("/api/admin/mail/inbox")
 async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_code: str | None = Header(None)):
-    require_admin(request, x_admin_code)
+    actor = require_admin(request, x_admin_code)
+    res = await run_owner_effect(MAILBOX_TOOL, {"method": "inbox", "limit": max(1, min(int(limit), 25)), "q": q[:200],
+                                                "actor": actor[:40]}, actor, task=MAILBOX_TOOL,
+                                 chain="inbox:" + pysecrets.token_hex(8))
+    if res["status"] != "ok":
+        raise HTTPException(res.get("http") or 502, res.get("error") or "gateway")
+    rec = res["receipt"]
+    if not rec["ok"]:
+        raise HTTPException(int(rec.get("http") or 502), str(rec.get("error") or "Gmail")[:200])
+    return {"messages": rec.get("messages") or []}
+
+
+def mailbox_policy(args: dict) -> str:
+    """tool_contract.POLICIES: owner_mailbox_read. The mailbox exists; a lookup only of an in_doubt mail.send request;
+    an OTP read only of a waiting challenge (the query and the senders come from the stored challenge)."""
+    m = args.get("method")
+    if m == "otp_find":
+        from . import operations  # noqa: PLC0415
+        op = operations.get(args.get("challenge_id") or "")
+        return "" if op and op.get("kind") == "otp" and op.get("status") == "waiting" else "challenge_not_waiting"
+    if not vault.exists("GOOGLE_REFRESH_TOKEN"):
+        return "not_connected"
+    if m == "sent_lookup":
+        r = approvals.get(args.get("request_id") or "")
+        return "" if r and r.get("kind") == "mail.send" and r.get("status") == "in_doubt" else "not_reconcilable"
+    return ""
+
+
+async def mailbox_effect(spec: dict) -> str:
+    """The owner_mailbox_read builtin (app/tools.py). Reads only; never sends."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() != MAILBOX_TOOL:
+        return _not_admitted(MAILBOX_TOOL)
+    m = spec.get("method")
+    if m == "otp_find":
+        from . import mail_otp  # noqa: PLC0415
+        try:
+            found = await mail_otp.find_candidates(str(spec.get("challenge_id") or ""))
+        except mail_otp.OtpError as e:
+            return _service_receipt(MAILBOX_TOOL, False, method=m, error=str(e)[:80])
+        # The codes never enter the receipt (it is returned, audited and redacted like any tool output): they stay
+        # in this process under a one-time handle that mail_otp._find_via_gateway takes, bound to the challenge.
+        h = pysecrets.token_urlsafe(18)
+        _OTP_FOUND[h] = {"challenge": str(spec.get("challenge_id") or ""), "found": list(found), "at": time.time()}
+        return _service_receipt(MAILBOX_TOOL, True, method=m, handle=h, count=len(found),
+                                messages=[hashlib.sha256(a.encode()).hexdigest()[:16] for a, _ in found])
+    if m == "sent_lookup":
+        rid = str(spec.get("request_id") or "")
+        r = approvals.get(rid) or {}
+        p = r.get("payload") or {}
+        acct = google_account("reconcile mail")
+        try:
+            tok = await access_token()
+            found = await resolve_unclear_send(request_message_id(rid), sender=acct.get("email", ""), to=p.get("to", ""),
+                                               token=tok, unclear="reconcile")
+        except Exception as e:  # noqa: BLE001 - nothing proves it either way
+            why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconcile error: {type(e).__name__}"
+            return _service_receipt(MAILBOX_TOOL, False, method=m, why=why)
+        return _service_receipt(MAILBOX_TOOL, True, method=m, found=found)
+    try:
+        return _service_receipt(MAILBOX_TOOL, True, method="inbox",
+                                messages=await _inbox(int(spec.get("limit") or 10), str(spec.get("q") or "")))
+    except HTTPException as e:
+        return _service_receipt(MAILBOX_TOOL, False, method="inbox", http=e.status_code, error=str(e.detail)[:200])
+
+
+async def _inbox(limit: int, q: str) -> list[dict]:
     tok = await access_token()
     h = {"authorization": f"Bearer {tok}"}
     async with _http() as c:
@@ -319,7 +474,7 @@ async def mail_inbox(request: Request, limit: int = 10, q: str = "", x_admin_cod
                 out.append({"id": j["id"], "from": _hdr(j, "From"), "subject": _hdr(j, "Subject"),
                             "date": _hdr(j, "Date"), "snippet": j.get("snippet", "")[:200],
                             "unread": "UNREAD" in j.get("labelIds", [])})
-    return {"messages": out}
+    return out
 
 
 class GmailSendError(HTTPException):
@@ -854,6 +1009,110 @@ async def send_monitor_alert(alert_id: str, subject: str, body: str) -> dict:
     return {"status": "in_doubt", "effect_key": k, "error": (text or status or "?")[:300]}
 
 
+# ------------------------------------------------------------------ owner input and owner channel (F3)
+# The owner's own input into a live browser context (app/browser_sessions.py login / hand-off input and fills,
+# app/accounts.py api_fill) and every Telegram Bot API call (app/telegram.py) run only as registered owner-action
+# builtins (tool_registry.OWNER_EFFECT_TOOLS), here: the owner's tier re-checked by the registry (forbidden = nothing
+# runs), tool_contract.run (schema, the tool's security POLICY, per-run limit, durable usage line, timeout), the
+# builtin, and its receipt (JSON, schema agos-owner-effect-v1) verified below; plus one audit line per call.
+# No ledger slot (effects.CHAIN is cleared): each call is a distinct owner act (a keystroke batch, one outbox row
+# whose own durable state already makes it at most once), never a replay of an earlier one.
+OWNER_EFFECT_SCHEMA = "agos-owner-effect-v1"
+OWNER_EFFECTS = ("owner_browser_input", "owner_browser_fill", "telegram_owner_send", "telegram_owner_chat",
+                 "telegram_bot_admin", GOOGLE_ACCOUNT_TOOL, MAILBOX_TOOL, "credential_probe_read", "mcp_server_admin",
+                 "owner_browser_login")
+_EFFECT_CODE = re.compile(r"\[(\d{3})\|([a-z][a-z0-9_]{0,30}):([a-z][a-z0-9_]{0,60})\]")
+
+
+async def run_owner_effect(tool: str, args: dict, actor: str, *, task: str, chain: str) -> dict:
+    """One owner act through the registry gateway. Never raises. Returns {"status", "receipt"} on a verified receipt
+    (status ok), else {"status": refused|invalid_input|limit|error|timeout|exception, "error", "http", "code"}:
+    refused / invalid_input / limit = the contract (schema, policy, limit) never ran the builtin, nothing was done."""
+    from . import effects, receipts, tool_contract, tool_registry
+    actor = (actor or "owner")[:40]
+    spec = tool_registry.get(tool) if tool in OWNER_EFFECTS and tool in tool_registry.OWNER_EFFECT_TOOLS else None
+    eff = tool_registry.effective(spec) if spec else None
+    run_id = f"{task}:" + hashlib.sha256(f"agos-owner-effect-v1|{tool}|{chain}".encode()).hexdigest()[:32]
+    if eff is None or eff.tier == "forbidden":
+        tool_registry.audit(task, tool, actor, "forbidden", run_id=run_id)
+        return {"status": "refused", "error": "forbidden by the owner", "http": 403, "code": "gateway:forbidden"}
+    toks = (effects.CHAIN.set(""), receipts.TASK.set(task), approvals.RUN_ID.set(run_id),
+            tool_contract.LAST_STATUS.set(""))
+    try:
+        text = await tool_registry.run_owner_action(eff, args)
+        status = tool_contract.LAST_STATUS.get()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001  the type only: an exception text may carry a value
+        text, status = type(e).__name__, "exception"
+    finally:
+        for var, t in zip((effects.CHAIN, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS), toks):
+            var.reset(t)
+    tool_registry.audit(task, tool, actor, status or "error", run_id=run_id)
+    if status == "ok":
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if isinstance(rec, dict) and rec.get("schema") == OWNER_EFFECT_SCHEMA and rec.get("tool") == tool \
+                and isinstance(rec.get("ok"), bool):
+            return {"status": "ok", "receipt": rec}
+        return {"status": "error", "error": "not this tool's receipt", "http": 502, "code": "gateway:bad_receipt"}
+    m = _EFFECT_CODE.search(text or "")
+    if m:
+        return {"status": status or "error", "error": (text or "")[:300], "http": int(m.group(1)),
+                "code": f"{m.group(2)}:{m.group(3)}"}
+    http = {"refused": 403, "invalid_input": 400, "limit": 429, "timeout": 504}.get(status, 502)
+    return {"status": status or "error", "error": (text or status or "?")[:300], "http": http,
+            "code": f"gateway:{status or 'error'}"}
+
+
+# ------------------------------------------------------------------ registration verification read (F3)
+# accounts.verify_registration (owner's API click or the operations sweep) needs one read-only render of the
+# service's identity endpoint with the registration's captured browser session. That read runs only as the builtin
+# registration_verify_read: classified `read` (risk high: the owner's authorized session), the owner's tier/policy
+# re-checked by the registry (forbidden = nothing is read), tool_contract.run (schema, per-run limit, timeout, usage
+# line), the session's own policy in browser_sessions.use (active, unexpired, allowed domain, final URL), and a receipt
+# (operations receipt registration.verify + the usage line + this audit line). No other path reaches the session.
+REGISTRATION_VERIFY_TOOL = "registration_verify_read"
+REGISTRATION_VERIFY_TASK = "registration_verify"
+
+
+async def run_registration_verify(op_id: str, actor: str) -> dict:
+    """One verification read of registration `op_id` through the registry gateway. Never raises.
+    Returns {"status": ok|refused|invalid_input|limit|error|timeout|exception, "receipt"|"error"}:
+    ok = the builtin ran and returned its receipt (op_id, ok, why, facts); refused/invalid_input/limit = the
+    contract never ran it (nothing was read); anything else = the read-only render failed (nothing outside changed)."""
+    from . import receipts, tool_contract, tool_registry
+    spec = tool_registry.get(REGISTRATION_VERIFY_TOOL)
+    eff = tool_registry.effective(spec) if spec else None
+    chain = "registration-verify:" + hashlib.sha256(f"agos-registration-verify-v1|{op_id}".encode()).hexdigest()[:40]
+    if eff is None or eff.tier == "forbidden":
+        tool_registry.audit("registration_verify", REGISTRATION_VERIFY_TOOL, actor[:40], "forbidden", run_id=chain)
+        return {"status": "refused", "error": "forbidden by the owner"}
+    toks = (receipts.TASK.set(REGISTRATION_VERIFY_TASK), approvals.RUN_ID.set(chain + ":" + pysecrets.token_hex(8)),
+            tool_contract.LAST_STATUS.set(""))
+    try:
+        text = await tool_registry.run_owner_action(eff, {"op_id": op_id, "actor": (actor or "agos")[:40]})
+        status = tool_contract.LAST_STATUS.get()
+    except Exception as e:  # noqa: BLE001 - a read-only render: whatever failed, nothing outside AGOS changed
+        text, status = type(e).__name__, "exception"
+    finally:
+        for var, t in zip((receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS), toks):
+            var.reset(t)
+    tool_registry.audit("registration_verify", REGISTRATION_VERIFY_TOOL, actor[:40], status or "error", run_id=chain)
+    if status == "ok":
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if (isinstance(rec, dict) and rec.get("schema") == "agos-registration-verify-v1"
+                and rec.get("op_id") == op_id and isinstance(rec.get("ok"), bool)):
+            return {"status": "ok", "receipt": rec}
+        return {"status": "error", "error": (text or "not this registration's receipt")[:300]}
+    return {"status": status or "error", "error": (text or status or "?")[:300]}
+
+
 # ------------------------------------------------------------------ AGOS Requests (owner approvals)
 def _appr(fn, *a):
     try:
@@ -921,6 +1180,11 @@ EXEC_LEASE_MARGIN = 60.0
 def exec_budget(r: dict) -> float:
     """Seconds a claimed request may execute. tool.call: its contract's whole run (every attempt, the backoffs, and a
     margin) so the contract's own timeout (which records the ledger slot first) always fires before this one."""
+    if r.get("kind") in approvals.GATEWAY_TOOLS:  # the builtin's contract timeout (recorded in the ledger) fires first
+        from . import tool_contract, tool_registry
+        spec = tool_registry.get(approvals.GATEWAY_TOOLS[r["kind"]])
+        if spec is not None:
+            return float(tool_contract.contract_of(spec).timeout_s) + 30.0
     if r.get("kind") == "tool.call":
         from . import tool_contract, tool_registry
         spec = tool_registry.get(r["payload"].get("tool", ""))
@@ -985,10 +1249,11 @@ IN_DOUBT_ACTION_AR = ("لا يُعرف إن كان الإجراء قد نُفّ�
 
 
 async def _run_kind(r: dict, actor: str) -> dict:
+    """Every executing kind runs through the tool registry, its contract and the effects ledger; none has a direct
+    path: tool.call → tool_registry.execute_approved; the kinds of approvals.GATEWAY_TOOLS → _gateway_run (their
+    owner-action builtin through tool_registry.run_owner_action). mail.send never reaches here (_execute_mail_request,
+    approved_mail_send)."""
     kind = r["kind"]
-    if kind == "browser.session_read":  # one read-only render with the owner's authorized session
-        from . import browser_sessions
-        return await browser_sessions.execute_request(r, actor)
     if kind == "tool.call":  # the stored arguments, once (claim() is the once), through the contract and ledger
         from . import tool_registry
         ok, out = await tool_registry.execute_approved(r)
@@ -996,31 +1261,152 @@ async def _run_kind(r: dict, actor: str) -> dict:
             return out
         extra = {k: out[k] for k in ("tool", "status", "effect_key") if out.get(k)}
         raise _Outcome(out.get("error") or "تعذّر التنفيذ.", out.get("outcome") == "in_doubt", **extra)
-    if kind == "account.register":  # owner-assisted signup: account record + hand-off, never auto-filled
-        from . import accounts
-        try:
-            return await accounts.execute_registration(r, actor)
-        except accounts.RegistrationInDoubt as e:  # the operation is in_doubt too: the same story in both records
-            raise _Outcome(accounts.ERR_AR.get(str(e), str(e)), True, unclear_answer=str(e),
-                           op_id=(r.get("payload") or {}).get("op_id", "")) from None
-        except accounts.AccountError as e:
-            raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
-    if kind == "tool.promote":  # sha256 re-checked; any change cancels the approval
-        from . import toolsmith
-        try:
-            return toolsmith.promote(r, actor)
-        except toolsmith.ToolsmithError as e:
-            raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
-                                if str(e) == "hash_mismatch" else str(e)) from e
-    if kind == "whatsapp.send":
-        from . import whatsapp
-        try:
-            return await whatsapp.execute(r)
-        except whatsapp.WhatsAppUnclear as e:  # it may have been sent: never "failed", never resent
-            raise _Outcome(str(e), True, unclear_answer=str(e)[:200], sent="unknown") from None
-        except whatsapp.WhatsAppError as e:
-            raise _Outcome(whatsapp.ERR_AR.get(str(e), str(e)), False, sent=False) from None
+    if kind in approvals.GATEWAY_TOOLS:
+        return await _gateway_run(r, actor)
     raise HTTPException(400, "نوع طلب غير مدعوم.")  # pragma: no cover - KINDS is closed
+
+
+# ------------------------------------------------------------------ the approved-request gateway
+# browser.session_read, account.register, tool.promote and whatsapp.send: each executes only as its owner-action
+# builtin (approvals.GATEWAY_TOOLS) through tool_registry.run_owner_action → tool_contract.run (schema, per-run
+# limit, durable usage line, timeout) → the effects ledger under gateway_effect_key(request id, kind). A guarded
+# builtin (message / write_external) records its intent before acting: a request restored and approved again, or a
+# retry after a stop, is replayed from the ledger (done) or held for the owner (started / unknown), never repeated.
+GATEWAY_TASK = "approved_request"
+# The detail of the outcome of one gateway execution (the contract reduces an exception to a generic text).
+GATEWAY_OUTCOME: contextvars.ContextVar[dict | None] = contextvars.ContextVar("agos_gateway_outcome", default=None)
+
+
+def gateway_chain(req_id: str, kind: str) -> str:
+    """The effects-ledger chain of an approved request: from its kind and id only (never the attempt)."""
+    return "approved-request:" + hashlib.sha256(f"agos-approved-request-v1|{kind}|{req_id}".encode()).hexdigest()[:40]
+
+
+def gateway_effect_key(req_id: str, kind: str) -> str:
+    from . import effects
+    return effects.key(gateway_chain(req_id, kind), GATEWAY_TASK, approvals.GATEWAY_TOOLS[kind], 1)
+
+
+async def _gateway_run(r: dict, actor: str) -> dict:
+    """One claimed, executing request of a GATEWAY_TOOLS kind, through its builtin. Raises like the executors did:
+    HTTPException (a definite refusal: failed), _Outcome (failed or in_doubt with its detail)."""
+    from . import effects, receipts, tool_contract, tool_registry
+    req_id, kind = r["id"], r["kind"]
+    tool = approvals.GATEWAY_TOOLS[kind]
+    spec = tool_registry.get(tool)
+    eff = tool_registry.effective(spec) if spec else None
+    if eff is None or eff.tier == "forbidden":  # decided before anything ran
+        raise HTTPException(409, f"أداة تنفيذ هذا الطلب ({tool}) محظورة بقرار المالك؛ لم يُنفَّذ شيء.")
+    chain, k = gateway_chain(req_id, kind), gateway_effect_key(req_id, kind)
+    box: dict = {"actor": actor}
+    toks = (effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(GATEWAY_TASK),
+            approvals.RUN_ID.set(chain), tool_contract.LAST_STATUS.set(""), GATEWAY_OUTCOME.set(box))
+    try:
+        text = await tool_registry.run_owner_action(eff, {"request_id": req_id,
+                                                          "payload_sha": approvals.args_sha(r.get("payload"))})
+        status = tool_contract.LAST_STATUS.get()
+    finally:
+        for var, t in zip((effects.CHAIN, effects.SLOTS, receipts.TASK, approvals.RUN_ID, tool_contract.LAST_STATUS,
+                           GATEWAY_OUTCOME), toks):
+            var.reset(t)
+    tool_registry.audit("approved_request", tool, actor, status or "error", run_id=chain)
+    guarded = eff.side_effect in effects.GUARDED
+    if status in ("ok", "replayed"):
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict) or rec.get("request_id") != req_id or rec.get("kind") != kind:
+            raise _Outcome("the recorded receipt is not this request's", True, effect_key=k, status=status)
+        out = rec.get("result") if isinstance(rec.get("result"), dict) else {"result": rec.get("result")}
+        return {**out, "effect_key": k, **({"replayed": True} if status == "replayed" else {})}
+    if status in ("refused", "invalid_input", "limit"):  # the contract never ran the builtin: nothing was done
+        raise _Outcome(text[:300], False, 503 if status == "refused" else 502, status=status, executed=False)
+    exc = box.get("raise")
+    if status == "error" and isinstance(exc, (HTTPException, _Outcome)):  # the executor's own answer
+        if isinstance(exc, _Outcome) and exc.unknown:
+            exc.extra.setdefault("effect_key", k)
+        raise exc
+    # timeout, in_doubt, held, replay_conflict or an unexpected error: whatever the executor did is not known
+    if guarded or approvals.crash_effect(r) == "possible":
+        raise _Outcome(f"ledger: {status or 'error'}", True, effect_key=k, status=status or "error",
+                       unclear_answer=status or "error")
+    raise _Outcome(f"{status or 'error'} (read-only: nothing outside AGOS changed)", False, status=status or "error",
+                   external_effect=False)
+
+
+async def _exec_session_read(r: dict, actor: str) -> dict:  # one read-only render with the owner's session
+    from . import browser_sessions
+    return await browser_sessions.execute_request(r, actor)
+
+
+async def _exec_account_register(r: dict, actor: str) -> dict:  # account record + hand-off, never auto-filled
+    from . import accounts
+    try:
+        return await accounts.execute_registration(r, actor)
+    except accounts.RegistrationInDoubt as e:  # the operation is in_doubt too: the same story in both records
+        raise _Outcome(accounts.ERR_AR.get(str(e), str(e)), True, unclear_answer=str(e),
+                       op_id=(r.get("payload") or {}).get("op_id", "")) from None
+    except accounts.AccountError as e:
+        raise HTTPException(409, accounts.ERR_AR.get(str(e), str(e))) from e
+
+
+async def _exec_tool_promote(r: dict, actor: str) -> dict:  # sha256 re-checked; any change cancels the approval
+    from . import toolsmith
+    try:
+        return toolsmith.promote(r, actor)
+    except toolsmith.ToolsmithError as e:
+        raise HTTPException(409, "تغيّر محتوى الأداة بعد طلب الموافقة؛ أُلغيت الموافقة وأُعيدت مسودة."
+                            if str(e) == "hash_mismatch" else str(e)) from e
+
+
+async def _exec_whatsapp_send(r: dict, actor: str) -> dict:
+    from . import whatsapp
+    try:
+        return await whatsapp.execute(r)
+    except whatsapp.WhatsAppUnclear as e:  # it may have been sent: never "failed", never resent
+        raise _Outcome(str(e), True, unclear_answer=str(e)[:200], sent="unknown") from None
+    except whatsapp.WhatsAppError as e:
+        raise _Outcome(whatsapp.ERR_AR.get(str(e), str(e)), False, sent=False) from None
+
+
+_GATEWAY_EXEC = {"browser.session_read": _exec_session_read, "account.register": _exec_account_register,
+                 "tool.promote": _exec_tool_promote, "whatsapp.send": _exec_whatsapp_send}
+
+
+async def approved_request_effect(kind: str, spec: dict) -> str:
+    """The builtins of approvals.GATEWAY_TOOLS (app/tools.py): reached only from _gateway_run, through tool_registry
+    and tool_contract.run, i.e. after the effects ledger recorded the intent of a guarded kind. Runs the STORED
+    payload of the executing request `spec.request_id` once (its executor checks approvals.require_gateway) and
+    returns a receipt (JSON). An error text: evidence that nothing was done (wrong request/state/hash, a definite
+    refusal). Raises (contract: unknown → in_doubt) when the executor's effect is unknown."""
+    from . import effects
+    box = GATEWAY_OUTCOME.get()
+    box = box if box is not None else {}
+    req_id, want = str(spec.get("request_id") or ""), str(spec.get("payload_sha") or "")
+
+    def failed(err: str) -> str:
+        return f"خطأ: {err} لم يُنفَّذ شيء."
+    r = approvals.get(req_id)
+    if not r or r.get("kind") != kind or r.get("status") != "executing" or kind not in _GATEWAY_EXEC:
+        box["raise"] = HTTPException(409, "الطلب ليس قيد التنفيذ؛ لم يُنفَّذ شيء.")
+        return failed("الطلب ليس قيد التنفيذ.")
+    if approvals.args_sha(r.get("payload")) != want:
+        box["raise"] = HTTPException(409, "محتوى الطلب تغيّر بعد الموافقة؛ لم يُنفَّذ شيء.")
+        return failed("محتوى الطلب تغيّر بعد الموافقة.")
+    try:
+        out = await _GATEWAY_EXEC[kind](r, box.get("actor") or r.get("decided_by") or "owner")
+    except HTTPException as e:  # the executor's definite refusal (checked before it acted)
+        box["raise"] = e
+        return failed(str(e.detail)[:300])
+    except _Outcome as o:
+        box["raise"] = o
+        if o.unknown:  # the contract records the ledger slot as unknown: never repeated
+            raise
+        return failed(o.why[:300])
+    act = effects.ACTIVE.get() or ("", "")
+    return json.dumps({"schema": "agos-approved-request-v1", "request_id": req_id, "kind": kind, "effect_key": act[0],
+                       "result": out}, ensure_ascii=False, sort_keys=True, default=str)
 
 
 def request_message_id(req_id: str) -> str:
@@ -1229,13 +1615,16 @@ async def reconcile_request(req_id: str, actor: str) -> dict:
     if not acct.get("email"):
         raise HTTPException(409, "حساب Google غير مربوط.")
     p, mid, k = r["payload"], request_message_id(req_id), mail_request_effect_key(req_id)
-    try:
-        tok = await access_token()
-        found = await resolve_unclear_send(mid, sender=acct["email"], to=p["to"], token=tok, unclear="reconcile")
-    except Exception as e:  # noqa: BLE001 - nothing proves it either way: stays in_doubt
-        why = str(e)[:300] if isinstance(e, MailOutcomeUnknown) else f"reconcile error: {type(e).__name__}"
+    # the Gmail lookup is a read through the gateway (owner_mailbox_read): recipient, sender and Message-ID are
+    # taken from the stored request inside the builtin, never from this caller
+    res = await run_owner_effect(MAILBOX_TOOL, {"method": "sent_lookup", "request_id": req_id, "actor": actor[:40]},
+                                 actor, task="mail_reconcile", chain=f"reconcile:{req_id}:{pysecrets.token_hex(4)}")
+    got = res.get("receipt") if res.get("status") == "ok" else None
+    if not got or not got.get("ok") or not isinstance(got.get("found"), dict):
+        why = (got or {}).get("why") or f"reconcile error: {res.get('code') or 'gateway'}"
         tool_registry_audit("mail_reconcile", actor, "in_doubt")
-        raise HTTPException(409, {"code": "in_doubt", "why": why}) from e
+        raise HTTPException(409, {"code": "in_doubt", "why": str(why)[:300]})
+    found = got["found"]
     rec = {"schema": "agos-mail-request-v2", "request_id": req_id, "effect_key": k, "to": p["to"],
            "message_id_header": mid, **found, "state": "confirmed", "verification": "confirmed",
            "reconciled_by": actor[:20], "confirmed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

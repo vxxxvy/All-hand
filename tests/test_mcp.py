@@ -15,11 +15,14 @@ from fastapi.testclient import TestClient
 
 pytest.importorskip("mcp")
 
+from gateway_helper import run_as  # noqa: E402
 from app import admin, agents, approvals, mcp_client, sandbox, tool_registry as reg, tools, vault  # noqa: E402
 from app.main import app  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sandbox_worker"))
 import mcp_stdio  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("manifest_lists_external_tools")  # see tests/conftest.py
 
 CODE = "test-admin-code-0123456789"
 H = {"x-admin-code": CODE}
@@ -255,8 +258,11 @@ def test_stdio_never_runs_in_the_app_process(env, monkeypatch):
     with TestClient(app) as c:
         r = _add(c, name="local", transport="stdio", command=[sys.executable, SERVER, "stdio"])
     assert r.status_code == 409 and "المعزولة" in r.json()["detail"]
-    with pytest.raises(mcp_client.McpError, match="stdio_needs_sandbox"):
-        run(mcp_client._stdio_ops({"name": "x", "transport": "stdio", "command": ["python3"]}, [{"method": "tools/list"}]))
+    cfg = {"name": "x", "transport": "stdio", "command": ["python3"]}
+    with pytest.raises(mcp_client.McpError, match="not_admitted"):  # outside mcp_server_admin: refused first
+        run(mcp_client._stdio_ops(cfg, [{"method": "tools/list"}]))
+    with pytest.raises(mcp_client.McpError, match="stdio_needs_sandbox"):  # admitted, still never in this process
+        run_as(mcp_client.ADMIN_TOOL, mcp_client._stdio_ops(cfg, [{"method": "tools/list"}]))
     assert spawned == []
 
 
@@ -376,4 +382,4 @@ def test_unsupported_protocol_and_oversized_answers(env, monkeypatch):
         return httpx.Response(200, content=b"x" * (mcp_client.MAX_RESPONSE + 10), headers={"content-type": "application/json"})
     monkeypatch.setattr(mcp_client, "HTTP_TRANSPORT", httpx.MockTransport(big))
     with pytest.raises(mcp_client.McpError, match="response_too_large"):
-        run(mcp_client.refresh("old", "owner"))
+        run(mcp_client.refresh_via_gateway("old", "owner"))

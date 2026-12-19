@@ -12,6 +12,25 @@ from app import agents, quality, tools
 from app.agents import ROLES, run_agent
 from app.llm import Usage, extract_json
 from app.orchestrator import Orchestrator, Run, research_stats
+import pytest  # noqa: E402
+from gateway_helper import admitted  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _net_admitted():
+    """F3 (#579): these unit tests call network leaves (fetch_raw, search providers, research sources) directly; the
+    leaves refuse outside a registry-admitted read builtin, so the test runs as that builtin (tests/gateway_helper.py).
+    The refusal itself is tested in tests/test_outbound_refusals.py."""
+    with admitted('web_search'):
+        yield
+
+
+
+@pytest.fixture(autouse=True)
+def _model_hosts(monkeypatch):
+    """The fictitious model hosts these tests talk to (through mock transports) are on the owner's server-side list,
+    exactly as a real extra provider would be (app/llm.py model_destination)."""
+    monkeypatch.setenv("MODEL_EGRESS_HOSTS", "x")
+
 
 
 class _Resp:
