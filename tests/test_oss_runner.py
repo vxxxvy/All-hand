@@ -26,6 +26,11 @@ class Fake:
         self.rc = rc or {}
         self.verify = verify if verify is not None else {"matches": True, "gaps": []}
 
+    reaped = None
+
+    def reap(self, unit):
+        self.reaped = (self.reaped or []) + [unit]
+
     def execute(self, argv, timeout):
         step = argv[argv.index("-S") + 2]
         self.calls.append({"argv": argv, "timeout": timeout, "step": step, "proxy_open": self.proxy_open})
@@ -44,13 +49,14 @@ class Fake:
             self.proxy_open = False
 
 
-def make(tmp_path, ready=False, egress="netns-proxy", fake=None):
+def make(tmp_path, ready=False, egress="netns-proxy", fake=None, cgroup=False):
     key = Ed25519PrivateKey.generate()
     ctl = oc.Controller(key, clock=lambda: NOW)
     w = oc.Worker(key.public_key(), egress=egress, ledger=Ledger("r"), clock=lambda: NOW, ready=lambda: ready,
                   nonces=SqliteNonceStore(tmp_path / "nonces.db", clock=lambda: NOW))
     fake = fake or Fake()
-    r = orun.Runner(w, tmp_path / "state", execute=fake.execute, proxy=fake.proxy, chown=False)
+    r = orun.Runner(w, tmp_path / "state", execute=fake.execute, proxy=fake.proxy, chown=False, cgroup=cgroup,
+                    reap=fake.reap)
     return ctl, r, fake
 
 
@@ -82,7 +88,7 @@ def test_every_command_is_wrapped_by_namespace_rlimits_and_unprivileged_identity
     r.run(issue(ctl))
     for c in f.calls:
         a = c["argv"]
-        assert a[:4] == ["ip", "netns", "exec", orun.NS]
+        assert a[:4] == ["ip", "netns", "exec", orun.NS]  # no cgroup on this host: nothing in front
         assert "--as=%d" % (2048 * 1024 * 1024) in a and "--nproc=256" in a and "--core=0" in a
         assert "--fsize=%d" % (4096 * 1024 * 1024) in a
         i = a.index("setpriv")
@@ -207,3 +213,42 @@ def test_mirror_policy_with_proxy_routes_git_through_it_and_leaves_vetting_to_it
 def test_mirror_cli_accepts_only_a_numeric_proxy_address(capsys):
     from app import oss_mirror as om
     assert om.main(["mirror", "https://github.com/x/y.git", "b", "--proxy", "http://evil.example:3128"]) == 2
+
+
+def test_with_cgroups_every_step_has_its_own_scope_and_is_reaped(tmp_path):
+    ctl, r, f = make(tmp_path, cgroup=True)
+    r.run(issue(ctl))
+    for c, step in zip(f.calls, ("mirror", "verify")):
+        a = c["argv"]
+        assert a[:5] == ["systemd-run", "--scope", "--quiet", "--collect", f"--unit=agos-oss-t1-{step}"]
+        props = [a[i + 1] for i, x in enumerate(a) if x == "-p"]
+        assert props == ["CPUQuota=200%", "MemoryMax=2048M", "MemorySwapMax=0", "TasksMax=256"]
+        assert a[a.index("--") + 1:a.index("--") + 5] == ["ip", "netns", "exec", orun.NS]
+    assert f.reaped == ["agos-oss-t1-mirror", "agos-oss-t1-verify"]
+    start = next(x for x in r.ledger.all() if x["tool"] == "oss_runner.start")
+    assert "cpus" in start["facts"]["enforced"] and start["facts"]["not_enforced"] == []
+
+
+def test_without_cgroups_the_receipt_says_cpus_is_not_enforced(tmp_path):
+    ctl, r, f = make(tmp_path, cgroup=False)
+    r.run(issue(ctl))
+    start = next(x for x in r.ledger.all() if x["tool"] == "oss_runner.start")
+    assert start["facts"]["not_enforced"] == ["cpus"] and start["facts"]["cgroup"] is None
+
+
+def test_the_scope_is_reaped_even_when_the_step_fails(tmp_path):
+    ctl, r, f = make(tmp_path, cgroup=True, fake=Fake(rc={"mirror": 1}))
+    with pytest.raises(orun.RunFailed):
+        r.run(issue(ctl))
+    assert f.reaped == ["agos-oss-t1-mirror"]
+
+
+def test_unit_names_are_checked():
+    with pytest.raises(orun.RunFailed):
+        orun.cgroup_prefix(LIM, "agos-oss-x;rm -rf /")
+
+
+def test_cli_refuses_without_cgroups_unless_told(tmp_path, monkeypatch):
+    monkeypatch.setattr(orun, "netns_present", lambda ns=orun.NS: True)
+    monkeypatch.setattr(orun, "cgroup_available", lambda: False)
+    assert orun.main([str(tmp_path / "e.json"), "--controller-pub", "x", "--state", str(tmp_path)]) == 3

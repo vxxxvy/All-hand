@@ -9,7 +9,9 @@ never trusted, so it never runs on the controller and never runs with the runner
                 no DNS, nftables drop by default, only the proxy port is reachable) as uid/gid 65534 with no
                 capabilities, an empty bounding set, no_new_privs, a clean environment, and kernel rlimits taken
                 from the task (address space, processes, file size, open files, CPU seconds, no core dumps).
-                A wall-clock deadline kills the whole process group.
+                A wall-clock deadline kills the whole process group. On a systemd/cgroup-v2 host each step also
+                runs in its own transient scope (CPUQuota, MemoryMax without swap, TasksMax), and the scope is
+                killed after the step, so a process that called setsid() or daemonized does not survive it.
   3. egress     for the duration of the task only, app/egress_proxy listens on the namespace's single reachable
                 address with exactly the task's allow_hosts. It resolves names itself and refuses IP literals,
                 non-global addresses, SNI mismatches and every host outside that list. No proxy, no network.
@@ -57,8 +59,30 @@ UNPRIV_UID = 65534
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 UNPRIV = ["setpriv", f"--reuid={UNPRIV_UID}", f"--regid={UNPRIV_UID}", "--clear-groups", "--inh-caps=-all",
           "--bounding-set=-all", "--no-new-privs", "--"]
-# what the kernel enforces per task; `cpus` needs a cgroup and is reported as not enforced rather than claimed
+# what the kernel enforces per task. rlimits alone bound memory per process and processes per uid (65534 is shared),
+# and cannot bound CPU; with a cgroup (systemd-run --scope) the whole task tree gets CPUQuota, MemoryMax (no swap)
+# and TasksMax of its own. Without one, `cpus` is reported as not enforced rather than claimed.
 ENFORCED = ("memory_mb", "pids", "disk_mb", "wall_seconds")
+UNIT = re.compile(r"^agos-oss-[A-Za-z0-9_.-]{1,80}$")
+
+
+def cgroup_available() -> bool:
+    """systemd as PID 1 with the unified (v2) hierarchy: the only setup the runner trusts for per-task cgroups."""
+    try:
+        comm = Path("/proc/1/comm").read_text().strip()
+    except OSError:
+        return False
+    return comm == "systemd" and Path("/sys/fs/cgroup/cgroup.controllers").exists() and bool(shutil.which("systemd-run"))
+
+
+def cgroup_prefix(limits: dict, unit: str) -> list[str]:
+    """A transient scope for one step: every process the step forks is inside it, whatever uid it runs as."""
+    if not UNIT.match(unit):
+        raise RunFailed("bad-unit-name")
+    return ["systemd-run", "--scope", "--quiet", "--collect", f"--unit={unit}",
+            f"-p", f"CPUQuota={int(limits['cpus']) * 100}%",
+            "-p", f"MemoryMax={int(limits['memory_mb'])}M", "-p", "MemorySwapMax=0",
+            "-p", f"TasksMax={int(limits['pids'])}", "--"]
 
 
 class RunFailed(Exception):
@@ -69,11 +93,12 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sandbox_argv(cmd: list[str], limits: dict, *, home: str, ns: str = NS) -> list[str]:
-    """The full argv that confines `cmd`: namespace, rlimits, unprivileged identity, clean environment."""
+def sandbox_argv(cmd: list[str], limits: dict, *, home: str, ns: str = NS, unit: str | None = None) -> list[str]:
+    """The full argv that confines `cmd`: cgroup scope (when `unit`), namespace, rlimits, unprivileged identity,
+    clean environment."""
     mem = int(limits["memory_mb"]) * 1024 * 1024
     disk = int(limits["disk_mb"]) * 1024 * 1024
-    return (["ip", "netns", "exec", ns,
+    return ((cgroup_prefix(limits, unit) if unit else []) + ["ip", "netns", "exec", ns,
              "prlimit", f"--as={mem}", f"--nproc={int(limits['pids'])}", f"--fsize={disk}", "--nofile=4096",
              f"--cpu={int(limits['wall_seconds'])}", "--core=0", "--"]
             + UNPRIV
@@ -94,6 +119,15 @@ def run_confined(argv: list[str], timeout: int) -> subprocess.CompletedProcess:
         out, err = p.communicate()
         return subprocess.CompletedProcess(argv, -9, out, (err or "") + "\nagos: wall-clock limit reached")
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
+def reap_unit(unit: str | None) -> None:
+    """Kill everything left in the step's scope. A process that called setsid() or daemonized is out of the
+    process group, never out of the cgroup: after every step, success or not, nothing of it survives."""
+    if not unit:
+        return
+    for cmd in (["systemctl", "kill", "--signal=SIGKILL", unit], ["systemctl", "stop", unit]):
+        subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
 
 @contextlib.contextmanager
@@ -148,10 +182,15 @@ class Runner:
     proxy: Callable = proxy_session
     python_in_sandbox: str = "python3"
     chown: bool = field(default_factory=lambda: os.geteuid() == 0)
+    cgroup: bool = field(default_factory=cgroup_available)
+    reap: Callable[[str | None], None] = reap_unit
 
     @property
     def ledger(self) -> Ledger:
         return self.worker.ledger
+
+    def _unit(self, task_id: str, step: str) -> str | None:
+        return f"agos-oss-{task_id}-{step}" if self.cgroup else None
 
     # ---------------------------------------------------------------- layout
     def _prepare(self, task_id: str) -> tuple[Path, Path, Path]:
@@ -199,12 +238,15 @@ class Runner:
         if not TASK_ID.match(str(tid)):
             self.ledger.add("execution", "oss_runner.end", False, input=common, output={"error": "bad-task-id"})
             raise RunFailed("bad-task-id")
-        enforced = {"enforced": [k for k in ENFORCED], "not_enforced": ["cpus"],
+        enforced = {"enforced": list(ENFORCED) + (["cpus"] if self.cgroup else []),
+                    "not_enforced": [] if self.cgroup else ["cpus"],
+                    "cgroup": "systemd-scope" if self.cgroup else None,
                     "identity": f"uid={UNPRIV_UID} caps=none no_new_privs", "netns": NS}
         if task["mode"] == "dry-run":
             steps = self.plan(task)
             out = {"result": "planned", "steps": [{"step": s["step"], "network": s["network"],
-                                                   "argv": sandbox_argv(s["cmd"], lim, home="<work>")}
+                                                   "argv": sandbox_argv(s["cmd"], lim, home="<work>",
+                                                                        unit=self._unit(tid, s["step"]))}
                                                   for s in steps]}
             self.ledger.add("execution", "oss_runner.dry_run", True, input=common, output=out,
                             facts={"allow_hosts": task["allow_hosts"], **enforced})
@@ -225,12 +267,16 @@ class Runner:
                 remaining = int(deadline - time.monotonic())
                 if remaining <= 0:
                     raise RunFailed("wall-clock limit reached")
-                argv = sandbox_argv(step["cmd"], lim, home=str(work))
-                if step["network"]:
-                    with self.proxy(task["allow_hosts"], proxy_log):
-                        cp = self.execute(argv, remaining)
-                else:
-                    cp = self.execute(argv, remaining)  # no proxy listening: the namespace has no way out
+                argv = sandbox_argv(step["cmd"], lim, home=str(work), unit=self._unit(tid, step["step"]))
+                unit = self._unit(tid, step["step"])
+                try:
+                    if step["network"]:
+                        with self.proxy(task["allow_hosts"], proxy_log):
+                            cp = self.execute(argv, remaining)
+                    else:
+                        cp = self.execute(argv, remaining)  # no proxy listening: the namespace has no way out
+                finally:
+                    self.reap(unit)
                 full = _last_json(cp.stdout)
                 # the receipt keeps the verdict, not the inventory: the full record is in the bundle itself
                 res = {k: full[k] for k in ("digest", "head", "refs", "lfs", "submodules", "gaps", "matches", "ok")
@@ -288,11 +334,17 @@ def main(argv=None) -> int:
     ap.add_argument("--controller-pub", required=True, help="PEM Ed25519 public key of the controller (pinned)")
     ap.add_argument("--state", required=True, help="runner state dir (tool/, tasks/, logs/, nonces.db, ledger)")
     ap.add_argument("--egress", choices=("netns-proxy", "dns-check-only"), default="netns-proxy")
+    ap.add_argument("--allow-no-cgroup", action="store_true",
+                    help="run without per-task cgroups (cpus not enforced, setsid escapes the wall-clock kill)")
     a = ap.parse_args(argv)
     state = Path(a.state)
     if a.egress == "netns-proxy" and not netns_present():
         print("worker namespace agos-w with its nftables table is not present: run deploy/netns/agos-netns.sh up",
               file=sys.stderr)
+        return 3
+    if a.egress == "netns-proxy" and not cgroup_available() and not a.allow_no_cgroup:
+        print("no systemd cgroup v2 on this host: per-task CPU/memory/tasks limits cannot be enforced "
+              "(--allow-no-cgroup to accept that explicitly)", file=sys.stderr)
         return 3
     key = load_pem_public_key(Path(a.controller_pub).read_bytes())
     ledger_path = state / "ledger.jsonl"

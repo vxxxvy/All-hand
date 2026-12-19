@@ -217,6 +217,11 @@
       "dest": "starts app.egress_proxy on the namespace address; probes its own listening port",
       "reason": "Runner host CLI: the proxy lives only for the network step of one task, with exactly the signed allowlist. Not imported by the server."
     },
+    "app/oss_runner.py::reap_unit": {
+      "class": "offline_cli",
+      "dest": "none (systemctl kill/stop of the step's own transient scope)",
+      "reason": "Runner host CLI: after every step, kills whatever is left in that step's cgroup scope (setsid/daemonized processes included). Not imported by the server."
+    },
     "app/oss_runner.py::run_confined": {
       "class": "offline_cli",
       "dest": "git remote of the OSS task source, via the egress proxy only",

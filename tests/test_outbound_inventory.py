@@ -122,6 +122,7 @@ PINNED = {
     "app/oss_runner.py::run_confined": ("offline_cli", {"subprocess.Popen"}, set()),
     "app/oss_runner.py::proxy_session": ("offline_cli", {"subprocess.Popen", "socket.create_connection"}, set()),
     "app/oss_runner.py::netns_present": ("offline_cli", {"subprocess.run"}, set()),
+    "app/oss_runner.py::reap_unit": ("offline_cli", {"subprocess.run"}, set()),
     # worker_service: separate processes (their own containers), driven only by signed requests from the app
     "browser_worker/safety.py::host_is_public": ("worker_service", {"socket.getaddrinfo"}, set()),
     "browser_worker/sessions.py::login_input": ("worker_service", {"*.goto"}, set()),
