@@ -2,7 +2,8 @@
 
 Status: **CI only.** Owner decision 2026-12-18: CI's Vault is `agos-vault-v2` (the `test` job's sandbox key authority
 and the `supply-chain` job's tests); no CI step runs the official image any more and it left `security/scan-targets.json`.
-`agos-vault-v1` stays built, scanned, gated and functionally tested until it is rebuilt or removed (section 10).
+**`agos-vault-v1` was removed on 2026-12-19 (decision G4, section 10): V2 is the only Vault image.** The V1 rows and
+measurements below are kept as history.
 Using either image outside CI (production key authority) is a separate owner decision. Owner decision recorded in the task:
 **V2 is the primary path, V1 the fallback.** Background: [VAULT_FINDINGS.md](VAULT_FINDINGS.md) (27 blocking findings in
 the official image: 21 Alpine, 6 Go modules).
@@ -13,7 +14,7 @@ CI evidence below is from run 49739273118 (commit `3a2207fb`).
 | image | Dockerfile | what it is |
 |---|---|---|
 | `agos-vault-v2` | `deploy/vault/Dockerfile` | Vault 2.2.2 built here from the official source tag, only `apache/thrift` → v0.25.0 and `hashicorp/consul-template` → v0.43.0, on `alpine:3.25` |
-| `agos-vault-v1` | `deploy/vault/Dockerfile.v1` | HashiCorp's own `vault_2.2.2_linux_amd64.zip` (GPG + SHA-256 verified), unchanged, on `alpine:3.25` |
+| `agos-vault-v1` (removed 2026-12-19, G4) | `deploy/vault/Dockerfile.v1` (deleted) | HashiCorp's own `vault_2.2.2_linux_amd64.zip` (GPG + SHA-256 verified), unchanged, on `alpine:3.25` |
 | official | (registry) | `hashicorp/vault:2.2.2` at digest `dfa48c2f…7ad6`: comparison reference of the earlier runs only, no longer run or scanned (2026-12-18) |
 
 The two built images are in `security/scan-targets.json`: under `built_images` (built, SBOM'd with Syft,
@@ -225,3 +226,10 @@ Rebuild path (preferred while a signed-binary fallback is wanted):
 Removal path (if the owner decides V2 is the only Vault image): delete `deploy/vault/Dockerfile.v1`, its
 `built_images` entry, the `vault functional: V1` CI step and the V1 rows of this file, in one reviewed PR that states
 the decision. Until one of the two lands, V1's findings keep the `supply-chain` gate red, by design.
+
+### Done: removal path taken (2026-12-19, decision G4)
+
+`deploy/vault/Dockerfile.v1`, its `built_images` entry, the `vault functional: V1` CI step and V1's place in the
+evidence manifest were removed in one PR. No exception and no VEX were added: the 12 findings left with the image.
+`alpine:3.25` stays a target as the base of agos-offsite and agos-vault-v2. A signed-binary fallback can be reintroduced
+through the rebuild path above once a qualifying Vault CE release exists.

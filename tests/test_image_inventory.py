@@ -36,7 +36,7 @@ def test_baseline_gaps_are_now_targets():
     refs = {t["ref"].split("@")[0] for t in data["registry_images"]}
     assert {"pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless", "atmoz/sftp:alpine"} <= refs  # used by workflow offsite-backup
     assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite",
-                                                          "agos-toolsmith", "agos-vault-v2", "agos-vault-v1",
+                                                          "agos-toolsmith", "agos-vault-v2",
                                                           "agos-pgvector"}
 
 
@@ -221,15 +221,17 @@ def _exceptions():
     return raw.get("exceptions", []) if isinstance(raw, dict) else raw
 
 
-def test_ci_runs_no_official_vault_image_and_v1_stays_scanned():
-    """Owner decision 2026-12-18: CI's Vault is agos-vault-v2; agos-vault-v1 is NOT dropped from the scan."""
+def test_ci_runs_no_official_vault_image_and_v2_is_the_only_vault():
+    """Owner decision 2026-12-18: CI's Vault is agos-vault-v2. Decision G4 (2026-12-19): agos-vault-v1 (HashiCorp's
+    official binary, 12 blocking findings inside it) is removed, not excluded: no Dockerfile, no target, no step."""
     data = _targets(ROOT)
     assert not any(t["ref"].startswith("hashicorp/vault") for t in data["registry_images"])
     names = {b["name"] for b in data["built_images"]}
-    assert {"agos-vault-v2", "agos-vault-v1"} <= names
+    assert "agos-vault-v2" in names and "agos-vault-v1" not in names
+    assert not (ROOT / "deploy" / "vault" / "Dockerfile.v1").exists()
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     assert "agos-vault-v2 server -dev" in ci.split("\n  toolsmith-runtime:")[0]  # the test job's key authority
-    assert "vault_functional.sh agos-vault-v1 V1" in ci
+    assert "vault_functional.sh agos-vault-v2 V2" in ci and "agos-vault-v1 V1" not in ci
     assert not any(e.get("target", "").startswith("agos-vault-v1") for e in _exceptions())
 
 
