@@ -121,3 +121,13 @@ changed, and how to verify it. No secrets or personal data in this public reposi
   counted as well (9). V2 (source build) passes the same functional suite and is what CI's key authority runs.
 - **Change:** `deploy/vault/Dockerfile.v1`, its `built_images` entry and its CI step removed. No exception, no VEX.
 - **How to reverse:** the rebuild path of `VAULT_V2.md` section 10, in a reviewed PR.
+
+## G5: ruleset suspension authorized for the 2026-12-19 launch session (2026-12-19)
+
+- **Decided by:** repository owner, 2026-12-19 ("suspend for this session"), extending G3 to the fix PRs of the same
+  executor session (first: #600).
+- **Procedure (each PR):** the required check `test` passes on the exact HEAD; ruleset 29704624 `enforcement` is set to
+  `disabled` only for that merge (`--match-head-commit`), then back to `active`; the before/after JSON is compared.
+  Classic branch protection stays on. Each merged PR is listed here.
+- **Merged under G5:** #600.
+- **Ends:** with that session. Later PRs follow G1 and G2.
