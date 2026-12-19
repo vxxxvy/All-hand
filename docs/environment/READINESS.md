@@ -23,7 +23,8 @@ remains NOT READY. Only `netns-proxy`, proven on the runner host (Gate C), can s
 contracts, licences, and restore evidence are kept as the policy requires. Nothing in this work deletes an original
 capability of a project.
 
-## Verdict on 2026-12-13
+## Verdict on 2026-12-19
 
-`ENVIRONMENT_NOT_READY`: 44 open items. Critical gates B (1 FAIL, 7 UNVERIFIED), C (9 UNVERIFIED) and
+`ENVIRONMENT_NOT_READY`: 43 open items (G "Security/Policy before execution" passed with the OSS runner,
+OSS_RUNNER.md). Critical gates B (1 FAIL, 7 UNVERIFIED), C (9 UNVERIFIED) and
 D (1 FAIL, 4 UNVERIFIED) are not met, and there is no owner approval.

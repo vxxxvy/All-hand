@@ -302,16 +302,21 @@
       },
       {
         "item": "Security/Policy before execution",
-        "status": "UNVERIFIED",
+        "status": "PASS",
         "evidence": [
-          "PR #543 app/oss_controller.py"
-        ]
+          "app/oss_controller.py",
+          "app/oss_runner.py",
+          "tests/test_oss_controller.py",
+          "tests/test_oss_runner.py",
+          "tests/test_oss_runner_netns.py (CI egress-netns, real kernel)"
+        ],
+        "note": "the only execution path (Runner.run) calls Worker.admit first; a refused task runs nothing (test_refused_task_runs_nothing, test_replay_runs_nothing_the_second_time)"
       },
       {
         "item": "durable receipts for every execution",
         "status": "UNVERIFIED",
         "evidence": [],
-        "note": "run ledgers are unkeyed SHA-256 chains (app/receipts.py); keyed only for the operations journal"
+        "note": "run ledgers are unkeyed SHA-256 chains (app/receipts.py); keyed only for the operations journal; OSS runner receipts are fsynced per receipt to ledger.jsonl on the runner host (app/oss_runner.py), still unkeyed"
       },
       {
         "item": "deterministic verification present",
