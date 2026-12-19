@@ -4,7 +4,8 @@ The controller never runs OSS code; workers never decide policy. A controller is
 A worker on the separate runner host admits it only after checking, deterministically and in this order:
 
   1. the signature verifies under a pinned controller public key (no key material is in the repository);
-  2. the task is fresh (issued_at <= now <= expires_at, lifetime <= 1 h) and its nonce was never seen (replay);
+  2. the task is fresh (issued_at <= now <= expires_at, lifetime <= 1 h) and its nonce was never seen (replay),
+     claimed atomically in a durable store (app/oss_nonces) so neither a race nor a restart can admit it twice;
   3. the schema: a known mode, an https source, an image pinned by @sha256, an allowlist of DNS names, and limits
      within the ceilings;
   4. egress: the worker's enforced egress is ``netns-proxy`` (dns-check-only is refused for anything but a dry run);
@@ -28,6 +29,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from app import env_readiness
+from app.oss_nonces import MemoryNonceStore
 from app.receipts import Ledger
 
 MODES = ("dry-run", "mirror", "import")
@@ -73,7 +75,8 @@ class Worker:
     ledger: Ledger
     clock: Callable[[], float] = time.time
     ready: Callable[[], bool] = env_readiness.is_ready
-    seen_nonces: set = field(default_factory=set)
+    # single-use nonces; the runner host passes app.oss_nonces.SqliteNonceStore so a restart forgets nothing
+    nonces: object = field(default_factory=MemoryNonceStore)
 
     def _check(self, envelope: dict) -> dict:
         if not isinstance(envelope, dict) or set(envelope) != {"task", "sig"}:
@@ -97,7 +100,7 @@ class Worker:
         nonce = task.get("nonce")
         if not isinstance(nonce, str) or len(nonce) < 16:
             raise TaskRefused("bad-nonce")
-        if nonce in self.seen_nonces:
+        if self.nonces.seen(nonce):
             raise TaskRefused("replay")
         expected = {"v", "task_id", "mode", "source", "image", "allow_hosts", "limits", "nonce",
                     "issued_at", "expires_at"}
@@ -133,12 +136,15 @@ class Worker:
             isinstance(envelope.get("task"), dict) else None
         try:
             task = self._check(envelope)
+            # check-and-record is one atomic step: a racing second admit of the same envelope loses here
+            if not self.nonces.claim(task["nonce"], int(task["expires_at"])):
+                raise TaskRefused("replay")
         except TaskRefused as r:
             self.ledger.add("policy", "oss_worker.admit", False, input={"task_sha256": sha},
                             output={"decision": "refuse", "reason": r.reason})
             raise
-        self.seen_nonces.add(task["nonce"])
         self.ledger.add("policy", "oss_worker.admit", True, input={"task_sha256": sha},
                         output={"decision": "admit", "task_id": task["task_id"], "mode": task["mode"]},
-                        facts={"image": task["image"], "egress": self.egress})
+                        facts={"image": task["image"], "egress": self.egress,
+                               "nonce_store": "durable" if getattr(self.nonces, "durable", False) else "memory"})
         return task

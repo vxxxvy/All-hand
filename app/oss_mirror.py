@@ -63,6 +63,11 @@ class Policy:
     # private, link-local or metadata address. Resolving and refusing those is the only egress rule a process
     # can enforce on itself; tests turn it off to reach their own local fixtures.
     allow_private_hosts: bool = False
+    # Inside the worker namespace there is no DNS and no route except the egress proxy
+    # (deploy/netns/agos-netns.sh). Then git goes through `proxy`, and the proxy is what resolves names and
+    # refuses non-global addresses and hosts outside the task's allowlist (app/egress_proxy.py): the local
+    # resolve-and-refuse check is replaced by that enforced one, never just dropped.
+    proxy: str | None = None
 
     def schemes(self) -> tuple[str, ...]:
         return self.allow_schemes + (("file",) if self.allow_file else ())
@@ -116,6 +121,8 @@ def check_destination(url: str, policy: Policy) -> list[str]:
     """Refuse a network destination that is not globally routable. Returns the addresses it resolved to."""
     if policy.allow_private_hosts:
         return []
+    if policy.proxy:
+        return []  # the egress proxy vets every destination (see Policy.proxy)
     scheme = _scheme(url)
     if scheme == "file":
         return []
@@ -197,6 +204,8 @@ def _git(args, cwd=None, *, policy=None, input_text=None, allow_fail=False, env=
     argv = ["git", "-c", "advice.detachedHead=false", "-c", "core.fsmonitor=false"]
     for item in (policy.extra_git_config if policy else ()):
         argv += ["-c", item]
+    if policy and policy.proxy:
+        argv += ["-c", f"http.proxy={policy.proxy}"]
     argv += list(args)
     run_env = dict(os.environ)
     run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -204,6 +213,11 @@ def _git(args, cwd=None, *, policy=None, input_text=None, allow_fail=False, env=
     run_env.setdefault("LC_ALL", "C")
     if env:
         run_env.update(env)
+    if policy and policy.proxy:  # git-lfs and any helper git spawns read the environment, not -c
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            run_env[k] = policy.proxy
+        run_env.pop("NO_PROXY", None)
+        run_env.pop("no_proxy", None)
     try:
         kwargs = {"text": False} if binary else {"text": True}
         payload = input_text.encode("utf-8") if (binary and input_text) else input_text
@@ -750,7 +764,7 @@ def _build_bundle(root: Path, previous: Path | None, source: str, policy: Policy
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "upstream": {"url": redact(source), "scheme": _scheme(source)},
         "policy": {"schemes": list(policy.schemes()), "max_submodule_depth": policy.max_submodule_depth,
-                   "egress_guard": "dns-check-only"},
+                   "egress_guard": "proxy-enforced" if policy.proxy else "dns-check-only"},
         "commit": {"head": head, "expected": expected_sha,
                    "match": None if not expected_sha else head == expected_sha},
         "history": {"shallow": False, "commits": int(_out(_git(["rev-list", "--all", "--count"], repo,
@@ -1257,6 +1271,7 @@ def main(argv=None) -> int:
     m.add_argument("--workroot", default=".")
     m.add_argument("--expected-sha")
     m.add_argument("--allow-file", action="store_true")
+    m.add_argument("--proxy", default=None, help="http://host:port of the egress proxy (worker namespace)")
     v = sub.add_parser("verify")
     v.add_argument("bundle")
     v.add_argument("--workroot", default=None)
@@ -1270,7 +1285,11 @@ def main(argv=None) -> int:
     r.add_argument("--ref", default=None, help="فرع أو وسم أو SHA داخل المرآة (الافتراضي رأس المصدر)")
     a = ap.parse_args(argv)
 
-    policy = Policy(allow_file=bool(getattr(a, "allow_file", False)))
+    proxy = getattr(a, "proxy", None)
+    if proxy and not re.fullmatch(r"http://[0-9.]+:[0-9]{1,5}", proxy):
+        print("--proxy يجب أن يكون http://IPv4:port", file=sys.stderr)
+        return 2
+    policy = Policy(allow_file=bool(getattr(a, "allow_file", False)), proxy=proxy)
     try:
         if a.cmd == "mirror":
             ev = mirror(a.source, a.dest, workroot=a.workroot, policy=policy, expected_sha=a.expected_sha)

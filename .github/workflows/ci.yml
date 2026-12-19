@@ -196,7 +196,7 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables iproute2 util-linux curl git
       - run: pip install -r requirements-dev.txt
       - name: worker namespace bypass tests (as uid 65534, no capabilities)
-        run: pytest -q -rs -s tests/test_netns_egress.py tests/test_egress_proxy.py
+        run: pytest -q -rs -s tests/test_netns_egress.py tests/test_egress_proxy.py tests/test_oss_runner_netns.py
         env:
           AGOS_REQUIRE_NETNS: "1"
       - name: tear down (always)

@@ -43,7 +43,8 @@ INFRA = "factory:app/egress.py::infra_client"
 CLASS_KINDS = {
     "dns_validation": {"socket.getaddrinfo", "socket.gethostbyname"},
     "local_process": {"subprocess.run", "asyncio.create_subprocess_exec"},
-    "offline_cli": {"subprocess.run", "socket.getaddrinfo", "subprocess.Popen"},  # Popen: #581 volume check
+    "offline_cli": {"subprocess.run", "socket.getaddrinfo", "subprocess.Popen",  # Popen: #581 volume check
+                    "socket.create_connection"},  # the OSS runner probing its own task-scoped proxy
     # the factory (app/egress.py) and the two sync Vault calls, whose URL is wrapped in egress.check_infra(...)
     "infra_backend": {INFRA, "factory", "httpx.AsyncClient", "httpx.request", "httpx.post"},
     "model_egress": {"httpx.AsyncClient"},
@@ -117,6 +118,10 @@ PINNED = {
     "app/tools.py::_resolve_public": ("dns_validation", {"socket.getaddrinfo"}, set()),
     "app/oss_mirror.py::_git": ("offline_cli", {"subprocess.run"}, set()),
     "app/oss_mirror.py::check_destination": ("offline_cli", {"socket.getaddrinfo"}, set()),
+    # the OSS runner (runner host only): confined commands, the task-scoped egress proxy, the namespace check
+    "app/oss_runner.py::run_confined": ("offline_cli", {"subprocess.Popen"}, set()),
+    "app/oss_runner.py::proxy_session": ("offline_cli", {"subprocess.Popen", "socket.create_connection"}, set()),
+    "app/oss_runner.py::netns_present": ("offline_cli", {"subprocess.run"}, set()),
     # worker_service: separate processes (their own containers), driven only by signed requests from the app
     "browser_worker/safety.py::host_is_public": ("worker_service", {"socket.getaddrinfo"}, set()),
     "browser_worker/sessions.py::login_input": ("worker_service", {"*.goto"}, set()),
@@ -350,9 +355,9 @@ def test_model_calls_pass_model_destination(ix):
 
 def test_offline_cli_is_not_imported_by_the_server(ix):
     # app/oss_bundle_backup.py is itself an offline operator CLI (#544): it verifies restored mirror bundles
-    offline = {"app/oss_mirror.py", "app/oss_bundle_backup.py"}
+    offline = {"app/oss_mirror.py", "app/oss_bundle_backup.py", "app/oss_runner.py"}
     bad = [rel for rel, m in ix.mods.items() if rel not in offline and rel.startswith("app/")
-           and any(v.endswith(("oss_mirror", "oss_bundle_backup")) for v in m.aliases.values())]
+           and any(v.endswith(("oss_mirror", "oss_bundle_backup", "oss_runner")) for v in m.aliases.values())]
     assert not bad, bad
 
 
