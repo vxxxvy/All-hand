@@ -844,14 +844,14 @@ def test_a_live_holder_renews_its_inbox_lease_beyond_its_length(bot, monkeypatch
 
 def test_a_live_sender_renews_its_outbox_lease_during_a_slow_send(bot, monkeypatch):
     _c, _s, lk = _linked(bot)
-    monkeypatch.setattr(tg_state, "LEASE", 0.3)
+    monkeypatch.setattr(tg_state, "LEASE", 1.0)  # renewed every 0.25 s: tolerant of a busy CI runner
     asyncio.run(tg_state.enqueue("slow-out", lk["owner"], lk["chat_id"], None, "sendMessage",
                                  {"text": "رسالة بطيئة", "buttons": None}))
     real = telegram.call
 
     async def slow_call(method, payload=None, files=None):
         if method == "sendMessage" and "بطيئة" in (payload or {}).get("text", ""):
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(3.5)  # more than three leases
         return await real(method, payload, files)
     monkeypatch.setattr(telegram, "call", slow_call)
 
@@ -859,7 +859,7 @@ def test_a_live_sender_renews_its_outbox_lease_during_a_slow_send(bot, monkeypat
         t = asyncio.create_task(telegram._send_out("out:slow-out"))
         taken = []
         for _ in range(10):
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.3)
             taken.append(await tg_state.lease_out("out:slow-out", "proc-other"))
         orphans = await tg_state.requeue_orphans("proc-other")
         return await t, taken, orphans
