@@ -207,6 +207,21 @@
       "dest": "DNS of the mirrored project's host",
       "reason": "Same operator CLI: destination check before a clone."
     },
+    "app/oss_runner.py::netns_present": {
+      "class": "offline_cli",
+      "dest": "none (reads the namespace's nftables table)",
+      "reason": "Runner host CLI: refuses to start in netns-proxy mode unless the worker namespace and its drop policy exist."
+    },
+    "app/oss_runner.py::proxy_session": {
+      "class": "offline_cli",
+      "dest": "starts app.egress_proxy on the namespace address; probes its own listening port",
+      "reason": "Runner host CLI: the proxy lives only for the network step of one task, with exactly the signed allowlist. Not imported by the server."
+    },
+    "app/oss_runner.py::run_confined": {
+      "class": "offline_cli",
+      "dest": "git remote of the OSS task source, via the egress proxy only",
+      "reason": "Runner host CLI (python -m app.oss_runner, #OSS runner): the command runs inside the worker namespace (no route, nft drop) as uid 65534; its only way out is the task-scoped egress proxy. Not imported by the server."
+    },
     "app/providers.py::free_openrouter_models": {
       "class": "model_egress",
       "dest": "openrouter.ai/api/v1/models (via llm.model_destination)",

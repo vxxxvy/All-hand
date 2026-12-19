@@ -1,0 +1,316 @@
+"""OSS task runner: the Execution step after app/oss_controller.Worker.admit (docs/environment/OSS_RUNNER.md).
+
+Any open-source project, tool or agent, including ones that may be hostile, is handled the same way. Its code is
+never trusted, so it never runs on the controller and never runs with the runner's privileges:
+
+  1. admit      the signed envelope goes through Worker.admit (signature, freshness, atomic single-use nonce,
+                schema and ceilings, enforced egress, readiness for `import`). A refusal ends here: nothing runs.
+  2. confine    every command runs inside the worker network namespace (deploy/netns/agos-netns.sh: no route,
+                no DNS, nftables drop by default, only the proxy port is reachable) as uid/gid 65534 with no
+                capabilities, an empty bounding set, no_new_privs, a clean environment, and kernel rlimits taken
+                from the task (address space, processes, file size, open files, CPU seconds, no core dumps).
+                A wall-clock deadline kills the whole process group.
+  3. egress     for the duration of the task only, app/egress_proxy listens on the namespace's single reachable
+                address with exactly the task's allow_hosts. It resolves names itself and refuses IP literals,
+                non-global addresses, SNI mismatches and every host outside that list. No proxy, no network.
+  4. receipts   start, every step, and the end are appended to the hash-chained ledger, with the digest of the
+                result and of the proxy decision log. A failure is a receipt with ok=false, never silence.
+
+Modes:
+  dry-run   nothing is executed: the receipt records the exact plan (argv, limits, allowlist).
+  mirror    oss_mirror builds a restorable bundle (full history, LFS, submodules) through the proxy, then
+            verifies it inside the sandbox without network.
+  import    mirror + verify + restore of a working tree with the network forbidden. Admission already required
+            ENVIRONMENT_READY (owner-approved Gates A-H), so this mode stays closed until the owner opens it.
+
+The runner itself needs root (ip netns exec), and refuses to start in `netns-proxy` mode if the namespace and its
+nftables table are not actually there.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+from app import oss_controller as oc
+from app.oss_nonces import SqliteNonceStore
+from app.receipts import Ledger
+
+ROOT = Path(__file__).resolve().parents[1]
+NS = os.environ.get("AGOS_NETNS", "agos-w")
+PROXY_HOST, PROXY_PORT = "10.203.0.1", 3128
+UNPRIV_UID = 65534
+TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+UNPRIV = ["setpriv", f"--reuid={UNPRIV_UID}", f"--regid={UNPRIV_UID}", "--clear-groups", "--inh-caps=-all",
+          "--bounding-set=-all", "--no-new-privs", "--"]
+# what the kernel enforces per task; `cpus` needs a cgroup and is reported as not enforced rather than claimed
+ENFORCED = ("memory_mb", "pids", "disk_mb", "wall_seconds")
+
+
+class RunFailed(Exception):
+    pass
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sandbox_argv(cmd: list[str], limits: dict, *, home: str, ns: str = NS) -> list[str]:
+    """The full argv that confines `cmd`: namespace, rlimits, unprivileged identity, clean environment."""
+    mem = int(limits["memory_mb"]) * 1024 * 1024
+    disk = int(limits["disk_mb"]) * 1024 * 1024
+    return (["ip", "netns", "exec", ns,
+             "prlimit", f"--as={mem}", f"--nproc={int(limits['pids'])}", f"--fsize={disk}", "--nofile=4096",
+             f"--cpu={int(limits['wall_seconds'])}", "--core=0", "--"]
+            + UNPRIV
+            + ["env", "-i", "PATH=/usr/bin:/bin", f"HOME={home}", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0",
+               "GIT_CONFIG_NOSYSTEM=1", "GIT_ASKPASS=/bin/true"]
+            + list(cmd))
+
+
+def run_confined(argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+    """Run with a hard deadline that kills the whole process group (git and every helper it spawned)."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/",
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return subprocess.CompletedProcess(argv, -9, out, (err or "") + "\nagos: wall-clock limit reached")
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
+@contextlib.contextmanager
+def proxy_session(allow_hosts: list[str], log_path: Path, listen=(PROXY_HOST, PROXY_PORT), python=sys.executable):
+    """app.egress_proxy with exactly this task's allowlist, alive only while the task runs."""
+    cfg = log_path.with_suffix(".allow.json")
+    cfg.write_text(json.dumps({"allow_hosts": sorted(allow_hosts), "allow_ports": [443]}))
+    log = open(log_path, "w")
+    proc = subprocess.Popen([python, "-m", "app.egress_proxy", "--config", str(cfg),
+                             "--listen", f"{listen[0]}:{listen[1]}"], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(100):
+            if proc.poll() is not None:
+                raise RunFailed("egress proxy exited at start")
+            with contextlib.suppress(OSError), socket.create_connection(listen, timeout=0.5):
+                break
+            time.sleep(0.1)
+        else:
+            raise RunFailed("egress proxy did not come up")
+        yield
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        log.close()
+
+
+def netns_present(ns: str = NS) -> bool:
+    r = subprocess.run(["ip", "netns", "exec", ns, "nft", "list", "table", "inet", "agos"],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and "policy drop" in r.stdout
+
+
+def _last_json(text: str) -> dict:
+    for line in reversed((text or "").strip().splitlines()):
+        with contextlib.suppress(ValueError):
+            v = json.loads(line)
+            if isinstance(v, dict):
+                return v
+    return {}
+
+
+@dataclass
+class Runner:
+    worker: oc.Worker
+    base: Path                                   # host state: tool/, tasks/<task_id>/, logs/
+    execute: Callable[[list[str], int], subprocess.CompletedProcess] = run_confined
+    proxy: Callable = proxy_session
+    python_in_sandbox: str = "python3"
+    chown: bool = field(default_factory=lambda: os.geteuid() == 0)
+
+    @property
+    def ledger(self) -> Ledger:
+        return self.worker.ledger
+
+    # ---------------------------------------------------------------- layout
+    def _prepare(self, task_id: str) -> tuple[Path, Path, Path]:
+        base = Path(self.base)
+        base.mkdir(parents=True, exist_ok=True)
+        os.chmod(base, 0o711)  # traversable, not listable, by the sandbox uid
+        tool = base / "tool"
+        tool.mkdir(exist_ok=True)
+        os.chmod(tool, 0o755)
+        # the sandbox runs a root-owned, read-only copy: it cannot change the code that judges its own result
+        shutil.copyfile(ROOT / "app" / "oss_mirror.py", tool / "oss_mirror.py")
+        os.chmod(tool / "oss_mirror.py", 0o644)
+        logs = base / "logs"
+        logs.mkdir(exist_ok=True)
+        os.chmod(logs, 0o700)
+        tasks = base / "tasks"
+        tasks.mkdir(exist_ok=True)
+        os.chmod(tasks, 0o711)
+        work = tasks / task_id
+        if work.exists():
+            raise RunFailed("task directory already exists")
+        work.mkdir(mode=0o700)
+        if self.chown:
+            os.chown(work, UNPRIV_UID, UNPRIV_UID)
+        return tool / "oss_mirror.py", work, logs
+
+    def plan(self, task: dict, tool: str = "<tool>/oss_mirror.py", work: str = "<work>") -> list[dict]:
+        py = [self.python_in_sandbox, "-I", "-S", tool]
+        proxy = f"http://{PROXY_HOST}:{PROXY_PORT}"
+        steps = [{"step": "mirror", "network": True,
+                  "cmd": py + ["mirror", task["source"], "bundle", "--workroot", work, "--proxy", proxy]},
+                 {"step": "verify", "network": False, "cmd": py + ["verify", "bundle", "--workroot", work]}]
+        if task["mode"] == "import":
+            steps.append({"step": "restore", "network": False,
+                          "cmd": py + ["restore", "bundle", "checkout", "--workroot", work]})
+        return steps
+
+    # ---------------------------------------------------------------- run
+    def run(self, envelope: dict) -> dict:
+        task = self.worker.admit(envelope)  # refusal: receipted by the worker, raised, nothing runs
+        sha = oc.task_sha256(task)
+        tid = task["task_id"]
+        lim = task["limits"]
+        common = {"task_sha256": sha, "task_id": tid, "mode": task["mode"]}
+        if not TASK_ID.match(str(tid)):
+            self.ledger.add("execution", "oss_runner.end", False, input=common, output={"error": "bad-task-id"})
+            raise RunFailed("bad-task-id")
+        enforced = {"enforced": [k for k in ENFORCED], "not_enforced": ["cpus"],
+                    "identity": f"uid={UNPRIV_UID} caps=none no_new_privs", "netns": NS}
+        if task["mode"] == "dry-run":
+            steps = self.plan(task)
+            out = {"result": "planned", "steps": [{"step": s["step"], "network": s["network"],
+                                                   "argv": sandbox_argv(s["cmd"], lim, home="<work>")}
+                                                  for s in steps]}
+            self.ledger.add("execution", "oss_runner.dry_run", True, input=common, output=out,
+                            facts={"allow_hosts": task["allow_hosts"], **enforced})
+            return {"ok": True, **common, **out}
+
+        self.ledger.add("execution", "oss_runner.start", True, input=common,
+                        facts={"allow_hosts": task["allow_hosts"], "limits": lim, **enforced})
+        t0 = time.monotonic()
+        results: dict = {}
+        ok = False
+        error = None
+        proxy_log = None
+        try:
+            tool, work, logs = self._prepare(tid)
+            proxy_log = logs / f"{tid}.proxy.jsonl"
+            deadline = t0 + int(lim["wall_seconds"])
+            for step in self.plan(task, str(tool), str(work)):
+                remaining = int(deadline - time.monotonic())
+                if remaining <= 0:
+                    raise RunFailed("wall-clock limit reached")
+                argv = sandbox_argv(step["cmd"], lim, home=str(work))
+                if step["network"]:
+                    with self.proxy(task["allow_hosts"], proxy_log):
+                        cp = self.execute(argv, remaining)
+                else:
+                    cp = self.execute(argv, remaining)  # no proxy listening: the namespace has no way out
+                full = _last_json(cp.stdout)
+                # the receipt keeps the verdict, not the inventory: the full record is in the bundle itself
+                res = {k: full[k] for k in ("digest", "head", "refs", "lfs", "submodules", "gaps", "matches", "ok")
+                       if k in full}
+                if isinstance(full.get("commit"), dict) and "head" not in res:
+                    res["head"] = full["commit"].get("head")
+                self.ledger.add("execution", f"oss_runner.{step['step']}", cp.returncode == 0, input=common,
+                                output={"rc": cp.returncode, "result": res,
+                                        "stderr_sha256": _sha((cp.stderr or "").encode()),
+                                        "stderr_tail": (cp.stderr or "")[-400:]})
+                results[step["step"]] = {"rc": cp.returncode, **res}
+                if cp.returncode != 0:
+                    raise RunFailed(f"{step['step']} failed (rc={cp.returncode})")
+            ok = bool(results.get("verify", {}).get("matches")) and not results.get("verify", {}).get("gaps")
+            if not ok:
+                raise RunFailed("verification did not match")
+        except RunFailed as e:
+            error = str(e)
+        except Exception as e:  # noqa: BLE001  any other failure is still a receipted failure
+            error = f"{type(e).__name__}: {e}"[:300]
+        digest = results.get("mirror", {}).get("digest")
+        proxy_sha = _sha(proxy_log.read_bytes()) if proxy_log and proxy_log.exists() else None
+        self.ledger.add("execution", "oss_runner.end", ok, input=common,
+                        output={"result": "done" if ok else "failed", "error": error, "bundle_digest": digest,
+                                "head": results.get("mirror", {}).get("head"),
+                                "seconds": round(time.monotonic() - t0, 2)},
+                        facts={"proxy_log_sha256": proxy_sha})
+        if not ok:
+            raise RunFailed(error or "failed")
+        return {"ok": True, **common, "bundle_digest": digest, "steps": results}
+
+
+# -------------------------------------------------------------------- CLI (the runner host)
+def _jsonl_sink(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def sink(rec: dict) -> None:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    return sink
+
+
+def _stored(path: Path) -> list:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m app.oss_runner",
+                                 description="Run one signed OSS task inside the worker namespace.")
+    ap.add_argument("envelope", help="JSON file: {task, sig} issued by the controller")
+    ap.add_argument("--controller-pub", required=True, help="PEM Ed25519 public key of the controller (pinned)")
+    ap.add_argument("--state", required=True, help="runner state dir (tool/, tasks/, logs/, nonces.db, ledger)")
+    ap.add_argument("--egress", choices=("netns-proxy", "dns-check-only"), default="netns-proxy")
+    a = ap.parse_args(argv)
+    state = Path(a.state)
+    if a.egress == "netns-proxy" and not netns_present():
+        print("worker namespace agos-w with its nftables table is not present: run deploy/netns/agos-netns.sh up",
+              file=sys.stderr)
+        return 3
+    key = load_pem_public_key(Path(a.controller_pub).read_bytes())
+    ledger_path = state / "ledger.jsonl"
+    ledger = Ledger("oss-runner", _stored(ledger_path), sink=_jsonl_sink(ledger_path))
+    worker = oc.Worker(key, egress=a.egress, ledger=ledger, nonces=SqliteNonceStore(state / "nonces.db"))
+    runner = Runner(worker, state)
+    envelope = json.loads(Path(a.envelope).read_text(encoding="utf-8"))
+    try:
+        res = runner.run(envelope)
+    except oc.TaskRefused as e:
+        print(json.dumps({"ok": False, "refused": e.reason}))
+        return 4
+    except RunFailed as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

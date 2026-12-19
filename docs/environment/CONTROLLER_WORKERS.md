@@ -20,7 +20,11 @@ receipt never holds the signature or a key.
 
 - Key custody: the controller private key must live in the external key authority (ADR-0001), not on disk. The
   worker pins only the public key.
-- The nonce store is in memory, so a worker restart forgets seen nonces. Expiry of 1 h or less bounds this, but a
-  durable store (Postgres, like the ledgers) is required before Gate G can pass.
-- Execution is not wired yet. The admitted task is handed to the sandbox runner in the netns. That step is done on
-  the runner host after owner approval.
+- Nonces: `app/oss_nonces.SqliteNonceStore` on the runner host (a local file, WAL, synchronous=FULL). Claim is
+  one atomic INSERT on a primary key, so neither racing admits (threads or processes) nor a worker restart can
+  admit an envelope twice (`tests/test_oss_nonces.py`). `MemoryNonceStore` remains the default for tests only;
+  the receipt records which one was used (`facts.nonce_store`).
+- Execution is wired: `app/oss_runner.py` (OSS_RUNNER.md) runs the admitted task inside the worker netns as
+  uid 65534 with kernel rlimits and a task-scoped egress proxy. Proven end to end on a real kernel by
+  `tests/test_oss_runner_netns.py` in the CI job `egress-netns`. Running it on the real runner host still needs
+  that host (Gate A).
