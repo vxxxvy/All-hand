@@ -86,7 +86,7 @@
 | الملف | ماذا يختبر | النتيجة |
 |---|---|---|
 | `tests/test_browser_sessions.py` (21) | التشفير و AAD، عدم إعادة الكوكيز، ربط eTLD+1، الانتهاء، الإلغاء، مسار الموافقة، التدقيق، منفذ `*.test`، تطابق `domains.py` | ناجح |
-| `tests/integration/test_browser_sessions_live.py` (2؛ يعمل مع Playwright 1.49.1 المثبّت في الصورة و1.65.2؛ `bs_dns_shim.js` يحل `*.test` داخل مشغّل Playwright للاختبار فقط) | عامل حقيقي (uvicorn + Chromium) + موقع اختبار متعدد النطاقات بنموذج دخول (shop.test, sso.test, evil.test, cdn.test, tracker.test) | ناجح (~20 ث) |
+| `tests/integration/test_browser_sessions_live.py` (2؛ يعمل مع Playwright 1.66.0 المثبّت في الصورة (Chromium 160، ونجح محليًا في 2026-12-15) و1.49.1 و1.65.2؛ `bs_dns_shim.js` يحل `*.test` داخل مشغّل Playwright للاختبار فقط) | عامل حقيقي (uvicorn + Chromium) + موقع اختبار متعدد النطاقات بنموذج دخول (shop.test, sso.test, evil.test, cdn.test, tracker.test) | ناجح (~20 ث) |
 | `tests/integration/test_browser_sessions_docker.py` (2، اختياري `AGOS_DOCKER_E2E=1`) | صورة `browser_worker/Dockerfile` الحقيقية مبنية محليًا ومُشغّلة، نفس السيناريو + رفض الطلبات غير الموقّعة | ناجح (~20 ث) |
 
 فحوص السيناريو الكامل (`bs_scenario.py`): `owner_login_saved_encrypted`, `no_cookie_or_keystroke_exposure`, `session_used_read_only_same_domain`, `cross_domain_redirect_dropped`, `cross_domain_refused`, `form_submission_blocked`, `ssrf_protections_hold`, `expired_refused_by_worker`, `expired_refused_by_app`, `revoke_kills_live_use` (قراءة بطيئة جارية تُقطع لحظة الإلغاء، وأي قراءة لاحقة تُرفض)، `approval_tier_end_to_end`. كلها `True` في التشغيلين المحلي والحاوية.

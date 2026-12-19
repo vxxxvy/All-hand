@@ -136,8 +136,16 @@ def test_ci_pins_one_version_and_one_checksum_and_never_swallows_failure():
     cur = ci.index("gitleaks dir --redact --no-banner --exit-code 1 .")
     tests = ci.index("- run: pytest -q")
     assert hist < cur < tests, "history scan, then current files, then the test suite"
-    jobs = re.findall(r"^  (\w[\w-]*):\s*$", ci.split("\njobs:\n", 1)[1], re.M)
-    assert jobs == ["test"], "the scan lives in the existing required job `test`, not a new job"
+    body = ci.split("\njobs:\n", 1)[1]
+    heads = list(re.finditer(r"^  (\w[\w-]*):\s*$", body, re.M))
+    assert heads and heads[0].group(1) == "test", "the required job `test` comes first"
+    end = heads[1].start() if len(heads) > 1 else len(body)
+    test_job = body[heads[0].start():end]
+    # the scan lives in the existing required job `test`, not in a new (non-required) job
+    assert 'gitleaks git --redact' in test_job and "gitleaks dir --redact" in test_job
+    assert "- run: pytest -q" in test_job
+    others = body[end:]
+    assert "gitleaks" not in others, "secret scan must not move to a non-required job"
 
 
 def test_installed_gitleaks_is_the_pinned_version():

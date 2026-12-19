@@ -1,0 +1,74 @@
+[
+ {
+  "fix-state": "",
+  "include-aliases": false,
+  "match-type": "exact-indirect-match",
+  "namespace": "",
+  "package": {
+   "language": "",
+   "location": "",
+   "name": "kernel-headers",
+   "type": "rpm",
+   "upstream-name": "kernel",
+   "version": ""
+  },
+  "reason": "",
+  "vex-justification": "",
+  "vex-status": "",
+  "vulnerability": ""
+ },
+ {
+  "fix-state": "",
+  "include-aliases": false,
+  "match-type": "exact-indirect-match",
+  "namespace": "",
+  "package": {
+   "language": "",
+   "location": "",
+   "name": "linux(-.*)?-headers-.*",
+   "type": "deb",
+   "upstream-name": "linux.*",
+   "version": ""
+  },
+  "reason": "",
+  "vex-justification": "",
+  "vex-status": "",
+  "vulnerability": ""
+ },
+ {
+  "fix-state": "",
+  "include-aliases": false,
+  "match-type": "exact-indirect-match",
+  "namespace": "",
+  "package": {
+   "language": "",
+   "location": "",
+   "name": "linux-libc-dev",
+   "type": "deb",
+   "upstream-name": "linux",
+   "version": ""
+  },
+  "reason": "",
+  "vex-justification": "",
+  "vex-status": "",
+  "vulnerability": ""
+ },
+ {
+  "fix-state": "",
+  "include-aliases": false,
+  "match-type": "exact-indirect-match",
+  "namespace": "",
+  "package": {
+   "language": "",
+   "location": "",
+   "name": "linux-kbuild-.*",
+   "type": "deb",
+   "upstream-name": "linux.*",
+   "version": ""
+  },
+  "reason": "",
+  "vex-justification": "",
+  "vex-status": "",
+  "vulnerability": ""
+ }
+]

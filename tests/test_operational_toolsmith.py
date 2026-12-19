@@ -134,7 +134,7 @@ def _docker_ok():
 
 
 @pytest.mark.skipif(not _docker_ok() and os.environ.get("AGOS_REQUIRE_DOCKER_IT") != "1",
-                    reason="docker with python:3.12-slim not available")
+                    reason="docker with the agos-toolsmith image not available")
 def test_real_docker_isolation(tmp_path, monkeypatch):
     """The real container: no network, read-only root, unprivileged user, none of the host's environment.
     CI sets AGOS_REQUIRE_DOCKER_IT=1: there a missing image or docker fails this test instead of skipping it."""

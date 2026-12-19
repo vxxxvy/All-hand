@@ -77,7 +77,7 @@ def stack():
 
 def test_real_container_end_to_end(stack, monkeypatch, tmp_path, caplog):
     h = httpx.get(stack.worker_url + "/health").json()
-    assert h["status"] == "ok" and h["chromium"].startswith("131.")
+    assert h["status"] == "ok" and h["chromium"].startswith("160.")
     checks = bs_scenario.full_scenario(monkeypatch, tmp_path, stack, caplog)
     must = {k: v for k, v in checks.items() if not k.startswith("note_")}
     assert all(must.values()) and len(must) == 11, checks
