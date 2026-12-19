@@ -126,7 +126,8 @@ def reap_unit(unit: str | None) -> None:
     process group, never out of the cgroup: after every step, success or not, nothing of it survives."""
     if not unit:
         return
-    for cmd in (["systemctl", "kill", "--signal=SIGKILL", unit], ["systemctl", "stop", unit]):
+    scope = f"{unit}.scope"  # systemd-run --scope --unit=X creates X.scope; a bare X would mean X.service
+    for cmd in (["systemctl", "kill", "--signal=SIGKILL", scope], ["systemctl", "stop", scope]):
         subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
 

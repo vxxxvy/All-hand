@@ -137,7 +137,7 @@ def sandboxed(cmd, unit, limits=CG):
 
 
 def show(unit, *props):
-    r = subprocess.run(["systemctl", "show", unit] + [f"-p{p}" for p in props], capture_output=True, text=True)
+    r = subprocess.run(["systemctl", "show", f"{unit}.scope"] + [f"-p{p}" for p in props], capture_output=True, text=True)
     return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
 
 
@@ -158,7 +158,7 @@ def test_the_step_scope_carries_the_signed_limits(env):
         assert got["MemoryMax"] == str(192 * 1024 * 1024) and got["MemorySwapMax"] == "0", got
         assert got["TasksMax"] == "64", got
     finally:
-        subprocess.run(["sudo", "-n", "systemctl", "kill", "--signal=SIGKILL", unit], capture_output=True)
+        subprocess.run(["sudo", "-n", "systemctl", "kill", "--signal=SIGKILL", f"{unit}.scope"], capture_output=True)
         p.wait(10)
 
 
@@ -189,7 +189,7 @@ def test_memory_is_bounded_for_the_whole_task_not_per_process(env):
     hog = "import time; b = bytearray(80 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096]); time.sleep(4); print('ok')"
     r = subprocess.run(sandboxed(["sh", "-c", " ".join([f"python3 -c \"{hog}\" &"] * 4) + " wait"], unit),
                        capture_output=True, text=True, timeout=60)
-    subprocess.run(["sudo", "-n", "systemctl", "stop", unit], capture_output=True)
+    subprocess.run(["sudo", "-n", "systemctl", "stop", f"{unit}.scope"], capture_output=True)
     assert r.stdout.count("ok") < 4, ("320 MiB fitted in a 192 MiB task", r.returncode, r.stderr[-300:])
     # control: one process of 80 MiB fits
     r1 = subprocess.run(sandboxed(["python3", "-c", hog], unit + "-one"), capture_output=True, text=True, timeout=60)

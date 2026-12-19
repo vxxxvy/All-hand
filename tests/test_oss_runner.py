@@ -252,3 +252,13 @@ def test_cli_refuses_without_cgroups_unless_told(tmp_path, monkeypatch):
     monkeypatch.setattr(orun, "netns_present", lambda ns=orun.NS: True)
     monkeypatch.setattr(orun, "cgroup_available", lambda: False)
     assert orun.main([str(tmp_path / "e.json"), "--controller-pub", "x", "--state", str(tmp_path)]) == 3
+
+
+def test_reap_targets_the_scope_unit_not_a_service(monkeypatch):
+    calls = []
+    monkeypatch.setattr(orun.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    orun.reap_unit("agos-oss-t1-mirror")
+    assert calls == [["systemctl", "kill", "--signal=SIGKILL", "agos-oss-t1-mirror.scope"],
+                     ["systemctl", "stop", "agos-oss-t1-mirror.scope"]]
+    orun.reap_unit(None)
+    assert len(calls) == 2
