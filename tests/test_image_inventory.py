@@ -34,10 +34,11 @@ def test_cli_exit_code_on_the_repository():
 def test_baseline_gaps_are_now_targets():
     data = ii.load_targets(ROOT)
     refs = {t["ref"].split("@")[0] for t in data["registry_images"]}
-    assert {"pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless", "atmoz/sftp:alpine"} <= refs  # used by workflow offsite-backup
+    assert {"pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless"} <= refs  # used by workflow offsite-backup
+    assert not any(r.startswith("atmoz/sftp") for r in refs)  # replaced by agos-sftp-it (deploy/sftp-it)
     assert {b["name"] for b in data["built_images"]} == {"all-hand", "agos-sandbox", "agos-browser", "agos-offsite",
                                                           "agos-toolsmith", "agos-vault-v2",
-                                                          "agos-pgvector"}
+                                                          "agos-pgvector", "agos-sftp-it"}
 
 
 def test_every_built_image_is_built_in_ci():
@@ -179,11 +180,11 @@ def test_removed_consumer_must_be_recorded(repo):
 
 
 def test_last_consumer_removed_makes_target_orphan(repo):
-    # atmoz/sftp:alpine is used only by the offsite round trip
+    # pgsty/silo is used only by the offsite round trip
     p = repo / "tests/integration/offsite_roundtrip.sh"
-    p.write_text("\n".join(ln for ln in p.read_text().splitlines() if "atmoz/sftp" not in ln) + "\n")
+    p.write_text("\n".join(ln for ln in p.read_text().splitlines() if "pgsty/silo" not in ln and "MINIO_IMAGE=" not in ln) + "\n")
     errors = ii.check(repo)
-    assert any(e.startswith("orphan: atmoz/sftp") for e in errors), errors
+    assert any(e.startswith("orphan: pgsty/silo") for e in errors), errors
 
 
 def test_the_production_db_image_is_the_scanned_base_of_agos_pgvector():
@@ -209,10 +210,10 @@ def test_built_image_without_dockerfile_fails(repo):
 
 def test_base_role_must_match_a_dockerfile(repo):
     data = _targets(repo)
-    sftp = next(t for t in data["registry_images"] if t["ref"].startswith("atmoz/sftp"))
-    sftp["roles"] = ["base"]
+    silo = next(t for t in data["registry_images"] if t["ref"].startswith("pgsty/silo"))
+    silo["roles"] = ["base"]
     _write_targets(repo, data)
-    assert any(e.startswith("roles: atmoz/sftp") for e in ii.check(repo))
+    assert any(e.startswith("roles: pgsty/silo") for e in ii.check(repo))
 
 
 def _exceptions():
