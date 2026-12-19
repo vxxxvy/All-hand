@@ -131,6 +131,39 @@ def reap_unit(unit: str | None) -> None:
         subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
 
+def quota_mount(work: Path, disk_mb: int) -> str:
+    """Bound the whole task, not just each file: the work directory is its own ext4 filesystem of `disk_mb`,
+    loop-mounted nosuid,nodev,noexec and owned by the sandbox uid. Writing past it fails with ENOSPC; nothing
+    checked out of an untrusted repository can be executed or setuid from it. Returns the mechanism name."""
+    img = work.parent / f"{work.name}.img"
+    if img.exists():
+        raise RunFailed("task image already exists")
+    with open(img, "xb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.truncate(int(disk_mb) * 1024 * 1024)  # sparse: costs only what the task writes
+    for cmd in (["mkfs.ext4", "-q", "-F", "-m", "0", "-E", f"root_owner={UNPRIV_UID}:{UNPRIV_UID}", str(img)],
+                ["mount", "-o", "loop,nosuid,nodev,noexec", str(img), str(work)]):
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if cp.returncode != 0:
+            raise RunFailed(f"disk quota: {cmd[0]} failed: {(cp.stderr or '').strip()[-200:]}")
+    return "loop-ext4"
+
+
+def quota_release(work: Path) -> bool:
+    """Unmount a task's filesystem and delete its image (the result has been collected). True if it was mounted."""
+    img = work.parent / f"{work.name}.img"
+    mounted = os.path.ismount(work)
+    if mounted:
+        cp = subprocess.run(["umount", str(work)], capture_output=True, text=True, timeout=60)
+        if cp.returncode != 0:
+            raise RunFailed(f"umount failed: {(cp.stderr or '').strip()[-200:]}")
+    if img.exists():
+        img.unlink()
+    if work.exists():
+        shutil.rmtree(work)
+    return mounted
+
+
 @contextlib.contextmanager
 def proxy_session(allow_hosts: list[str], log_path: Path, listen=(PROXY_HOST, PROXY_PORT), python=sys.executable):
     """app.egress_proxy with exactly this task's allowlist, alive only while the task runs."""
@@ -185,6 +218,7 @@ class Runner:
     chown: bool = field(default_factory=lambda: os.geteuid() == 0)
     cgroup: bool = field(default_factory=cgroup_available)
     reap: Callable[[str | None], None] = reap_unit
+    quota: Callable[[Path, int], str] | None = None  # quota_mount on the runner host (the CLI turns it on)
 
     @property
     def ledger(self) -> Ledger:
@@ -194,7 +228,7 @@ class Runner:
         return f"agos-oss-{task_id}-{step}" if self.cgroup else None
 
     # ---------------------------------------------------------------- layout
-    def _prepare(self, task_id: str) -> tuple[Path, Path, Path]:
+    def _prepare(self, task_id: str, disk_mb: int = 0) -> tuple[Path, Path, Path]:
         base = Path(self.base)
         base.mkdir(parents=True, exist_ok=True)
         os.chmod(base, 0o711)  # traversable, not listable, by the sandbox uid
@@ -214,6 +248,9 @@ class Runner:
         if work.exists():
             raise RunFailed("task directory already exists")
         work.mkdir(mode=0o700)
+        if self.quota:
+            self.quota(work, disk_mb)
+            os.chmod(work, 0o700)
         if self.chown:
             os.chown(work, UNPRIV_UID, UNPRIV_UID)
         return tool / "oss_mirror.py", work, logs
@@ -242,6 +279,7 @@ class Runner:
         enforced = {"enforced": list(ENFORCED) + (["cpus"] if self.cgroup else []),
                     "not_enforced": [] if self.cgroup else ["cpus"],
                     "cgroup": "systemd-scope" if self.cgroup else None,
+                    "disk": "per-task loop-ext4" if self.quota else "per-file only",
                     "identity": f"uid={UNPRIV_UID} caps=none no_new_privs", "netns": NS}
         if task["mode"] == "dry-run":
             steps = self.plan(task)
@@ -261,7 +299,7 @@ class Runner:
         error = None
         proxy_log = None
         try:
-            tool, work, logs = self._prepare(tid)
+            tool, work, logs = self._prepare(tid, int(lim["disk_mb"]))
             proxy_log = logs / f"{tid}.proxy.jsonl"
             deadline = t0 + int(lim["wall_seconds"])
             for step in self.plan(task, str(tool), str(work)):
@@ -331,12 +369,18 @@ def _stored(path: Path) -> list:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m app.oss_runner",
                                  description="Run one signed OSS task inside the worker namespace.")
-    ap.add_argument("envelope", help="JSON file: {task, sig} issued by the controller")
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["release"]:
+        return release_main(argv[1:])
+    ap.add_argument("envelope", help="JSON file: {task, sig} issued by the controller ('release' to free a task)")
     ap.add_argument("--controller-pub", required=True, help="PEM Ed25519 public key of the controller (pinned)")
     ap.add_argument("--state", required=True, help="runner state dir (tool/, tasks/, logs/, nonces.db, ledger)")
     ap.add_argument("--egress", choices=("netns-proxy", "dns-check-only"), default="netns-proxy")
     ap.add_argument("--allow-no-cgroup", action="store_true",
                     help="run without per-task cgroups (cpus not enforced, setsid escapes the wall-clock kill)")
+    ap.add_argument("--no-disk-quota", action="store_true",
+                    help="do not give the task its own filesystem (disk bounded per file only)")
     a = ap.parse_args(argv)
     state = Path(a.state)
     if a.egress == "netns-proxy" and not netns_present():
@@ -351,7 +395,8 @@ def main(argv=None) -> int:
     ledger_path = state / "ledger.jsonl"
     ledger = Ledger("oss-runner", _stored(ledger_path), sink=_jsonl_sink(ledger_path))
     worker = oc.Worker(key, egress=a.egress, ledger=ledger, nonces=SqliteNonceStore(state / "nonces.db"))
-    runner = Runner(worker, state)
+    quota = None if a.no_disk_quota or a.egress != "netns-proxy" or os.geteuid() != 0 else quota_mount
+    runner = Runner(worker, state, quota=quota)
     envelope = json.loads(Path(a.envelope).read_text(encoding="utf-8"))
     try:
         res = runner.run(envelope)
@@ -362,6 +407,25 @@ def main(argv=None) -> int:
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
     print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def release_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="python -m app.oss_runner release",
+                                 description="Unmount and delete a finished task's filesystem.")
+    ap.add_argument("--state", required=True)
+    ap.add_argument("--task-id", required=True)
+    a = ap.parse_args(argv)
+    if not TASK_ID.match(a.task_id):
+        print(json.dumps({"ok": False, "error": "bad-task-id"}))
+        return 4
+    work = Path(a.state) / "tasks" / a.task_id
+    try:
+        mounted = quota_release(work)
+    except RunFailed as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        return 1
+    print(json.dumps({"ok": True, "task_id": a.task_id, "was_mounted": mounted}))
     return 0
 
 

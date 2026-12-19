@@ -56,6 +56,8 @@ def env(tmp_path_factory):
     pub.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,
                                                   serialization.PublicFormat.SubjectPublicKeyInfo))
     yield {"ctl": oc.Controller(key), "pub": pub, "dir": d}
+    subprocess.run(["sudo", "-n", "sh", "-c", f"for m in {STATE}/tasks/*/ /tmp/agos-quota-it/*/; do "
+                    "mountpoint -q \"$m\" && umount \"$m\"; done; true"], check=False)
     subprocess.run(["sudo", "-n", str(SCRIPT), "down"], check=False)
 
 
@@ -194,3 +196,44 @@ def test_memory_is_bounded_for_the_whole_task_not_per_process(env):
     # control: one process of 80 MiB fits
     r1 = subprocess.run(sandboxed(["python3", "-c", hog], unit + "-one"), capture_output=True, text=True, timeout=60)
     assert r1.stdout.strip() == "ok", (r1.returncode, r1.stderr[-300:])
+
+
+# ---- per-task disk: its own filesystem, full means full, nothing in it can be executed -------------------------
+
+def test_the_end_to_end_task_ran_on_its_own_filesystem_and_is_released(env):
+    m = subprocess.run(["findmnt", "-n", "-o", "FSTYPE,OPTIONS", str(STATE / "tasks/it1")], capture_output=True,
+                       text=True)
+    assert m.returncode == 0, "tasks/it1 is not a mount point"
+    fstype, opts = m.stdout.split()
+    assert fstype == "ext4" and {"nosuid", "nodev", "noexec"} <= set(opts.split(",")), m.stdout
+    start = [r for r in ledger().all() if r["tool"] == "oss_runner.start"][0]
+    assert start["facts"]["disk"] == "per-task loop-ext4" and start["facts"]["cgroup"] == "systemd-scope"
+    cp = subprocess.run(["sudo", "-n", sys.executable, "-m", "app.oss_runner", "release", "--state", str(STATE),
+                         "--task-id", "it1"], cwd=ROOT, capture_output=True, text=True)
+    assert cp.returncode == 0 and json.loads(cp.stdout)["was_mounted"] is True, cp.stderr
+    assert subprocess.run(["sudo", "-n", "test", "-e", str(STATE / "tasks/it1")]).returncode != 0
+    assert subprocess.run(["sudo", "-n", "test", "-e", str(STATE / "tasks/it1.img")]).returncode != 0
+
+
+def test_a_task_cannot_write_past_its_disk_or_execute_what_it_wrote(env):
+    base = Path("/tmp/agos-quota-it")
+    code = (f"from pathlib import Path; from app import oss_runner as o; w = Path('{base}/q1'); "
+            f"w.parent.mkdir(exist_ok=True); w.mkdir(); print(o.quota_mount(w, 32))")
+    subprocess.run(["sudo", "-n", "rm", "-rf", str(base)], check=True)
+    cp = subprocess.run(["sudo", "-n", sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    assert cp.stdout.strip() == "loop-ext4", cp.stderr
+    try:
+        lim = dict(CG, disk_mb=1024)  # the per-file rlimit is far above: only the filesystem can stop it
+        dd = subprocess.run(sandboxed(["dd", "if=/dev/zero", f"of={base}/q1/fill", "bs=1M", "count=64"],
+                                      f"agos-oss-it-dd-{os.getpid()}", lim), capture_output=True, text=True)
+        assert dd.returncode != 0 and "No space left" in dd.stderr, dd.stderr
+        size = subprocess.run(["sudo", "-n", "stat", "-c", "%s", f"{base}/q1/fill"], capture_output=True,
+                              text=True).stdout
+        assert int(size) < 32 * 1024 * 1024
+        ex = subprocess.run(sandboxed(["sh", "-c", f"cp /bin/true {base}/q1/t && chmod +x {base}/q1/t && {base}/q1/t"],
+                                      f"agos-oss-it-exec-{os.getpid()}", lim), capture_output=True, text=True)
+        assert ex.returncode != 0 and "denied" in ex.stderr.lower(), (ex.returncode, ex.stderr)
+    finally:
+        rel = ("from pathlib import Path; from app import oss_runner as o; "
+               f"print(o.quota_release(Path('{base}/q1')))")
+        subprocess.run(["sudo", "-n", sys.executable, "-c", rel], cwd=ROOT, check=True)

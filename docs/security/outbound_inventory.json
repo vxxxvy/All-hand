@@ -217,6 +217,16 @@
       "dest": "starts app.egress_proxy on the namespace address; probes its own listening port",
       "reason": "Runner host CLI: the proxy lives only for the network step of one task, with exactly the signed allowlist. Not imported by the server."
     },
+    "app/oss_runner.py::quota_mount": {
+      "class": "offline_cli",
+      "dest": "none (mkfs.ext4 + loop mount of the task's own image file)",
+      "reason": "Runner host CLI: gives each task a filesystem of disk_mb, mounted nosuid,nodev,noexec. Not imported by the server."
+    },
+    "app/oss_runner.py::quota_release": {
+      "class": "offline_cli",
+      "dest": "none (umount of the task's own filesystem)",
+      "reason": "Runner host CLI: frees a finished task's filesystem and image. Not imported by the server."
+    },
     "app/oss_runner.py::reap_unit": {
       "class": "offline_cli",
       "dest": "none (systemctl kill/stop of the step's own transient scope)",
