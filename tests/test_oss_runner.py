@@ -262,3 +262,67 @@ def test_reap_targets_the_scope_unit_not_a_service(monkeypatch):
                      ["systemctl", "stop", "agos-oss-t1-mirror.scope"]]
     orun.reap_unit(None)
     assert len(calls) == 2
+
+
+# ---- per-task disk: the work directory is its own filesystem ---------------------------------------------------
+
+def test_the_task_gets_its_own_filesystem_before_anything_runs(tmp_path):
+    ctl, r, f = make(tmp_path)
+    seen = []
+    r.quota = lambda work, mb: seen.append((work.name, mb, len(f.calls))) or "loop-ext4"
+    r.run(issue(ctl))
+    assert seen == [("t1", 4096, 0)]
+    start = next(x for x in r.ledger.all() if x["tool"] == "oss_runner.start")
+    assert start["facts"]["disk"] == "per-task loop-ext4"
+
+
+def test_without_a_quota_the_receipt_says_disk_is_per_file(tmp_path):
+    ctl, r, f = make(tmp_path)
+    r.run(issue(ctl))
+    start = next(x for x in r.ledger.all() if x["tool"] == "oss_runner.start")
+    assert start["facts"]["disk"] == "per-file only"
+
+
+def test_a_failing_quota_mount_is_a_receipted_failure_and_nothing_runs(tmp_path):
+    ctl, r, f = make(tmp_path)
+
+    def boom(work, mb):
+        raise orun.RunFailed("disk quota: mount failed: no loop device")
+    r.quota = boom
+    with pytest.raises(orun.RunFailed, match="no loop device"):
+        r.run(issue(ctl))
+    assert f.calls == []
+    end = r.ledger.all()[-1]
+    assert end["tool"] == "oss_runner.end" and not end["ok"]
+
+
+def test_quota_mount_commands(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(orun.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    work = tmp_path / "t1"
+    work.mkdir()
+    assert orun.quota_mount(work, 64) == "loop-ext4"
+    img = tmp_path / "t1.img"
+    assert img.stat().st_size == 64 * 1024 * 1024 and (img.stat().st_mode & 0o777) == 0o600
+    assert calls[0][:2] == ["mkfs.ext4", "-q"] and f"root_owner={orun.UNPRIV_UID}:{orun.UNPRIV_UID}" in calls[0]
+    assert calls[1] == ["mount", "-o", "loop,nosuid,nodev,noexec", str(img), str(work)]
+    with pytest.raises(orun.RunFailed):  # never reuse (or overwrite) an existing task image
+        orun.quota_mount(work, 64)
+
+
+def test_quota_mount_failure_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(orun.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 32, "", "no loop"))
+    (tmp_path / "t1").mkdir()
+    with pytest.raises(orun.RunFailed, match="mkfs.ext4 failed: no loop"):
+        orun.quota_mount(tmp_path / "t1", 64)
+
+
+def test_release_removes_image_and_directory(tmp_path, capsys):
+    tasks = tmp_path / "tasks"
+    (tasks / "t1").mkdir(parents=True)
+    (tasks / "t1.img").write_bytes(b"x")
+    assert orun.main(["release", "--state", str(tmp_path), "--task-id", "t1"]) == 0
+    assert not (tasks / "t1").exists() and not (tasks / "t1.img").exists()
+    assert json.loads(capsys.readouterr().out.strip())["was_mounted"] is False
+    assert orun.main(["release", "--state", str(tmp_path), "--task-id", "../x"]) == 4
