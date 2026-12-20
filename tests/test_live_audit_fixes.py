@@ -60,3 +60,13 @@ def test_paid_credit_hold_does_not_hold_free_models_of_the_same_key():
     paid = llm_mod.LLMConfig("platform", "https://openrouter.ai/api/v1", "openai/gpt-4.1-mini", "k")
     free = llm_mod.LLMConfig("openrouter", "https://openrouter.ai/api/v1", "x/y:free", "k")
     assert llm_mod.hold_key(paid) != llm_mod.hold_key(free)
+
+
+def test_a_sourced_study_is_never_a_simple_plan():
+    from app.orchestrator import simple_allowed
+    study = "ادرس أسعار القهوة المختصة في جدة وقارن بين ثلاثة خيارات في جدول مع ذكر المصادر."
+    assert not simple_allowed(study, [{"role": "researcher"}], True)
+    assert not simple_allowed(study, [{"role": "assistant"}], True)
+    assert not simple_allowed("x" * 201, [{"role": "assistant"}], True)
+    assert simple_allowed("مرحبا، كيف حالك؟", [{"role": "assistant"}], True)
+    assert not simple_allowed("مرحبا", [{"role": "assistant"}], False)
