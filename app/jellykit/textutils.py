@@ -334,7 +334,13 @@ def case_convert(args) -> str:
         return s.title()
     if case == "capitalize":
         return s.capitalize()
-    return "خطأ: اختر case من: upper, lower, title, capitalize."
+    words = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+|[^\W\d_]+", s)
+    if case in ("snake", "kebab", "constant", "camel", "pascal") and words:
+        low = [w.lower() for w in words]
+        return {"snake": "_".join(low), "kebab": "-".join(low), "constant": "_".join(low).upper(),
+                "camel": low[0] + "".join(w.capitalize() for w in low[1:]),
+                "pascal": "".join(w.capitalize() for w in low)}[case]
+    return "خطأ: اختر case من: upper, lower, title, capitalize, snake, kebab, constant, camel, pascal."
 
 
 def truncate_text(args) -> str:
