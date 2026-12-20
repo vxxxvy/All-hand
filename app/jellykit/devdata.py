@@ -122,13 +122,20 @@ def utm_cleaner(args):
       req={'url': 2000})
 def github_url_parser(args):
     s = K.need(args, 'url', limit=2000).strip()
-    m = re.fullmatch(r'(?:https?://)?(github|gitlab)\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:[.]git)?/?', s, re.IGNORECASE)
+    s = s.split('#', 1)[0].split('?', 1)[0]
+    m = re.fullmatch(r'(?:https?://)?(?:www\.)?(github|gitlab)\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:[.]git)?'
+                     r'(?:/(?:-/)?(blob|tree|raw)/([^/]+)(/.*)?)?/?', s, re.IGNORECASE)
     if not m:
         raise ValueError('رابط GitHub/GitLab غير صالح.')
     host, user, repo = m.group(1).lower(), m.group(2), m.group(3)
     if not repo:
         raise ValueError('الريبو مطلوب.')
-    return f'المضيف: {host}.com' + NL + f'المستخدم/المنظمة: {user}' + NL + f'الريبو: {repo}' + NL + f'الرابط: https://{host}.com/{user}/{repo}'
+    out = f'المضيف: {host}.com' + NL + f'المستخدم/المنظمة: {user}' + NL + f'الريبو: {repo}' + NL + f'الرابط: https://{host}.com/{user}/{repo}'
+    if m.group(4):
+        out += NL + f'النوع: {m.group(4).lower()}' + NL + f'الفرع/المرجع: {m.group(5)}'
+        if m.group(6) and m.group(6).strip('/'):
+            out += NL + f'المسار: {m.group(6).strip("/")}'
+    return out
 
 
 # ------------------------------------------------------------------ HTTP reference
@@ -556,6 +563,8 @@ def _json_path_tokens(path):
 def json_path(args):
     doc = K.strict_loads(K.need(args, 'json'))
     path = K.need(args, 'path', limit=2000).strip()
+    if path.startswith('$'):  # JSONPath root: $.a.b / $['a'] / $[0]
+        path = path[1:].lstrip('.')
     try:
         v = _deep_get(doc, _json_path_tokens(path))
     except (ValueError, KeyError, IndexError) as e:
@@ -725,7 +734,7 @@ def json_to_tsv(args):
         for k in r:
             if k not in cols:
                 cols.append(k)
-    out = []
+    out = [TAB.join(str(c).replace(TAB, ' ') for c in cols)]  # header row, like json_to_csv
     for r in rows:
         cells = []
         for c in cols:
@@ -828,7 +837,10 @@ def csv_split_column(args):
     delim = _delim(args, 'csv_delimiter', ',')
     col = K.integer(args, 'column', 1, 500)
     sep_raw = args.get('separator')
-    sep = '' if sep_raw is not None and not str(sep_raw).strip() else (',' if sep_raw is None else K.txt(sep_raw, 'separator', 8).strip())
+    # '' splits into characters; a whitespace separator (' ', tab) is kept as given, not stripped to ''
+    sep = ',' if sep_raw is None else ('' if str(sep_raw) == '' else
+                                       (K.txt(sep_raw, 'separator', 8) if not str(sep_raw).strip()
+                                        else K.txt(sep_raw, 'separator', 8).strip()))
     try:
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     except csv.Error as e:
@@ -866,7 +878,12 @@ def _y_scalar(s):
     m = re.fullmatch(r'([+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?)', t)
     if m:
         return float(m.group(1))
-    if t in ('[', '{'):
+    if t.startswith('[') and t.endswith(']'):  # flow sequence of scalars: [a, 1, true]
+        inner = t[1:-1].strip()
+        if any(ch in inner for ch in '[]{}'):
+            raise ValueError('قوائم متداخلة مضمّنة غير مدعومة.')
+        return [_y_scalar(x) for x in next(csv.reader([inner], skipinitialspace=True))] if inner else []
+    if t.startswith(('[', '{')):
         raise ValueError('قيم مضمّنة غير مدعومة.')
     return t
 
