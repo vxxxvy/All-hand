@@ -100,7 +100,10 @@ def hold_key(cfg) -> str:
     """One quota per endpoint and key: a user's spent key must not hold back other users of the same endpoint."""
     if not cfg.api_key:
         return cfg.base_url
-    return cfg.base_url + "#" + hashlib.sha256(cfg.api_key.encode()).hexdigest()[:12]
+    k = cfg.base_url + "#" + hashlib.sha256(cfg.api_key.encode()).hexdigest()[:12]
+    if getattr(cfg, "provider", "") == "platform" and not str(cfg.model or "").endswith(":free"):
+        k += "|" + str(cfg.model)  # out of paid credit (402) is not out of the same key's free models
+    return k
 
 
 def holds() -> list[dict]:
@@ -259,7 +262,10 @@ def resolve_config(provider: str, api_key: str | None, model: str | None,
         from . import providers
         if not providers.paid_allowed() and not providers.is_free_model(want):
             return providers.router_config(owner=True, requested=want)  # owner rule: no paid model without approval
-        return LLMConfig("platform", OPENROUTER_BASE, want, key, concurrency=8)
+        paid = LLMConfig("platform", OPENROUTER_BASE, want, key, concurrency=8)
+        if providers.is_free_model(want) or os.environ.get("AGOS_PAID_FALLBACK", "1") != "1":
+            return paid
+        return providers.router_config(owner=True, lead=paid)  # paid first, free chain behind it (no stop on 402)
     if provider == "auto":  # the owner's free-first router: every free provider configured, with failover
         expected = os.environ.get("APP_ACCESS_CODE") or os.environ.get("AGOS_API_KEY")
         if not expected or not access_code or not hmac.compare_digest(access_code.encode(), expected.encode()):

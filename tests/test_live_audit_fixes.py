@@ -35,3 +35,28 @@ def test_report_nests_task_heading_and_links_restated_figures():
     assert "- السعر بين 9 ريال و20 ريال. ([E2](https://a.example/x))" in out
     assert "- هامش 35% مقترح." in out and "35% مقترح. (" not in out  # 35 is not a cited figure: never attributed
     assert "الرابط مؤرخ 2022، لا 2024" in out
+
+
+def test_paid_platform_model_has_free_chain_behind_it(monkeypatch):
+    from app import llm as llm_mod, providers
+    monkeypatch.setenv("APP_ACCESS_CODE", "c")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("AGOS_ALLOW_PAID_MODELS", "1")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-4.1-mini")
+    cfg = llm_mod.resolve_config("platform", None, None, None, "c")
+    assert isinstance(cfg, providers.RouterConfig) and cfg.lead.model == "openai/gpt-4.1-mini" and cfg.api_key == "k"
+
+    async def free_members():
+        return [llm_mod.LLMConfig("free", "https://free.example", "m", None)]
+    monkeypatch.setattr(providers, "members", free_members)
+    import asyncio
+    r = providers.RouterLLM(cfg)
+    asyncio.run(r._ensure())
+    assert [m.provider for m in r.chain] == ["platform", "free"] and r.cfg.provider == "platform"
+
+
+def test_paid_credit_hold_does_not_hold_free_models_of_the_same_key():
+    from app import llm as llm_mod
+    paid = llm_mod.LLMConfig("platform", "https://openrouter.ai/api/v1", "openai/gpt-4.1-mini", "k")
+    free = llm_mod.LLMConfig("openrouter", "https://openrouter.ai/api/v1", "x/y:free", "k")
+    assert llm_mod.hold_key(paid) != llm_mod.hold_key(free)
