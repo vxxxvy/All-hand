@@ -127,9 +127,10 @@ class RouterConfig:
     min_interval: float = 0.0
     members: list = field(default_factory=list)  # filled by members(); names only in public()
     lead: LLMConfig | None = None  # the owner-approved paid model, tried first; the free chain is behind it
+    local_only: bool = False  # the public free provider: behind it only the server's own model (no owner quota spent)
 
     def public(self) -> dict:
-        d = {"provider": "auto", "model": self.model, "base_url": "router",
+        d = {"provider": self.provider, "model": self.model, "base_url": self.base_url,
              "chain": [m.provider + ":" + m.model for m in self.members] or names()}
         if self.requested:
             d["refused_paid_model"] = self.requested
@@ -206,7 +207,10 @@ class RouterLLM(LLM):
         if self.chain is None:
             async with self._lock:
                 if self.chain is None:
-                    self.chain = ([self.router.lead] if self.router.lead else []) + await members()
+                    rest = await members()
+                    if self.router.local_only:
+                        rest = [m for m in rest if m.provider == "local"]
+                    self.chain = ([self.router.lead] if self.router.lead else []) + rest
                     self.router.members = self.chain
                     if not self.chain:
                         raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
@@ -287,8 +291,19 @@ class RouterLLM(LLM):
         return min(times) if times else None
 
 
+def with_local_fallback(cfg):
+    """The public free provider alone stops a run the moment it is rate limited or asks for a key. When the server
+    has its own model (LOCAL_LLM_URL), put it behind: it never runs out of quota, so the run keeps going."""
+    if (isinstance(cfg, LLMConfig) and cfg.provider == "free" and os.environ.get("LOCAL_LLM_URL")
+            and os.environ.get("AGOS_FREE_LOCAL_FALLBACK", "1") == "1"):
+        return RouterConfig(owner=False, provider="free", base_url=cfg.base_url, model=cfg.model, lead=cfg,
+                            concurrency=cfg.concurrency, local_only=True)
+    return cfg
+
+
 def make_llm(cfg) -> LLM:
     """The right client for a resolved config: the router for 'auto', the plain client otherwise."""
+    cfg = with_local_fallback(cfg)
     return RouterLLM(cfg) if isinstance(cfg, RouterConfig) else LLM(cfg)
 
 
