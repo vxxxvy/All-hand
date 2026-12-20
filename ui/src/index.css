@@ -134,3 +134,62 @@
 .prose-agos table { display: block; overflow-x: auto; white-space: nowrap; }
 .prose-agos th, .prose-agos td { white-space: normal; min-width: 7rem; }
 .prose-agos :where(code):not(:where(pre *)) { direction: ltr; unicode-bidi: isolate; }
+
+/* ---------------------------------------------------------------------------------------------------------------
+   Every-device layer (v5). One layout that adapts by capability, not by device name:
+   - width:   280 px (folded phones) … 3840 px (TV); content never wider than the viewport
+   - input:   coarse pointers (touch, TV remotes) get 44 px targets; fine pointers keep the dense desktop sizes
+   - shape:   short landscape screens drop the bottom bar and use the header menu instead
+   - safety:  notches and home indicators (safe-area insets) on every edge
+   --------------------------------------------------------------------------------------------------------------- */
+
+/* A grid or flex child may shrink below its content's width: long words, URLs and code wrap instead of pushing the
+   page sideways (the cause of the horizontal scroll at 280 px). */
+.grid > *, .flex > * { min-width: 0; }
+main { overflow-wrap: anywhere; }
+main :where(pre, table) { max-width: 100%; }
+
+/* Touch and remote control: WCAG 2.5.5 target size. */
+@media (pointer: coarse) {
+  :where(button, [role="button"], [role="tab"], [role="menuitem"], [role="option"], select, summary,
+         input[type="checkbox"], input[type="radio"]) { min-height: 44px; }
+  :where(button, [role="button"]):where(.size-9, .h-9.w-9, .h-8.w-8, .h-7.w-7) { min-width: 44px; }
+  :where(input:not([type="checkbox"]):not([type="radio"]), textarea, select) { font-size: max(16px, 1em); } /* no iOS zoom-on-focus */
+  [data-sidebar="menu-button"] { min-height: 44px; }
+}
+
+/* Large screens and TVs: scale the whole interface, so text measured in px grows with it and the layout keeps its
+   proportions (a 13 px label would be unreadable from a sofa). */
+@media (min-width: 1800px) { html { zoom: 1.12; } }
+@media (min-width: 2300px) { html { zoom: 1.3; } }
+@media (min-width: 3000px) { html { zoom: 1.65; } }
+
+/* Short landscape screens (phones on their side, small laptops with docked keyboards). */
+@media (max-height: 500px) and (orientation: landscape) {
+  [data-testid="mobile-bar"] { display: none !important; }
+  main { padding-bottom: env(safe-area-inset-bottom) !important; }
+  [data-testid="btn-sidebar"] { display: inline-flex !important; }
+}
+
+/* Notches and rounded corners. */
+header.app-header { padding-top: env(safe-area-inset-top); height: calc(3.5rem + env(safe-area-inset-top)); }
+header.app-header, main { padding-left: max(var(--pad-x, 0px), env(safe-area-inset-left)); padding-right: max(var(--pad-x, 0px), env(safe-area-inset-right)); }
+
+/* Very narrow screens (folded phones, split view): tighter gutters. */
+@media (max-width: 359px) {
+  main .px-4 { padding-left: .75rem; padding-right: .75rem; }
+  h2.text-2xl, h2.text-3xl { font-size: 1.35rem; }
+}
+
+/* Installed app (PWA) without browser chrome. */
+@media (display-mode: standalone) { body { overscroll-behavior-y: contain; } }
+
+/* Keyboard and remote focus must always be visible. */
+:where(a, button, [tabindex]):focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; border-radius: .5rem; }
+
+/* Printing a report: content only. */
+@media print {
+  [data-sidebar], [data-testid="mobile-bar"], header.app-header, [data-testid="btn-palette"] { display: none !important; }
+  html { zoom: 1; } body { background: #fff; color: #000; }
+  main { padding: 0 !important; }
+}
