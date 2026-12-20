@@ -126,7 +126,13 @@ def names() -> list[str]:
         out.append("groq:" + os.environ.get("AGOS_GROQ_MODEL", "llama-3.3-70b-versatile"))
     if os.environ.get("FREE_LLM_ENABLED", "1") == "1":
         out.append("pollinations:" + FREE_MODEL)
+    if os.environ.get("LOCAL_LLM_URL"):
+        out.append("local:" + LOCAL_MODEL())
     return out
+
+
+def LOCAL_MODEL() -> str:  # noqa: N802
+    return os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:latest")
 
 
 def router_config(owner: bool = True, requested: str | None = None) -> RouterConfig:
@@ -152,6 +158,9 @@ async def members() -> list[LLMConfig]:
     if os.environ.get("FREE_LLM_ENABLED", "1") == "1":
         out.append(LLMConfig("free", FREE_BASE, FREE_MODEL, None, concurrency=1,
                              min_interval=float(os.environ.get("FREE_LLM_INTERVAL", "46"))))
+    if os.environ.get("LOCAL_LLM_URL"):  # last: the server's own model never runs out of quota; slow on CPU, so last
+        out.append(LLMConfig("local", os.environ["LOCAL_LLM_URL"].rstrip("/"), LOCAL_MODEL(), None,
+                             concurrency=int(os.environ.get("LOCAL_LLM_CONCURRENCY", "1"))))
     return out
 
 

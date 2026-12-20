@@ -123,6 +123,8 @@ def phase(name: str):
 
 
 JSON_CONTINUATIONS = 3
+LOCAL_PROMPT_CHARS = int(os.environ.get("LOCAL_LLM_PROMPT_CHARS", "24000"))  # the local model's context window (num_ctx)
+LOCAL_TIMEOUT = float(os.environ.get("LOCAL_LLM_TIMEOUT", "900"))  # a CPU model is slow, not down
 FREE_PROMPT_CHARS = int(os.environ.get("FREE_PROMPT_CHARS", "15000"))  # the free API rejects prompts over 16,000 characters (HTTP 413)
 
 
@@ -283,6 +285,9 @@ def model_destination(url: str) -> str:
     from urllib.parse import urlsplit  # noqa: PLC0415
     p = urlsplit(url or "")
     host = (p.hostname or "").lower()
+    local = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
+    if local and (url == local or url.startswith(local + "/")) and not p.username and not p.password:
+        return url  # the owner's own model on this server (Ollama): plain http inside the host, nothing leaves it
     if p.scheme != "https" or not host or p.username or p.password:
         raise LLMError("model_egress:https_required", kind="unknown_provider_error")
     if host not in model_hosts():
@@ -379,7 +384,7 @@ class LLM:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
             headers["HTTP-Referer"] = "https://github.com/reeveero-tech/All-hand"
             headers["X-Title"] = "All-hand"
-        budget = FREE_PROMPT_CHARS if self.cfg.provider == "free" else 0
+        budget = FREE_PROMPT_CHARS if self.cfg.provider == "free" else LOCAL_PROMPT_CHARS if self.cfg.provider == "local" else 0
         if budget:
             messages = fit_messages(messages, budget)
         from . import vault  # noqa: PLC0415  a vault value is never sent to a model provider
@@ -403,7 +408,8 @@ class LLM:
                 sent += 1
                 self.usage.requests += 1
                 try:
-                    r = await self._client.post(self._url(), headers=headers, json=body)
+                    r = await self._client.post(self._url(), headers=headers, json=body,
+                                                **({"timeout": LOCAL_TIMEOUT} if self.cfg.provider == "local" else {}))
                 except httpx.TimeoutException as e:
                     last, kind, r = f"timeout: {e}", "timeout", None
                 except httpx.HTTPError as e:
