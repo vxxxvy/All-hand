@@ -71,6 +71,18 @@ def _has(name: str) -> bool:
     return bool(os.environ.get(name))
 
 
+def chat_text_model(m: dict) -> bool:
+    """A model AGOS can call as plain text chat: text in, text out, nothing else required out. OpenRouter lists free
+    music/audio and image generators too (e.g. google/lyria-4 refuses a request without "modalities": ["audio"]);
+    one of those in the chain fails every planning call. A row without an architecture is kept (older listings)."""
+    a = m.get("architecture") or {}
+    ins, outs = a.get("input_modalities"), a.get("output_modalities")
+    if ins is None and outs is None:
+        mod = str(a.get("modality") or "")
+        return not mod or mod.split("->")[-1].strip() == "text"
+    return "text" in (ins or ["text"]) and list(outs or ["text"]) == ["text"]
+
+
 async def free_openrouter_models(limit: int = 2) -> list[str]:
     """OpenRouter's currently free models (price 0 or ':free'), best first. Cached; a failed read keeps the last list."""
     now = time.time()
@@ -84,7 +96,8 @@ async def free_openrouter_models(limit: int = 2) -> list[str]:
             for m in rows:
                 p = m.get("pricing") or {}
                 zero = str(p.get("prompt", "1")) in ("0", "0.0") and str(p.get("completion", "1")) in ("0", "0.0")
-                if (zero or is_free_model(m.get("id", ""))) and int(m.get("context_length") or 0) >= 32000:
+                if (zero or is_free_model(m.get("id", ""))) and int(m.get("context_length") or 0) >= 32000 \
+                        and chat_text_model(m):
                     free.append(m["id"])
             if free:
                 rank = lambda i: next((n for n, pre in enumerate(PREFER) if i.startswith(pre)), len(PREFER))  # noqa: E731
