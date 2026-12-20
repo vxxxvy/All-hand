@@ -24,8 +24,10 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 # F3 (#579 review D6): every host a model call may reach. Fixed here (a reviewed code change) plus the owner's own
 # server-side list MODEL_EGRESS_HOSTS (environment, never a request field or an agent): a BYOK base_url, FREE_LLM_BASE
 # or a provider constant outside these is refused before any connection, and only https is accepted.
-MODEL_HOSTS = frozenset({"openrouter.ai", "text.pollinations.ai", "generativelanguage.googleapis.com", "api.groq.com"})
-FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://text.pollinations.ai/openai")
+MODEL_HOSTS = frozenset({"openrouter.ai", "gen.pollinations.ai", "text.pollinations.ai", "generativelanguage.googleapis.com", "api.groq.com"})
+# text.pollinations.ai/openai broke upstream (Dec 2026: its "openai" alias maps to a removed model, every call HTTP 400);
+# gen.pollinations.ai/v1 is the current anonymous OpenAI-compatible endpoint.
+FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://gen.pollinations.ai/v1")
 FREE_MODEL = os.environ.get("FREE_LLM_MODEL", "openai")
 MAX_OUTPUT_TOKENS = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", "12000"))  # ceiling when a reply runs out of tokens
 

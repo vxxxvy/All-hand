@@ -114,8 +114,8 @@
     },
     "app/llm.py::LLM.__init__": {
       "class": "model_egress",
-      "dest": "model providers in llm.MODEL_HOSTS / MODEL_EGRESS_HOSTS (OpenRouter, text.pollinations.ai, Gemini, Groq, BYOK)",
-      "reason": "Model inference egress: llm.model_destination checks every request URL before sending (https, no URL credentials, host in llm.MODEL_HOSTS {openrouter.ai, text.pollinations.ai, generativelanguage.googleapis.com, api.groq.com} or the owner's MODEL_EGRESS_HOSTS); a BYOK base_url or FREE_LLM_BASE override to another host is refused. The free provider (text.pollinations.ai) is on by default (FREE_LLM_ENABLED=1): owner decision D9."
+      "dest": "model providers in llm.MODEL_HOSTS / MODEL_EGRESS_HOSTS (OpenRouter, gen.pollinations.ai / text.pollinations.ai, Gemini, Groq, BYOK)",
+      "reason": "Model inference egress: llm.model_destination checks every request URL before sending (https, no URL credentials, host in llm.MODEL_HOSTS {openrouter.ai, gen.pollinations.ai, text.pollinations.ai, generativelanguage.googleapis.com, api.groq.com} or the owner's MODEL_EGRESS_HOSTS); a BYOK base_url or FREE_LLM_BASE override to another host is refused. The free provider (gen.pollinations.ai/v1) is on by default (FREE_LLM_ENABLED=1): owner decision D9."
     },
     "app/mail_otp.py::_gmail_find": {
       "class": "gated",
@@ -240,7 +240,7 @@
     "app/providers.py::free_openrouter_models": {
       "class": "model_egress",
       "dest": "openrouter.ai/api/v1/models (via llm.model_destination)",
-      "reason": "Model inference egress: llm.model_destination checks every request URL before sending (https, no URL credentials, host in llm.MODEL_HOSTS {openrouter.ai, text.pollinations.ai, generativelanguage.googleapis.com, api.groq.com} or the owner's MODEL_EGRESS_HOSTS); a BYOK base_url or FREE_LLM_BASE override to another host is refused. The free provider (text.pollinations.ai) is on by default (FREE_LLM_ENABLED=1): owner decision D9."
+      "reason": "Model inference egress: llm.model_destination checks every request URL before sending (https, no URL credentials, host in llm.MODEL_HOSTS {openrouter.ai, gen.pollinations.ai, text.pollinations.ai, generativelanguage.googleapis.com, api.groq.com} or the owner's MODEL_EGRESS_HOSTS); a BYOK base_url or FREE_LLM_BASE override to another host is refused. The free provider (gen.pollinations.ai/v1) is on by default (FREE_LLM_ENABLED=1): owner decision D9."
     },
     "app/research/browser.py::BrowserClient.render": {
       "class": "gated",
