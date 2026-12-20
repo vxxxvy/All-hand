@@ -34,8 +34,13 @@ GROQ_BASE = "https://api.groq.com/openai/v1"
 MODELS_URL = "https://openrouter.ai/api/v1/models"
 MODELS_TTL = 6 * 3600
 # Preference among OpenRouter's free models when several are listed (first match wins; the list changes often).
+# "openrouter/free" is OpenRouter's own router over its free chat models: it skips the ones that are down or rate
+# limited, so it is the most reliable single free member when no preferred family is listed.
 PREFER = ("deepseek/deepseek-chat", "deepseek/deepseek-r1", "qwen/qwen3", "meta-llama/llama-3.3-70b", "google/gemini",
-          "mistralai/mistral-small", "openai/gpt-oss")
+          "z-ai/glm-5", "openrouter/free", "nvidia/nemotron-3-ultra", "google/gemma-4-31b", "mistralai/mistral-small",
+          "openai/gpt-oss")
+# Listed free, but not general chat models: tool-choice-only routers refuse a request without tools (HTTP 400).
+NOT_CHAT = ("toolcall", "guard", "embed", "rerank", "moderation")
 FALLBACK_FREE = ("deepseek/deepseek-chat-v3-0324:free", "meta-llama/llama-3.3-70b-instruct:free")
 # Kinds after which the next provider is tried. invalid_response is the request's own fault: switching won't help.
 SWITCH_ON = {"quota_exhausted", "rate_limited", "provider_unavailable", "timeout", "authentication_error"}
@@ -71,6 +76,20 @@ def _has(name: str) -> bool:
     return bool(os.environ.get(name))
 
 
+def chat_text_model(m: dict) -> bool:
+    """A model AGOS can call as plain text chat: text in, text out, nothing else required out. OpenRouter lists free
+    music/audio and image generators too (e.g. google/lyria-4 refuses a request without "modalities": ["audio"]);
+    one of those in the chain fails every planning call. A row without an architecture is kept (older listings)."""
+    if any(w in str(m.get("id", "")).lower() for w in NOT_CHAT):
+        return False
+    a = m.get("architecture") or {}
+    ins, outs = a.get("input_modalities"), a.get("output_modalities")
+    if ins is None and outs is None:
+        mod = str(a.get("modality") or "")
+        return not mod or mod.split("->")[-1].strip() == "text"
+    return "text" in (ins or ["text"]) and list(outs or ["text"]) == ["text"]
+
+
 async def free_openrouter_models(limit: int = 2) -> list[str]:
     """OpenRouter's currently free models (price 0 or ':free'), best first. Cached; a failed read keeps the last list."""
     now = time.time()
@@ -84,7 +103,8 @@ async def free_openrouter_models(limit: int = 2) -> list[str]:
             for m in rows:
                 p = m.get("pricing") or {}
                 zero = str(p.get("prompt", "1")) in ("0", "0.0") and str(p.get("completion", "1")) in ("0", "0.0")
-                if (zero or is_free_model(m.get("id", ""))) and int(m.get("context_length") or 0) >= 32000:
+                if (zero or is_free_model(m.get("id", ""))) and int(m.get("context_length") or 0) >= 32000 \
+                        and chat_text_model(m):
                     free.append(m["id"])
             if free:
                 rank = lambda i: next((n for n, pre in enumerate(PREFER) if i.startswith(pre)), len(PREFER))  # noqa: E731
@@ -145,7 +165,7 @@ async def members() -> list[LLMConfig]:
     out: list[LLMConfig] = []
     key = _secret("OPENROUTER_API_KEY")
     if key:
-        models = await free_openrouter_models()
+        models = await free_openrouter_models(limit=3)
         out += [LLMConfig("openrouter", OPENROUTER_BASE, m, key, concurrency=4) for m in models]
     g = _secret("GEMINI_API_KEY")
     if g:
@@ -203,6 +223,7 @@ class RouterLLM(LLM):
         await self._ensure()
         last: ModelPaused | None = None
         tried = set()
+        refused = False
         while True:
             i = self.idx
             tried.add(i)
@@ -232,6 +253,27 @@ class RouterLLM(LLM):
                             pass
                 elif self.idx in tried:
                     self._use(nxt)
+            except LLMError as e:
+                # A plain chat request that one model refuses (HTTP 400/404/422: it needs tools or audio, or it was
+                # withdrawn) may be that model's limit: the next member is asked once. If a second model refuses it
+                # too, the request itself is at fault, and is not sent to every provider.
+                if e.kind != "invalid_response" or e.status not in (400, 404, 422) or refused:
+                    raise
+                refused = True
+                nxt = next((j for j in range(len(self.chain)) if j not in tried and not hold_for(hold_key(self.chain[j]))),
+                           None)
+                if nxt is None:
+                    raise
+                sw = {"from": f"{self.cfg.provider}:{self.cfg.model}", "to": f"{self.chain[nxt].provider}:{self.chain[nxt].model}",
+                      "reason": "model_refused_request", "status": e.status, "at": time.time()}
+                if self.idx == i or self.idx in tried:
+                    self._use(nxt)
+                    self.switches.append(sw)
+                    if self.on_switch:
+                        try:
+                            await self.on_switch(sw)
+                        except Exception:  # noqa: BLE001
+                            pass
 
     def _earliest(self, last: ModelPaused) -> float | None:
         times = [h["until"] for h in (hold_for(hold_key(c)) for c in self.chain) if h]
