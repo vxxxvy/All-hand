@@ -129,6 +129,7 @@ def phase(name: str):
 
 JSON_CONTINUATIONS = 3
 LOCAL_PROMPT_CHARS = int(os.environ.get("LOCAL_LLM_PROMPT_CHARS", "24000"))  # the local model's context window (num_ctx)
+KEYLESS_AUTH_HOLD = float(os.environ.get("AGOS_KEYLESS_AUTH_HOLD", str(6 * 3600)))  # Pollinations now 401s anonymous
 LOCAL_TIMEOUT = float(os.environ.get("LOCAL_LLM_TIMEOUT", "900"))  # a CPU model is slow, not down
 FREE_PROMPT_CHARS = int(os.environ.get("FREE_PROMPT_CHARS", "15000"))  # the free API rejects prompts over 16,000 characters (HTTP 413)
 
@@ -458,6 +459,10 @@ class LLM:
                     kind = classify(r.status_code, r.text)
                     last = f"HTTP {r.status_code}: {r.text[:200]}"
                     if kind == "authentication_error":
+                        if not self.cfg.api_key:  # a keyless provider that now demands a key: skip it for hours,
+                            _HOLDS[hold_key(self.cfg)] = {"until": time.time() + KEYLESS_AUTH_HOLD, "kind": kind,  # not
+                                                         "status": r.status_code, "since": time.time(),  # 90 s per run
+                                                         "message": f"HTTP {r.status_code}: {r.text[:240]}"}
                         raise self._pause(kind, f"المزود رفض المفتاح ({r.status_code}): {r.text[:200]}", r.status_code)
                     if kind == "quota_exhausted":  # waiting minutes cannot bring back a daily quota: stop now
                         until = quota_resume_after(r.text) if _DAILY.search(r.text or "") else time.time() + NO_RESET_HOLD
