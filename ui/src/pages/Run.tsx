@@ -231,7 +231,8 @@ function Result({ r }: { r: any }) {
   if (r.status === "interrupted") notes.push(<Note key="i" tone="bad" text="انقطعت المهمة قبل أن تكتمل لأن الخادم أُعيد تشغيله. ما يظهر هو آخر ما حُفظ، ويمكنك استكمالها." />);
   if (r.pause && String(r.status).startsWith("paused")) {
     const k = r.pause.kept || {};
-    notes.push(<Note key="p" tone="warn" text={`توقفت مؤقتًا ولم تفشل. ${r.pause.message || ""} محفوظ: ${(k.tasks_done || []).length} مهام مكتملة و${k.readings ?? 0} مصادر مقروءة، عند مرحلة «${phaseName(r.pause.phase || r.pause.step)}».${r.pause.resume_after ? ` يُتوقع توفر النموذج بعد ${fmtT(r.pause.resume_after)}.` : ""}`} />);
+    if (r.pause.offline_draft) notes.push(<Note key="o" tone="ok" text={`أنجز AGOS هذه النتيجة بلا ذكاء اصطناعي: بحث بمحركات البحث، وقرأ ${k.readings ?? 0} مصدرًا مفيدًا، ونسخ منها الأرقام والجداول والمقتطفات كما وردت مع روابطها (الملف أدناه). النموذج غير متاح الآن، وعند عودته تُستكمل بالتحليل والمقارنة والمراجعة.${r.pause.resume_after ? ` يُتوقع توفره بعد ${fmtT(r.pause.resume_after)}.` : ""}`} />);
+    else notes.push(<Note key="p" tone="warn" text={`توقفت مؤقتًا ولم تفشل. ${r.pause.message || ""} محفوظ: ${(k.tasks_done || []).length} مهام مكتملة و${k.readings ?? 0} مصادر مقروءة، عند مرحلة «${phaseName(r.pause.phase || r.pause.step)}».${r.pause.resume_after ? ` يُتوقع توفر النموذج بعد ${fmtT(r.pause.resume_after)}.` : ""}`} />);
   }
   if (r.saved === false) notes.push(<Note key="s" tone="bad" text="تعذر حفظ هذه المهمة في السجل الدائم. انسخ النتيجة إن احتجتها." />);
   if (r.follow_up_of) notes.push(<p key="f" className="text-xs text-muted-foreground">متابعة للمهمة <a className="text-primary" href={`#/run/${r.follow_up_of}`}>{r.follow_up_of}</a>.</p>);
@@ -270,7 +271,7 @@ function Result({ r }: { r: any }) {
 function Note({ tone, text }: { tone: "warn" | "bad" | "ok"; text: string }) {
   return (
     <div className={cn("rounded-xl border px-4 py-3 text-sm leading-relaxed flex gap-2.5", tone === "bad" ? "border-destructive/30 bg-destructive/5" : tone === "warn" ? "border-[hsl(var(--warning)/0.35)] bg-[hsl(var(--warning)/0.06)]" : "border-[hsl(var(--success)/0.35)] bg-[hsl(var(--success)/0.06)]")}>
-      <AlertTriangle className={cn("size-4 mt-0.5 shrink-0", tone === "bad" ? "text-destructive" : "text-[hsl(var(--warning))]")} /><span>{text}</span>
+      <AlertTriangle className={cn("size-4 mt-0.5 shrink-0", tone === "bad" ? "text-destructive" : tone === "ok" ? "text-[hsl(var(--success))]" : "text-[hsl(var(--warning))]")} /><span>{text}</span>
     </div>
   );
 }

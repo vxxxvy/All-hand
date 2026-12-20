@@ -975,6 +975,10 @@ class Orchestrator:
         from . import offline
         if await offline.draft(self, e.kind, e.resume_after):
             r.pause["offline_draft"] = True
+            from .research import manager as research_manager
+            useful = [x for x in research_manager.unique_readings((self.rm.state if self.rm else r.research_state) or {})
+                      if not x.get("failure") and x.get("useful")]
+            r.pause["kept"] = {**r.pause.get("kept", {}), "readings": len(useful)}  # what the draft really holds
 
     @property
     def note(self) -> str:

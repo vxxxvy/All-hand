@@ -70,3 +70,49 @@ def test_a_sourced_study_is_never_a_simple_plan():
     assert not simple_allowed("x" * 201, [{"role": "assistant"}], True)
     assert simple_allowed("مرحبا، كيف حالك؟", [{"role": "assistant"}], True)
     assert not simple_allowed("مرحبا", [{"role": "assistant"}], False)
+
+
+# --- no-model research and the free provider's local fallback (owner screenshot 2026-12-21)
+def test_offline_open_source_goal_searches_code_in_english():
+    import asyncio
+    from app.research import manager as m
+    r = m.ResearchManager("وكيل ذكاء اصطناعي مفتوح المصدر")
+    asyncio.run(r.plan())
+    assert r.state["facets"] == {"technology": "critical"}
+    assert r.state["subject"]["en"] == "AI agent"
+    qs = r._round_queries("technology", 1)
+    assert ("AI agent open source", ("web", "code")) in qs
+    assert any(q == "وكيل ذكاء اصطناعي مفتوح المصدر" for q, _ in qs)
+
+
+def test_english_subject_glossary():
+    from app.research import manager as m
+    assert m.english_subject("محرك بحث") == "search engine"
+    assert m.english_subject("القهوة المختصة جدة") == "specialty coffee Jeddah"
+    assert m.english_subject("تحميص القهوة") == ""  # one unknown word: no half name
+    assert m.english_subject("كلمات غير معروفة") == ""
+
+
+def test_free_provider_falls_back_to_local_model(monkeypatch):
+    import asyncio
+    from app import llm, providers
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    cfg = llm.resolve_config("free", None, None, None, None)
+    client = providers.make_llm(cfg)
+    assert isinstance(client, providers.RouterLLM)
+    assert client.router.public()["provider"] == "free"
+
+    async def fake_members():
+        return [llm.LLMConfig("openrouter", llm.OPENROUTER_BASE, "x:free", "sk-test"),
+                llm.LLMConfig("local", "http://127.0.0.1:11434/v1", "agos-qwen3b", None)]
+    monkeypatch.setattr(providers, "members", fake_members)
+    asyncio.run(client._ensure())
+    assert [c.provider for c in client.chain] == ["free", "local"]  # the owner's OpenRouter quota is not spent
+
+
+def test_free_provider_without_local_stays_plain(monkeypatch):
+    from app import llm, providers
+    monkeypatch.delenv("LOCAL_LLM_URL", raising=False)
+    cfg = llm.resolve_config("free", None, None, None, None)
+    assert not isinstance(providers.make_llm(cfg), providers.RouterLLM)

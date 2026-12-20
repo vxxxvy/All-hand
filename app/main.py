@@ -608,8 +608,9 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
         exec_guard.IDENTITY.set(ident)  # who the run's code execution is charged to (None: no code tools)
         from . import approvals
         approvals.RUN_ID.set(run.id)  # requests filed by this run's agents carry its id
-        llm = llm_factory(cfg) if llm_factory else (
-            providers.RouterLLM(cfg) if isinstance(cfg, providers.RouterConfig) else LLM(cfg))
+        use = cfg if llm_factory else providers.with_local_fallback(cfg)  # public free provider: server's model behind it
+        llm = llm_factory(use) if llm_factory else (
+            providers.RouterLLM(use) if isinstance(use, providers.RouterConfig) else LLM(use))
         llm_ref.append(llm)
         if isinstance(llm, providers.RouterLLM):  # a provider switch is part of the run's record
             async def switched(sw: dict):
