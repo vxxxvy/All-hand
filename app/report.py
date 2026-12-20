@@ -134,6 +134,25 @@ def sources_section(sections: list[dict], read: set[str]) -> dict:
             "sources": list(where), "fp": fp("sources", text), "by": "code", "at": time.time()}
 
 
+_HEAD = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+
+
+def _nest(title: str, text: str) -> tuple[str, str]:
+    """A task output that opens with its own heading supplies the section title (no doubled «## task / ## heading»
+    pair), and its inner headings are nested under the section (never above ###), outside code fences."""
+    lines = (text or "").strip().splitlines()
+    if lines and _HEAD.match(lines[0].strip()):
+        title = _HEAD.match(lines[0].strip()).group(2).strip("# ").strip() or title
+        lines = lines[1:]
+    out, fence = [], False
+    for ln in lines:
+        if ln.lstrip().startswith("```"):
+            fence = not fence
+        m = None if fence else _HEAD.match(ln)
+        out.append("#" * min(6, max(3, len(m.group(1)) + 1)) + " " + m.group(2) if m else ln)
+    return title, "\n".join(out).strip()
+
+
 def assemble(sections: list[dict]) -> str:
     """The report, rebuilt from saved sections only. The summary (if any) leads; task sections follow in plan order."""
     out = []
@@ -141,14 +160,61 @@ def assemble(sections: list[dict]) -> str:
         if s["kind"] == "summary":
             out.append(s["text"].strip())
             continue
-        head = f"## {s['title']}"
-        body = s["text"].strip()
+        title, body = _nest(s["title"], s["text"]) if s["kind"] == "task" else (s["title"], s["text"].strip())
+        head = f"## {title}"
         if s["kind"] == "task" and s["status"] != "verified":
             reasons = "؛ ".join(s.get("issues") or [])
             body = (f"> تنبيه: هذا القسم لم يجتز المراجعة" + (f" ({reasons})" if reasons else "")
                     + "، فلا تعامل أرقامه كحقائق.\n\n" + body)
         out.append(f"{head}\n\n{body}")
-    return "\n\n".join(x for x in out if x).strip()
+    return link_figures("\n\n".join(x for x in out if x).strip())
+
+
+_EREF = re.compile(r"\[(E\d{1,3})\]\((https?://[^\s)]+)\)")
+_ANYURL = re.compile(r"https?://[^\s)\]]+")
+_UNIT = re.compile(r"ريال|دولار|%|٪|مليون|مليار|ألف|SAR|USD")
+_YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+
+
+def _figs(line: str) -> set[str]:
+    body = re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", _ANYURL.sub("", line))
+    return {n for n in re.findall(r"(?<![\w.])\d+(?:[.,]\d+)?", body) if not _YEAR.fullmatch(n)}
+
+
+def link_figures(text: str) -> str:
+    """Deterministic provenance, no model call: a line that restates figures already cited elsewhere in the report
+    (a table row or bullet carrying [E#](url)) gets those evidence links appended — only when every figure in the
+    line is found in cited lines, so nothing new is ever attributed. A source line whose label year contradicts the
+    year in its own URL path (e.g. «2024: …/2022/10/…») is flagged instead of silently trusted."""
+    lines = text.splitlines()
+    eurl: dict[str, str] = {}
+    src: dict[str, set[str]] = {}
+    for ln in lines:
+        refs = _EREF.findall(ln)
+        for e, u in refs:
+            eurl.setdefault(e, u)
+        for n in _figs(_EREF.sub("", ln)) if refs else ():
+            src.setdefault(n, set()).update(e for e, _ in refs)
+    out, fence = [], False
+    for ln in lines:
+        if ln.lstrip().startswith("```"):
+            fence = not fence
+        st = ln.lstrip()
+        urls_in = _ANYURL.findall(ln)
+        if not fence and len(urls_in) == 1 and not st.startswith("|"):
+            m = re.search(r"/((?:19|20)\d\d)/", urls_in[0])
+            label = [y for y in _YEAR.findall(_ANYURL.sub("", ln))]
+            if m and label and m.group(1) not in label and "تاريخ الرابط" not in ln:
+                ln = ln.rstrip() + f" (تنبيه: الرابط مؤرخ {m.group(1)}، لا {label[0]})"
+        if fence or not st or st.startswith(("#", "|", ">")) or urls_in or not _UNIT.search(ln):
+            out.append(ln)
+            continue
+        figs = _figs(ln)
+        if figs and all(f in src for f in figs):
+            ids = sorted(set().union(*(src[f] for f in figs)), key=lambda x: int(x[1:]))[:3]
+            ln = ln.rstrip() + " (" + "، ".join(f"[{e}]({eurl[e]})" for e in ids) + ")"
+        out.append(ln)
+    return "\n".join(out)
 
 
 def locate(issues: list[str], verdict: dict, sections: list[dict]) -> list[str]:
