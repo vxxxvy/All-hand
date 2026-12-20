@@ -126,6 +126,7 @@ class RouterConfig:
     concurrency: int = 8
     min_interval: float = 0.0
     members: list = field(default_factory=list)  # filled by members(); names only in public()
+    lead: LLMConfig | None = None  # the owner-approved paid model, tried first; the free chain is behind it
 
     def public(self) -> dict:
         d = {"provider": "auto", "model": self.model, "base_url": "router",
@@ -155,7 +156,11 @@ def LOCAL_MODEL() -> str:  # noqa: N802
     return os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:latest")
 
 
-def router_config(owner: bool = True, requested: str | None = None) -> RouterConfig:
+def router_config(owner: bool = True, requested: str | None = None, lead: LLMConfig | None = None) -> RouterConfig:
+    """`lead`: an approved paid model that goes first. When its credit runs out (HTTP 402), it is rate limited or
+    down, the run moves to the free chain instead of pausing: no task stops because one account is empty."""
+    if lead is not None:
+        return RouterConfig(owner=owner, model=lead.model, api_key=lead.api_key, lead=lead)
     if not names():
         raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
     return RouterConfig(owner=owner, requested=requested)
@@ -201,7 +206,7 @@ class RouterLLM(LLM):
         if self.chain is None:
             async with self._lock:
                 if self.chain is None:
-                    self.chain = await members()
+                    self.chain = ([self.router.lead] if self.router.lead else []) + await members()
                     self.router.members = self.chain
                     if not self.chain:
                         raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
