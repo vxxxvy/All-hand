@@ -896,6 +896,9 @@ class Orchestrator:
             else:
                 r.set_status("cancelled", r.why or "cancelled by the user")
                 await r.emit("run_cancelled", {})
+        except LLMError as e:  # every model refused or failed: not the work's fault, so wait for a model and keep going
+            await self._paused(ModelPaused(str(e), kind=e.kind or "provider_unavailable", status=e.status,
+                                           resume_after=e.resume_after))
         except Exception as e:  # noqa: BLE001
             r.error = str(e)
             r.set_status("failed", f"error: {type(e).__name__}: {str(e)[:200]}")
@@ -955,6 +958,10 @@ class Orchestrator:
         r.error = ""
         await self.mark(self.step.split(":")[0], f"resume at {self.step}", save=False)
         await r.emit("run_paused", {k: r.pause[k] for k in ("kind", "phase", "step", "resume_after", "message", "kept")})
+        # No model does not mean no work: research and an extractive report need none (app/offline.py).
+        from . import offline
+        if await offline.draft(self, e.kind, e.resume_after):
+            r.pause["offline_draft"] = True
 
     @property
     def note(self) -> str:
