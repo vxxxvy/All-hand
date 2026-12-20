@@ -80,8 +80,13 @@ def to_markdown(run: dict) -> str:
             mark = "صحيح" if c.get("ok") else f"خطأ: المذكور {c.get('stated'):,} والصحيح {c.get('correct'):,} {c.get('unit', '')}"
             out.append(f"- «{_cell(c.get('text'))}» — `{_cell(c.get('expr'))}` — {mark}")
         out.append("")
-    out += ["## الجواب النهائي", "",
-            (run.get("result") or "").strip() or "_لا يوجد جواب نهائي._", ""]
+    result = (run.get("result") or "").strip()
+    lines = result.splitlines()
+    if lines and lines[0].startswith("# "):  # the report's own title replaces the generic heading (no H1 under H2)
+        out += ["#" + lines[0], "", "\n".join(lines[1:]).strip(), ""]
+    else:
+        out += ["## الجواب النهائي", "", result or "_لا يوجد جواب نهائي._", ""]
+    built = bool(run.get("report")) and "## المصادر وربطها بالأقسام" in result  # report already has sources+limits
     if tasks:
         out += ["## الخطة وما نُفذ منها", "", "| المهمة | الدور | الحالة | تقييم المدقق | المحاولات |", "|---|---|---|---|---|"]
         for t in tasks:
@@ -112,7 +117,7 @@ def to_markdown(run: dict) -> str:
                 f"- صفحات قُرئت فعلًا: {rs.get('pages_read', 0)}؛ منها مذكور في الجواب: {rs.get('sources_in_answer', 0)}",
                 f"- أسطر رقمية في الجواب: {rs.get('numeric_lines', 0)}، بلا وسم مصدر أو تقدير: {rs.get('numeric_lines_untagged', 0)}", ""]
     read, cited = sources(run)
-    out += ["## المصادر", ""]
+    out += ["## سجل الصفحات المقروءة" if built else "## المصادر", ""]
     if read:
         out += ["صفحات فتحها الوكلاء فعلًا:", ""] + [f"{i}. {u}" for i, u in enumerate(read, 1)] + [""]
     if cited:
@@ -121,7 +126,7 @@ def to_markdown(run: dict) -> str:
         out += ["لم يسجل الوكلاء أي رابط مصدر.", ""]
     gaps = [t for t in tasks if t.get("status") != "done"]
     issues = [i for i in (v.get("issues") or []) if i]
-    out += ["## حدود هذا التقرير", ""]
+    out += ["## ملاحظات التشغيل" if built else "## حدود هذا التقرير", ""]
     if not gaps and not issues and run.get("status") == "done":
         out.append("كل المهام اجتازت التحقق، ولم يسجل المدقق النهائي ملاحظات.")
     for t in gaps:

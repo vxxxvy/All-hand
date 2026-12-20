@@ -1,0 +1,21 @@
+# SearXNG for AGOS (AGPL-3.0, run unmodified as its own service). Only the app can reach it (agos_search_net, no
+# host port). The secret comes from the SEARXNG_SECRET environment variable on the server, never from this file.
+use_default_settings: true
+general:
+  instance_name: "agos-search"
+  enable_metrics: false
+  contact_url: "https://github.com/vxxxvy/All-hand"   # Wikipedia/Wikidata/OSM require a contact
+search:
+  safe_search: 0
+  autocomplete: ""
+  formats: [html, json]   # AGOS reads JSON (app/research/specialized.py searxng)
+server:
+  limiter: false          # private instance: one client (the app), no public rate limiting needed
+  image_proxy: false
+  public_instance: false
+  method: "GET"
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 12.0
+  pool_connections: 50
+  pool_maxsize: 10

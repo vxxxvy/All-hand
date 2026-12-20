@@ -24,8 +24,10 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 # F3 (#579 review D6): every host a model call may reach. Fixed here (a reviewed code change) plus the owner's own
 # server-side list MODEL_EGRESS_HOSTS (environment, never a request field or an agent): a BYOK base_url, FREE_LLM_BASE
 # or a provider constant outside these is refused before any connection, and only https is accepted.
-MODEL_HOSTS = frozenset({"openrouter.ai", "text.pollinations.ai", "generativelanguage.googleapis.com", "api.groq.com"})
-FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://text.pollinations.ai/openai")
+MODEL_HOSTS = frozenset({"openrouter.ai", "gen.pollinations.ai", "text.pollinations.ai", "generativelanguage.googleapis.com", "api.groq.com"})
+# text.pollinations.ai/openai broke upstream (Dec 2026: its "openai" alias maps to a removed model, every call HTTP 400);
+# gen.pollinations.ai/v1 is the current anonymous OpenAI-compatible endpoint.
+FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://gen.pollinations.ai/v1")
 FREE_MODEL = os.environ.get("FREE_LLM_MODEL", "openai")
 MAX_OUTPUT_TOKENS = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", "12000"))  # ceiling when a reply runs out of tokens
 
@@ -100,7 +102,10 @@ def hold_key(cfg) -> str:
     """One quota per endpoint and key: a user's spent key must not hold back other users of the same endpoint."""
     if not cfg.api_key:
         return cfg.base_url
-    return cfg.base_url + "#" + hashlib.sha256(cfg.api_key.encode()).hexdigest()[:12]
+    k = cfg.base_url + "#" + hashlib.sha256(cfg.api_key.encode()).hexdigest()[:12]
+    if getattr(cfg, "provider", "") == "platform" and not str(cfg.model or "").endswith(":free"):
+        k += "|" + str(cfg.model)  # out of paid credit (402) is not out of the same key's free models
+    return k
 
 
 def holds() -> list[dict]:
@@ -123,6 +128,9 @@ def phase(name: str):
 
 
 JSON_CONTINUATIONS = 3
+LOCAL_PROMPT_CHARS = int(os.environ.get("LOCAL_LLM_PROMPT_CHARS", "24000"))  # the local model's context window (num_ctx)
+KEYLESS_AUTH_HOLD = float(os.environ.get("AGOS_KEYLESS_AUTH_HOLD", str(6 * 3600)))  # Pollinations now 401s anonymous
+LOCAL_TIMEOUT = float(os.environ.get("LOCAL_LLM_TIMEOUT", "900"))  # a CPU model is slow, not down
 FREE_PROMPT_CHARS = int(os.environ.get("FREE_PROMPT_CHARS", "15000"))  # the free API rejects prompts over 16,000 characters (HTTP 413)
 
 
@@ -257,7 +265,10 @@ def resolve_config(provider: str, api_key: str | None, model: str | None,
         from . import providers
         if not providers.paid_allowed() and not providers.is_free_model(want):
             return providers.router_config(owner=True, requested=want)  # owner rule: no paid model without approval
-        return LLMConfig("platform", OPENROUTER_BASE, want, key, concurrency=8)
+        paid = LLMConfig("platform", OPENROUTER_BASE, want, key, concurrency=8)
+        if providers.is_free_model(want) or os.environ.get("AGOS_PAID_FALLBACK", "1") != "1":
+            return paid
+        return providers.router_config(owner=True, lead=paid)  # paid first, free chain behind it (no stop on 402)
     if provider == "auto":  # the owner's free-first router: every free provider configured, with failover
         expected = os.environ.get("APP_ACCESS_CODE") or os.environ.get("AGOS_API_KEY")
         if not expected or not access_code or not hmac.compare_digest(access_code.encode(), expected.encode()):
@@ -283,6 +294,9 @@ def model_destination(url: str) -> str:
     from urllib.parse import urlsplit  # noqa: PLC0415
     p = urlsplit(url or "")
     host = (p.hostname or "").lower()
+    local = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
+    if local and (url == local or url.startswith(local + "/")) and not p.username and not p.password:
+        return url  # the owner's own model on this server (Ollama): plain http inside the host, nothing leaves it
     if p.scheme != "https" or not host or p.username or p.password:
         raise LLMError("model_egress:https_required", kind="unknown_provider_error")
     if host not in model_hosts():
@@ -379,7 +393,7 @@ class LLM:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
             headers["HTTP-Referer"] = "https://github.com/reeveero-tech/All-hand"
             headers["X-Title"] = "All-hand"
-        budget = FREE_PROMPT_CHARS if self.cfg.provider == "free" else 0
+        budget = FREE_PROMPT_CHARS if self.cfg.provider == "free" else LOCAL_PROMPT_CHARS if self.cfg.provider == "local" else 0
         if budget:
             messages = fit_messages(messages, budget)
         from . import vault  # noqa: PLC0415  a vault value is never sent to a model provider
@@ -403,7 +417,8 @@ class LLM:
                 sent += 1
                 self.usage.requests += 1
                 try:
-                    r = await self._client.post(self._url(), headers=headers, json=body)
+                    r = await self._client.post(self._url(), headers=headers, json=body,
+                                                **({"timeout": LOCAL_TIMEOUT} if self.cfg.provider == "local" else {}))
                 except httpx.TimeoutException as e:
                     last, kind, r = f"timeout: {e}", "timeout", None
                 except httpx.HTTPError as e:
@@ -444,6 +459,10 @@ class LLM:
                     kind = classify(r.status_code, r.text)
                     last = f"HTTP {r.status_code}: {r.text[:200]}"
                     if kind == "authentication_error":
+                        if not self.cfg.api_key:  # a keyless provider that now demands a key: skip it for hours,
+                            _HOLDS[hold_key(self.cfg)] = {"until": time.time() + KEYLESS_AUTH_HOLD, "kind": kind,  # not
+                                                         "status": r.status_code, "since": time.time(),  # 90 s per run
+                                                         "message": f"HTTP {r.status_code}: {r.text[:240]}"}
                         raise self._pause(kind, f"المزود رفض المفتاح ({r.status_code}): {r.text[:200]}", r.status_code)
                     if kind == "quota_exhausted":  # waiting minutes cannot bring back a daily quota: stop now
                         until = quota_resume_after(r.text) if _DAILY.search(r.text or "") else time.time() + NO_RESET_HOLD
