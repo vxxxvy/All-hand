@@ -22,3 +22,16 @@ CASES = [
 def test_live_audit_fix(name, args, needle):
     out = raw(name, args)
     assert needle in out, (name, out)
+
+
+def test_report_nests_task_heading_and_links_restated_figures():
+    from app import report
+    secs = [{"kind": "summary", "text": "# T\n\n## الملخص\n- السعر بين 9 ريال و20 ريال.\n- هامش 35% مقترح."},
+            {"kind": "task", "status": "verified", "title": "جمع البيانات", "text":
+             "## مقارنة الأسعار\n| مقهى | 9 ريال | [E2](https://a.example/x) |\n| مقهى | 20 ريال | [E2](https://a.example/x) |\n"
+             "### المصادر\n- منيو 2024: https://b.example/2022/10/m.html"}]
+    out = report.assemble(secs)
+    assert "## جمع البيانات" not in out and "## مقارنة الأسعار" in out and "#### المصادر" in out
+    assert "- السعر بين 9 ريال و20 ريال. ([E2](https://a.example/x))" in out
+    assert "- هامش 35% مقترح." in out and "35% مقترح. (" not in out  # 35 is not a cited figure: never attributed
+    assert "الرابط مؤرخ 2022، لا 2024" in out
