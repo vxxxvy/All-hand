@@ -379,6 +379,20 @@ def test_infra_client_allows_only_configured_hosts(sent, monkeypatch):
     assert sent == []
 
 
+def test_infra_plain_http_only_inside_the_host(sent, monkeypatch):
+    """A Compose deployment reaches PostgREST as http://gateway:8000 on its private network: allowed. Plain http to
+    an FQDN (public DNS) or a public IP stays refused, and an unconfigured private host is still not allowed."""
+    monkeypatch.setattr(store, "URL", "http://gateway:8000")
+    monkeypatch.setenv("INFRA_EGRESS_HOSTS", "10.0.0.5,8.8.8.8,db.example.com")
+    for u in ("http://gateway:8000/rest/v1/runs", "http://10.0.0.5:3000/x"):
+        assert egress.check_infra(u) == u
+    for u, why in (("http://db.example.com/x", "https_required"), ("http://8.8.8.8/x", "https_required"),
+                   ("http://rest:3000/x", "host_not_allowed"), ("http://172.18.0.9/x", "host_not_allowed")):
+        with pytest.raises(egress.EgressRefused, match=why):
+            egress.check_infra(u)
+    assert sent == []
+
+
 def test_vault_anchor_and_transit_check_the_destination(sent, monkeypatch, tmp_path):
     tok = tmp_path / "t"
     tok.write_text("x")
