@@ -283,6 +283,18 @@ def drop_assembly(tasks: list[dict]) -> tuple[list[dict], list[str]]:
     return keep, [t["id"] for t in drop]
 
 
+_WORK = re.compile(r"ادرس|دراس|قارن|مقارن|جدول|تقرير|توصي|مصدر|مصادر|حلل|تحليل|احسب|حساب|ابحث|بحث|خطة|ملف|أنشئ|اكتب|"
+                   r"excel|pdf|word|research|compar|table|report|source|analy|calculat|forecast|توقع", re.I)
+
+
+def simple_allowed(goal: str, tasks: list[dict], claimed: bool) -> bool:
+    """The planner's simple=true skips the Supervisor and the final review. Its own rule is «one assistant task for a
+    greeting or a simple question»; a weak model (production 6773acabef06, local 3B) also calls a sourced study with a
+    table «simple», and the report shipped unreviewed. Code holds the rule: one task, a short goal that asks for no
+    study, table, calculation, file or sources."""
+    return bool(claimed and len(tasks) == 1 and len(goal or "") <= 200 and not _WORK.search(goal or ""))
+
+
 async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up: bool = False) -> dict:
     note = "" if depth == 0 else " (غير مسموح في هذا المستوى)"
     sys = PLANNER.format(roles=role_list(can_exec), max_tasks=MAX_TASKS_PER_PLAN if depth == 0 else 5, decompose_note=note)
@@ -297,8 +309,9 @@ async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up
                 uniq = list({str(t_["id"]): t_ for t_ in found}.values())
                 if len(uniq) >= 2:
                     p = {"simple": False, "summary": p.get("summary", ""), "tasks": uniq}
-            return {"simple": bool(p.get("simple")) and depth == 0, "summary": str(p.get("summary", "")),
-                    "tasks": _sanitize_plan(p, depth, can_exec)}
+            tasks = _sanitize_plan(p, depth, can_exec)
+            return {"simple": simple_allowed(goal, tasks, bool(p.get("simple")) and depth == 0),
+                    "summary": str(p.get("summary", "")), "tasks": tasks}
         except ValueError as e:
             last = e
             msgs = msgs[:2] + [{"role": "user", "content": "تذكير: أعد كائن JSON واحدًا فيه المفتاح \"tasks\" قائمة مهام غير فارغة "
