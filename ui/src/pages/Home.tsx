@@ -82,7 +82,7 @@ export default function Home() {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 mt-4 rise" style={{ animationDelay: "120ms" }}>
+        <div className="grid grid-cols-1 min-[360px]:grid-cols-2 lg:grid-cols-4 gap-2.5 mt-4 rise" style={{ animationDelay: "120ms" }}>
           {EXAMPLES.map((x) => (
             <button key={x.t} onClick={() => { setGoal(x.d); ta.current?.focus(); }} className="group text-right rounded-xl border bg-card/60 hover:bg-card hover:border-primary/40 px-3.5 py-3 transition" data-testid={`example-${x.t}`}>
               <span className="flex items-center gap-1.5 text-[13px] font-medium"><Wand2 className="size-3.5 text-primary" />{x.t}</span>

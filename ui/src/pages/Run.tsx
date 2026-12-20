@@ -126,13 +126,13 @@ function Phases({ r }: { r: any }) {
   const finished = ["done", "partial"].includes(r.status);
   const stopped = String(r.status).startsWith("paused") || ["interrupted", "cancelled"].includes(r.status);
   return (
-    <ol className="grid grid-cols-5 gap-1.5" data-testid="phases">
+    <ol className="grid grid-cols-5 gap-1 sm:gap-1.5" data-testid="phases">
       {PHASES.map((name, k) => {
         const st = finished || k < i ? "done" : k === i ? (stopped ? "stop" : r.status === "failed" ? "fail" : r.status === "running" ? "now" : "done") : "todo";
         return (
           <li key={name} className="space-y-1.5">
             <div className={cn("h-1.5 rounded-full", { done: "bg-primary", now: "bg-primary/60 pulse-dot", stop: "bg-[hsl(var(--warning))]", fail: "bg-destructive", todo: "bg-muted" }[st])} />
-            <p className={cn("text-[11px] truncate", st === "todo" ? "text-muted-foreground" : "text-foreground")}>{name}{k === 1 && !research && (k < i || finished) ? " (لا حاجة)" : ""}</p>
+            <p className={cn("text-[10px] min-[360px]:text-[11px] truncate", st === "todo" ? "text-muted-foreground" : "text-foreground")}>{name}{k === 1 && !research && (k < i || finished) ? " (لا حاجة)" : ""}</p>
           </li>
         );
       })}
@@ -396,7 +396,7 @@ function Evidence({ id, active }: { id: string; active: boolean }) {
   if (!recs.length) return <Empty icon={<Link2 />} title="لا مصادر" text="لم تحتج هذه المهمة بحثًا على الويب، أو لم يُفتح أي مصدر." />;
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-5 gap-2">
+      <div className="grid grid-cols-2 min-[420px]:grid-cols-3 sm:grid-cols-5 gap-2">
         {Object.entries(d.counts || {}).map(([k, v]) => (
           <div key={k} className="rounded-xl border bg-card px-3 py-2.5 text-center"><p className="text-lg font-semibold num">{fmtN(v)}</p><p className="text-[11px] text-muted-foreground">{STAGE_AR[k] || k}</p></div>
         ))}
