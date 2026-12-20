@@ -131,12 +131,35 @@ def test_all_providers_spent_pauses_with_the_earliest_return(monkeypatch):
     assert e.value.resume_after and e.value.resume_after < time.time() + 3 * 3600  # OpenRouter's 2 hours, the earliest
 
 
-def test_bad_request_does_not_switch(monkeypatch):
-    r, seen = _chain_llm(monkeypatch, {"openrouter.ai": [(400, "bad request")], "api.groq.com": [(200, "no")],
+def test_bad_request_is_tried_on_one_more_model_only(monkeypatch):
+    """Refused by two models: the request is at fault, it is not sent to every provider."""
+    r, seen = _chain_llm(monkeypatch, {"openrouter.ai": [(400, "bad request")], "api.groq.com": [(400, "bad request")],
                                         "text.pollinations.ai": [(200, "no")]})
     with pytest.raises(llm_mod.LLMError):
         asyncio.run(r.chat([{"role": "user", "content": "x"}]))
-    assert {h for h, _ in seen} == {"openrouter.ai"}
+    assert {h for h, _ in seen} == {"openrouter.ai", "api.groq.com"}
+
+
+def test_model_that_refuses_plain_chat_switches(monkeypatch):
+    """Production 2026-12-20: a tools-only free model answered 400 to every plain chat request and the run failed."""
+    r, seen = _chain_llm(monkeypatch, {
+        "openrouter.ai": [(400, "The toolcall model requires a non-empty 'tools' array")],
+        "api.groq.com": [(200, "جواب")], "text.pollinations.ai": [(200, "no")]})
+    switches = []
+
+    async def on(sw):
+        switches.append(sw)
+    r.on_switch = on
+    assert asyncio.run(r.chat([{"role": "user", "content": "x"}])) == "جواب"
+    assert switches and switches[0]["reason"] == "model_refused_request" and switches[0]["to"].startswith("groq:")
+
+
+def test_free_model_discovery_drops_tool_only_routers():
+    rows = [{"id": i, "pricing": {"prompt": "0", "completion": "0"}, "context_length": 100000,
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+            for i in ("scaledown/toolcall-fast:free", "openrouter/free", "some/new-model:free")]
+    providers.TRANSPORT = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": rows}))
+    assert asyncio.run(providers.free_openrouter_models(limit=10)) == ["openrouter/free", "some/new-model:free"]
 
 
 # ------------------------------------------------------------------ auto-resume
