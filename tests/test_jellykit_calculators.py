@@ -229,7 +229,7 @@ KNOWN = [
     ('modulo_calculator', {'a': '-17', 'b': '5'}, '= -2'),  # sign follows the dividend (truncation), like JavaScript
     ('ratio_calculator', {'a': '8', 'b': '12'}, '= 2:3'),
     ('ratio_calculator', {'a': '1.5', 'b': '3'}, '= 1:2'),
-    ('proportion_calculator', {'a': '2', 'b': '4', 'c': '6'}, 'd = 3'),
+    ('proportion_calculator', {'a': '2', 'b': '4', 'c': '6'}, 'd = 12'),
     ('fraction_calculator', {'n1': '1', 'd1': '2', 'n2': '1', 'd2': '3'}, '= 5/6'),
     ('fraction_calculator', {'n1': '1', 'd1': '2', 'n2': '1', 'd2': '2'}, '= 1/1'),
 ]
@@ -334,7 +334,7 @@ BAD = [
     ('bmi_calculator', {'weight': '-70', 'height': '175'}),
     ('golden_ratio', {'a': '0', 'b': '3'}), ('golden_ratio', {'a': '5', 'b': '-3'}),
     ('modulo_calculator', {'a': '5', 'b': '0'}), ('ratio_calculator', {'a': '5', 'b': '0'}),
-    ('proportion_calculator', {'a': '2', 'b': '0', 'c': '6'}),
+    ('proportion_calculator', {'a': '0', 'b': '4', 'c': '6'}),
     ('fraction_calculator', {'n1': '1', 'd1': '0', 'n2': '1', 'd2': '2'}), ('fraction_calculator', {'n1': '1', 'd1': '2', 'n2': '1', 'd2': '0'}),
     ('fraction_calculator', {'n1': '1.5', 'd1': '2', 'n2': '1', 'd2': '2'}),
     ('add', {'a': '1,2,3', 'b': '1'}), ('add', {'a': '1,23', 'b': '1'}), ('add', {'a': ',5', 'b': '1'}),

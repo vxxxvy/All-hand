@@ -68,7 +68,8 @@ def standard_deviation(args):
 def percentile_calculator(args):
     vals = sorted(_number_list(args))
     n = len(vals)
-    if K.pick(args, 'mode', ('rank', 'value'), 'rank') == 'rank':
+    default = 'value' if args.get('value') is None and args.get('percentile') is not None else 'rank'
+    if K.pick(args, 'mode', ('rank', 'value'), default) == 'rank':
         if args.get('value') is None:
             raise ValueError('value مطلوب في mode=rank.')
         v = K.dec(args, 'value', -10 ** 15, 10 ** 15)

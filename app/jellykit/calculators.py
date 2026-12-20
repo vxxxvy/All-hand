@@ -444,8 +444,10 @@ def bytes_converter(args) -> str:
 
 def speed_converter(args) -> str:
     v = _num(args.get("value", ""), "القيمة")
+    alias = {"m/s": "mps", "ms": "mps", "km/h": "kmh", "kph": "kmh", "kmph": "kmh", "knots": "knot", "kn": "knot", "kt": "knot"}
     fr = str(args.get("from", "")).strip().lower()
     to = str(args.get("to", "")).strip().lower()
+    fr, to = alias.get(fr, fr), alias.get(to, to)
     mps = {"mps": 1, "kmh": Decimal("0.277777777777778"), "mph": Decimal("0.44704"), "knot": Decimal("0.514444444444444")}
     if fr not in mps or to not in mps:
         return "خطأ: وحدات غير معروفة (mps, kmh, mph, knot)."
@@ -641,9 +643,9 @@ def proportion_calculator(args) -> str:
     a = _num(args.get("a", ""), "قيمة a")
     b = _num(args.get("b", ""), "قيمة b")
     c = _num(args.get("c", ""), "قيمة c")
-    if b == 0:
-        return "خطأ: b لا يمكن أن تكون صفرًا."
-    d = a * c / b
+    if a == 0:
+        return "خطأ: a لا يمكن أن تكون صفرًا."
+    d = b * c / a  # a/b = c/d  =>  d = b*c/a (the previous a*c/b printed a false equation, e.g. 2/4 = 10/5)
     return f"{_fmt(a)}/{_fmt(b)} = {_fmt(c)}/{_fmt(d)} → d = {_fmt(d)}"
 
 

@@ -126,6 +126,7 @@ class RouterConfig:
     concurrency: int = 8
     min_interval: float = 0.0
     members: list = field(default_factory=list)  # filled by members(); names only in public()
+    lead: LLMConfig | None = None  # the owner-approved paid model, tried first; the free chain is behind it
 
     def public(self) -> dict:
         d = {"provider": "auto", "model": self.model, "base_url": "router",
@@ -146,10 +147,20 @@ def names() -> list[str]:
         out.append("groq:" + os.environ.get("AGOS_GROQ_MODEL", "llama-3.3-70b-versatile"))
     if os.environ.get("FREE_LLM_ENABLED", "1") == "1":
         out.append("pollinations:" + FREE_MODEL)
+    if os.environ.get("LOCAL_LLM_URL"):
+        out.append("local:" + LOCAL_MODEL())
     return out
 
 
-def router_config(owner: bool = True, requested: str | None = None) -> RouterConfig:
+def LOCAL_MODEL() -> str:  # noqa: N802
+    return os.environ.get("LOCAL_LLM_MODEL", "qwen2.5:latest")
+
+
+def router_config(owner: bool = True, requested: str | None = None, lead: LLMConfig | None = None) -> RouterConfig:
+    """`lead`: an approved paid model that goes first. When its credit runs out (HTTP 402), it is rate limited or
+    down, the run moves to the free chain instead of pausing: no task stops because one account is empty."""
+    if lead is not None:
+        return RouterConfig(owner=owner, model=lead.model, api_key=lead.api_key, lead=lead)
     if not names():
         raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
     return RouterConfig(owner=owner, requested=requested)
@@ -172,6 +183,9 @@ async def members() -> list[LLMConfig]:
     if os.environ.get("FREE_LLM_ENABLED", "1") == "1":
         out.append(LLMConfig("free", FREE_BASE, FREE_MODEL, None, concurrency=1,
                              min_interval=float(os.environ.get("FREE_LLM_INTERVAL", "46"))))
+    if os.environ.get("LOCAL_LLM_URL"):  # last: the server's own model never runs out of quota; slow on CPU, so last
+        out.append(LLMConfig("local", os.environ["LOCAL_LLM_URL"].rstrip("/"), LOCAL_MODEL(), None,
+                             concurrency=int(os.environ.get("LOCAL_LLM_CONCURRENCY", "1"))))
     return out
 
 
@@ -192,7 +206,7 @@ class RouterLLM(LLM):
         if self.chain is None:
             async with self._lock:
                 if self.chain is None:
-                    self.chain = await members()
+                    self.chain = ([self.router.lead] if self.router.lead else []) + await members()
                     self.router.members = self.chain
                     if not self.chain:
                         raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
