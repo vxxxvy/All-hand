@@ -38,6 +38,23 @@ def test_free_model_discovery_keeps_only_free_and_prefers_strong():
     assert got == ["deepseek/deepseek-chat-v3:free", "some/tiny:free"]  # the paid model is never listed
 
 
+def test_free_model_discovery_drops_audio_and_image_generators():
+    """Production 2026-12-20: OpenRouter listed google/lyria-4 (music) as free; in the chain it failed every
+    planning call (HTTP 400: requires modalities audio). Only text-in/text-out models may enter the chain."""
+    rows = [
+        {"id": "google/lyria-4", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 131072,
+         "architecture": {"input_modalities": ["text"], "output_modalities": ["text", "audio"]}},
+        {"id": "img/gen:free", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 64000,
+         "architecture": {"modality": "text->image"}},
+        {"id": "deepseek/deepseek-chat-v3:free", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 128000,
+         "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+        {"id": "some/tiny:free", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 64000},
+    ]
+    providers.TRANSPORT = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": rows}))
+    got = asyncio.run(providers.free_openrouter_models(limit=10))
+    assert got == ["deepseek/deepseek-chat-v3:free", "some/tiny:free"]
+
+
 def test_platform_paid_model_is_refused_without_owner_approval(monkeypatch):
     monkeypatch.setenv("APP_ACCESS_CODE", "c")
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
@@ -114,12 +131,35 @@ def test_all_providers_spent_pauses_with_the_earliest_return(monkeypatch):
     assert e.value.resume_after and e.value.resume_after < time.time() + 3 * 3600  # OpenRouter's 2 hours, the earliest
 
 
-def test_bad_request_does_not_switch(monkeypatch):
-    r, seen = _chain_llm(monkeypatch, {"openrouter.ai": [(400, "bad request")], "api.groq.com": [(200, "no")],
+def test_bad_request_is_tried_on_one_more_model_only(monkeypatch):
+    """Refused by two models: the request is at fault, it is not sent to every provider."""
+    r, seen = _chain_llm(monkeypatch, {"openrouter.ai": [(400, "bad request")], "api.groq.com": [(400, "bad request")],
                                         "text.pollinations.ai": [(200, "no")]})
     with pytest.raises(llm_mod.LLMError):
         asyncio.run(r.chat([{"role": "user", "content": "x"}]))
-    assert {h for h, _ in seen} == {"openrouter.ai"}
+    assert {h for h, _ in seen} == {"openrouter.ai", "api.groq.com"}
+
+
+def test_model_that_refuses_plain_chat_switches(monkeypatch):
+    """Production 2026-12-20: a tools-only free model answered 400 to every plain chat request and the run failed."""
+    r, seen = _chain_llm(monkeypatch, {
+        "openrouter.ai": [(400, "The toolcall model requires a non-empty 'tools' array")],
+        "api.groq.com": [(200, "جواب")], "text.pollinations.ai": [(200, "no")]})
+    switches = []
+
+    async def on(sw):
+        switches.append(sw)
+    r.on_switch = on
+    assert asyncio.run(r.chat([{"role": "user", "content": "x"}])) == "جواب"
+    assert switches and switches[0]["reason"] == "model_refused_request" and switches[0]["to"].startswith("groq:")
+
+
+def test_free_model_discovery_drops_tool_only_routers():
+    rows = [{"id": i, "pricing": {"prompt": "0", "completion": "0"}, "context_length": 100000,
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+            for i in ("scaledown/toolcall-fast:free", "openrouter/free", "some/new-model:free")]
+    providers.TRANSPORT = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": rows}))
+    assert asyncio.run(providers.free_openrouter_models(limit=10)) == ["openrouter/free", "some/new-model:free"]
 
 
 # ------------------------------------------------------------------ auto-resume
