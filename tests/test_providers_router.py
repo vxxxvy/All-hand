@@ -38,6 +38,23 @@ def test_free_model_discovery_keeps_only_free_and_prefers_strong():
     assert got == ["deepseek/deepseek-chat-v3:free", "some/tiny:free"]  # the paid model is never listed
 
 
+def test_free_model_discovery_drops_audio_and_image_generators():
+    """Production 2026-12-20: OpenRouter listed google/lyria-4 (music) as free; in the chain it failed every
+    planning call (HTTP 400: requires modalities audio). Only text-in/text-out models may enter the chain."""
+    rows = [
+        {"id": "google/lyria-4", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 131072,
+         "architecture": {"input_modalities": ["text"], "output_modalities": ["text", "audio"]}},
+        {"id": "img/gen:free", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 64000,
+         "architecture": {"modality": "text->image"}},
+        {"id": "deepseek/deepseek-chat-v3:free", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 128000,
+         "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+        {"id": "some/tiny:free", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 64000},
+    ]
+    providers.TRANSPORT = httpx.MockTransport(lambda req: httpx.Response(200, json={"data": rows}))
+    got = asyncio.run(providers.free_openrouter_models(limit=10))
+    assert got == ["deepseek/deepseek-chat-v3:free", "some/tiny:free"]
+
+
 def test_platform_paid_model_is_refused_without_owner_approval(monkeypatch):
     monkeypatch.setenv("APP_ACCESS_CODE", "c")
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
