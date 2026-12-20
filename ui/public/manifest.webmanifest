@@ -1,0 +1,27 @@
+{
+  "name": "AGOS — منسق الوكلاء",
+  "short_name": "AGOS",
+  "description": "منسق وكلاء الذكاء الاصطناعي: يخطط، يوزع العمل على وكلاء متخصصين، ويتحقق من كل نتيجة.",
+  "lang": "ar",
+  "dir": "rtl",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0f1115",
+  "theme_color": "#0f1115",
+  "categories": ["productivity", "business"],
+  "icons": [
+    { "src": "/static/v4/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/static/v4/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/static/v4/icon-512-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/static/v4/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "مهمة جديدة", "url": "/#/" },
+    { "name": "ذاكرة المنسق", "url": "/#/memory" },
+    { "name": "لوحة المالك", "url": "/#/owner" }
+  ]
+}

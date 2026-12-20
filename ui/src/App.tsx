@@ -77,8 +77,8 @@ function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void
         <div className="flex min-h-dvh w-full" dir="rtl">
           <AppSidebar view={view} arg={arg} openPalette={() => setPalette(true)} onSignedOut={onSignedOut} />
           <SidebarInset className="min-w-0 bg-background">
-            <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b bg-background/80 backdrop-blur px-3 sm:px-5">
-              <SidebarTrigger className="md:hidden" data-testid="btn-sidebar" aria-label="القائمة" />
+            <header className="app-header sticky top-0 z-20 flex h-14 items-center gap-2 border-b bg-background/80 backdrop-blur px-3 sm:px-5">
+              <SidebarTrigger data-testid="btn-sidebar" aria-label="القائمة" />
               <h1 className="text-sm font-semibold truncate">{title}</h1>
               <div className="ms-auto flex items-center gap-1.5">
                 <ModelChip health={healthQ.data} />
