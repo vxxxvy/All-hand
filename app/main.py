@@ -939,6 +939,17 @@ async def index():
     return FileResponse(v4 if v4.exists() else WEB / "index.html", headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/sw.js")
+async def service_worker():
+    """The installable app's worker (ui/public/sw.js), at the root so its scope is the whole interface. Its cache name
+    carries the deployed commit, so a deploy retires the previous cache."""
+    f = WEB / "v4" / "sw.js"
+    if not f.exists():
+        raise HTTPException(404, "not found")
+    body = f.read_text(encoding="utf-8").replace("__BUILD__", (os.environ.get("AGOS_BUILD_COMMIT") or "dev")[:12])
+    return Response(body, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/classic")
 async def classic():
     return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})

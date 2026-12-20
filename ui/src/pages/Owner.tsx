@@ -90,7 +90,7 @@ function Overview() {
   const ar = h.auto_resume || {};
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 lg:grid-cols-4 gap-2.5">
         <Stat label="الخادم" value={`يعمل منذ ${Math.round(h.uptime_s / 3600)} ساعة · الإصدار ${(h.build?.commit || "unknown").slice(0, 8)}`} tone="ok" />
         <Stat label="مهام تعمل الآن" value={fmtN(h.runs_live)} />
         <Stat label="السجل الدائم" value={h.history === "supabase" ? "قاعدة البيانات" : "الذاكرة المؤقتة"} tone={h.history === "supabase" ? "ok" : "warn"} />
@@ -142,7 +142,7 @@ function Telegram() {
   }
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 lg:grid-cols-4 gap-2.5">
         <Stat label="البوت" value={d.bot?.username ? <span dir="ltr">@{d.bot.username}</span> : d.configured ? "رمز غير صالح" : "غير مضبوط"} tone={d.bot?.username ? "ok" : "bad"} />
         <Stat label="الاستقبال (Webhook)" value={d.webhook?.set ? "يعمل" : "غير مضبوط"} tone={d.webhook?.set ? "ok" : "bad"} />
         <Stat label="حسابك" value={lk ? `مربوط${lk.username ? " @" + lk.username : ""}` : "لم يُربط بعد"} tone={lk ? "ok" : "warn"} />
@@ -281,7 +281,7 @@ function Google() {
   if (!d) return <Loading />;
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-2.5">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2.5">
         <Stat label="تطبيق Google" value={d.client_configured ? "مضبوط" : "غير مضبوط"} tone={d.client_configured ? "ok" : "warn"} />
         <Stat label="الحساب" value={d.connected ? <span dir="ltr">{d.email}</span> : "غير مربوط"} tone={d.connected ? "ok" : "warn"} />
       </div>
@@ -355,7 +355,7 @@ function Security() {
   if (!d) return <Loading />;
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-2.5">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2.5">
         <Stat label="تسجيل الدخول" value={d.enabled ? "برمز مؤقت عبر Telegram" : "غير مفعّل"} tone={d.enabled ? "ok" : "warn"} />
         <Stat label="الجلسات المفتوحة" value={fmtN(d.sessions)} />
       </div>
