@@ -53,6 +53,11 @@ TABLE = os.environ.get("MEMORY_TABLE", "memories")  # override only for staging 
 MAX_ITEMS = 500
 RECALL_LIMIT = 10
 RECENT_TASKS = 2
+# a request that continues earlier work (production 650454fbeaf4: «وكيل ذكاء اصطناعي مفتوح المصدر» got two unrelated
+# recent tasks about connectors as «team notes»; recent tasks are for «كمّل»، «طوّرها», not for every new request)
+_FOLLOW = re.compile(r"(?:^|\s)(?:كم[ّ]?ل|أكمل|اكمل|تابع|واصل|طو[ّ]?ر|عد[ّ]?ل|حد[ّ]?ث|أعد|اعد|نفس|السابق|السابقة|"
+                     r"الماضي|الماضية|المهمة\s+الأخيرة|آخر\s+مهمة|continue|again|previous|last\s+(?:task|run)|follow[- ]?up)",
+                     re.I)
 CONTEXT_BUDGET = 3500  # characters handed to the planner
 
 _SECRET = re.compile(r"(sk-[A-Za-z0-9_\-]{10,}|sbp_[A-Za-z0-9]{10,}|eyJ[A-Za-z0-9_\-]{20,}|"
@@ -459,8 +464,9 @@ def recall(goal: str, items: list[dict], scenario: bool = False, signals: dict |
         for s, it in rank(goal, [i for i in pool if i["kind"] == "task"])[:2]:
             if s > 0.5:
                 picked[it["id"]] = it
-    for it in [i for i in pool if i["kind"] == "task"][:RECENT_TASKS]:  # follow-ups ("كمّل"، "طوّرها")
-        picked[it["id"]] = it
+    if _FOLLOW.search(goal or "") or len(real_subjects) == 1:  # a continuation, or the user's one project in progress
+        for it in [i for i in pool if i["kind"] == "task"][:RECENT_TASKS]:  # follow-ups ("كمّل"، "طوّرها")
+            picked[it["id"]] = it
     for it in sorted((i for i in pool if i["kind"] == "profile" and i["nature"] in USER_NATURES),
                      key=lambda i: -int(i.get("importance") or 3))[:3]:
         picked[it["id"]] = it

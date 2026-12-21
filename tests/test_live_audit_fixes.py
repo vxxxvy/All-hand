@@ -135,3 +135,43 @@ def test_code_host_file_listing_is_not_a_fact_table():
     listing = [["Name", "Name", "Last commit message", "Last commit date"], [".github", ".github", "", ""]]
     facts = [["Project", "Stars"], ["eliza", "17000"]]
     assert m.relevant_tables([listing, facts], ["eliza"]) == [facts]
+
+
+# --- production 650454fbeaf4: a topic goal, a meta plan, an invented draft and unrelated team notes ---
+
+def test_meta_plan_becomes_research_task():
+    from app import orchestrator as o
+    goal = "وكيل ذكاء اصطناعي مفتوح المصدر"
+    meta = [{"id": "t1", "title": "فهم الهدف والتفاصيل الأساسية من المشروع", "role": "assistant", "instructions": "",
+             "acceptance": "", "depends_on": [], "decompose": False}]
+    out = o.ground_meta(goal, meta)
+    assert len(out) == 1 and out[0]["role"] == "researcher" and goal in out[0]["instructions"]
+    real = [{"id": "t1", "title": "قارن أطر الوكلاء", "role": "analyst", "depends_on": []}]
+    assert o.ground_meta(goal, real) is real
+
+
+def test_recent_tasks_only_for_follow_up():
+    from app import memory
+    items = [{"id": "a", "kind": "task", "content": "طلب المستخدم الاتصال بموصل GitHub", "created_at": 1}]
+    assert not memory.recall("وكيل ذكاء اصطناعي مفتوح المصدر", items)
+    assert memory.recall("كمّل المهمة السابقة", items)
+
+
+def test_all_rejected_with_readings_returns_sources(monkeypatch):
+    import asyncio
+    from app import orchestrator as o
+
+    class RM:
+        state = {"facets": {}, "readings": {}}
+        def gaps(self):
+            return []
+    reading = {"id": "S1", "url": "https://github.com/x/agent", "title": "Agent", "useful": True, "facets": [],
+               "excerpt": "An open source agent."}
+    monkeypatch.setattr(o.research_manager if hasattr(o, "research_manager") else __import__("app.research.manager", fromlist=["x"]),
+                        "unique_readings", lambda st: [reading])
+    orch = o.Orchestrator.__new__(o.Orchestrator)
+    orch.rm = RM()
+    tasks = [{"id": "t1", "title": "x", "status": "failed", "output": "Spotify December 2023",
+              "attempts": [{"verdict": {"issues": ["مختلق"]}}]}]
+    text = orch._evidence_draft("وكيل ذكاء اصطناعي مفتوح المصدر", tasks)
+    assert "https://github.com/x/agent" in text and "Spotify" not in text and "مختلق" in text
