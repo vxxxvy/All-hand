@@ -27,7 +27,6 @@ import io
 import os
 import time
 
-import httpx
 
 TIMEOUT_S = float(os.environ.get("AGOS_FLEET_TIMEOUT_S", "90"))
 MODEL_TIMEOUT_S = float(os.environ.get("AGOS_FLEET_MODEL_TIMEOUT_S", "240"))
@@ -80,18 +79,20 @@ async def _sandbox():
 
 
 async def _browser():
+    """Playwright + Chromium through the tool gateway: DuckDuckGo refuses plain HTTP from this server (202), so the
+    page reader must open it in the browser worker to get results."""
     from .research import browser
     if not browser.configured():
         return False, "عامل المتصفح غير مهيأ"
-    r = await browser.BrowserClient().render(browser.BrowserRequest(url="https://example.com/", wait_s=5))
-    return r.ok and "Example Domain" in (r.title or r.text or ""), f"{r.method or 'chromium'} · {r.title or r.failure}"
+    ok, out = await _tool("fetch_url", {"url": "https://html.duckduckgo.com/html/?q=open+source+agents"})
+    return ok and ("chromium" in out.lower() or "متصفح" in out), out
 
 
 async def _gateway():
+    """nginx in front of AGOS, read from outside through the page reader (the same gated path a run uses)."""
     url = os.environ.get("AGOS_PUBLIC_URL", "https://agos.waslareev.dpdns.org").rstrip("/") + "/health"
-    async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(url)
-    return r.status_code == 200, f"nginx + Cloudflare: HTTP {r.status_code}"
+    ok, out = await _tool("fetch_url", {"url": url})
+    return ok and "200" in out[:40], "nginx + Cloudflare: " + out[:120]
 
 
 # ---------------------------------------------------------------- libraries
@@ -223,34 +224,30 @@ async def _jellykit_group() -> list[dict]:
 
 
 # ---------------------------------------------------------------- local open-source models (Ollama)
-def _ollama_base() -> str:
-    u = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
-    return u[:-3] if u.endswith("/v1") else u
-
-
 async def _models_group() -> list[dict]:
-    base = _ollama_base()
-    if not base:
-        return [{"group": "models", "name": "ollama", "project": "Ollama", "ok": False, "ms": 0, "detail": "LOCAL_LLM_URL غير مهيأ"}]
-    async with httpx.AsyncClient(timeout=20) as c:
-        tags = (await c.get(base + "/api/tags")).json().get("models") or []
-    keep = os.environ.get("LOCAL_LLM_MODEL", "")
+    from . import llm, providers
+    local = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
+    tags = await providers.local_models()
+    if not local or not tags:
+        return [{"group": "models", "name": "ollama", "project": "Ollama", "ok": False, "ms": 0,
+                 "detail": "LOCAL_LLM_URL غير مهيأ" if not local else "لا توجد نماذج مثبتة أو Ollama لا يجيب"}]
+    keep = (os.environ.get("LOCAL_LLM_MODEL") or "").split(":")[0]
     rows = []
     for m in tags:  # one at a time: one GPU, shared memory (see module doc)
         name = m["name"]
 
         async def ask(name=name):
-            async with httpx.AsyncClient(timeout=MODEL_TIMEOUT_S) as c:
-                r = await c.post(base + "/api/generate", json={
-                    "model": name, "stream": False, "prompt": "أجب بكلمة واحدة: ما عاصمة السعودية؟",
-                    "options": {"num_predict": 12, "temperature": 0},
-                    "keep_alive": "10m" if name.split(":")[0] == keep.split(":")[0] else 0})  # unload others after
-            d = r.json()
-            txt = (d.get("response") or d.get("error") or "").strip()
-            tps = (d.get("eval_count") or 0) / max(1e-9, (d.get("eval_duration") or 0) / 1e9) if d.get("eval_duration") else 0
-            return r.status_code == 200 and bool(txt) and not d.get("error"), f"«{_short(txt, 60)}» · {tps:.1f} كلمة/ث"
-        size = m.get("details", {}).get("parameter_size") or ""
-        rows.append(await _timed("models", name, ask(), MODEL_TIMEOUT_S, project=f"{name} ({size})"))
+            c = llm.LLM(llm.LLMConfig(provider="local", base_url=local, model=name, concurrency=1), timeout=MODEL_TIMEOUT_S)
+            try:
+                t = time.monotonic()
+                txt = (await c.chat([{"role": "user", "content": "أجب بكلمة واحدة: ما عاصمة السعودية؟"}],
+                                    temperature=0, max_tokens=12)).strip()
+                return bool(txt), f"«{_short(txt, 60)}» · {time.monotonic() - t:.1f} ث"
+            finally:
+                await c.close()
+                if name.split(":")[0] != keep:
+                    await providers.unload_local(name)  # free its memory before the next model loads
+        rows.append(await _timed("models", name, ask(), MODEL_TIMEOUT_S, project=f"{name} ({m.get('parameter_size') or ''})"))
     return rows
 
 
