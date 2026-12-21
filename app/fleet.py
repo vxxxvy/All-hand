@@ -16,7 +16,8 @@ Parts (grouped as the owner sees them):
 - models: every model installed in Ollama, one short Arabic prompt each, one at a time (they share one GPU and the
   server's memory: loading all at once would push the host's other services out of memory).
 
-The coordinator is the scheduler: groups run in parallel, parts inside a group run in parallel where they do not
+The coordinator is the scheduler: the services are probed first (wave 1, a second or two), then every other group runs
+in parallel (wave 2), parts inside a group run in parallel where they do not
 share a scarce resource (models: one at a time; arXiv: its own 1 request / 3 s rule is enforced by its provider).
 """
 from __future__ import annotations
@@ -210,7 +211,7 @@ async def _jellykit_group() -> list[dict]:
     from . import jellykit, tool_contract, tool_registry as tr
     from .jellykit import samples
     allowed = set(tr.all_tools())
-    sem = asyncio.Semaphore(16)
+    sem = asyncio.Semaphore(8)
 
     async def one(n: str) -> dict:
         async with sem:
@@ -281,9 +282,12 @@ async def run_all(include_models: bool = True) -> dict:
             _timed("libraries", "cryptography", _crypto(), project="cryptography"),
             _timed("libraries", "publicsuffixlist", _psl(), project="publicsuffixlist"),
         ]
-        groups = await asyncio.gather(asyncio.gather(*services), asyncio.gather(*libraries), _search_group(),
+        # wave 1: the services answer in well under a second each; probing them first keeps their time limits honest
+        # (the 200 tool calls in wave 2 do synchronous log and receipt writes that would otherwise delay these replies)
+        first = await asyncio.gather(*services)
+        groups = await asyncio.gather(asyncio.gather(*libraries), _search_group(),
                                       _jellykit_group(), _models_group() if include_models else _none())
-        rows = [r for g in groups for r in g]
+        rows = list(first) + [r for g in groups for r in g]
         summary = {}
         for r in rows:
             s = summary.setdefault(r["group"], {"total": 0, "ok": 0, "name": GROUPS_AR.get(r["group"], r["group"])})
