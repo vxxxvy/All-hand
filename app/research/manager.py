@@ -163,6 +163,7 @@ def english_subject(ar: str) -> str:
     return " ".join(dict.fromkeys(out + places))[:60]
 
 
+_OPEN_SOURCE = re.compile(r"مفتوح(?:ة)? المصدر|open.?source|github", re.I)
 _PLACES = {"Jeddah", "Riyadh", "Mecca", "Dammam"}
 _HEADS = {"agent", "agents", "robot", "platform", "app", "software", "website", "server", "chatbot", "browser", "crawler"}
 
@@ -280,6 +281,8 @@ def relevant_tables(tables: list, terms: list[str], limit: int = 2, rows: int = 
         if not isinstance(t, list) or len(t) < 2:
             continue
         flat = " ".join(" ".join(str(c) for c in r) for r in t[:30]).lower()
+        if re.search(r"last commit (message|date)", " ".join(str(c) for c in t[0]).lower()):
+            continue  # a code host's file listing is navigation, not a table of facts
         hits = sum(1 for x in terms if x and x.lower() in flat) + (1 if re.search(r"\d", flat) else 0)
         if hits:
             keep.append((hits, [[str(c)[:60] for c in r[:8]] for r in t[:rows]]))
@@ -605,6 +608,16 @@ class ResearchManager:
                 continue
             pool.append((self.score(c, facet, chosen_domains), k, c))
         out = []
+        if facet == "technology" and _OPEN_SOURCE.search(st.get("goal") or ""):
+            # an open-source question is answered by the projects themselves: their repositories go first
+            # (several repositories on github.com are independent projects, not one source repeated)
+            have = sum(1 for r in st["readings"].values() if r.get("class") == "code" and facet in r.get("facets", []))
+            repos = [c for _, _, c in sorted(pool, key=lambda x: -x[0])
+                     if source_class(c["url"], c.get("hint", "")) == "code" and "/topics/" not in c["url"]]
+            out = repos[:max(0, min(limit, 3 - have))]
+            pool = [x for x in pool if x[2] not in out]
+            if len(out) >= limit:
+                return out
         for s, k, c in sorted(pool, key=lambda x: -x[0]):
             d = domain_of(c["url"])
             if chosen_domains.get((facet, d), 0) >= 1 and len(pool) > limit:
@@ -796,7 +809,9 @@ class ResearchManager:
         need_sources = 2 if crit else 1
         sufficient = (len(useful) >= need_sources and len(domains) >= min(need_sources, 2)
                       and (not f.get("numeric") or figs > 0)
-                      and (not (f.get("official") and crit and st.get("country")) or official))
+                      and (not (f.get("official") and crit and st.get("country")) or official)
+                      and not (facet == "technology" and _OPEN_SOURCE.search(st.get("goal") or "")
+                               and sum(1 for r in useful if r.get("class") == "code") < 2))  # read the projects themselves
         conflict = any(x["facet"] == facet and not x.get("resolved") for x in st.get("conflicts") or [])
         if sufficient:
             label = "sufficient"
@@ -858,6 +873,8 @@ class ResearchManager:
                 out.append((qs[1], ("web",) + (("academic",) if academic else ()) + (("code",) if facet == "technology" else ())))
             elif facet in ("literature", "technology") and qs:
                 out.append((qs[0], ("academic",) if facet == "literature" else ("code",)))
+            if facet == "technology" and s.get("en"):  # GitHub's own search: the subject alone, no filler words
+                out.append((s["en"], ("code",)))
             out += [(q, ("web",) + (("code",) if facet == "technology" and re.fullmatch(r"[A-Za-z0-9 .+-]+", q) else ()))
                     for q in qs[2:5]]  # templates beside the model's phrasing, and the owner's own words
         elif rnd == 2:
