@@ -501,6 +501,16 @@
       "class": "offline_cli",
       "dest": "local child Python processes (no network)",
       "reason": "Operator check of the receipts volume (#581): spawns local python -c children that lock/append to a temp ledger. Not imported by the server."
+    },
+    "app/providers.py::local_models": {
+      "class": "model_egress",
+      "dest": "LOCAL_LLM_URL root + /api/tags (via llm.model_destination)",
+      "reason": "Lists the models installed in the server's own Ollama for the fleet check; llm.model_destination admits only the LOCAL_LLM_URL host and port (its /v1 or native /api/ path), nothing leaves the host."
+    },
+    "app/providers.py::unload_local": {
+      "class": "model_egress",
+      "dest": "LOCAL_LLM_URL root + /api/generate keep_alive 0 (via llm.model_destination)",
+      "reason": "Frees a local model's memory after the fleet asked it once (the OpenAI-compatible endpoint ignores keep_alive); same destination check as local_models, the server's own Ollama only."
     }
   },
   "reach": {
@@ -520,7 +530,8 @@
       "via": "BrowserClient",
       "from": [
         "app/tools.py::fetch_raw",
-        "app/browser_sessions.py::_render_with_session"
+        "app/browser_sessions.py::_render_with_session",
+        "app/tools.py::_ddg_browser"
       ]
     },
     "app/browser_sessions.py::_render_with_session": {

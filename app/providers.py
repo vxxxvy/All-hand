@@ -90,6 +90,39 @@ def chat_text_model(m: dict) -> bool:
     return "text" in (ins or ["text"]) and list(outs or ["text"]) == ["text"]
 
 
+def _ollama_root() -> str:
+    u = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
+    return u[:-3] if u.endswith("/v1") else ""
+
+
+async def local_models() -> list[dict]:
+    """Models installed in the server's own Ollama: [{name, size, parameter_size}]. [] when none or unreachable."""
+    root = _ollama_root()
+    if not root:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(model_destination(root + "/api/tags"))
+        return [{"name": m["name"], "size": m.get("size", 0), "parameter_size": (m.get("details") or {}).get("parameter_size", "")}
+                for m in (r.json().get("models") or [])] if r.status_code == 200 else []
+    except (httpx.HTTPError, LLMError, ValueError, KeyError, TypeError):
+        return []
+
+
+async def unload_local(model: str) -> bool:
+    """Free a local model's memory now (Ollama keep_alive 0): the OpenAI-compatible endpoint ignores keep_alive,
+    so a model asked once would stay loaded five minutes, beside the next one, on a host other services share."""
+    root = _ollama_root()
+    if not root or not model:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(model_destination(root + "/api/generate"), json={"model": model, "keep_alive": 0})
+        return r.status_code == 200
+    except (httpx.HTTPError, LLMError):
+        return False
+
+
 async def free_openrouter_models(limit: int = 2) -> list[str]:
     """OpenRouter's currently free models (price 0 or ':free'), best first. Cached; a failed read keeps the last list."""
     now = time.time()
