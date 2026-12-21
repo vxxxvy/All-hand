@@ -116,3 +116,22 @@ def test_free_provider_without_local_stays_plain(monkeypatch):
     monkeypatch.delenv("LOCAL_LLM_URL", raising=False)
     cfg = llm.resolve_config("free", None, None, None, None)
     assert not isinstance(providers.make_llm(cfg), providers.RouterLLM)
+
+
+def test_open_source_goal_reads_repositories_first():
+    from app.research import manager as m
+    r = m.ResearchManager("وكيل ذكاء اصطناعي مفتوح المصدر")
+    r.state["facets"] = {"technology": "critical"}
+    for i, u in enumerate(["https://agent.sa/", "https://github.com/a/one", "https://github.com/b/two", "https://github.com/topics/x"]):
+        r.state["candidates"][m.normalize_url(u)] = {"url": u, "title": u, "snippet": "", "provider": "x", "also": [],
+            "published": "", "publisher": "", "hint": "", "abstract": "", "fulltext": [], "doi": "", "facets": ["technology"],
+            "rank": i, "headline_only": False}
+    got = [c["url"] for c in r.pick("technology", 3)]
+    assert got[:2] == ["https://github.com/a/one", "https://github.com/b/two"]
+
+
+def test_code_host_file_listing_is_not_a_fact_table():
+    from app.research import manager as m
+    listing = [["Name", "Name", "Last commit message", "Last commit date"], [".github", ".github", "", ""]]
+    facts = [["Project", "Stars"], ["eliza", "17000"]]
+    assert m.relevant_tables([listing, facts], ["eliza"]) == [facts]
