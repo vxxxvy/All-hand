@@ -1,10 +1,23 @@
 """Sample inputs for every jellykit tool: used by app/fleet.py to run all of them in one pass."""
+import base64 as _b64
+import hashlib as _hl
+import hmac as _hm
+
+
+def _b64u(b: bytes) -> str:
+    return _b64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+# a throwaway HS256 token for jwt_decode, signed at import with a dummy key (no token literal in the source)
+_h, _p = _b64u(b'{"alg":"HS256","typ":"JWT"}'), _b64u(b'{"sub":"1","name":"sample"}')
+_SAMPLE_JWT = f"{_h}.{_p}." + _b64u(_hm.new(b"sample", f"{_h}.{_p}".encode(), _hl.sha256).digest())
+
 D = {"text": "Hello World 123, مرحبا بالعالم. Visit https://example.com/a?b=1 or mail a@b.co #tag @user +966501234567",
      "a": "12", "b": "8", "c": "-20", "value": "100", "from": "m", "to": "ft", "mode": "", "rate": "5", "years": "3",
      "price": "50", "url": "https://github.com/vxxxvy/All-hand?utm_source=x&utm_medium=y", "principal": "100000",
      "percent": "15", "json": '{"a":{"b":1,"c":[1,2]},"d":"x"}', "numbers": "3, 5, 7, 9, 11", "n": "10",
      "hours": "2", "annual_rate": "5", "width": "1920", "height": "1080", "spend": "500", "date": "2026-12-21",
-     "cost": "40", "amount": "1500", "values": "1,2,3", "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+     "cost": "40", "amount": "1500", "values": "1,2,3", "token": _SAMPLE_JWT,
      "seconds": "30", "number": "4539578763621486", "minutes": "45", "items": "apple, banana, cherry", "impressions": "10000",
      "header": '{"alg":"HS256","typ":"JWT"}', "end": "2000", "days": "22", "columns": "id,name", "clicks": "250", "bill": "300",
      "base": "10", "x": "1000", "weights": "1,1,2", "weight": "75", "watts": "1500", "visitors": "2000", "variable": "20",
