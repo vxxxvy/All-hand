@@ -383,7 +383,8 @@ async def fetch_url(url: str, max_chars: int = MAX_OUT) -> str:
     info = rx.extract(txt)  # what the page states about itself, verbatim: dates, publisher, tables, offers
     head = [f"HTTP {raw['status']} — {r_url}"]
     line = rx.summary_line(info)
-    head.append(PAGE_MARK + " | ".join([x for x in (line,) if x] + [f"جداول: {len(info['tables'])}", f"بصمة: {content_hash(text)}"]) + "]")
+    via = ["قُرئت عبر المتصفح (Chromium)"] if raw.get("via") == "browser" else []
+    head.append(PAGE_MARK + " | ".join([x for x in (line,) if x] + via + [f"جداول: {len(info['tables'])}", f"بصمة: {content_hash(text)}"]) + "]")
     if info["offers"]:
         head.append("عروض منظمة في الصفحة (Schema.org): " + "؛ ".join(
             f"{o['name']} = {o['price']} {o['currency']}".strip() for o in info["offers"][:8]))
