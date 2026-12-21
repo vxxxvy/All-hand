@@ -147,7 +147,7 @@ def test_meta_plan_becomes_research_task():
     out = o.ground_meta(goal, meta)
     assert len(out) == 1 and out[0]["role"] == "researcher" and goal in out[0]["instructions"]
     real = [{"id": "t1", "title": "قارن أطر الوكلاء", "role": "analyst", "depends_on": []}]
-    assert o.ground_meta(goal, real) is real
+    assert o.ground_meta("قارن بين أطر وكلاء الذكاء الاصطناعي مفتوحة المصدر في جدول", real) is real
 
 
 def test_recent_tasks_only_for_follow_up():
@@ -175,3 +175,14 @@ def test_all_rejected_with_readings_returns_sources(monkeypatch):
               "attempts": [{"verdict": {"issues": ["مختلق"]}}]}]
     text = orch._evidence_draft("وكيل ذكاء اصطناعي مفتوح المصدر", tasks)
     assert "https://github.com/x/agent" in text and "Spotify" not in text and "مختلق" in text
+
+
+def test_bare_topic_becomes_research_task():
+    from app import orchestrator as o
+    launch = [{"id": f"t{i}", "title": x, "role": "writer", "depends_on": []}
+              for i, x in enumerate(["تحليل السوق", "تحديد الأسعار الأولية للخدمة", "تحديد التسويق الأولي"], 1)]
+    out = o.ground_meta("وكيل ذكاء اصطناعي مفتوح المصدر", launch)
+    assert len(out) == 1 and out[0]["role"] == "researcher"
+    assert o.is_topic("أسعار القهوة المختصة في جدة") is True
+    for g in ("اكتب خطة تسويق لمقهى", "كم سعر القهوة؟", "قارن بين أطر الوكلاء", "مرحبا", "مرحبا كيف حالك"):
+        assert o.ground_meta(g, launch) is launch

@@ -291,13 +291,33 @@ _META = re.compile(r"^\s*(?:فهم|افهم|توضيح|وضّح|وضح|تحدي�
                    r"gather\s+requirements)\b.*(?:الهدف|الطلب|التفاصيل|المتطلبات|المشروع|goal|request|requirements|details)", re.I)
 
 
+_ASK = re.compile(r"[؟?]|سؤال|استفسار|question|^\s*(?:أريد|اريد|ابغى|أبغى|ابي|أبي|ساعد|كيف|ما\b|ماذا|هل|لماذا|متى|أين|اين|كم|من\b|اعمل|أعمل|اصنع|ابن|ابنِ|"
+                  r"أنشئ|انشئ|اكتب|صمم|برمج|نفذ|نفّذ|شغل|شغّل|افتح|اتصل|ترجم|لخص|لخّص|راجع|اشرح|i\s+want|how|what|why|when|where|"
+                  r"build|make|create|write|help|run|explain)", re.I)
+
+
+_DELIVERABLE = re.compile(r"جدول|تقرير|ملف|خطة|احسب|قارن|مقارن|ادرس|دراسة|excel|pdf|word|table|report|plan|compar", re.I)
+_GREETING = re.compile(r"^\s*(?:مرحب|السلام|اهلا|أهلا|هلا|صباح|مساء|شكر|hi\b|hello|hey|thanks)", re.I)
+
+
+def is_topic(goal: str) -> bool:
+    """A bare topic («وكيل ذكاء اصطناعي مفتوح المصدر»): a few words, no question, no instruction. The reader wants to
+    know about it; a weak planner turns it into a product launch (production ef435bc41357: seven tasks on budget,
+    pricing, marketing) or a project to «understand»."""
+    g = " ".join((goal or "").split())
+    return (2 <= len(g.split()) <= 8 and "\n" not in (goal or "").strip() and not _ASK.search(g)
+            and not _DELIVERABLE.search(g) and not _GREETING.search(g))
+
+
 def ground_meta(goal: str, tasks: list[dict]) -> list[dict]:
     """A plan whose every task only «understands the goal» does no work: a weak model (production 650454fbeaf4, local
     3B) planned «فهم الهدف والتفاصيل الأساسية من المشروع» for the topic «وكيل ذكاء اصطناعي مفتوح المصدر», the agent wrote
     an invented project plan (Spotify, December 2023) and ignored seven pages the research had read. Code holds the
     rule: such a plan becomes one researcher task that answers the request from the sources."""
-    if not tasks or any(t.get("role") == "researcher" for t in tasks) \
-            or not all(_META.search(t.get("title") or "") for t in tasks):
+    if not tasks:
+        return tasks
+    if not is_topic(goal) and (any(t.get("role") == "researcher" for t in tasks)
+                               or not all(_META.search(t.get("title") or "") for t in tasks)):
         return tasks
     g = " ".join((goal or "").split())
     return [{"id": "t1", "title": ("ابحث وأجب من المصادر: " + g)[:120], "role": "researcher",
@@ -331,7 +351,7 @@ async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up
                 if len(uniq) >= 2:
                     p = {"simple": False, "summary": p.get("summary", ""), "tasks": uniq}
             tasks = _sanitize_plan(p, depth, can_exec)
-            if depth == 0:
+            if depth == 0 and not (p.get("simple") and len(tasks) == 1):  # a one-task answer is not a plan to ground
                 tasks = ground_meta(goal, tasks)
             return {"simple": simple_allowed(goal, tasks, bool(p.get("simple")) and depth == 0),
                     "summary": str(p.get("summary", "")), "tasks": tasks}
