@@ -120,7 +120,43 @@ function Overview() {
           ))}</ul>
         ) : <p className="text-sm text-muted-foreground">لا توجد نتائج فحص بعد.</p>}
       </Section>
+      <Fleet />
     </div>
+  );
+}
+
+function Fleet() {
+  const [d, setD] = React.useState<any>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState("");
+  const [open, setOpen] = React.useState<string>("");
+  React.useEffect(() => { api("/api/admin/fleet").then((x: any) => x?.total && setD(x)).catch(() => {}); }, []);
+  async function go() {
+    setBusy(true); setErr("");
+    try { setD(await api("/api/admin/fleet", { method: "POST" })); } catch (e: any) { setErr(String(e?.message || e)); }
+    setBusy(false);
+  }
+  const groups = Object.entries(d?.groups || {}) as [string, any][];
+  return (
+    <Section title="المشاريع والأدوات مفتوحة المصدر" desc={d?.total ? `آخر تشغيل جماعي ${fmtT(d.at)}: ${fmtN(d.ok)} من ${fmtN(d.total)} أجابت في ${d.seconds} ثانية` : "يشغّل AGOS كل مكوّن بمهمة حقيقية صغيرة في الوقت نفسه ويعرض نتيجة كل واحد. لا يستهلك نماذج مدفوعة."}
+      actions={<Button size="sm" disabled={busy} onClick={go} data-testid="fleet-run"><RefreshCw className={busy ? "animate-spin" : ""} /> {busy ? "يعمل الكل الآن…" : "شغّل الكل"}</Button>}>
+      {err && <p className="text-sm text-destructive">{err}</p>}
+      {groups.length ? (
+        <div className="space-y-2" data-testid="fleet-groups">{groups.map(([k, g]) => (
+          <div key={k} className="rounded-lg border">
+            <button className="w-full flex items-center gap-2 px-3 py-2 text-sm" onClick={() => setOpen(open === k ? "" : k)}>
+              <Pill tone={g.ok === g.total ? "ok" : g.ok ? "warn" : "bad"}>{fmtN(g.ok)}/{fmtN(g.total)}</Pill><span className="font-medium">{g.name}</span>
+              <span className="ms-auto text-xs text-muted-foreground">{open === k ? "إخفاء" : "التفاصيل"}</span>
+            </button>
+            {open === k && <ul className="divide-y border-t">{(d.parts || []).filter((p: any) => p.group === k).map((p: any) => (
+              <li key={p.name} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
+                <Pill tone={p.ok ? "ok" : "bad"}>{p.ok ? "يعمل" : "عطل"}</Pill><span dir="auto" className="font-medium">{p.project}</span>
+                {p.ms ? <span className="text-muted-foreground">{fmtN(p.ms)} م.ث</span> : null}
+                <span dir="auto" className="basis-full sm:basis-auto sm:ms-auto text-muted-foreground break-all line-clamp-2">{p.detail}</span>
+              </li>))}</ul>}
+          </div>))}</div>
+      ) : !busy && <p className="text-sm text-muted-foreground">لم يُشغَّل بعد.</p>}
+    </Section>
   );
 }
 const COMP: Record<string, string> = { database: "قاعدة البيانات", browser: "المتصفح", sandbox: "بيئة التشغيل", vault: "الخزنة", backup: "النسخ الاحتياطي", offsite: "النسخة خارج الخادم", telegram: "Telegram", disk: "القرص" };

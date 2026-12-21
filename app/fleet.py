@@ -1,0 +1,299 @@
+"""Fleet: every open-source project and tool inside AGOS, run at once, with AGOS as the coordinator.
+
+Why: the owner asked how many open-source parts AGOS holds and to see them all working together, managed by AGOS,
+not as a list in a document. `run_all()` starts one real job on every part at the same moment (asyncio.gather), each
+under its own time limit, and reports per part: did it answer, how long it took, and what it answered. Nothing here
+spends a paid model or the owner's free model quota: the language models checked are the server's own (Ollama).
+
+Parts (grouped as the owner sees them):
+- services: the containers AGOS runs (PostgreSQL + pgvector, PostgREST, nginx, the sandbox with numpy/pandas/
+  matplotlib, the Playwright/Chromium browser worker, SearXNG).
+- libraries: what AGOS reads and writes files with (trafilatura, pypdf, pdfplumber, openpyxl, python-docx,
+  python-pptx, fpdf2 + uharfbuzz, fastembed, cryptography, publicsuffixlist).
+- search: the open search and data sources, through the tool gateway like an agent's call (SearXNG, DuckDuckGo,
+  Wikipedia, Google News, Crossref, arXiv, GitHub, World Bank, the page reader).
+- tools: the 200 jellykit tools, each with a sample input, through the same gateway.
+- models: every model installed in Ollama, one short Arabic prompt each, one at a time (they share one GPU and the
+  server's memory: loading all at once would push the host's other services out of memory).
+
+The coordinator is the scheduler: groups run in parallel, parts inside a group run in parallel where they do not
+share a scarce resource (models: one at a time; arXiv: its own 1 request / 3 s rule is enforced by its provider).
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import time
+
+import httpx
+
+TIMEOUT_S = float(os.environ.get("AGOS_FLEET_TIMEOUT_S", "90"))
+MODEL_TIMEOUT_S = float(os.environ.get("AGOS_FLEET_MODEL_TIMEOUT_S", "240"))
+LAST: dict = {}  # the last fleet run (for GET /api/admin/fleet)
+_LOCK = asyncio.Lock()
+
+GROUPS_AR = {"services": "الخدمات", "libraries": "مكتبات الملفات والنصوص", "search": "البحث والبيانات المفتوحة",
+             "tools": "أدوات jellykit", "models": "النماذج المحلية مفتوحة المصدر"}
+
+
+def _short(x, n: int = 160) -> str:
+    s = " ".join(str(x or "").split())
+    return s[:n]
+
+
+async def _timed(group: str, name: str, coro, timeout: float = TIMEOUT_S, project: str = "") -> dict:
+    t = time.monotonic()
+    try:
+        ok, detail = await asyncio.wait_for(coro, timeout)
+    except asyncio.TimeoutError:
+        ok, detail = False, f"لم يُجب خلال {int(timeout)} ثانية"
+    except Exception as e:  # noqa: BLE001  one part failing never stops the others
+        ok, detail = False, f"{type(e).__name__}: {_short(e)}"
+    return {"group": group, "name": name, "project": project or name, "ok": bool(ok),
+            "ms": int((time.monotonic() - t) * 1000), "detail": _short(detail, 240)}
+
+
+# ---------------------------------------------------------------- services
+async def _db():
+    from . import store
+    return await store.ping(), "قراءة صف من سجل المهام عبر PostgREST"
+
+
+async def _pgvector():
+    from . import memory
+    b = await memory.hybrid.HYBRID.ready()
+    st = memory.hybrid.HYBRID.status()
+    return b is not None and st.get("backend") != "off", f"الذاكرة: {st.get('backend')} · متجهات {st.get('vector')}"
+
+
+async def _sandbox():
+    from . import sandbox
+    d = await sandbox.call("/exec", {"language": "python", "timeout_s": 60, "code":
+                                     "import numpy, pandas, matplotlib, openpyxl, docx\n"
+                                     "df = pandas.DataFrame({'x': numpy.arange(5)})\n"
+                                     "print('numpy', numpy.__version__, 'pandas', pandas.__version__, "
+                                     "'matplotlib', matplotlib.__version__, 'sum', int(df.x.sum()))"})
+    out = d.get("stdout") or d.get("output") or d.get("failure") or d
+    return bool(d.get("ok", d.get("exit_code") == 0)) and "sum 10" in str(out), out
+
+
+async def _browser():
+    from .research import browser
+    if not browser.configured():
+        return False, "عامل المتصفح غير مهيأ"
+    r = await browser.BrowserClient().render(browser.BrowserRequest(url="https://example.com/", wait_s=5))
+    return r.ok and "Example Domain" in (r.title or r.text or ""), f"{r.method or 'chromium'} · {r.title or r.failure}"
+
+
+async def _gateway():
+    url = os.environ.get("AGOS_PUBLIC_URL", "https://agos.waslareev.dpdns.org").rstrip("/") + "/health"
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.get(url)
+    return r.status_code == 200, f"nginx + Cloudflare: HTTP {r.status_code}"
+
+
+# ---------------------------------------------------------------- libraries
+_MD = "# تقرير فحص\n\nفقرة عربية مع رقم 42.\n\n| البند | القيمة |\n|---|---|\n| أ | 1 |\n| ب | 2 |\n"
+
+
+async def _formats(fmt: str):
+    from . import formats
+    data, info = await asyncio.to_thread(formats.build, fmt, _MD, "فحص")
+    return bool(data) and bool(info), f"{len(data)} بايت · {info}"
+
+
+async def _pdfplumber():
+    from . import formats
+    from .research import documents
+    data, _ = await asyncio.to_thread(formats.build, "pdf", _MD, "فحص")
+    d = await documents.parse(data, "application/pdf", "fleet.pdf")
+    return bool(d.get("ok")), f"{d.get('method')} · {d.get('pages_read')} صفحة · {len(d.get('text') or '')} حرف"
+
+
+async def _trafilatura():
+    from .research import documents
+    html = ("<html><head><title>t</title></head><body><nav>قائمة</nav><article><h1>عنوان</h1><p>"
+            + "هذا نص المقال الرئيسي الذي يجب أن يستخرجه trafilatura من الصفحة. " * 6 + "</p></article></body></html>")
+    txt = await documents.main_text(html.encode())
+    return bool(txt and "المقال الرئيسي" in txt), f"{len(txt or '')} حرف من نص الصفحة"
+
+
+async def _xlsx_reader():
+    from . import formats
+    from .research import documents
+    data, _ = await asyncio.to_thread(formats.build, "xlsx", _MD, "فحص")
+    d = await documents.parse(data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "f.xlsx")
+    return bool(d.get("ok")), f"{d.get('method')} · جداول {len(d.get('tables') or [])}"
+
+
+async def _fastembed():
+    from . import memory_hybrid
+    v = await memory_hybrid.embed(["قهوة مختصة في جدة", "specialty coffee in Jeddah"])
+    if not v:
+        return False, "النموذج غير محمّل"
+    return len(v) == 2 and len(v[0]) > 0, f"متجهان بطول {len(v[0])} · تشابه {memory_hybrid.cosine(v[0], v[1]):.2f}"
+
+
+async def _crypto():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    k = Ed25519PrivateKey.generate()
+    sig = k.sign(b"agos")
+    k.public_key().verify(sig, b"agos")
+    return True, "توقيع Ed25519 وتحقق منه"
+
+
+async def _psl():
+    from .research import domains
+    d = domains.registrable("www.news.example.com.sa")
+    return d == "example.com.sa", f"النطاق المسجل: {d}"
+
+
+async def _harfbuzz():
+    import uharfbuzz as hb
+    from . import formats
+    font = formats.pdf_font()
+    if not font:
+        return False, "لا يوجد خط عربي"
+    blob = hb.Blob.from_file_path(font)
+    buf = hb.Buffer()
+    buf.add_str("مرحبا")
+    buf.guess_segment_properties()
+    hb.shape(hb.Font(hb.Face(blob)), buf, {})
+    return len(buf.glyph_infos) > 0, f"تشكيل عربي: {len(buf.glyph_infos)} حرفًا مرسومًا ({buf.direction})"
+
+
+# ---------------------------------------------------------------- search (through the tool gateway)
+async def _tool(name: str, args, must: str = ""):
+    from . import tool_contract, tool_registry as tr
+    out = await tr.call(name, args, set(tr.all_tools()))
+    s = str(out or "")
+    ok = bool(s.strip()) and not s.startswith(("خطأ", tool_contract.ERROR_MARK)) and (not must or must.lower() in s.lower())
+    return ok, s
+
+
+def _provider_rows(before: dict, kinds: set[str]) -> list[dict]:
+    """Per search provider: what the gateway's calls above really did (requests, results, errors since `before`)."""
+    from . import tools
+    rows = []
+    for p in tools.registry.health():
+        if p.get("kind") not in kinds:
+            continue
+        b = before.get(p["name"], {})
+        req = p.get("requests", 0) - b.get("requests", 0)
+        res = p.get("results", 0) - b.get("results", 0)
+        err = p.get("errors", 0) - b.get("errors", 0)
+        if not req:
+            continue  # not called by the jobs above (e.g. a commercial provider with no key): not part of the fleet run
+        rows.append({"group": "search", "name": p["name"], "project": p["name"], "ok": res > 0,
+                     "ms": 0, "detail": f"طلبات {req} · نتائج {res} · أخطاء {err} · الحالة {p.get('state')}"
+                     + (f" · {_short(p.get('last_error'), 80)}" if err and p.get("last_error") else "")})
+    return rows
+
+
+async def _search_group() -> list[dict]:
+    from . import tools
+    before = {p["name"]: p for p in tools.registry.health()}
+    jobs = [
+        _timed("search", "web_search", _tool("web_search", {"query": "open source AI agent framework"}), project="بحث الويب (كل المزودين معًا)"),
+        _timed("search", "research_sources:academic", _tool("research_sources", {"query": "academic: specialty coffee roasting"}), project="Crossref + arXiv"),
+        _timed("search", "research_sources:code", _tool("research_sources", {"query": "code: fastapi pgvector"}), project="GitHub"),
+        _timed("search", "world_bank", _tool("world_bank", {"query": "SAU SP.POP.TOTL"}), project="World Bank"),
+        _timed("search", "fetch_url", _tool("fetch_url", {"url": "https://en.wikipedia.org/wiki/Jeddah"}, "Jeddah"), project="قارئ الصفحات (httpx + trafilatura)"),
+    ]
+    rows = list(await asyncio.gather(*jobs))
+    return rows + _provider_rows(before, {"web", "news", "encyclopedia", "academic", "code"})
+
+
+# ---------------------------------------------------------------- jellykit (200 tools)
+async def _jellykit_group() -> list[dict]:
+    from . import jellykit, tool_contract, tool_registry as tr
+    from .jellykit import samples
+    allowed = set(tr.all_tools())
+    sem = asyncio.Semaphore(16)
+
+    async def one(n: str) -> dict:
+        async with sem:
+            async def go():
+                out = str(await tr.call(n, samples.args_for(n, jellykit.schema(n)), allowed) or "")
+                return bool(out.strip()) and not out.startswith(("خطأ", tool_contract.ERROR_MARK)), out
+            return await _timed("tools", n, go(), 30)
+    return list(await asyncio.gather(*[one(n) for n in sorted(jellykit.JK_TOOLS)]))
+
+
+# ---------------------------------------------------------------- local open-source models (Ollama)
+def _ollama_base() -> str:
+    u = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
+    return u[:-3] if u.endswith("/v1") else u
+
+
+async def _models_group() -> list[dict]:
+    base = _ollama_base()
+    if not base:
+        return [{"group": "models", "name": "ollama", "project": "Ollama", "ok": False, "ms": 0, "detail": "LOCAL_LLM_URL غير مهيأ"}]
+    async with httpx.AsyncClient(timeout=20) as c:
+        tags = (await c.get(base + "/api/tags")).json().get("models") or []
+    keep = os.environ.get("LOCAL_LLM_MODEL", "")
+    rows = []
+    for m in tags:  # one at a time: one GPU, shared memory (see module doc)
+        name = m["name"]
+
+        async def ask(name=name):
+            async with httpx.AsyncClient(timeout=MODEL_TIMEOUT_S) as c:
+                r = await c.post(base + "/api/generate", json={
+                    "model": name, "stream": False, "prompt": "أجب بكلمة واحدة: ما عاصمة السعودية؟",
+                    "options": {"num_predict": 12, "temperature": 0},
+                    "keep_alive": "10m" if name.split(":")[0] == keep.split(":")[0] else 0})  # unload others after
+            d = r.json()
+            txt = (d.get("response") or d.get("error") or "").strip()
+            tps = (d.get("eval_count") or 0) / max(1e-9, (d.get("eval_duration") or 0) / 1e9) if d.get("eval_duration") else 0
+            return r.status_code == 200 and bool(txt) and not d.get("error"), f"«{_short(txt, 60)}» · {tps:.1f} كلمة/ث"
+        size = m.get("details", {}).get("parameter_size") or ""
+        rows.append(await _timed("models", name, ask(), MODEL_TIMEOUT_S, project=f"{name} ({size})"))
+    return rows
+
+
+# ---------------------------------------------------------------- the coordinator
+async def run_all(include_models: bool = True) -> dict:
+    """Run every part at once; one fleet run at a time (a second request waits for the first and returns it)."""
+    if _LOCK.locked():
+        async with _LOCK:
+            return LAST
+    async with _LOCK:
+        t0 = time.time()
+        services = [
+            _timed("services", "postgres+postgrest", _db(), project="PostgreSQL + PostgREST"),
+            _timed("services", "pgvector", _pgvector(), project="pgvector (الذاكرة)"),
+            _timed("services", "sandbox", _sandbox(), project="بيئة التشغيل: numpy + pandas + matplotlib"),
+            _timed("services", "browser", _browser(), project="Playwright + Chromium"),
+            _timed("services", "gateway", _gateway(), project="nginx (البوابة)"),
+        ]
+        libraries = [
+            _timed("libraries", "python-docx", _formats("docx"), project="python-docx"),
+            _timed("libraries", "openpyxl", _formats("xlsx"), project="openpyxl"),
+            _timed("libraries", "python-pptx", _formats("pptx"), project="python-pptx"),
+            _timed("libraries", "fpdf2+pypdf", _formats("pdf"), project="fpdf2 + pypdf"),
+            _timed("libraries", "pdfplumber", _pdfplumber(), project="pdfplumber (قراءة PDF)"),
+            _timed("libraries", "openpyxl-reader", _xlsx_reader(), project="قارئ Excel"),
+            _timed("libraries", "trafilatura", _trafilatura(), project="trafilatura"),
+            _timed("libraries", "fastembed", _fastembed(), 180, project="fastembed (متجهات الذاكرة)"),
+            _timed("libraries", "uharfbuzz", _harfbuzz(), project="uharfbuzz (تشكيل العربية)"),
+            _timed("libraries", "cryptography", _crypto(), project="cryptography"),
+            _timed("libraries", "publicsuffixlist", _psl(), project="publicsuffixlist"),
+        ]
+        groups = await asyncio.gather(asyncio.gather(*services), asyncio.gather(*libraries), _search_group(),
+                                      _jellykit_group(), _models_group() if include_models else _none())
+        rows = [r for g in groups for r in g]
+        summary = {}
+        for r in rows:
+            s = summary.setdefault(r["group"], {"total": 0, "ok": 0, "name": GROUPS_AR.get(r["group"], r["group"])})
+            s["total"] += 1
+            s["ok"] += int(r["ok"])
+        LAST.clear()
+        LAST.update({"at": t0, "seconds": round(time.time() - t0, 1), "total": len(rows),
+                     "ok": sum(1 for r in rows if r["ok"]), "groups": summary, "parts": rows})
+        return LAST
+
+
+async def _none() -> list:
+    return []

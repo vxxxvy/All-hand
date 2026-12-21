@@ -379,6 +379,22 @@ async def health_details(request: Request, x_admin_code: str | None = Header(def
     return await _health_details()
 
 
+@app.post("/api/admin/fleet")
+async def fleet_run(request: Request, models: bool = True, x_admin_code: str | None = Header(default=None)):
+    """AGOS as coordinator: run every open-source part at once (services, libraries, search sources, the 200 jellykit
+    tools, the local models) and report each one. Owner only; spends no paid model and no free-model quota."""
+    admin_api.require_admin(request, x_admin_code)
+    from . import fleet
+    return await fleet.run_all(include_models=models)
+
+
+@app.get("/api/admin/fleet")
+async def fleet_last(request: Request, x_admin_code: str | None = Header(default=None)):
+    admin_api.require_admin(request, x_admin_code)
+    from . import fleet
+    return fleet.LAST or {"total": 0, "parts": [], "groups": {}}
+
+
 async def _health_details() -> dict:
     return {"status": "ok", "build": build_info(), "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
