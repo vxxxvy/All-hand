@@ -36,7 +36,8 @@ def _clean(s: str, n: int) -> str:
     return re.sub(r"\s+", " ", str(s or "")).strip()[:n]
 
 
-def compose(goal: str, rm, reason: str = "", resume_after: float | None = None) -> str:
+def compose(goal: str, rm, reason: str = "", resume_after: float | None = None, intro: str | None = None,
+            title: str | None = None) -> str:
     """The interim report from the research manager's state alone (pure: no network, no model)."""
     st = rm.state
     facets = st.get("facets") or {}
@@ -49,10 +50,10 @@ def compose(goal: str, rm, reason: str = "", resume_after: float | None = None) 
     if resume_after:
         when = " (أقرب موعد متوقع: " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(resume_after)) + ")"
     first = goal.strip().splitlines()[0][:120] if goal.strip() else "المهمة"
-    out = [f"# {TITLE}: {first}", "",
-           "> توقف مزود النماذج" + (f" ({reason})" if reason else "") + ". لم يتوقف AGOS: جمع المصادر وقرأها بمحركات البحث "
+    out = [f"# {title or TITLE}: {first}", "",
+           intro or ("> توقف مزود النماذج" + (f" ({reason})" if reason else "") + ". لم يتوقف AGOS: جمع المصادر وقرأها بمحركات البحث "
            "وأدوات الاستخراج مفتوحة المصدر، وهذه حصيلتها كما وردت في المصادر حرفيًا، بلا صياغة ولا استنتاج من نموذج. "
-           "تُستكمل المهمة تلقائيًا (تخطيط ووكلاء ومراجعة) عند عودة النموذج" + when + "، وتحل النتيجة المراجعة محل هذه المسودة.",
+           "تُستكمل المهمة تلقائيًا (تخطيط ووكلاء ومراجعة) عند عودة النموذج" + when + "، وتحل النتيجة المراجعة محل هذه المسودة."),
            "", "## الطلب", "", goal.strip()[:3000], ""]
     subj = st.get("subject") or {}
     if subj.get("ar") or subj.get("en"):
@@ -92,7 +93,7 @@ def compose(goal: str, rm, reason: str = "", resume_after: float | None = None) 
         out += ["## تعارضات بين المصادر", ""] + [f"- {x['note']} ({x['low']['id']} مقابل {x['high']['id']})" for x in conf] + [""]
     used = st.get("used") or {}
     out += ["## كيف أُعدّت", "",
-            f"- بحث بلا نموذج: {used.get('searches', 0)} عملية بحث، {len(reads)} مصدرًا مقروءًا مفيدًا، "
+            f"- البحث: {used.get('searches', 0)} عملية بحث، {len(reads)} مصدرًا مقروءًا مفيدًا، "
             f"{used.get('seconds', 0)} ثانية.",
             "- الأرقام والجداول منسوخة من نص المصدر كما هو. لا مقارنة ولا توصية في هذه المسودة: هذا عمل الوكلاء والمراجعة.", ""]
     return "\n".join(out)
