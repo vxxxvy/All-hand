@@ -395,7 +395,13 @@ class ResearchManager:
             ar = got.get("ar") or f["q_ar"].format(s=subj["ar"], c=c["ar"])
             en = got.get("en") or (f["q_en"].format(s=subj["en"], c=c["en"]) if subj.get("en") else "")
             st["queries"][k] = [q for q in (_clean_q(ar), _clean_q(en)) if q]
-            if not self.llm and k in ("overview", "technology"):  # no model to rephrase: the owner's own words too
+            # a small model's phrasing can be poor: the fixed templates run beside it, never replaced by it
+            for t in (f["q_ar"].format(s=subj["ar"], c=c["ar"]),
+                      f["q_en"].format(s=subj["en"], c=c["en"]) if subj.get("en") else ""):
+                t = _clean_q(t)
+                if t and t not in st["queries"][k] and len(st["queries"][k]) < 4:
+                    st["queries"][k].append(t)
+            if k in ("overview", "technology"):  # the owner's own words too
                 own = _clean_q(re.sub(r"\s+", " ", self.goal.splitlines()[0] if self.goal.strip() else ""), 90)
                 if own and own not in st["queries"][k] and len(own.split()) <= 12:
                     st["queries"][k].append(own)
@@ -852,7 +858,8 @@ class ResearchManager:
                 out.append((qs[1], ("web",) + (("academic",) if academic else ()) + (("code",) if facet == "technology" else ())))
             elif facet in ("literature", "technology") and qs:
                 out.append((qs[0], ("academic",) if facet == "literature" else ("code",)))
-            out += [(q, ("web",)) for q in qs[2:]]  # the owner's own words (no model to rephrase them)
+            out += [(q, ("web",) + (("code",) if facet == "technology" and re.fullmatch(r"[A-Za-z0-9 .+-]+", q) else ()))
+                    for q in qs[2:5]]  # templates beside the model's phrasing, and the owner's own words
         elif rnd == 2:
             short = _clean_q(f"{s.get('ar', '')} {f.get('ar', '')}")
             if short and short not in qs:
