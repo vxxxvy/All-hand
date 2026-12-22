@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# Collation parity between the production db image and agos-pgvector (owner decision 2026-12-18, option 1).
+# Collation regression check of agos-pgvector against a recorded golden fact sheet (owner decision 2026-12-18,
+# option 1; reference changed 2026-12-22).
 #
 #   sudo bash tests/integration/pg_collation_parity.sh [out_dir]
+#   sudo UPDATE_GOLDEN=1 bash tests/integration/pg_collation_parity.sh   # re-record (a reviewed change)
 #
-# For EACH image the same fact sheet is collected, in a container with --network none:
+# Why a golden file: production does not run the image this script used to compare with (5b07d56d); it runs
+# b513c485 (Debian 12, glibc 2.36) and moves onto agos-pgvector itself by pg_dump/pg_restore (deploy/BACKUPS.md).
+# Running an upstream image here would make it a direct use and keep its unfixed findings blocking
+# (docs/security/VULN_POLICY.md 3a). The golden sheet tests/integration/pg_collation_golden.txt was recorded from
+# agos-pgvector; any change of sorting, character classes, time zones or manifest hashes fails until re-recorded.
+#
+# The fact sheet is collected in a container with --network none:
 #   - image id + repo digests; versions of every package that defines sorting, character classes or time zones
 #   - sha256 of the compiled locale archive and of the glibc locale sources (en_US, iso14651_t1_common, i18n_ctype,
 #     the UTF-8 charmap), `locale -a`, LANG, `locale -k LC_COLLATE` under en_US.utf8
@@ -15,19 +23,18 @@
 #     a mixed corpus (case, accents, Arabic, digits, punctuation, spaces, the shapes of the round-trip tables);
 #     the exact expression of deploy/backup-manifest.sql (string_agg(t::text ... order by t::text)) on tables
 #     shaped like it_blob, it_requests and it_vectors with deterministic content.
-# The two sheets must be identical line for line, except the image identity lines. Any other difference fails.
-# Writes <out_dir>/parity_{prod,built}.txt, parity.diff and parity_receipt.txt (+ .sha256).
+# The sheet must equal the golden one line for line, except the image identity lines. Any other difference fails.
+# Writes <out_dir>/parity_built.txt, parity.diff and parity_receipt.txt (+ .sha256).
 set -euo pipefail
 DOCKER="${DOCKER:-docker}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="$(mkdir -p "${1:-/tmp/pg-parity}" && cd "${1:-/tmp/pg-parity}" && pwd)"
-PG_PROD="pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"   # deploy/BACKUPS.md
+GOLDEN="$ROOT/tests/integration/pg_collation_golden.txt"
 PG_BUILT=agos-pgvector:test
 P=pg-parity
-cleanup() { $DOCKER rm -f $P-prod $P-built >/dev/null 2>&1 || true; }
+cleanup() { $DOCKER rm -f $P-built >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-$DOCKER pull -q "$PG_PROD" >/dev/null
 $DOCKER build --progress=plain --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" \
   > "${TMPDIR:-/tmp}/agos-pgvector.build.log" 2>&1 || { tail -n 80 "${TMPDIR:-/tmp}/agos-pgvector.build.log" >&2; exit 1; }
 
@@ -88,15 +95,19 @@ sheet() {  # sheet NAME IMAGE -> fact sheet on stdout
   $DOCKER rm -f "$c" >/dev/null
 }
 
-sheet prod "$PG_PROD" > "$OUT/parity_prod.txt"
 sheet built "$PG_BUILT" > "$OUT/parity_built.txt"
-grep -v '^image ' "$OUT/parity_prod.txt" > "$OUT/.p"; grep -v '^image ' "$OUT/parity_built.txt" > "$OUT/.b"
+if [ "${UPDATE_GOLDEN:-0}" = 1 ]; then
+  { echo "# golden collation fact sheet of agos-pgvector (tests/integration/pg_collation_parity.sh, UPDATE_GOLDEN=1)"
+    grep -v '^image ' "$OUT/parity_built.txt"; } > "$GOLDEN"
+  echo "golden re-recorded: $GOLDEN ($(grep -vc '^#' "$GOLDEN") facts)"; exit 0
+fi
+grep -v '^#' "$GOLDEN" > "$OUT/.p"; grep -v '^image ' "$OUT/parity_built.txt" > "$OUT/.b"
 R="$OUT/parity_receipt.txt"
 {
   echo "# AGOS collation parity receipt at=$(date -u +%Y%m%dT%H%M%SZ) commit=${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)}"
   echo "## runner: $(uname -srm); docker $($DOCKER version --format '{{.Server.Version}}' 2>/dev/null)"
-  grep '^image ' "$OUT/parity_prod.txt"; grep '^image ' "$OUT/parity_built.txt"
-  echo "## facts compared: $(wc -l < "$OUT/.p") (prod) vs $(wc -l < "$OUT/.b") (built)"
+  echo "golden $(sha256sum "$GOLDEN" | cut -d' ' -f1) tests/integration/pg_collation_golden.txt"; grep '^image ' "$OUT/parity_built.txt"
+  echo "## facts compared: $(wc -l < "$OUT/.p") (golden) vs $(wc -l < "$OUT/.b") (built)"
 } > "$R"
 rc=0
 if diff -u "$OUT/.p" "$OUT/.b" > "$OUT/parity.diff"; then
@@ -111,8 +122,8 @@ for k in 'pkg libc6 ' 'pkg locales ' 'file ' 'LC_COLLATE ' 'pg server_version ' 
   grep -qF "$k" "$OUT/.p" && grep -qF "$k" "$OUT/.b" || { echo "RESULT FAILED probe missing: $k" >> "$R"; rc=1; }
 done
 grep -q '^pg server_encoding UTF8 lc_collate en_US.utf8 lc_ctype en_US.utf8 provider c ' "$OUT/.p" \
-  || { echo "RESULT FAILED production database is not en_US.utf8/libc as expected" >> "$R"; rc=1; }
+  || { echo "RESULT FAILED golden database is not en_US.utf8/libc as expected" >> "$R"; rc=1; }
 rm -f "$OUT/.p" "$OUT/.b"
-(cd "$OUT" && sha256sum parity_receipt.txt parity_prod.txt parity_built.txt > parity_receipt.txt.sha256)
-cat "$R"; echo "--- prod sheet"; cat "$OUT/parity_prod.txt"
+(cd "$OUT" && sha256sum parity_receipt.txt parity_built.txt > parity_receipt.txt.sha256)
+cat "$R"
 exit $rc
