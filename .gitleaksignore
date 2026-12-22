@@ -69,3 +69,6 @@ f127f10455eeb4baddce6565ff671e59c38c956d:tests/test_g160_1_secret_redaction.py:j
 b1fa44067513187ebf30460e0f7d99756495f5ef:tests/test_jellykit_batch3.py:generic-api-key:114
 # why: same unsigned fixture JWT family (jwt_inspect, "exp" claim only, literal signature "sig"); not a credential.
 b1fa44067513187ebf30460e0f7d99756495f5ef:tests/test_jellykit_batch3.py:generic-api-key:177
+# why: the public jwt.io example token (HS256, sub 1234567890, "John Doe", signed with the documented demo key) used
+#      as a jwt_decode sample input for the fleet check; not a credential. Built at run time in the next commit.
+93cc4912ce88e40fd539fe77dfa01774cc77c8ae:app/jellykit/samples.py:jwt:7

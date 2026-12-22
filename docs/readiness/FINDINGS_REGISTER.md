@@ -4,6 +4,14 @@
 
 لا يوجد أي finding بحالة WAIVED. الحالة OPEN تعني أن الـfinding لا يزال يحجب.
 
+### تحديث 2026-12-22: صفوف `pgvector/pgvector:pg17@5b07d56d9dff` (البند 13.7 حُسم)
+
+- **دليل digest الإنتاج وُجد** (`docker image inspect` لـ`agos-db` على الخادم، قراءة فقط): الإنتاج يشغّل `pgvector/pgvector` بالـdigest `b513c485…` (Debian 12.15، glibc 2.36-9+deb12u14، PostgreSQL 17.12-1.pgdg12+1، pgvector 0.8.7)، **لا** `5b07d56d`. Grype 0.122.1 عليه: 43 حاجبة منها 3 Critical بلا إصلاح في Debian 12 (glibc CVE-2026-5450، sqlite CVE-2025-7458، libxml2 CVE-2026-6653).
+- `5b07d56d` صار base للبناء فقط (role `base`، سطور `FROM` فقط): فحص التطابق يقارن بملف ذهبي (`tests/integration/pg_collation_golden.txt`)، والرحلات الكاملة تستخدم `agos-pgvector` وحده.
+- `agos-pgvector`: glibc 2.41-12+deb13u6 (يُغلق CVE-2026-136270/84243)، PostgreSQL 17.12 وpgvector 1.0.0 مبنيّان من مصدر بـchecksum **بدون libxml2** (يُغلق CVE-2026-6653 بإزالة الحزمة لا باستثناء)، perl محذوف، gosu (go1.24.6) مستبدل بـsetpriv (يُغلق كل صفوف `stdlib go1.24.6`). Grype المحلي على الصورة المبنية: **0 Critical و0 High قابلة للإصلاح**؛ دليل CI هو المعتمد.
+- `golang:1.27.5-alpine3.25` لم يعد يُستخدم في `agos-pgvector` (يبقى build-only لـoffsite وvault).
+- المتبقي على الإنتاج: نقل `db`/`backup` إلى `agos-pgvector` (بموافقة المالك، `deploy/BACKUPS.md` قسم "Production db image").
+
 | الهدف | CVE | الخطورة | الحزمة | الحالي | الإصلاح | الاستراتيجية | PR | SHA | run | الحالة |
 |---|---|---|---|---|---|---|---|---|---|---|
 | `python:3.12-slim@5b5fe805d367` | CVE-2026-136270 | High | libc-bin | 2.41-12+deb13u5 | 2.41-12+deb13u6 | B1: base مبني من الصفر بـmmdebstrap من snapshot (نموذج أولي قابل لإعادة الإنتاج: 0 قابلة للإصلاح)؛ الصور المشتقة all-hand/agos-sandbox = 0 عبر #564 | #564 (المشتقة)؛ B1 لم يُنفَّذ | `f60e0081` (merge `7a091eda`) | 49678184244 | OPEN — قرار المالك (13.6) |

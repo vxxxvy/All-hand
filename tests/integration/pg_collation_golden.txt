@@ -1,0 +1,40 @@
+# golden collation fact sheet of agos-pgvector (tests/integration/pg_collation_parity.sh, UPDATE_GOLDEN=1)
+env LANG=en_US.utf8
+pkg libc6 2.41-12+deb13u6
+pkg libc-bin 2.41-12+deb13u6
+pkg locales 2.41-12+deb13u6
+pkg libc-l10n 2.41-12+deb13u6
+pkg libicu76 76.1-4
+pkg tzdata 2026f-0+deb13u1
+pkg postgresql-17 absent
+pkg postgresql-client-17 absent
+pkg postgresql-common absent
+pkg libpq5 absent
+file 4c3b8c3ae5e03113701a5e760ca2135573679e212e048a578d04c1651cee43c0  /usr/lib/locale/locale-archive
+file ef412f94d27e3c5bf24e101bfec3035d9ed2205353914e3f975ea332c9bc5195  /usr/share/i18n/locales/en_US
+file e1941ce316bb5b1a987553e67728089475453a5225c24f8a88e8df2c1dccbfc5  /usr/share/i18n/locales/iso14651_t1_common
+file a3f70b3265b86857b3586be109b34116645e24cb600427ecf4a83b73c703fbc3  /usr/share/i18n/locales/i18n_ctype
+file 2cd46a442f5f44bdfe8e593e6a0e4abe7386ad7501c3dc63ece084f3ea192b41  /usr/share/i18n/locales/translit_combining
+file 6d2d43a79235d731f3fdb25bfc516ae5c995761211fea9545e9f4e72edcbe260  /usr/share/i18n/charmaps/UTF-8.gz
+locale -a: C C.utf8 en_US.utf8 POSIX 
+LC_COLLATE collate-nrules=4
+LC_COLLATE collate-rulesets=""
+LC_COLLATE collate-symb-hash-sizemb=1303
+LC_COLLATE collate-codeset="UTF-8"
+LC_CTYPE keywords md5 822a34171d0ef1228e65b66bb57a4b9b  -
+ldd ldd (Debian GLIBC 2.41-12+deb13u6) 2.41
+pg server_version 17.12 (AGOS build, no libxml)
+pg server_encoding UTF8 lc_collate en_US.utf8 lc_ctype en_US.utf8 provider c datcollversion 2.41 actual 2.41
+pg template1 en_US.utf8 en_US.utf8 c 2.41
+pg libc collations 5 md5 088b6461e9eb1ab5e1e503187f31a578
+pg collation en_US.utf8 version 2.41 actual 2.41
+sort codepoints n=1112063 default 0efdbcd579ee29b410634ec5a8d4ff01
+sort codepoints en_US.utf8 0efdbcd579ee29b410634ec5a8d4ff01
+ctype upper 2b240c3cbfdd285477daf44a27052713 lower 7e784d06c87a307c25d3d10c6c0924ea initcap be239b98c53e0c89d1f0597901889866
+ctype regex alpha 143509 upper 2009 digit 10 space 21 ilike 2
+sort mixed n=9594 1a90e7f1c112943f6192a4d9061623e2 desc 195724af40dae5bdefca613af5754e68
+compare pairs 04c86d87393121129de5abf581c499fc
+manifest-expr it_blob 4bf660ba24f3b57e81058a6154c5769c
+manifest-expr it_requests d699c6fee6c3cf59d4dcc90a0ce29307
+manifest-expr it_vectors 618b735b1735f58673122a8c96b173c3
+btree index order 1a90e7f1c112943f6192a4d9061623e2

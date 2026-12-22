@@ -93,7 +93,7 @@ FACETS: dict[str, dict] = {
     "risks": {"ar": "المخاطر", "en": "risks challenges", "q_ar": "تحديات ومخاطر {s} في {c}", "q_en": "{s} market challenges {c}",
               "terms": r"مخاطر|تحديات|risk|challenge", "classes": {"news": 2, "academic": 2, "market_report": 2, "official": 1.5}},
     "technology": {"ar": "التقنية", "en": "software", "q_ar": "{s} تقنية", "q_en": "{s} open source",
-                   "terms": r"تقنية|برمجيات|برنامج|مكتبة|كود|software|library|code|framework",
+                   "terms": r"تقنية|برمجيات|برنامج|مكتبة|كود|مفتوح المصدر|مفتوحة المصدر|مستودع|software|library|code|framework|open.?source|github",
                    "classes": {"code": 3, "academic": 2, "news": 1, "commercial": 1}},
     "literature": {"ar": "الدراسات العلمية", "en": "research studies", "q_ar": "دراسة علمية {s}", "q_en": "{s} study",
                    "terms": r"دراسات|الدراسات|دراسة علمية|علمية|أبحاث|بحث علمي|أوراق علمية|academic|paper|studies|literature",
@@ -124,7 +124,48 @@ WB_INDICATORS = {"consumers": ["SP.POP.TOTL", "SP.URB.TOTL"], "market_size": ["N
 _STOP = set("""ادرس ادرسي لي فرصة إطلاق اطلاق منتج جديد في السوق سوق وابحث ابحث عن المنافسين وحلل حلل الأسعار والطلب
 واكتب اكتب خطة تنفيذ وتقريرا وتقريرًا ماليا ماليًا وأعد أعد ملفا ملفًا نهائيا نهائيًا السعودي السعودية المملكة من إلى على مع هذا هذه
 التي الذي ثم أو و ما كل بين حول دراسة تحليل تقرير المنتج الميزانية ميزانية ألف مليون ريال دولار بسعر صرف أي ما يعادل والميزانية
-المستخدم الاختبار المنتج: هو هي لخص الدراسات العلمية دراسات أفضل اكتب قارن عن the a of in for and to with study analyze market new product""".split())
+المستخدم الاختبار المنتج: هو هي لخص الدراسات العلمية دراسات أفضل اكتب قارن عن مفتوح مفتوحة المصدر مصدر مستودع the a of in for and to with
+study analyze market new product open source""".split())
+
+# Without a model the subject still needs an English name (English pages, GitHub, arXiv): a fixed glossary of the
+# words owners use most. Longest phrase first; unknown words are left out (an English query of known words only).
+GLOSSARY = [
+    ("ذكاء اصطناعي", "AI"), ("الذكاء الاصطناعي", "AI"), ("تعلم آلي", "machine learning"), ("تعلم الآلة", "machine learning"),
+    ("نموذج لغوي", "language model"), ("نماذج لغوية", "language models"), ("معالجة اللغة", "NLP"), ("رؤية حاسوبية", "computer vision"),
+    ("محرك بحث", "search engine"), ("قاعدة بيانات", "database"), ("قواعد بيانات", "databases"), ("واجهة برمجة", "API"),
+    ("تطبيق جوال", "mobile app"), ("متجر إلكتروني", "ecommerce store"), ("تجارة إلكترونية", "ecommerce"), ("أمن سيبراني", "cybersecurity"),
+    ("طاقة شمسية", "solar energy"), ("سيارات كهربائية", "electric vehicles"), ("قهوة مختصة", "specialty coffee"),
+    ("القهوة المختصة", "specialty coffee"), ("جدة", "Jeddah"), ("الرياض", "Riyadh"), ("مكة", "Mecca"), ("الدمام", "Dammam"),
+    ("وكيل", "agent"), ("وكلاء", "agents"), ("روبوت", "robot"), ("محادثة", "chatbot"), ("زحف", "crawler"), ("متصفح", "browser"),
+    ("أتمتة", "automation"), ("منصة", "platform"), ("تطبيق", "app"), ("برنامج", "software"), ("موقع", "website"), ("خادم", "server"),
+    ("سحابة", "cloud"), ("بيانات", "data"), ("تحليل", "analytics"), ("ترجمة", "translation"), ("صوت", "voice"), ("صورة", "image"),
+    ("فيديو", "video"), ("قهوة", "coffee"), ("مطعم", "restaurant"), ("مقهى", "cafe"), ("عطور", "perfume"), ("ملابس", "clothing"),
+    ("تمور", "dates"), ("عسل", "honey"), ("مياه", "water"), ("عقار", "real estate"), ("عقارات", "real estate"), ("سياحة", "tourism"),
+    ("تعليم", "education"), ("صحة", "health"), ("توصيل", "delivery"), ("مدفوعات", "payments"), ("تمويل", "fintech"),
+]
+
+
+def english_subject(ar: str) -> str:
+    """The subject's English name from the glossary alone; "" unless every word is known (a half name misleads)."""
+    text, found = f" {ar or ''} ", []
+    for a, e in sorted(GLOSSARY, key=lambda x: -len(x[0])):
+        m = re.search(rf"(?<![\u0621-\u064A])(?:ال)?{re.escape(a)}(?![\u0621-\u064A])", text)
+        if m:
+            found.append((m.start(), e))
+            text = text[:m.start()] + " " * (m.end() - m.start()) + text[m.end():]
+    if not found or re.search(r"[\u0621-\u064A]{3,}", text):
+        return ""
+    out = [e for _, e in sorted(found)]
+    places = [e for e in out if e in _PLACES]
+    out = [e for e in out if e not in _PLACES]
+    if len(out) > 1 and out[0] in _HEADS:  # Arabic puts the head noun first: «وكيل ذكاء اصطناعي» = "AI agent"
+        out = out[1:] + out[:1]
+    return " ".join(dict.fromkeys(out + places))[:60]
+
+
+_OPEN_SOURCE = re.compile(r"مفتوح(?:ة)? المصدر|open.?source|github", re.I)
+_PLACES = {"Jeddah", "Riyadh", "Mecca", "Dammam"}
+_HEADS = {"agent", "agents", "robot", "platform", "app", "software", "website", "server", "chatbot", "browser", "crawler"}
 
 
 def detect_country(text: str):
@@ -240,6 +281,8 @@ def relevant_tables(tables: list, terms: list[str], limit: int = 2, rows: int = 
         if not isinstance(t, list) or len(t) < 2:
             continue
         flat = " ".join(" ".join(str(c) for c in r) for r in t[:30]).lower()
+        if re.search(r"last commit (message|date)", " ".join(str(c) for c in t[0]).lower()):
+            continue  # a code host's file listing is navigation, not a table of facts
         hits = sum(1 for x in terms if x and x.lower() in flat) + (1 if re.search(r"\d", flat) else 0)
         if hits:
             keep.append((hits, [[str(c)[:60] for c in r[:8]] for r in t[:rows]]))
@@ -343,6 +386,10 @@ class ResearchManager:
             subj = {"ar": ar, "en": "", "from": how}
         st["subject"] = subj
         queries = await self._llm_queries() if self.llm else {}
+        if not subj.get("en"):  # no model (or it gave none): the glossary still opens English, GitHub and arXiv
+            subj["en"] = english_subject(subj.get("ar", ""))
+        if not self.llm and "technology" not in st["facets"] and re.search(FACETS["technology"]["terms"], self.goal, re.I):
+            st["facets"]["technology"] = "critical"
         c = st["country"] or {"ar": "", "en": ""}
         st["queries"] = {}
         for k in st["facets"]:
@@ -351,6 +398,16 @@ class ResearchManager:
             ar = got.get("ar") or f["q_ar"].format(s=subj["ar"], c=c["ar"])
             en = got.get("en") or (f["q_en"].format(s=subj["en"], c=c["en"]) if subj.get("en") else "")
             st["queries"][k] = [q for q in (_clean_q(ar), _clean_q(en)) if q]
+            # a small model's phrasing can be poor: the fixed templates run beside it, never replaced by it
+            for t in (f["q_ar"].format(s=subj["ar"], c=c["ar"]),
+                      f["q_en"].format(s=subj["en"], c=c["en"]) if subj.get("en") else ""):
+                t = _clean_q(t)
+                if t and t not in st["queries"][k] and len(st["queries"][k]) < 4:
+                    st["queries"][k].append(t)
+            if k in ("overview", "technology"):  # the owner's own words too
+                own = _clean_q(re.sub(r"\s+", " ", self.goal.splitlines()[0] if self.goal.strip() else ""), 90)
+                if own and own not in st["queries"][k] and len(own.split()) <= 12:
+                    st["queries"][k].append(own)
         await self.emit("research_plan", {"facets": st["facets"], "subject": subj, "country": st["country"],
                                           "queries": st["queries"], "budget": st["budget"]})
 
@@ -551,6 +608,16 @@ class ResearchManager:
                 continue
             pool.append((self.score(c, facet, chosen_domains), k, c))
         out = []
+        if facet == "technology" and _OPEN_SOURCE.search(st.get("goal") or ""):
+            # an open-source question is answered by the projects themselves: their repositories go first
+            # (several repositories on github.com are independent projects, not one source repeated)
+            have = sum(1 for r in st["readings"].values() if r.get("class") == "code" and facet in r.get("facets", []))
+            repos = [c for _, _, c in sorted(pool, key=lambda x: -x[0])
+                     if source_class(c["url"], c.get("hint", "")) == "code" and "/topics/" not in c["url"]]
+            out = repos[:max(0, min(limit, 3 - have))]
+            pool = [x for x in pool if x[2] not in out]
+            if len(out) >= limit:
+                return out
         for s, k, c in sorted(pool, key=lambda x: -x[0]):
             d = domain_of(c["url"])
             if chosen_domains.get((facet, d), 0) >= 1 and len(pool) > limit:
@@ -742,7 +809,9 @@ class ResearchManager:
         need_sources = 2 if crit else 1
         sufficient = (len(useful) >= need_sources and len(domains) >= min(need_sources, 2)
                       and (not f.get("numeric") or figs > 0)
-                      and (not (f.get("official") and crit and st.get("country")) or official))
+                      and (not (f.get("official") and crit and st.get("country")) or official)
+                      and not (facet == "technology" and _OPEN_SOURCE.search(st.get("goal") or "")
+                               and sum(1 for r in useful if r.get("class") == "code") < 2))  # read the projects themselves
         conflict = any(x["facet"] == facet and not x.get("resolved") for x in st.get("conflicts") or [])
         if sufficient:
             label = "sufficient"
@@ -804,6 +873,10 @@ class ResearchManager:
                 out.append((qs[1], ("web",) + (("academic",) if academic else ()) + (("code",) if facet == "technology" else ())))
             elif facet in ("literature", "technology") and qs:
                 out.append((qs[0], ("academic",) if facet == "literature" else ("code",)))
+            if facet == "technology" and s.get("en"):  # GitHub's own search: the subject alone, no filler words
+                out.append((s["en"], ("code",)))
+            out += [(q, ("web",) + (("code",) if facet == "technology" and re.fullmatch(r"[A-Za-z0-9 .+-]+", q) else ()))
+                    for q in qs[2:5]]  # templates beside the model's phrasing, and the owner's own words
         elif rnd == 2:
             short = _clean_q(f"{s.get('ar', '')} {f.get('ar', '')}")
             if short and short not in qs:

@@ -7,11 +7,11 @@
 # Run:  sudo bash tests/integration/offsite_roundtrip.sh   (backup files are root-owned, mode 600, like production)
 # Uses host networking (works where the docker bridge is unavailable) on ports 55432, 55433, 59000, 52222.
 #
-# Cross-image directions (owner decision 2026-12-18, collation compatibility): the database images are chosen with
-#   SRC_PG=built|prod   source server + the real deploy/db-backup.sh (pg_dump of the same image, as in compose)
-#   DST_PG=built|prod   restore target + the restore drill (deploy/restore-check.sh; with RESTORE_IMAGE set to the production ref if prod)
-# built = agos-pgvector (deploy/pgvector/Dockerfile), prod = the documented production db image (deploy/BACKUPS.md).
-# Default built/built. CI runs prod->built and built->prod as well (workflow offsite-backup).
+# Database image: agos-pgvector (deploy/pgvector/Dockerfile), built here, for source, target and the restore drill.
+# The former SRC_PG/DST_PG=prod directions ran the upstream pgvector/pgvector:pg17@5b07d56d as is; production never
+# ran that digest (it runs b513c485, deploy/BACKUPS.md) and a direct use keeps the upstream image's unfixed findings
+# blocking (docs/security/VULN_POLICY.md 3a). Production moves onto agos-pgvector by pg_dump/pg_restore instead.
+# SRC_PG/DST_PG are still accepted with the only value "built".
 set -euo pipefail
 DOCKER="${DOCKER:-docker}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -19,8 +19,7 @@ W="$(mktemp -d /tmp/offsite-it.XXXXXX)"
 P=offsite-it
 MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-12-16T00-00-00Z-distroless@sha256:48f08ae4e9e666cd609b71261c87d339b7f7b05ca9678296f5e19f954cc03cbb}"   # Silo, the maintained pgsty MinIO fork (formerly pgsty/minio; minio/minio images are no longer published)
 PG_BUILT=agos-pgvector:test   # built below from deploy/pgvector/Dockerfile (never pulled), like agos-offsite:test
-PG_PROD="pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"   # deploy/BACKUPS.md
-pick() { case "$1" in built) echo "$PG_BUILT" ;; prod) echo "$PG_PROD" ;; *) echo "SRC_PG/DST_PG must be built or prod, got '$1'" >&2; exit 2 ;; esac; }
+pick() { case "$1" in built) echo "$PG_BUILT" ;; *) echo "SRC_PG/DST_PG must be built, got '$1'" >&2; exit 2 ;; esac; }
 SRC_PG="${SRC_PG:-built}"; DST_PG="${DST_PG:-built}"
 PG_SRC="$(pick "$SRC_PG")"; PG_DST="$(pick "$DST_PG")"
 RECEIPT_OUT="${RECEIPT_OUT:-}"   # if set, receipts + manifests are copied here (CI uploads them)
@@ -51,7 +50,6 @@ $DOCKER build -q --network host --build-arg APK_REPO_SCHEME="${APK_REPO_SCHEME:-
   -t agos-sftp-it:test -f "$ROOT/deploy/sftp-it/Dockerfile" "$ROOT/deploy/sftp-it" >/dev/null
 $DOCKER build --progress=plain --network host -t $PG_BUILT -f "$ROOT/deploy/pgvector/Dockerfile" "$ROOT/deploy/pgvector" \
   > "${TMPDIR:-/tmp}/agos-pgvector.build.log" 2>&1 || { tail -n 80 "${TMPDIR:-/tmp}/agos-pgvector.build.log" >&2; exit 1; }
-if [ "$SRC_PG" = prod ] || [ "$DST_PG" = prod ]; then $DOCKER pull -q "$PG_PROD" >/dev/null; fi
 echo "direction: source=$SRC_PG ($PG_SRC $($DOCKER image inspect --format '{{.Id}}' "$PG_SRC"))"
 echo "direction: target=$DST_PG ($PG_DST $($DOCKER image inspect --format '{{.Id}}' "$PG_DST"))"
 
@@ -210,7 +208,7 @@ $DOCKER run --rm --network host -v "$W/backups/db:/backups/db:ro" -v "$W/status-
 grep -q '^DISABLED' "$W/status-off/OFFSITE_STATUS" && ok "no OFFSITE_REMOTE -> DISABLED, nothing uploaded" || bad "disabled mode"
 
 echo "== 8. restore drill: the real deploy/restore-check.sh on the target image ($DST_PG)"
-if [ "$DST_PG" = prod ]; then RC_ENV=(env RESTORE_IMAGE="$PG_PROD"); RC_IMG="$PG_PROD"; else RC_ENV=(env -u RESTORE_IMAGE); RC_IMG=agos-pgvector:restore-check; fi
+RC_ENV=(env -u RESTORE_IMAGE); RC_IMG=agos-pgvector:restore-check
 if AGOS_DIR="$W" "${RC_ENV[@]}" bash "$ROOT/deploy/restore-check.sh" "$W/backups/db" latest > "$W/rc.log" 2>&1 \
    && grep -q '^RESULT OK$' "$W"/receipts/restore_"$TS4"_*.txt; then
   ok "restore-check.sh: $(grep -E '^## (image|server|manifest):' "$W"/receipts/restore_"$TS4"_*.txt | tr '\n' ' ')"

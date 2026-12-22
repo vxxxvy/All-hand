@@ -290,11 +290,15 @@ def test_new_request_notifies_owner_with_buttons_and_reject_works(bot):
 
     async def file_it():
         r = approvals.create("mail.send", "عرض سعر", {"to": "a@example.org", "subject": "عرض", "body": "مرحبًا"})
-        await asyncio.sleep(0.05)
+        # wait for the notification itself rather than a fixed delay (slow CI runners)
+        for _ in range(200):
+            if any("reply_markup" in m and r["id"] in json.dumps(m["reply_markup"]) for m in bot.sent()):
+                break
+            await asyncio.sleep(0.025)
         return r
 
     r = asyncio.run(file_it())
-    msg = bot.sent()[-1]
+    msg = [m for m in bot.sent() if "reply_markup" in m][-1]
     assert r["id"] in json.dumps(msg["reply_markup"]) and "عرض سعر" in msg["text"]
     c.post("/api/telegram/webhook", headers={"X-Telegram-Bot-Api-Secret-Token": secret},
            json={"update_id": 50, "callback_query": {"id": "cb2", "data": "rr:" + r["id"], "from": {"id": 555},
