@@ -297,6 +297,9 @@ def model_destination(url: str) -> str:
     local = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
     if local and (url == local or url.startswith(local + "/")) and not p.username and not p.password:
         return url  # the owner's own model on this server (Ollama): plain http inside the host, nothing leaves it
+    root = local[:-3] if local.endswith("/v1") else ""
+    if root and url.startswith(root + "/api/") and not p.username and not p.password:
+        return url  # the same Ollama's native API (list / unload models): same host and port as above
     if p.scheme != "https" or not host or p.username or p.password:
         raise LLMError("model_egress:https_required", kind="unknown_provider_error")
     if host not in model_hosts():

@@ -90,6 +90,39 @@ def chat_text_model(m: dict) -> bool:
     return "text" in (ins or ["text"]) and list(outs or ["text"]) == ["text"]
 
 
+def _ollama_root() -> str:
+    u = (os.environ.get("LOCAL_LLM_URL") or "").rstrip("/")
+    return u[:-3] if u.endswith("/v1") else ""
+
+
+async def local_models() -> list[dict]:
+    """Models installed in the server's own Ollama: [{name, size, parameter_size}]. [] when none or unreachable."""
+    root = _ollama_root()
+    if not root:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(model_destination(root + "/api/tags"))
+        return [{"name": m["name"], "size": m.get("size", 0), "parameter_size": (m.get("details") or {}).get("parameter_size", "")}
+                for m in (r.json().get("models") or [])] if r.status_code == 200 else []
+    except (httpx.HTTPError, LLMError, ValueError, KeyError, TypeError):
+        return []
+
+
+async def unload_local(model: str) -> bool:
+    """Free a local model's memory now (Ollama keep_alive 0): the OpenAI-compatible endpoint ignores keep_alive,
+    so a model asked once would stay loaded five minutes, beside the next one, on a host other services share."""
+    root = _ollama_root()
+    if not root or not model:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(model_destination(root + "/api/generate"), json={"model": model, "keep_alive": 0})
+        return r.status_code == 200
+    except (httpx.HTTPError, LLMError):
+        return False
+
+
 async def free_openrouter_models(limit: int = 2) -> list[str]:
     """OpenRouter's currently free models (price 0 or ':free'), best first. Cached; a failed read keeps the last list."""
     now = time.time()
@@ -127,9 +160,10 @@ class RouterConfig:
     min_interval: float = 0.0
     members: list = field(default_factory=list)  # filled by members(); names only in public()
     lead: LLMConfig | None = None  # the owner-approved paid model, tried first; the free chain is behind it
+    local_only: bool = False  # the public free provider: behind it only the server's own model (no owner quota spent)
 
     def public(self) -> dict:
-        d = {"provider": "auto", "model": self.model, "base_url": "router",
+        d = {"provider": self.provider, "model": self.model, "base_url": self.base_url,
              "chain": [m.provider + ":" + m.model for m in self.members] or names()}
         if self.requested:
             d["refused_paid_model"] = self.requested
@@ -206,7 +240,10 @@ class RouterLLM(LLM):
         if self.chain is None:
             async with self._lock:
                 if self.chain is None:
-                    self.chain = ([self.router.lead] if self.router.lead else []) + await members()
+                    rest = await members()
+                    if self.router.local_only:
+                        rest = [m for m in rest if m.provider == "local"]
+                    self.chain = ([self.router.lead] if self.router.lead else []) + rest
                     self.router.members = self.chain
                     if not self.chain:
                         raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
@@ -287,8 +324,19 @@ class RouterLLM(LLM):
         return min(times) if times else None
 
 
+def with_local_fallback(cfg):
+    """The public free provider alone stops a run the moment it is rate limited or asks for a key. When the server
+    has its own model (LOCAL_LLM_URL), put it behind: it never runs out of quota, so the run keeps going."""
+    if (isinstance(cfg, LLMConfig) and cfg.provider == "free" and os.environ.get("LOCAL_LLM_URL")
+            and os.environ.get("AGOS_FREE_LOCAL_FALLBACK", "1") == "1"):
+        return RouterConfig(owner=False, provider="free", base_url=cfg.base_url, model=cfg.model, lead=cfg,
+                            concurrency=cfg.concurrency, local_only=True)
+    return cfg
+
+
 def make_llm(cfg) -> LLM:
     """The right client for a resolved config: the router for 'auto', the plain client otherwise."""
+    cfg = with_local_fallback(cfg)
     return RouterLLM(cfg) if isinstance(cfg, RouterConfig) else LLM(cfg)
 
 

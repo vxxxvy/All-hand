@@ -287,6 +287,47 @@ _WORK = re.compile(r"ادرس|دراس|قارن|مقارن|جدول|تقرير|�
                    r"excel|pdf|word|research|compar|table|report|source|analy|calculat|forecast|توقع", re.I)
 
 
+_META = re.compile(r"^\s*(?:فهم|افهم|توضيح|وضّح|وضح|تحديد|حدد|حدّد|استيضاح|جمع\s+المتطلبات|understand|clarify|identify|"
+                   r"gather\s+requirements)\b.*(?:الهدف|الطلب|التفاصيل|المتطلبات|المشروع|goal|request|requirements|details)", re.I)
+
+
+_ASK = re.compile(r"[؟?]|سؤال|استفسار|question|^\s*(?:أريد|اريد|ابغى|أبغى|ابي|أبي|ساعد|كيف|ما\b|ماذا|هل|لماذا|متى|أين|اين|كم|من\b|اعمل|أعمل|اصنع|ابن|ابنِ|"
+                  r"أنشئ|انشئ|اكتب|صمم|برمج|نفذ|نفّذ|شغل|شغّل|افتح|اتصل|ترجم|لخص|لخّص|راجع|اشرح|i\s+want|how|what|why|when|where|"
+                  r"build|make|create|write|help|run|explain)", re.I)
+
+
+_DELIVERABLE = re.compile(r"جدول|تقرير|ملف|خطة|احسب|قارن|مقارن|ادرس|دراسة|excel|pdf|word|table|report|plan|compar", re.I)
+_GREETING = re.compile(r"^\s*(?:مرحب|السلام|اهلا|أهلا|هلا|صباح|مساء|شكر|hi\b|hello|hey|thanks)", re.I)
+
+
+def is_topic(goal: str) -> bool:
+    """A bare topic («وكيل ذكاء اصطناعي مفتوح المصدر»): a few words, no question, no instruction. The reader wants to
+    know about it; a weak planner turns it into a product launch (production ef435bc41357: seven tasks on budget,
+    pricing, marketing) or a project to «understand»."""
+    g = " ".join((goal or "").split())
+    return (2 <= len(g.split()) <= 8 and "\n" not in (goal or "").strip() and not _ASK.search(g)
+            and not _DELIVERABLE.search(g) and not _GREETING.search(g))
+
+
+def ground_meta(goal: str, tasks: list[dict]) -> list[dict]:
+    """A plan whose every task only «understands the goal» does no work: a weak model (production 650454fbeaf4, local
+    3B) planned «فهم الهدف والتفاصيل الأساسية من المشروع» for the topic «وكيل ذكاء اصطناعي مفتوح المصدر», the agent wrote
+    an invented project plan (Spotify, December 2023) and ignored seven pages the research had read. Code holds the
+    rule: such a plan becomes one researcher task that answers the request from the sources."""
+    if not tasks:
+        return tasks
+    if not is_topic(goal) and (any(t.get("role") == "researcher" for t in tasks)
+                               or not all(_META.search(t.get("title") or "") for t in tasks)):
+        return tasks
+    g = " ".join((goal or "").split())
+    return [{"id": "t1", "title": ("ابحث وأجب من المصادر: " + g)[:120], "role": "researcher",
+             "instructions": (f"الطلب: {g[:1500]}\nابحث في المصادر واقرأها، ثم أجب عن الطلب كما يفهمه قارئ عادي (إن كان موضوعًا "
+                              "بلا سؤال فقدّم أهم ما يلزم معرفته عنه: ما هو، وأبرز الأمثلة أو الخيارات مع روابطها، وكيف يُختار بينها). "
+                              "كل معلومة من مصدر قرأته مع رابطه. لا تخترع أهدافًا أو تواريخ أو أمثلة لم ترد في المصادر."),
+             "acceptance": "يجيب عن الطلب من المصادر المقروءة مع رابط لكل معلومة، بلا معلومات مخترعة",
+             "depends_on": [], "decompose": False}]
+
+
 def simple_allowed(goal: str, tasks: list[dict], claimed: bool) -> bool:
     """The planner's simple=true skips the Supervisor and the final review. Its own rule is «one assistant task for a
     greeting or a simple question»; a weak model (production 6773acabef06, local 3B) also calls a sourced study with a
@@ -310,6 +351,8 @@ async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up
                 if len(uniq) >= 2:
                     p = {"simple": False, "summary": p.get("summary", ""), "tasks": uniq}
             tasks = _sanitize_plan(p, depth, can_exec)
+            if depth == 0 and not (p.get("simple") and len(tasks) == 1):  # a one-task answer is not a plan to ground
+                tasks = ground_meta(goal, tasks)
             return {"simple": simple_allowed(goal, tasks, bool(p.get("simple")) and depth == 0),
                     "summary": str(p.get("summary", "")), "tasks": tasks}
         except ValueError as e:
@@ -957,6 +1000,28 @@ class Orchestrator:
         await self.mark("delivery", "done" if ok else "rebuild file", delivered=ok)
         return status
 
+    def _evidence_draft(self, goal: str, tasks: list[dict]) -> str:
+        """When every agent's result was rejected and the research read useful pages: the extractive report of those
+        pages (app/offline.py), with the verifier's reasons. Empty when nothing useful was read."""
+        from . import offline
+        from .research import manager as research_manager
+        if self.rm is None or not offline.ENABLED:
+            return ""
+        useful = [x for x in research_manager.unique_readings(self.rm.state) if not x.get("failure") and x.get("useful")]
+        if not useful:
+            return ""
+        why = []
+        for t in tasks:
+            k = (t.get("attempts") or [{}])[-1] if isinstance(t.get("attempts"), list) else {}
+            why += [i for i in ((k.get("verdict") or {}).get("issues") or []) if i not in why]
+        intro = ("> لم تجتز نتائج الوكلاء التحقق، فلم تُعرض هنا" + (" (أسباب المدقق: " + "؛ ".join(why[:3]) + ")" if why else "")
+                 + ". بدلها هذه حصيلة ما قرأه AGOS فعلًا في المصادر، منسوخة كما وردت، بلا صياغة ولا استنتاج من نموذج. "
+                   "أعد تشغيل المهمة بنموذج أقوى للحصول على جواب مكتوب ومراجَع.")
+        try:
+            return offline.compose(goal, self.rm, intro=intro, title="حصيلة المصادر (لم تجتز نتائج الوكلاء التحقق)")
+        except Exception:  # noqa: BLE001  the model draft path stays available
+            return ""
+
     async def _paused(self, e: ModelPaused):
         """The model stopped answering (quota spent, provider down, key refused). Nothing done so far is lost: the
         run keeps its plan, research, every agent's output and review, and waits to be resumed from this point."""
@@ -975,6 +1040,10 @@ class Orchestrator:
         from . import offline
         if await offline.draft(self, e.kind, e.resume_after):
             r.pause["offline_draft"] = True
+            from .research import manager as research_manager
+            useful = [x for x in research_manager.unique_readings((self.rm.state if self.rm else r.research_state) or {})
+                      if not x.get("failure") and x.get("useful")]
+            r.pause["kept"] = {**r.pause.get("kept", {}), "readings": len(useful)}  # what the draft really holds
 
     @property
     def note(self) -> str:
@@ -1848,6 +1917,10 @@ class Orchestrator:
             # Nothing passed, but rejected drafts exist: give the user one readable draft that says so up front,
             # instead of a dump of raw outputs. The run still ends "failed" and nothing is saved to memory.
             await self.run.emit("synthesizing", {"final": final, "unverified": True})
+            evidence = self._evidence_draft(goal, tasks)
+            if evidence:  # the research read real pages: those, verbatim, beat a text the verifier rejected
+                return {"ok": False, "output": evidence, "verdict": {"pass": False, "score": None, "draft": True, "evidence_draft": True,
+                                                                     "issues": ["لم تجتز مهام الوكلاء التحقق؛ الجواب حصيلة المصادر المقروءة كما وردت، بلا صياغة من نموذج."]}}
             try:
                 with llm_phase("finalization"):
                     answer = await self.llm.chat([{"role": "system", "content": SYNTH + DRAFT_RULE}, {"role": "user", "content":

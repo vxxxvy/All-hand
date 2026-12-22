@@ -70,3 +70,119 @@ def test_a_sourced_study_is_never_a_simple_plan():
     assert not simple_allowed("x" * 201, [{"role": "assistant"}], True)
     assert simple_allowed("مرحبا، كيف حالك؟", [{"role": "assistant"}], True)
     assert not simple_allowed("مرحبا", [{"role": "assistant"}], False)
+
+
+# --- no-model research and the free provider's local fallback (owner screenshot 2026-12-21)
+def test_offline_open_source_goal_searches_code_in_english():
+    import asyncio
+    from app.research import manager as m
+    r = m.ResearchManager("وكيل ذكاء اصطناعي مفتوح المصدر")
+    asyncio.run(r.plan())
+    assert r.state["facets"] == {"technology": "critical"}
+    assert r.state["subject"]["en"] == "AI agent"
+    qs = r._round_queries("technology", 1)
+    assert ("AI agent open source", ("web", "code")) in qs
+    assert any(q == "وكيل ذكاء اصطناعي مفتوح المصدر" for q, _ in qs)
+
+
+def test_english_subject_glossary():
+    from app.research import manager as m
+    assert m.english_subject("محرك بحث") == "search engine"
+    assert m.english_subject("القهوة المختصة جدة") == "specialty coffee Jeddah"
+    assert m.english_subject("تحميص القهوة") == ""  # one unknown word: no half name
+    assert m.english_subject("كلمات غير معروفة") == ""
+
+
+def test_free_provider_falls_back_to_local_model(monkeypatch):
+    import asyncio
+    from app import llm, providers
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    cfg = llm.resolve_config("free", None, None, None, None)
+    client = providers.make_llm(cfg)
+    assert isinstance(client, providers.RouterLLM)
+    assert client.router.public()["provider"] == "free"
+
+    async def fake_members():
+        return [llm.LLMConfig("openrouter", llm.OPENROUTER_BASE, "x:free", "sk-test"),
+                llm.LLMConfig("local", "http://127.0.0.1:11434/v1", "agos-qwen3b", None)]
+    monkeypatch.setattr(providers, "members", fake_members)
+    asyncio.run(client._ensure())
+    assert [c.provider for c in client.chain] == ["free", "local"]  # the owner's OpenRouter quota is not spent
+
+
+def test_free_provider_without_local_stays_plain(monkeypatch):
+    from app import llm, providers
+    monkeypatch.delenv("LOCAL_LLM_URL", raising=False)
+    cfg = llm.resolve_config("free", None, None, None, None)
+    assert not isinstance(providers.make_llm(cfg), providers.RouterLLM)
+
+
+def test_open_source_goal_reads_repositories_first():
+    from app.research import manager as m
+    r = m.ResearchManager("وكيل ذكاء اصطناعي مفتوح المصدر")
+    r.state["facets"] = {"technology": "critical"}
+    for i, u in enumerate(["https://agent.sa/", "https://github.com/a/one", "https://github.com/b/two", "https://github.com/topics/x"]):
+        r.state["candidates"][m.normalize_url(u)] = {"url": u, "title": u, "snippet": "", "provider": "x", "also": [],
+            "published": "", "publisher": "", "hint": "", "abstract": "", "fulltext": [], "doi": "", "facets": ["technology"],
+            "rank": i, "headline_only": False}
+    got = [c["url"] for c in r.pick("technology", 3)]
+    assert got[:2] == ["https://github.com/a/one", "https://github.com/b/two"]
+
+
+def test_code_host_file_listing_is_not_a_fact_table():
+    from app.research import manager as m
+    listing = [["Name", "Name", "Last commit message", "Last commit date"], [".github", ".github", "", ""]]
+    facts = [["Project", "Stars"], ["eliza", "17000"]]
+    assert m.relevant_tables([listing, facts], ["eliza"]) == [facts]
+
+
+# --- production 650454fbeaf4: a topic goal, a meta plan, an invented draft and unrelated team notes ---
+
+def test_meta_plan_becomes_research_task():
+    from app import orchestrator as o
+    goal = "وكيل ذكاء اصطناعي مفتوح المصدر"
+    meta = [{"id": "t1", "title": "فهم الهدف والتفاصيل الأساسية من المشروع", "role": "assistant", "instructions": "",
+             "acceptance": "", "depends_on": [], "decompose": False}]
+    out = o.ground_meta(goal, meta)
+    assert len(out) == 1 and out[0]["role"] == "researcher" and goal in out[0]["instructions"]
+    real = [{"id": "t1", "title": "قارن أطر الوكلاء", "role": "analyst", "depends_on": []}]
+    assert o.ground_meta("قارن بين أطر وكلاء الذكاء الاصطناعي مفتوحة المصدر في جدول", real) is real
+
+
+def test_recent_tasks_only_for_follow_up():
+    from app import memory
+    items = [{"id": "a", "kind": "task", "content": "طلب المستخدم الاتصال بموصل GitHub", "created_at": 1}]
+    assert not memory.recall("وكيل ذكاء اصطناعي مفتوح المصدر", items)
+    assert memory.recall("كمّل المهمة السابقة", items)
+
+
+def test_all_rejected_with_readings_returns_sources(monkeypatch):
+    import asyncio
+    from app import orchestrator as o
+
+    class RM:
+        state = {"facets": {}, "readings": {}}
+        def gaps(self):
+            return []
+    reading = {"id": "S1", "url": "https://github.com/x/agent", "title": "Agent", "useful": True, "facets": [],
+               "excerpt": "An open source agent."}
+    monkeypatch.setattr(o.research_manager if hasattr(o, "research_manager") else __import__("app.research.manager", fromlist=["x"]),
+                        "unique_readings", lambda st: [reading])
+    orch = o.Orchestrator.__new__(o.Orchestrator)
+    orch.rm = RM()
+    tasks = [{"id": "t1", "title": "x", "status": "failed", "output": "Spotify December 2023",
+              "attempts": [{"verdict": {"issues": ["مختلق"]}}]}]
+    text = orch._evidence_draft("وكيل ذكاء اصطناعي مفتوح المصدر", tasks)
+    assert "https://github.com/x/agent" in text and "Spotify" not in text and "مختلق" in text
+
+
+def test_bare_topic_becomes_research_task():
+    from app import orchestrator as o
+    launch = [{"id": f"t{i}", "title": x, "role": "writer", "depends_on": []}
+              for i, x in enumerate(["تحليل السوق", "تحديد الأسعار الأولية للخدمة", "تحديد التسويق الأولي"], 1)]
+    out = o.ground_meta("وكيل ذكاء اصطناعي مفتوح المصدر", launch)
+    assert len(out) == 1 and out[0]["role"] == "researcher"
+    assert o.is_topic("أسعار القهوة المختصة في جدة") is True
+    for g in ("اكتب خطة تسويق لمقهى", "كم سعر القهوة؟", "قارن بين أطر الوكلاء", "مرحبا", "مرحبا كيف حالك"):
+        assert o.ground_meta(g, launch) is launch

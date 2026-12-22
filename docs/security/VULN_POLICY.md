@@ -23,12 +23,12 @@ fetched at scan time; its build date is recorded in the summary (it cannot be pi
 
 Why the component row exists: Syft 1.57.2 (latest release) does not catalog Chrome 153 or later
 ([anchore/syft#5600](https://github.com/anchore/syft/issues/5600)). Measured on 2026-12-15: the SBOM of
-`mcr.microsoft.com/playwright/python:v1.66.0-noble` lists `/ms-playwright/chromium-1259/chrome-linux64/chrome` as a
+`mcr.microsoft.com/playwright/python:v1.66.1-noble` lists `/ms-playwright/chromium-1260/chrome-linux64/chrome` as a
 file, but no package, so its scan shows 0 blocking findings whatever Chromium contains. The same gap applies to
 `chrome-headless-shell`. Without the component check, a Playwright upgrade would turn the gate green by hiding the
 browser. WebKit and FFmpeg builds bundled by Playwright are not cataloged by any tool used here, so their status in
 the Playwright image is **UNVERIFIED** (section 7). agos-browser does not ship them: it copies only
-`/ms-playwright/chromium-1259` from that image (build stage) onto `ubuntu:noble` pinned by digest, and the build fails if
+`/ms-playwright/chromium-1260` from that image (build stage) onto `ubuntu:noble` pinned by digest, and the build fails if
 anything else is under `/ms-playwright`. The Playwright image is still scanned as a target of its own.
 
 ## 2. Deterministic rejection rule
@@ -164,7 +164,11 @@ the distribution's security updates, or approve time-bound exceptions entry by e
 4. Decide whether exception approvals must be cryptographically signed (today: reviewed PR + CODEOWNERS only).
 5. WebKit (`/ms-playwright/webkit-*`) and FFmpeg builds bundled by the Playwright image are not cataloged by
    Syft or Grype, so their vulnerability status is **UNVERIFIED** in that image. Proposed (PR, not merged):
-   agos-browser ships Chromium only (`chromium-1259` copied from the digest-pinned Playwright image onto a
+   agos-browser ships Chromium only (`chromium-1260` copied from the digest-pinned Playwright image onto a
    digest-pinned `ubuntu:noble`), so WebKit, Firefox, FFmpeg and the headless shell are absent from the final image.
    The Playwright image remains a scanned build-stage target; its WebKit/FFmpeg stay UNVERIFIED there, and that is
    not evidence of safety.
+
+2026-12-22: the playwright base moves to `v1.66.1-noble` (digest `1d5f6a90…`, pinned in browser_worker/Dockerfile)
+(Chromium 161.0.8219.4, revision 1260). Reason: the node 26.15.0 runtime bundled in the playwright 1.66.0 wheel carries
+Critical CVE-2026-143945 (fixed in 26.15.1, bundled by 1.66.1). Grype on the 1.66.1 wheel: 0 Critical, 0 High.

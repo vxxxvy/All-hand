@@ -99,6 +99,8 @@ PINNED = {
     "app/llm.py::LLM.__init__": ("model_egress", {"httpx.AsyncClient"}, set()),
     "app/providers.py::free_openrouter_models": ("model_egress", {"httpx.AsyncClient"},
                                                  {"model_destination(MODELS_URL)"}),
+    "app/providers.py::local_models": ("model_egress", {"httpx.AsyncClient"}, {"model_destination(root + '/api/tags')"}),
+    "app/providers.py::unload_local": ("model_egress", {"httpx.AsyncClient"}, {"model_destination(root + '/api/generate')"}),
     # internal_worker: AGOS's own workers, destination only from the server's environment / fixed socket URL
     "app/browser_sessions.py::_worker": ("internal_worker", {"httpx.AsyncClient"}, {"url.rstrip('/') + path"}),
     "app/monitor.py::_browser": ("internal_worker", {"httpx.AsyncClient"}, {"url.rstrip('/') + '/health'"}),

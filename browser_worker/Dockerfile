@@ -3,7 +3,7 @@
 # Chromium-only on purpose: the worker launches channel "chromium" (worker.py) and records no video, so it needs no
 # WebKit, Firefox, FFmpeg or headless shell. Those are not shipped at all (not deleted on top of a layer that still
 # carries them): the Chromium build is copied from the Playwright image pinned by digest, onto a digest-pinned Ubuntu.
-FROM mcr.microsoft.com/playwright/python:v1.66.0-noble@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0 AS playwright
+FROM mcr.microsoft.com/playwright/python:v1.66.1-noble@sha256:1d5f6a9023d01cfbde83df74ac04bd7993bdde2ca3533ae78d1d06db8a2bc9f2 AS playwright
 
 FROM ubuntu:noble@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -23,9 +23,9 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
  && playwright install-deps chromium \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=playwright /ms-playwright/chromium-1259 /ms-playwright/chromium-1259
+COPY --from=playwright /ms-playwright/chromium-1260 /ms-playwright/chromium-1260
 # Fail the build if anything but that one Chromium build ends up under the browsers path.
-RUN test "$(ls -A /ms-playwright)" = "chromium-1259" \
+RUN test "$(ls -A /ms-playwright)" = "chromium-1260" \
  && useradd --create-home --uid 1001 --user-group pwuser
 COPY worker.py safety.py domains.py sessions.py ./
 USER pwuser

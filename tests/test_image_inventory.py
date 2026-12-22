@@ -187,16 +187,16 @@ def test_last_consumer_removed_makes_target_orphan(repo):
     assert any(e.startswith("orphan: pgsty/silo") for e in errors), errors
 
 
-def test_the_production_db_image_is_the_scanned_base_of_agos_pgvector():
-    # owner decision 2026-12-18 (collation compatibility, option 1): agos-pgvector is built FROM the documented
-    # production db image (Debian/glibc), which therefore stays a registry target of its own (base + direct: the
-    # cross-image round trips run it as is); the musl base postgres:17-alpine3.25 is no longer used anywhere.
+def test_the_glibc_db_base_is_a_build_only_target_of_agos_pgvector():
+    # owner decision 2026-12-18 (collation compatibility, option 1): agos-pgvector is built FROM the Debian/glibc
+    # pgvector image, which stays a registry target of its own. Since 2026-12-22 it is build-only (role base): the
+    # parity check uses a golden sheet and the round trips use agos-pgvector; postgres:17-alpine3.25 is gone.
     t = {x["ref"]: x for x in _targets(ROOT)["registry_images"]}
     df = (ROOT / "deploy" / "pgvector" / "Dockerfile").read_text()
     prod = [ln.split()[1] for ln in df.splitlines() if ln.startswith("FROM ")][-1]
-    assert prod.startswith("pgvector/pgvector:pg17@sha256:5b07d56d"), prod
-    assert prod in t and set(t[prod]["roles"]) == {"base", "direct"}, t.get(prod)
-    assert "deploy/pgvector/Dockerfile" in t[prod]["consumers"]
+    assert prod.startswith("pgvector/pgvector" + ":pg17" + "@sha256:" + "5b07d56d"), prod
+    assert prod in t and t[prod]["roles"] == ["base"], t.get(prod)
+    assert t[prod]["consumers"] == ["deploy/pgvector/Dockerfile"]
     assert not any(r.startswith("postgres:") for r in t), sorted(t)
     assert any(b["name"] == "agos-pgvector" for b in _targets(ROOT)["built_images"])
 

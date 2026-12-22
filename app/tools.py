@@ -12,7 +12,7 @@ import socket
 import sys
 import tempfile
 import time
-from urllib.parse import quote_plus, urlparse, parse_qs, unquote
+from urllib.parse import quote_plus, urlencode, urlparse, parse_qs, unquote
 
 import httpx
 
@@ -383,7 +383,8 @@ async def fetch_url(url: str, max_chars: int = MAX_OUT) -> str:
     info = rx.extract(txt)  # what the page states about itself, verbatim: dates, publisher, tables, offers
     head = [f"HTTP {raw['status']} — {r_url}"]
     line = rx.summary_line(info)
-    head.append(PAGE_MARK + " | ".join([x for x in (line,) if x] + [f"جداول: {len(info['tables'])}", f"بصمة: {content_hash(text)}"]) + "]")
+    via = ["قُرئت عبر المتصفح (Chromium)"] if raw.get("via") == "browser" else []
+    head.append(PAGE_MARK + " | ".join([x for x in (line,) if x] + via + [f"جداول: {len(info['tables'])}", f"بصمة: {content_hash(text)}"]) + "]")
     if info["offers"]:
         head.append("عروض منظمة في الصفحة (Schema.org): " + "؛ ".join(
             f"{o['name']} = {o['price']} {o['currency']}".strip() for o in info["offers"][:8]))
@@ -431,10 +432,72 @@ async def _ddg_request(send):
         return r
 
 
+_ddg_browser_gate = {"lock": None, "next": 0.0, "cool_until": 0.0}
+
+
+def _ddg_parse_html(text: str) -> list[dict]:
+    """Results of html.duckduckgo.com (same markup whether read by httpx or by the browser worker)."""
+    links = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.S)
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', text, re.S)
+    out = []
+    for i, (href, title) in enumerate(links[:8]):
+        href = html.unescape(href)
+        if href.startswith("//"):
+            href = "https:" + href
+        if "uddg=" in href:
+            href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
+        if "duckduckgo.com/y.js" in href:  # sponsored result
+            continue
+        out.append({"title": _html_to_text(title), "url": href,
+                    "snippet": _html_to_text(snippets[i]) if i < len(snippets) else ""})
+    return out
+
+
+async def _ddg_browser(query: str) -> list[dict]:
+    """DuckDuckGo through the Chromium worker: DuckDuckGo answers plain HTTP from many server IPs with a 202 bot
+    check (measured on the AGOS host 2026-12-21: lite and html endpoints both 202, the same page in Chromium 200 with
+    results). One page at a time, spaced; a gate the browser meets (captcha) closes this path for the cooldown."""
+    _net_gate("_ddg_browser")
+    from .research import browser  # noqa: PLC0415
+    if not browser.configured():
+        return []
+    g = _ddg_browser_gate
+    if g["lock"] is None:
+        g["lock"] = asyncio.Lock()
+    async with g["lock"]:
+        now = time.monotonic()
+        if now < g["cool_until"]:
+            return []
+        if now < g["next"]:
+            await asyncio.sleep(g["next"] - now)
+        STATS["ddg_browser"] = STATS.get("ddg_browser", 0) + 1
+        try:
+            r = await browser.BrowserClient().render(browser.BrowserRequest(
+                url="https://html.duckduckgo.com/html/?" + urlencode({"q": query}), wait_s=8))
+        finally:
+            g["next"] = time.monotonic() + DDG_INTERVAL
+    if not r.ok:
+        if r.needs_human or r.failure in ("captcha", "blocked"):
+            g["cool_until"] = time.monotonic() + DDG_COOLDOWN
+        return []
+    out = _ddg_parse_html(r.html or "")
+    if out:
+        STATS["ddg_browser_ok"] = STATS.get("ddg_browser_ok", 0) + 1
+    return out
+
+
 async def _ddg(query: str) -> list[dict]:
+    """DuckDuckGo lite over HTTP; when DuckDuckGo refuses this server (bot check, or the gate's cooldown after one),
+    the same search runs in the browser worker instead of giving up."""
     _net_gate("_ddg")
-    async with httpx.AsyncClient(timeout=10, follow_redirects=True, headers={"User-Agent": UA}) as c:
-        r = await _ddg_request(lambda: c.get("https://lite.duckduckgo.com/lite/", params={"q": query}))
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True, headers={"User-Agent": UA}) as c:
+            r = await _ddg_request(lambda: c.get("https://lite.duckduckgo.com/lite/", params={"q": query}))
+    except _Blocked:
+        out = await _ddg_browser(query)
+        if out:
+            return out
+        raise
     if r.status_code != 200:
         return []
     links = re.findall(r"<a[^>]+href=\"([^\"]+)\"[^>]*class='result-link'[^>]*>(.*?)</a>", r.text, re.S)
@@ -456,16 +519,7 @@ async def _ddg_html(query: str) -> list[dict]:
         r = await _ddg_request(lambda: c.post("https://html.duckduckgo.com/html/", data={"q": query}))
     if r.status_code != 200:
         return []
-    links = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S)
-    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.S)
-    out = []
-    for i, (href, title) in enumerate(links[:8]):
-        href = html.unescape(href)
-        if "uddg=" in href:
-            href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
-        out.append({"title": _html_to_text(title), "url": href,
-                    "snippet": _html_to_text(snippets[i]) if i < len(snippets) else ""})
-    return out
+    return _ddg_parse_html(r.text)
 
 
 async def _wikipedia(query: str, lang: str) -> list[dict]:
