@@ -381,12 +381,6 @@ def specs_from(ops: list[dict]) -> list:
                             d.get("schema") or {"type": "object"}, "generated", "approval", "compute",
                             frozenset(d.get("roles") or []), server="generated", remote_name=o["id"]))
     return out
-    for o in ops:
-        d = o["data"]
-        out.append(ToolSpec(PREFIX + d["name"], f"[أداة مولّدة، sha256 {d['approved_sha']}] {d['description']}",
-                            d.get("schema") or {"type": "object"}, "generated", "approval", "compute",
-                            frozenset(d.get("roles") or []), server="generated", remote_name=o["id"]))
-    return out
 
 
 async def execute(spec, args) -> str:

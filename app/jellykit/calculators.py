@@ -10,7 +10,6 @@ from __future__ import annotations
 import functools
 import math
 import random
-import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext

@@ -23,7 +23,6 @@ share a scarce resource (models: one at a time; arXiv: its own 1 request / 3 s r
 from __future__ import annotations
 
 import asyncio
-import io
 import os
 import time
 
