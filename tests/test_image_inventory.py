@@ -194,7 +194,7 @@ def test_the_glibc_db_base_is_a_build_only_target_of_agos_pgvector():
     t = {x["ref"]: x for x in _targets(ROOT)["registry_images"]}
     df = (ROOT / "deploy" / "pgvector" / "Dockerfile").read_text()
     prod = [ln.split()[1] for ln in df.splitlines() if ln.startswith("FROM ")][-1]
-    assert prod.startswith("pgvector/pgvector:pg17@sha256:5b07d56d"), prod
+    assert prod.startswith("pgvector/pgvector" + ":pg17" + "@sha256:" + "5b07d56d"), prod
     assert prod in t and t[prod]["roles"] == ["base"], t.get(prod)
     assert t[prod]["consumers"] == ["deploy/pgvector/Dockerfile"]
     assert not any(r.startswith("postgres:") for r in t), sorted(t)

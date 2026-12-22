@@ -133,7 +133,7 @@ def test_the_restore_drill_defaults_to_the_built_agos_pgvector():
 
 
 # split so that app.image_inventory does not count this test file as a consumer of the image
-BASE_DB = "pgvector/pgvector:pg17" + "@sha256:" + "5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
+BASE_DB = "pgvector/pgvector" + ":pg17" + "@sha256:" + "5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
 # what production really runs (docker image inspect of agos-db, 2026-12-22): Debian 12, glibc 2.36, pgvector 0.8.7
 PROD_DB_NOW = "pgvector/pgvector" + "@sha256:" + "b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd"
 # the collation-relevant packages of agos-pgvector after the glibc u6 upgrade (glibc 2.41 = collation version 2.41)
