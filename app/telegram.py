@@ -584,11 +584,6 @@ async def say(cid: int, text: str, buttons: list | None = None, idem: str | None
     return await send(cid, text, buttons, idem=idem or _idem())
 
 
-async def _enqueue_send(idem: str, lk: dict, text: str, buttons: list | None = None, run_id: str | None = None,
-                        cid: int | None = None) -> None:
-    await send(lk["chat_id"] if cid is None else cid, text, buttons, idem=idem, run_id=run_id)
-
-
 def _parts(text: str) -> list[str]:
     return [text[i:i + MSG_LIMIT] for i in range(0, max(1, len(text)), MSG_LIMIT)][:6] or [""]
 

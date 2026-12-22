@@ -15,6 +15,11 @@ CASES = [
     ("case_convert", {"text": "Hello World AGOS", "case": "snake"}, "hello_world_agos"),
     ("case_convert", {"text": "hello big world", "case": "camel"}, "helloBigWorld"),
     ("github_url_parser", {"url": "https://github.com/vxxxvy/All-hand/blob/main/app/main.py"}, "المسار: app/main.py"),
+    # minify was documented and read but ignored: nested cells were always compact
+    ("json_to_csv", {"json": '[{"a":{"x":1,"y":[1,2]}}]'}, '"{""x"":1,""y"":[1,2]}"'),
+    ("json_to_csv", {"json": '[{"a":{"x":1,"y":[1,2]}}]', "minify": "no"}, '"{""x"": 1, ""y"": [1, 2]}"'),
+    ("json_to_tsv", {"json": '[{"a":{"x":1}}]'}, 'a\n{"x":1}'),
+    ("json_to_tsv", {"json": '[{"a":{"x":1}}]', "minify": "no"}, 'a\n{"x": 1}'),
 ]
 
 

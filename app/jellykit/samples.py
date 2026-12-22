@@ -86,7 +86,6 @@ O = {
 def args_for(name, schema):
     if name in O:
         return O[name]
-    props = schema.get("properties") or {}
     return {k: D[k] for k in (schema.get("required") or []) if k in D}
 
 

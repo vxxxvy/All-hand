@@ -132,7 +132,6 @@ def title_of(md: str, fallback: str) -> str:
 # ------------------------------------------------------------------ writers
 def to_docx(md: str, title: str) -> bytes:
     from docx import Document
-    from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
 
     doc = Document()

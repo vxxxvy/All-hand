@@ -127,10 +127,6 @@ def profile(client_key: str | None = None, memory_space: str | None = None) -> d
     return p
 
 
-def owner_hash() -> str:
-    return _sha(profile()["client_key"])
-
-
 def aliases(owner: str) -> list[str]:
     """Owner hashes of browsers adopted at sign-in, only for the owner's own key (anyone else gets none)."""
     if not enabled():

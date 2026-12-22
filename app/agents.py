@@ -8,7 +8,7 @@ from typing import Awaitable, Callable
 
 from . import gates, receipts
 from .llm import LLM, LLMError, ModelPaused, looks_truncated
-from .tools import EXEC_TOOLS, READ_MARK, TOOLS, call_tool, exec_allowed, fetch_meta, search_meta
+from .tools import READ_MARK, TOOLS, call_tool, exec_allowed, fetch_meta, search_meta
 
 
 @dataclass(frozen=True)
@@ -243,12 +243,6 @@ async def _complete(llm, messages: list[dict], out: str, parts: int = 2, cut: bo
         else:  # the continuation starts at the exact character: keep whatever spacing each side has
             out = out + more
     return out
-
-
-def _unwrap_final(raw: str) -> str:
-    """A final answer the JSON parser could not read (often a very long or cut-off reply) is still the answer:
-    hand in its "output" text, not the protocol wrapper around it (found on production run 175d80c5e175)."""
-    return _scan_final(raw)[0]
 
 
 def _scan_final(raw: str) -> tuple[str, bool | None]:
