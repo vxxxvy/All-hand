@@ -133,33 +133,74 @@ def test_the_restore_drill_defaults_to_the_built_agos_pgvector():
 
 
 # split so that app.image_inventory does not count this test file as a consumer of the image
-PROD_DB = "pgvector/pgvector:pg17" + "@sha256:" + "5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
-# the collation-relevant packages of PROD_DB (syft of that digest, 2026-12-18); deploy/pgvector must hold them exactly
-PARITY = {"libc6": "2.41-12+deb13u5", "libc-bin": "2.41-12+deb13u5", "locales": "2.41-12+deb13u5",
-          "libc-l10n": "2.41-12+deb13u5", "libicu76": "76.1-4", "tzdata": "2026f-0+deb13u1",
-          "postgresql-17": "17.12-1.pgdg13+1", "postgresql-client-17": "17.12-1.pgdg13+1"}
+BASE_DB = "pgvector/pgvector" + ":pg17" + "@sha256:" + "5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
+# what production really runs (docker image inspect of agos-db, 2026-12-22): Debian 12, glibc 2.36, pgvector 0.8.7
+PROD_DB_NOW = "pgvector/pgvector" + "@sha256:" + "b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd"
+# the collation-relevant packages of agos-pgvector after the glibc u6 upgrade (glibc 2.41 = collation version 2.41)
+PARITY = {"libc6": "2.41-12+deb13u6", "libc-bin": "2.41-12+deb13u6", "locales": "2.41-12+deb13u6",
+          "libc-l10n": "2.41-12+deb13u6", "libicu76": "76.1-4", "tzdata": "2026f-0+deb13u1"}
+BASE = {**{k: "2.41-12+deb13u5" for k in ("libc6", "libc-bin", "locales", "libc-l10n")},
+        "libicu76": "76.1-4", "tzdata": "2026f-0+deb13u1", "postgresql-17": "17.12-1.pgdg13+1"}
 
 
 def _final_from(df: str) -> str:
     return [ln.split()[1] for ln in df.splitlines() if ln.startswith("FROM ")][-1]
 
 
-def test_agos_pgvector_is_built_on_the_production_db_image_with_its_collation_packages():
+def _arg(df: str, name: str) -> dict:
+    return dict(p.split("=", 1) for p in re.search(rf'ARG {name}="([^"]+)"', df).group(1).split())
+
+
+def test_agos_pgvector_is_built_on_the_glibc_base_with_its_collation_packages():
     # owner decision 2026-12-18, option 1: Debian + glibc; no COLLATE "C", no manifest format change
     df = (ROOT / "deploy" / "pgvector" / "Dockerfile").read_text()
-    assert _final_from(df) == PROD_DB
-    assert PROD_DB.split("@")[1] in (ROOT / "deploy" / "BACKUPS.md").read_text() or "pgvector/pgvector:pg17" in (
-        ROOT / "deploy" / "BACKUPS.md").read_text()
-    pins = re.search(r'ARG PARITY_PINS="([^"]+)"', df).group(1).split()
-    assert dict(p.split("=", 1) for p in pins) == PARITY
-    assert df.count("agos-pin require $PARITY_PINS") + df.count("$PARITY_PINS") >= 3  # before, after apt, final
+    froms = [ln.split()[1] for ln in df.splitlines() if ln.startswith("FROM ")]
+    assert froms == [BASE_DB, BASE_DB], froms  # build stage + final, the same Debian 13 base, nothing else
+    assert _arg(df, "PARITY_PINS") == PARITY
+    assert _arg(df, "BASE_PINS") == BASE
+    assert "agos-pin require $BASE_PINS" in df
+    assert df.count("$PARITY_PINS") >= 2  # after apt, final
     assert "apt-mark hold libc6 libc-bin locales libc-l10n" in df
     assert "sha256sum -c /tmp/locale-archive.before" in df  # the compiled locale archive is unchanged by the build
+    assert "datcollversion" in df and 'c 2.41"' in df
     code = "\n".join(ln for ln in df.splitlines() if not ln.lstrip().startswith("#"))
-    assert "alpine" not in _final_from(df) and "apk " not in code
+    assert "alpine" not in code and "apk " not in code and "golang" not in code
     sql = (ROOT / "deploy" / "backup-manifest.sql").read_text()
     assert not re.search(r"\bcollate\b", sql, re.I), "the manifest format must not change (no COLLATE clause)"
     assert "string_agg(t::text, E'\\n' order by t::text)" in sql
+    backups = (ROOT / "deploy" / "BACKUPS.md").read_text()
+    assert PROD_DB_NOW.split(":")[-1] in backups  # the real production image is recorded (index digest)
+
+
+def test_agos_pgvector_postgres_is_built_from_checksummed_source_without_libxml():
+    df = (ROOT / "deploy" / "pgvector" / "Dockerfile").read_text()
+    assert re.search(r"^ARG PG_SHA256=[0-9a-f]{64}$", df, re.M)
+    assert re.search(r"^ARG PGVECTOR_SHA256=[0-9a-f]{64}$", df, re.M)
+    assert df.count("ADD --checksum=sha256:${PG_SHA256} ") == 1 and df.count("ADD --checksum=sha256:${PGVECTOR_SHA256} ") == 1
+    assert "--without-libxml" in df and "--without-libxslt" in df and "--without-llvm" in df
+    assert "! grep -q '^#define USE_LIBXML 1'" in df
+    purge = re.search(r"dpkg --purge[^\n]*(?:\n[^\n]*\\)*", df).group(0)
+    for p in ("postgresql-17", "postgresql-client-17", "libxml2", "libxslt1.1", "libllvm19", "perl", "perl-base"):
+        assert re.search(rf"(?<![\w.-]){re.escape(p)}(?![\w.-])", purge), p
+    assert "! find / -xdev \\( -name 'libxml2.so*'" in df
+    assert "DEFAULT_PGSOCKET_DIR  \"/var/run/postgresql\"" in df
+    assert "listen_addresses = '*'" in df
+
+
+def test_agos_pgvector_gosu_is_the_setpriv_shim():
+    df = (ROOT / "deploy" / "pgvector" / "Dockerfile").read_text()
+    assert "COPY --chmod=0755 gosu-shim.sh /usr/local/bin/gosu" in df
+    assert "COPY --from=gosu" not in df
+    shim = (ROOT / "deploy" / "pgvector" / "gosu-shim.sh").read_text()
+    assert 'exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"' in shim
+
+
+def test_gosu_shim_fails_closed(tmp_path):
+    import subprocess
+    shim = str(ROOT / "deploy" / "pgvector" / "gosu-shim.sh")
+    assert subprocess.run(["sh", shim, "--version"], capture_output=True, text=True).stdout.startswith("agos-gosu-shim")
+    for argv in ([], ["root"], ["root:root", "true"], ["no-such-user-agos", "true"]):
+        assert subprocess.run(["sh", shim, *argv], capture_output=True).returncode != 0, argv
 
 
 def test_agos_pgvector_apt_source_is_one_snapshot_instant_with_exact_versions():
