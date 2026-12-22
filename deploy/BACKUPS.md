@@ -1,6 +1,6 @@
 # AGOS backups (P6)
 
-The `backup` compose service runs `deploy/db-backup.sh`. It uses the same `pgvector/pgvector:pg17` image as the database, so `pg_dump` matches the server version.
+The `backup` compose service runs `deploy/db-backup.sh`. It uses the same image as the database, so `pg_dump` matches the server version (see "Production db image" below for which image that is and the planned move to `agos-pgvector`).
 
 | What | Where (on the server) | How often | Retention |
 |---|---|---|---|
@@ -17,7 +17,7 @@ The vault copy can only be decrypted with `AGOS_BYOK_KEK` from `/opt/agos-projec
 
 ```yaml
   backup:
-    image: pgvector/pgvector:pg17
+    image: agos-pgvector:prod       # after the migration below; today the same pinned digest as the db service
     restart: unless-stopped
     env_file: ./backup.env          # PGHOST=db PGUSER PGPASSWORD PGDATABASE (mode 600)
     entrypoint: ["sh", "/script/db-backup.sh"]
@@ -51,19 +51,47 @@ cd /opt/agos-project
 sudo bash app-src/deploy/restore-check.sh                 # latest set in backups/db
 sudo bash app-src/deploy/restore-check.sh backups/db 20261201T051348Z
 ```
-It builds `agos-pgvector` from `deploy/pgvector/Dockerfile`: FROM the db image above, pinned
-`pgvector/pgvector:pg17@sha256:5b07d56d…` (Debian 13, glibc/locales 2.41-12+deb13u5, PostgreSQL 17.12, pgvector
-v1.0.0), with gosu rebuilt, perl removed and the shadow fix; glibc, the locale data and the compiled locale archive
-are held at the production bytes, so text sorts exactly as in production (owner decision 2026-12-18, option 1: the
-earlier Alpine/musl build sorted differently and the per-table row hashes did not match). `RESTORE_IMAGE=` overrides.
-The parity is checked on every CI run by `tests/integration/pg_collation_parity.sh` and by the round trip in both
-directions (production image -> agos-pgvector and back). It starts the image empty with **no network**, checks every sha256, applies the roles,
+It builds `agos-pgvector` from `deploy/pgvector/Dockerfile`: Debian 13 (base `pgvector/pgvector:pg17@sha256:5b07d56d…`,
+build-only), glibc/locales 2.41-12+deb13u6, PostgreSQL 17.12 and pgvector v1.0.0 rebuilt from checksummed source
+without libxml2, perl removed, gosu replaced by a setpriv shim, the shadow fix (owner decision 2026-12-18, option 1:
+Debian/glibc; the earlier Alpine/musl build sorted differently and the per-table row hashes did not match).
+`RESTORE_IMAGE=` overrides. Its collation facts are checked on every CI run against the recorded golden sheet
+(`tests/integration/pg_collation_parity.sh`, `tests/integration/pg_collation_golden.txt`).
+Until production runs agos-pgvector (next section) a drill of a production set fails on the manifest's `extension
+vector` line (production 0.8.7, drill 1.0.0): that is the expected, designed mismatch, not data loss.
+It starts the image empty with **no network**, checks every sha256, applies the roles,
 runs `pg_restore --create --exit-on-error`, recomputes the manifest on the copy and `diff`s it with the set's own.
 Receipt: `receipts/restore_<set>_<UTC>.txt` (it names the image and its ID) and its `.sha256`; exit 0 only on `RESULT OK`. The container is removed.
 Tested in CI by `tests/test_backup_restore_postgres.py` (good set, set without roles, flipped byte, existing target
 database, old compose without manifest, writes during the backup, the `public` owner case, the full off-server round
 trip). First production drill: set `20261201T122621Z`, 357 facts identical, receipt sha256
 `f71f5c9408952730986937a41a63e1f075c1e0fbbcad4c8d4da94cb049ebcc03`.
+
+## Production db image (corrected 2026-12-22)
+
+Evidence (read-only `docker image inspect` of `agos-db` and SQL on the live server, 2026-12-22): production runs
+the upstream `pgvector/pgvector` image with index digest `b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd`, i.e. Debian 12.15
+(bookworm), glibc 2.36-9+deb12u14 (`datcollversion` 2.36), PostgreSQL 17.12-1.pgdg12+1, pgvector 0.8.7, libxml2
+2.9.14+dfsg-1.3~deb12u6, gosu 1.19 (go1.24.6). The compose file named the moving tag `pgvector/pgvector:pg17`, so the
+earlier record (`5b07d56d…`, Debian 13) described an image production never ran. Grype 0.122.1 on b513c485: 43
+blocking, 3 Critical without a Debian 12 fix (glibc CVE-2026-5450, sqlite CVE-2025-7458, libxml2 CVE-2026-6653).
+Extensions in use: plpgsql, vector, pgcrypto, uuid-ossp; 0 xml columns or functions.
+
+1. **Pin now (no restart):** `db` and `backup` in `/opt/agos-project/docker-compose.yml` name the digest above, so a
+   pull can no longer switch them silently to Debian 13 / glibc 2.41.
+2. **Move to agos-pgvector (owner approval: it restores production data):** collation probes measured 2026-12-22
+   show the sort order of all 1,112,063 code points, the mixed corpus and the manifest expressions identical between
+   glibc 2.36 and 2.41; only upper/lower of newer Unicode letters differ. A dump/restore rebuilds every index anyway.
+   ```bash
+   cd /opt/agos-project
+   sudo docker build -t agos-pgvector:prod -f app-src/deploy/pgvector/Dockerfile app-src/deploy/pgvector
+   sudo docker compose -p agos exec backup sh /script/db-backup.sh once      # fresh verified set (or use the latest)
+   sudo bash app-src/deploy/restore-check.sh                                 # drill: only the vector version line may differ
+   sudo docker compose -p agos stop app rest backup
+   # new volume, image agos-pgvector:prod for db and backup, then the "Disaster restore" steps 3-5 below
+   ```
+   Then `select extversion from pg_extension where extname='vector'` = 1.0.0, the app health check, and a drill
+   with `RESULT OK`. Rollback: the old volume and the b513c485 digest are untouched until the owner removes them.
 
 ## Disaster restore onto a new, empty server (owner's decision)
 

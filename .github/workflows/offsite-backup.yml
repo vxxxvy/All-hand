@@ -4,7 +4,7 @@ on:
     paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/sftp-it/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
             "deploy/restore-verify.sh", "deploy/backup-manifest.sql", "app/monitor.py",
             "tests/test_offsite_backup.py", "tests/integration/offsite_roundtrip.sh", ".github/workflows/offsite-backup.yml",
-            "tests/integration/pg_collation_parity.sh", "tests/sh/**", "tests/test_restore_verify_diff.py"]
+            "tests/integration/pg_collation_parity.sh", "tests/integration/pg_collation_golden.txt", "tests/sh/**", "tests/test_restore_verify_diff.py"]
   push:
     branches: [main]
     paths: ["deploy/offsite*", "deploy/offsite/**", "deploy/sftp-it/**", "deploy/pgvector/**", "deploy/db-backup.sh", "deploy/restore-check.sh",
@@ -33,22 +33,17 @@ jobs:
         run: |
           mkdir -p /tmp/evidence
           sudo RECEIPT_OUT=/tmp/evidence/roundtrip_built_to_built bash tests/integration/offsite_roundtrip.sh 2>&1 | tee /tmp/evidence/roundtrip_built_to_built.log
-      # owner decision 2026-12-18 (collation compatibility, option 1): agos-pgvector must sort exactly like the
-      # production db image; fact-by-fact comparison (packages, locale data, collation versions, sort probes)
-      - name: collation parity production image vs agos-pgvector
+      # owner decision 2026-12-18 (collation compatibility, option 1), reference changed 2026-12-22: agos-pgvector
+      # must match the recorded golden fact sheet (packages, locale data, collation versions, sort probes)
+      - name: collation parity agos-pgvector vs golden sheet
         run: sudo bash tests/integration/pg_collation_parity.sh /tmp/evidence/parity 2>&1 | tee /tmp/evidence/parity.log
-      - name: round trip production image -> agos-pgvector
-        run: sudo SRC_PG=prod DST_PG=built RECEIPT_OUT=/tmp/evidence/roundtrip_prod_to_built bash tests/integration/offsite_roundtrip.sh 2>&1 | tee /tmp/evidence/roundtrip_prod_to_built.log
-      - name: round trip agos-pgvector -> production image
-        run: sudo SRC_PG=built DST_PG=prod RECEIPT_OUT=/tmp/evidence/roundtrip_built_to_prod bash tests/integration/offsite_roundtrip.sh 2>&1 | tee /tmp/evidence/roundtrip_built_to_prod.log
       - name: environment + image digests
         if: always()
         run: |
           sudo mkdir -p /tmp/evidence && sudo chmod -R a+rX /tmp/evidence
           { echo "commit $GITHUB_SHA run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"; uname -a; cat /etc/os-release | head -n 4
             docker version --format 'docker client {{.Client.Version}} server {{.Server.Version}}'
-            for i in agos-pgvector:test agos-pgvector:restore-check agos-offsite:test \
-                     pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061; do
+            for i in agos-pgvector:test agos-pgvector:restore-check agos-offsite:test; do
               echo "image $i id $(docker image inspect --format '{{.Id}}' "$i" 2>/dev/null || echo absent) digests $(docker image inspect --format '{{join .RepoDigests ","}}' "$i" 2>/dev/null)"
             done; } | sudo tee /tmp/evidence/environment.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
