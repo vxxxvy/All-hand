@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import re
 import time
@@ -440,15 +439,6 @@ class ResearchManager:
         return out
 
     # ------------------------------------------------------------ discovery
-    def _subject_words(self) -> list[str]:
-        """The subject's head words (Arabic and English): a page that never mentions them is not about it."""
-        s = self.state.get("subject") or {}
-        out = []
-        for part in (s.get("ar", ""), s.get("en", "")):
-            ws = [w for w in re.findall(r"[\w\u0600-\u06FF]{3,}", part.lower()) if w not in _STOP]
-            out += [w for w in ws if len(w) >= 4 or re.search(r"[\u0600-\u06FF]", w)]
-        return list(dict.fromkeys(out))
-
     def _terms(self, facet: str) -> list[str]:
         f = FACETS.get(facet) or {}
         s = self.state["subject"]

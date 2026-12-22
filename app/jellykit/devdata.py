@@ -664,6 +664,12 @@ def json_formatter(args):
     return json.dumps(doc, ensure_ascii=False, indent=indent or None, separators=None if indent else (',', ':'))
 
 
+def _nested_cell(v, minify: bool) -> str:
+    """A nested object or array in one CSV/TSV cell: compact JSON by default, or with the usual spacing when
+    minify=no (the option both converters document; it used to be read and then ignored)."""
+    return json.dumps(v, separators=(',', ':') if minify else (', ', ': '), ensure_ascii=False)
+
+
 @tool('json_to_csv', 'تحويل JSON (مصفوفة كائنات أو كائن) إلى CSV: المفاتيح صفوف العناوين بأول ظهور، والخلايا نصية، والخلايا المتداخلة JSON مضغوط. الحقول: json, delimiter (افتراضي فاصلة), minify (yes|no).',
       req={'json': 20000}, opt={'delimiter': 8, 'minify': 5})
 def json_to_csv(args):
@@ -687,7 +693,7 @@ def json_to_csv(args):
         cells = []
         for c in cols:
             v = r.get(c)
-            cells.append(json.dumps(v, separators=(',', ':'), ensure_ascii=False) if isinstance(v, (dict, list)) else ('' if v is None else str(v)))
+            cells.append(_nested_cell(v, minify) if isinstance(v, (dict, list)) else ('' if v is None else str(v)))
         w.writerow(cells)
     return out.getvalue()
 
@@ -739,7 +745,7 @@ def json_to_tsv(args):
         cells = []
         for c in cols:
             v = r.get(c)
-            cells.append(json.dumps(v, separators=(',', ':'), ensure_ascii=False) if isinstance(v, (dict, list)) else ('' if v is None else str(v).replace(TAB, ' ')))
+            cells.append(_nested_cell(v, minify).replace(TAB, ' ') if isinstance(v, (dict, list)) else ('' if v is None else str(v).replace(TAB, ' ')))
         out.append(TAB.join(cells))
     return NL.join(out)
 
