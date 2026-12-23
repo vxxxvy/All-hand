@@ -99,7 +99,7 @@ def test_quota_spent_switches_to_next_free_provider_and_keeps_counting(monkeypat
     r, seen = _chain_llm(monkeypatch, {
         "openrouter.ai": [(429, "Rate limit exceeded: free-models-per-day. Resets in 10 hours")],
         "api.groq.com": [(200, "جواب من groq")],
-        "gen.pollinations.ai": [(200, "x")],
+        "text.pollinations.ai": [(200, "x")],
     })
     switches = []
 
@@ -123,7 +123,7 @@ def test_all_providers_spent_pauses_with_the_earliest_return(monkeypatch):
     r, _ = _chain_llm(monkeypatch, {
         "openrouter.ai": [(429, "free-models-per-day. Resets in 2 hours")],
         "api.groq.com": [(429, "tokens per day limit reached. Resets in 5 hours")],
-        "gen.pollinations.ai": [(402, "FREE_LIMIT daily quota")],
+        "text.pollinations.ai": [(402, "FREE_LIMIT daily quota")],
     })
     with pytest.raises(llm_mod.ModelPaused) as e:
         asyncio.run(r.chat([{"role": "user", "content": "x"}]))
@@ -134,7 +134,7 @@ def test_all_providers_spent_pauses_with_the_earliest_return(monkeypatch):
 def test_bad_request_is_tried_on_one_more_model_only(monkeypatch):
     """Refused by two models: the request is at fault, it is not sent to every provider."""
     r, seen = _chain_llm(monkeypatch, {"openrouter.ai": [(400, "bad request")], "api.groq.com": [(400, "bad request")],
-                                        "gen.pollinations.ai": [(200, "no")]})
+                                        "text.pollinations.ai": [(200, "no")]})
     with pytest.raises(llm_mod.LLMError):
         asyncio.run(r.chat([{"role": "user", "content": "x"}]))
     assert {h for h, _ in seen} == {"openrouter.ai", "api.groq.com"}
@@ -144,7 +144,7 @@ def test_model_that_refuses_plain_chat_switches(monkeypatch):
     """Production 2026-12-20: a tools-only free model answered 400 to every plain chat request and the run failed."""
     r, seen = _chain_llm(monkeypatch, {
         "openrouter.ai": [(400, "The toolcall model requires a non-empty 'tools' array")],
-        "api.groq.com": [(200, "جواب")], "gen.pollinations.ai": [(200, "no")]})
+        "api.groq.com": [(200, "جواب")], "text.pollinations.ai": [(200, "no")]})
     switches = []
 
     async def on(sw):

@@ -880,6 +880,71 @@ async def stream(run_id: str, request: Request, after: int = -1, x_client_key: s
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=400)
+
+
+@app.post("/api/search")
+async def search(req: SearchRequest, request: Request, x_client_key: str | None = Header(default=None)):
+    """AGOS Search (app/search_engine.py): an answer from pages really read, with no model. Streamed as server-sent
+    events: plan, search, results, open, read, rank, github, answer, then done (or error)."""
+    owner = _owner(x_client_key)
+    from . import search_engine, sensitive
+    if sensitive.detect(req.query):
+        raise HTTPException(422, {"code": "goal_has_secret", "message": "يبدو أن نص البحث يحوي كلمة مرور أو مفتاحًا؛ لم يُرسل."})
+    q: asyncio.Queue = asyncio.Queue()
+
+    async def emit(ev: dict):
+        await q.put(ev)
+
+    async def work():
+        try:
+            res = await search_engine.run(req.query, emit)
+            search_engine.remember(owner, res)
+            await q.put({"type": "done", "id": res["id"], "took_s": res["took_s"]})
+        except Exception as e:  # noqa: BLE001 - the owner sees why; the server keeps running
+            import logging  # noqa: PLC0415
+            logging.getLogger("agos.search").exception("search failed")
+            await q.put({"type": "error", "message": f"تعذر إكمال البحث: {type(e).__name__}"})
+
+    task = asyncio.create_task(work())
+
+    async def gen():
+        try:
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+                if ev["type"] in ("done", "error"):
+                    return
+        finally:
+            if not task.done() and await request.is_disconnected():
+                task.cancel()
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/search")
+async def search_history(x_client_key: str | None = Header(default=None)):
+    from . import search_engine
+    return search_engine.history(_owner(x_client_key))
+
+
+@app.get("/api/search/{sid}")
+async def search_result(sid: str, x_client_key: str | None = Header(default=None)):
+    from . import search_engine
+    if not re.fullmatch(r"[0-9a-f]{12}", sid):
+        raise HTTPException(404, "غير موجود.")
+    res = search_engine.get(_owner(x_client_key), sid)
+    if res is None:
+        raise HTTPException(404, "انتهت صلاحية هذا البحث (يُحفظ في ذاكرة الخادم حتى إعادة تشغيله).")
+    return res
+
+
 @app.exception_handler(memory.MemoryUnavailable)
 @app.exception_handler(httpx.HTTPError)
 async def _memory_down(request: Request, exc: Exception):

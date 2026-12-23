@@ -28,7 +28,10 @@ export function Pill({ tone = "idle", children, className, dot, title }: { tone?
 export function Md({ children, className }: { children: string; className?: string }) {
   return (
     <div className={cn("prose prose-sm dark:prose-invert max-w-none prose-agos prose-headings:font-semibold prose-a:text-primary prose-table:text-xs", className)} dir="auto">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ({ node, ...p }) => <a {...p} target="_blank" rel="noopener noreferrer" /> }}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: ({ node, children, ...p }) => {
+        const cite = typeof children === "string" ? /^\d{1,2}$/.test(children) : Array.isArray(children) && children.length === 1 && /^\d{1,2}$/.test(String(children[0]));
+        return <a {...p} className={cite ? "cite" : undefined} title={cite ? p.href : undefined} target="_blank" rel="noopener noreferrer">{children}</a>;
+      } }}>
         {children}
       </ReactMarkdown>
     </div>
