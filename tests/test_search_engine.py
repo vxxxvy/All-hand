@@ -146,3 +146,11 @@ def test_search_endpoint_streams_events(monkeypatch):
     assert c.get("/api/search", headers=h).json()[0]["id"] == "abcdefabcdef"
     assert c.get("/api/search/abcdefabcdef", headers=h).json()["markdown"] == "x"
     assert c.get("/api/search/abcdefabcdef", headers={"X-Client-Key": "cli_" + "b" * 32}).status_code == 404
+
+
+def test_topic_coverage_keeps_on_topic_pages_and_drops_neighbours():
+    g = se.topic_groups(AR_Q)
+    assert {"agent", "وكلاء"} <= set().union(*g) and not any("2026" in x for x in g)
+    on = se.coverage(g, "أفضل أدوات زحف الويب مفتوحة المصدر", "open source web crawling and search for AI agents")
+    off = se.coverage(g, "أفضل أدوات فحص الثغرات", "open source vulnerability scanning tools for 2026")
+    assert on == 1.0 and off < 0.6

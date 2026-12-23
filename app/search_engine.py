@@ -137,6 +137,37 @@ def plan(query: str) -> dict:
     return {"query": q, "queries": queries[:3], "code": code, "software": soft, "terms": terms, "lang": "ar" if arabic else "en"}
 
 
+_GENERIC = {t for w in ("افضل أفضل ابحث بحثا ادوات اداة أداة اداه ذكاء اصطناعي الاصطناعي المناسبة مناسب مناسبه "
+                        "قائمة اهم أهم best top tools tool list ai good great").split() for t in fit.tokens(w)}
+
+
+def topic_groups(q: str) -> list[set[str]]:
+    """One group per content word of the question: the word's tokens plus its English gloss. Generic words
+    (best, tools, AI) and years say nothing about the topic and are left out."""
+    groups = []
+    for w in re.findall(r"[\w\u0621-\u064A+#.-]+", q):
+        toks = {t for t in fit.tokens(w) if t not in _GENERIC and not re.fullmatch(r"(19|20)\d\d", t)}
+        if not toks:
+            continue
+        n = fit.norm(w)
+        for cand in _variants(n)[1:]:
+            toks |= {t for t in fit.tokens(cand) if t not in _GENERIC}
+        for cand in _variants(n):
+            if GLOSSARY.get(cand):
+                toks |= set(fit.tokens(GLOSSARY[cand]))
+                break
+        if toks and toks not in groups:
+            groups.append(toks)
+    return groups
+
+
+def coverage(groups: list[set[str]], title: str, text: str) -> float:
+    if not groups:
+        return 1.0
+    have = set(fit.tokens(f"{title}\n{text[:6000]}"))
+    return sum(1 for g in groups if g & have) / len(groups)
+
+
 # ------------------------------------------------------------------ the gateway
 async def _call(name: str, args, mode: str = ""):
     from . import tool_registry as reg  # noqa: PLC0415
@@ -437,7 +468,11 @@ async def _run(sid: str, query: str, emit, t0: float) -> dict:
     best = fit.best_by_source(scored)
     top = max(best.values(), default=0.0)
     cited = {n for f in repos for n in f["sources"]}
-    keep = [i for i in range(1, len(reads) + 1) if best.get(i, 0.0) >= 0.3 * top or i in cited]
+    groups = topic_groups(p["query"])
+    cover = {i: coverage(groups, r["title"], r["text"]) for i, r in enumerate(reads, 1)}
+    need = min(0.6, 0.75 * max(cover.values(), default=0.0))
+    # a page stays when it scores and covers most of the question's topic words, or when a repo in the table cites it
+    keep = [i for i in range(1, len(reads) + 1) if (best.get(i, 0.0) >= 0.3 * top and cover[i] >= need) or i in cited]
     renum = {old: new for new, old in enumerate(keep, 1)}
     reads = [reads[i - 1] for i in keep]
     scored = [(sc, renum[src], c, ts) for sc, src, c, ts in scored if src in renum]
