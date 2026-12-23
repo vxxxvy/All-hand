@@ -25,10 +25,11 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 # server-side list MODEL_EGRESS_HOSTS (environment, never a request field or an agent): a BYOK base_url, FREE_LLM_BASE
 # or a provider constant outside these is refused before any connection, and only https is accepted.
 MODEL_HOSTS = frozenset({"openrouter.ai", "gen.pollinations.ai", "text.pollinations.ai", "generativelanguage.googleapis.com", "api.groq.com"})
-# text.pollinations.ai/openai broke upstream (Dec 2026: its "openai" alias maps to a removed model, every call HTTP 400);
-# gen.pollinations.ai/v1 is the current anonymous OpenAI-compatible endpoint.
-FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://gen.pollinations.ai/v1")
-FREE_MODEL = os.environ.get("FREE_LLM_MODEL", "openai")
+# gen.pollinations.ai requires an sk_ key for every generation since late Nov 2026 (HTTP 401 without one); the keyless,
+# per-IP-limited lane is the classic text.pollinations.ai/openai (one reply / 45 s, 100 a day, "openai-fast"), so that
+# is the default. A server that holds a Pollinations key can point FREE_LLM_BASE back at gen.pollinations.ai/v1.
+FREE_BASE = os.environ.get("FREE_LLM_BASE", "https://text.pollinations.ai/openai")
+FREE_MODEL = os.environ.get("FREE_LLM_MODEL", "openai-fast")
 MAX_OUTPUT_TOKENS = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", "12000"))  # ceiling when a reply runs out of tokens
 
 
