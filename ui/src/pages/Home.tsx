@@ -29,7 +29,7 @@ export default function Home() {
   const [approve, setApprove] = React.useState(settings().approvePlan);
   const [scenario, setScenario] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const [mode, setMode] = React.useState<"search" | "task">(() => (store.get("ah_mode", "search") === "task" ? "task" : "search"));
+  const [mode, setMode] = React.useState<"search" | "task">(() => (store.get("ah_mode", "task") === "search" ? "search" : "task"));
   React.useEffect(() => { store.set("ah_mode", mode); }, [mode]);
   const ta = React.useRef<HTMLTextAreaElement>(null);
   React.useEffect(() => { store.set("ah_draft", goal); const t = ta.current; if (t) { t.style.height = "auto"; t.style.height = Math.min(320, t.scrollHeight) + "px"; } }, [goal]);
@@ -88,7 +88,7 @@ export default function Home() {
             </> : <span className="text-[11px] text-muted-foreground px-1">بحث بلا نموذج ذكاء اصطناعي · نتائج مقتبسة من صفحات حقيقية</span>}
             <div className="ms-auto flex items-center gap-2">
               <span className="hidden sm:inline text-[11px] text-muted-foreground" dir="ltr">{mode === "search" ? "Enter" : "Ctrl + Enter"}</span>
-              <Button onClick={submit} disabled={busy} className="rounded-xl h-10 px-4" data-testid="btn-start">
+              <Button onClick={submit} disabled={busy} className="rounded-xl h-10 px-4" data-testid={mode === "search" ? "btn-quick-search" : "btn-start"}>
                 {busy ? <Loader2 className="animate-spin" /> : mode === "search" ? <SearchIcon /> : <ArrowUp />} {mode === "search" ? "ابحث" : "ابدأ"}
               </Button>
             </div>
