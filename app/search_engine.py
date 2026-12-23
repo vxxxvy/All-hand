@@ -69,6 +69,8 @@ PERMISSIVE = ("MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "MPL-2
 _GH = re.compile(r"github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})")
 _GH_SKIP = {"features", "topics", "about", "pricing", "orgs", "sponsors", "marketplace", "collections", "trending",
             "login", "signup", "enterprise", "settings", "site", "apps", "search", "explore", "readme", "security"}
+_GENERIC_REPO = {"browser", "core", "app", "cli", "server", "sdk", "api", "engine", "agent", "web", "docs", "client",
+                 "python", "js", "go", "main", "project", "tools", "lib", "crawler", "scraper", "search"}
 _SKIP_HOSTS = ("news.google.com", "youtube.com", "youtu.be", "facebook.com", "instagram.com", "tiktok.com", "x.com",
                "twitter.com", "pinterest.com")
 
@@ -266,6 +268,28 @@ def _domain(url: str) -> str:
     return _host(url) or url
 
 
+_PRICE_Q = re.compile(r"(سعر|اسعار|أسعار|تكلف|كم يكلف|price|cost|how much)", re.I)
+_MONEY = re.compile(r"\d[\d,.]*\s*(ريال|ر\.س|درهم|دينار|جنيه|دولار|يورو|SAR|AED|USD|EUR|\$|€)|(\$|€|SAR|USD)\s*\d", re.I)
+_FAQ = re.compile(r"^\s*(\d+[.)]\s*)?(س\s*:|q\s*:|سؤال|الأسئلة الشائعة|ابرز الاسئلة|أبرز الأسئلة)", re.I)
+
+
+def lead_passage(passages: list[dict], query: str) -> dict:
+    """The passage that opens the answer: among the best four, prefer one that states the fact asked for
+    (an amount for a price question, the numbers in the question) over a FAQ line or a general intro."""
+    nums = set(re.findall(r"\d+", query))
+    def worth(k, ps):
+        t = ps["text"]
+        v = 4 - k
+        if _PRICE_Q.search(query) and _MONEY.search(t):
+            v += 4
+        v += min(2, sum(1 for n in nums if re.search(rf"(?<!\d){n}(?!\d)", t)))
+        if _FAQ.search(t) or t.count("؟") + t.count("?") >= 2:
+            v -= 3
+        return v
+    top = passages[:4]
+    return max(top, key=lambda ps: worth(top.index(ps), ps))
+
+
 def compose(p: dict, sources: list[dict], passages: list[dict], repos: list[dict], took: float) -> str:
     ar = p["lang"] == "ar"
     L = (lambda a, e: a) if ar else (lambda a, e: e)  # noqa: E731
@@ -289,12 +313,13 @@ def compose(p: dict, sources: list[dict], passages: list[dict], repos: list[dict
         if about:
             summ.append(fit.sentence(about["text"], 240) + " " + cite(about["source"]))
     elif passages:
-        summ.append(fit.sentence(passages[0]["text"], 300) + " " + cite(passages[0]["source"]))
+        about = lead_passage(passages, p["query"])
+        summ.append(fit.sentence(about["text"], 300) + " " + cite(about["source"]))
     lines.append(L("**الخلاصة:** ", "**Summary:** ") + " ".join(summ))
     # key points
     if passages:
         lines += ["", L("## أبرز ما في المصادر", "## Key points")]
-        for ps in [x for x in passages if x is not about][:6] if repos else passages[1:7] or passages:
+        for ps in [x for x in passages if x is not about][:6] or passages:
             lines.append(f"- {fit.sentence(ps['text'], 340)} {cite(ps['source'])}")
     # comparison
     if repos:
@@ -453,6 +478,8 @@ async def _run(sid: str, query: str, emit, t0: float) -> dict:
                 if len(name) >= 4:
                     pat = re.compile(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])")
                     srcs |= {i for i, t in enumerate(norm_texts, 1) if pat.search(t)}
+                if f["name"].lower() in _GENERIC_REPO:  # "browser", "core"... say nothing alone: show owner/name
+                    f["name"] = f["repo"]
                 k = f["repo"].lower()
                 if k in merged:
                     merged[k]["sources"] = sorted(set(merged[k]["sources"]) | srcs)

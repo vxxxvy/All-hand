@@ -154,3 +154,13 @@ def test_topic_coverage_keeps_on_topic_pages_and_drops_neighbours():
     on = se.coverage(g, "أفضل أدوات زحف الويب مفتوحة المصدر", "open source web crawling and search for AI agents")
     off = se.coverage(g, "أفضل أدوات فحص الثغرات", "open source vulnerability scanning tools for 2026")
     assert on == 1.0 and off < 0.6
+
+
+def test_price_answer_opens_with_the_amount_not_a_faq_line():
+    ps = [{"text": "1. س: ما هو سعر ايفون 17 في السعودية؟ ج: يختلف السعر بحسب السعة واللون.", "source": 2, "score": 9},
+          {"text": "أرخص سعر لجوال ايفون 17 في السعودية اليوم هو 3799 ريال سعودي لإصدار 256 جيجا.", "source": 1, "score": 8}]
+    assert se.lead_passage(ps, "سعر آيفون 17 في السعودية")["source"] == 1
+    md = se.compose(se.plan("سعر آيفون 17 في السعودية"), [{"n": 1, "url": "https://a.sa/x", "title": "A", "publisher": "A",
+                    "published": "", "snippet": "", "method": ""}, {"n": 2, "url": "https://b.sa/y", "title": "B",
+                    "publisher": "B", "published": "", "snippet": "", "method": ""}], ps, [], 1.0)
+    assert md.startswith("**الخلاصة:** أرخص سعر") and "3799" in md.split("\n")[0]
