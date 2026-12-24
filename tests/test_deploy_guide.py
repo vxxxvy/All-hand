@@ -61,3 +61,36 @@ def test_build_commit_reported_and_never_unknown_when_passed(monkeypatch):
     assert main.build_info()["commit"] == "unknown"  # exactly what deploy.sh refuses after a deploy
     df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "ARG AGOS_BUILD_COMMIT" in df and "ENV AGOS_BUILD_COMMIT=${AGOS_BUILD_COMMIT}" in df
+
+
+def test_runner_deploy_script_pins_a_commit_checks_it_and_touches_only_the_runner():
+    p = ROOT / "scripts" / "deploy_runner.sh"
+    assert subprocess.run(["bash", "-n", str(p)]).returncode == 0
+    code = "\n".join(x for x in p.read_text(encoding="utf-8").splitlines() if not x.lstrip().startswith("#"))
+    assert "git -C \"$REPO\" archive --format=tar \"$commit\" runner" in code and "sha256sum -c -" in code
+    assert "REVISION" in code and "up -d --no-deps runner" in code
+    ups = re.findall(r"\bup\b[^\n]*", code)
+    assert ups and all("--no-deps runner" in u for u in ups), ups
+    for bad in ("down", "prune", "restart", "volume", "GITHUB_TOKEN", "gh auth", "ssh-keygen", "deploy key"):
+        assert bad not in code, bad
+    assert "egress none" in code and "smoke_image.py" in code and "db was recreated" in code
+    assert "AGOS_RUNNER_KEY" not in code  # the smoke runs with the container's own key, nothing in argv
+    assert "sudo sed" not in code  # .env keeps its owner (the deploy user, mode 600)
+
+
+def test_runner_deploy_guide_lists_the_options_and_the_owner_steps():
+    g = (ROOT / "docs" / "RUNNER_DEPLOY.md").read_text(encoding="utf-8")
+    for opt in ("GitHub App", "HMAC", "deploy key", "scripts/deploy_runner.sh"):
+        assert opt in g, opt
+    assert "يحتاج المالك" in g and "up -d --no-deps runner" in g
+
+
+def test_runner_contract_pin_is_the_current_contract_everywhere():
+    """The contract with PYTHONDONTWRITEBYTECODE (directive 3, item 7): every pin in this repo is the same sha."""
+    new = "fa3190e3e416e261c9a2b5bec5f7b56a40143e0a0c96825d749b4fec3cbaa20e"
+    old = "c592e86"
+    hits = [str(p.relative_to(ROOT)) for d in ("app", "docs", "deploy", "scripts", "tests") for p in (ROOT / d).rglob("*")
+            if p.is_file() and p.suffix in (".py", ".md", ".json", ".sh", ".yml") and p.name != "test_deploy_guide.py"
+            and old in p.read_text(encoding="utf-8", errors="replace")]
+    assert not hits, hits
+    assert new in (ROOT / "docs" / "PRIVATE_RUNNER.md").read_text(encoding="utf-8")
