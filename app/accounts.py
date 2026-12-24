@@ -14,7 +14,6 @@ returned by a listing, or logged. Only reveal() returns one, to the signed-in ow
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -1126,7 +1125,7 @@ async def registration_verify_effect(spec: dict) -> str:
     captured session (browser_sessions.use, which itself refuses outside its gateway builtins), then _check_identity.
     Returns the receipt (JSON: op_id, ok, why, facts; the page body never leaves this function) or an error text
     (evidence that nothing was read)."""
-    from . import browser_sessions as bs, operations, tool_contract  # noqa: PLC0415
+    from . import browser_sessions as bs, tool_contract  # noqa: PLC0415
     if tool_contract.GATEWAY.get() != VERIFY_TOOL:
         return f"{tool_contract.ERROR_MARK}: التحقق من التسجيل يُشغَّل فقط عبر سجل الأدوات وعقدها. لم يُقرأ شيء."
     op_id, actor = str(spec.get("op_id") or ""), str(spec.get("actor") or "agos")

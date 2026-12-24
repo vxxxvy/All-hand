@@ -1,6 +1,6 @@
 import * as React from "react";
 import {
-  Brain, ChevronLeft, CircleDot, Command as CmdIcon, LogOut, Moon, Plus, Search, Settings2, ShieldCheck, Globe, Sun, ListTodo, Home as HomeIcon,
+  Brain, ChevronLeft, CircleDot, Command as CmdIcon, LogOut, Moon, Plus, Search, Settings2, ShieldCheck, Globe, Sun, ListTodo, Home as HomeIcon, Wrench, Sparkles,
 } from "lucide-react";
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset,
@@ -23,6 +23,7 @@ import Owner from "@/pages/Owner";
 import SettingsPage from "@/pages/Settings";
 import Ops from "@/pages/Ops";
 import SearchPage from "@/pages/Search";
+import ToolsPage from "@/pages/Tools";
 
 export type RunRow = { id: string; goal: string; status: string; created_at: number; finished_at?: number; tasks_total?: number; tasks_done?: number; awaiting?: string | null };
 export const AppCtx = React.createContext<{ runs: RunRow[]; reloadRuns: () => void; health: any; auth: AuthState; go: (h: string) => void }>(null as any);
@@ -67,12 +68,13 @@ function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void
   let page: React.ReactNode;
   if (view === "run" && arg) page = <RunView key={arg} id={arg} />;
   else if (view === "search") page = <SearchPage />;
+  else if (view === "tools") page = <ToolsPage />;
   else if (view === "memory") page = <MemoryPage />;
   else if (view === "ops") page = <Ops id={arg} />;
   else if (view === "owner") page = <Owner tab={arg || "overview"} />;
   else if (view === "settings") page = <SettingsPage onSignedOut={onSignedOut} />;
   else page = <Home />;
-  const title = view === "search" ? "بحث AGOS" : view === "run" ? "مهمة" : view === "memory" ? "ذاكرة المنسق" : view === "ops" ? "عمليات AGOS" : view === "owner" ? "لوحة المالك" : view === "settings" ? "الإعدادات" : "مهمة جديدة";
+  const title = view === "tools" ? "الأدوات" : view === "search" ? "بحث AGOS" : view === "run" ? "مهمة" : view === "memory" ? "ذاكرة المنسق" : view === "ops" ? "عمليات AGOS" : view === "owner" ? "لوحة المالك" : view === "settings" ? "الإعدادات" : "مهمة جديدة";
   return (
     <AppCtx.Provider value={ctx}>
       <SidebarProvider>
@@ -81,7 +83,8 @@ function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void
           <SidebarInset className="min-w-0 bg-background">
             <header className="app-header sticky top-0 z-20 flex h-14 items-center gap-2 border-b bg-background/80 backdrop-blur px-3 sm:px-5">
               <SidebarTrigger data-testid="btn-sidebar" aria-label="القائمة" />
-              <h1 className="text-sm font-semibold truncate">{title}</h1>
+              <WorldSwitch view={view} go={go} />
+              <h1 className="text-sm font-semibold truncate hidden sm:block">{title}</h1>
               <div className="ms-auto flex items-center gap-1.5">
                 <ModelChip health={healthQ.data} />
                 <Button variant="ghost" size="icon" onClick={() => setPalette(true)} aria-label="بحث وأوامر" data-testid="btn-palette"><Search /></Button>
@@ -95,6 +98,19 @@ function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void
         <Palette open={palette} setOpen={setPalette} />
       </SidebarProvider>
     </AppCtx.Provider>
+  );
+}
+
+/* the two worlds of one app: "agos AI" (the orchestrator and its agent team) and "الأدوات" (the same tools,
+   called directly, no model). One backend, one tool gate; a click switches between them. */
+export const TOOLS_VIEWS = new Set(["tools", "search"]);
+function WorldSwitch({ view, go }: { view?: string; go: (h: string) => void }) {
+  const tools = TOOLS_VIEWS.has(view || "");
+  return (
+    <div className="inline-flex rounded-full border bg-card p-0.5 text-[12px] shrink-0" role="tablist" aria-label="العالم" data-testid="world-switch">
+      <button role="tab" aria-selected={!tools} onClick={() => go("")} className={cn("inline-flex items-center gap-1 rounded-full px-2.5 h-7 transition [&_svg]:size-3.5", !tools ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")} data-testid="world-ai"><Sparkles />agos AI</button>
+      <button role="tab" aria-selected={tools} onClick={() => go("tools")} className={cn("inline-flex items-center gap-1 rounded-full px-2.5 h-7 transition [&_svg]:size-3.5", tools ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")} data-testid="world-tools"><Wrench />الأدوات</button>
+    </div>
   );
 }
 
@@ -144,6 +160,7 @@ function AppSidebar({ view, arg, openPalette, onSignedOut }: { view?: string; ar
           <SidebarGroupContent>
             <SidebarMenu>
               <NavItem icon={<HomeIcon />} label="الرئيسية" on={!view} onClick={() => nav("")} />
+              <NavItem icon={<Wrench />} label="الأدوات" on={view === "tools"} onClick={() => nav("tools")} />
               <NavItem icon={<Search />} label="بحث AGOS" on={view === "search"} onClick={() => nav("search")} />
               <NavItem icon={<Globe />} label="عمليات AGOS" on={view === "ops"} onClick={() => nav("ops")} />
               <NavItem icon={<Brain />} label="ذاكرة المنسق" on={view === "memory"} onClick={() => nav("memory")} />
@@ -209,10 +226,10 @@ function MobileBar({ view, go }: { view?: string; go: (h: string) => void }) {
   const { setOpenMobile } = useSidebar();
   const items: [string, string, React.ReactNode, () => void][] = [
     ["", "جديد", <Plus key="p" />, () => go("")],
+    ["tools", "الأدوات", <Wrench key="w" />, () => go("tools")],
     ["search", "بحث", <Search key="s" />, () => go("search")],
     ["tasks", "المهام", <ListTodo key="t" />, () => setOpenMobile(true)],
     ["ops", "العمليات", <Globe key="g" />, () => go("ops")],
-    ["memory", "الذاكرة", <Brain key="m" />, () => go("memory")],
     ["owner", "المالك", <ShieldCheck key="o" />, () => go("owner")],
   ];
   return (
@@ -237,6 +254,7 @@ function Palette({ open, setOpen }: { open: boolean; setOpen: (o: boolean) => vo
           <CommandEmpty>لا نتائج.</CommandEmpty>
           <CommandGroup heading="أوامر">
             <CommandItem onSelect={() => run(() => go(""))}><Plus /> مهمة جديدة</CommandItem>
+            <CommandItem onSelect={() => run(() => go("tools"))}><Wrench /> الأدوات</CommandItem>
             <CommandItem onSelect={() => run(() => go("memory"))}><Brain /> ذاكرة المنسق</CommandItem>
             <CommandItem onSelect={() => run(() => go("owner/requests"))}><ShieldCheck /> طلبات AGOS</CommandItem>
             <CommandItem onSelect={() => run(() => go("owner/telegram"))}><CmdIcon /> Telegram</CommandItem>

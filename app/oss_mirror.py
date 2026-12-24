@@ -1253,13 +1253,6 @@ def _lfs_object_path(target: Path, oid: str) -> Path | None:
     return None
 
 
-def _lfs_object_ok(target: Path, oid: str) -> bool:
-    p = _lfs_object_path(target, oid)
-    if not p:
-        return False
-    return p.stat().st_size > 0
-
-
 # ------------------------------------------------------------------ CLI
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m app.oss_mirror",

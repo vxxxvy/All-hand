@@ -62,6 +62,7 @@ export default function SettingsPage({ onSignedOut }: { onSignedOut: () => void 
         <div className="space-y-4">
           <Field label="أقصى عدد للوكلاء (فارغ = تلقائي)"><Input inputMode="numeric" className="w-32" value={s.maxAgents} onChange={(e) => set({ maxAgents: e.target.value.replace(/\D/g, "") })} data-testid="max-agents" /></Field>
           <Row title="الذاكرة بين المهام" text="يتذكر AGOS ما تخبره به ونتائج مهامك."><Switch checked={s.memOn} onCheckedChange={(v) => set({ memOn: v })} data-testid="mem-toggle" /></Row>
+          <Row title="توجيه الطلبات" text="تلقائي: المنسق يختار بين الأدوات وفريق الوكلاء. أو ثبّت اختيارك."><div className="inline-flex rounded-lg border p-0.5 text-xs" data-testid="routing-setting">{([["auto", "تلقائي"], ["ai", "الوكلاء دائمًا"], ["tools", "الأدوات دائمًا"]] as const).map(([k, l]) => <button key={k} onClick={() => set({ routing: k })} className={`rounded-md px-2.5 h-7 ${s.routing === k ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`} data-testid={`routing-${k}`}>{l}</button>)}</div></Row>
           <Row title="اعرض الخطة عليّ قبل التنفيذ" text="لا يعمل أي وكيل قبل أن تعتمد الخطة."><Switch checked={s.approvePlan} onCheckedChange={(v) => set({ approvePlan: v })} data-testid="plan-toggle" /></Row>
           <Field label="رمز تشغيل الشيفرة (اختياري)"><Input type="password" dir="ltr" value={s.execToken} onChange={(e) => set({ execToken: e.target.value })} autoComplete="off" /></Field>
         </div>
