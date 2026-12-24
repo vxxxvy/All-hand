@@ -8,6 +8,14 @@
 # rest or any other dependency. Never prints or passes a secret: the admin check runs inside the app container.
 set -euo pipefail
 
+# bash reads a script while running it, and `git pull` below rewrites this very file: run from a private copy.
+if [ -z "${AGOS_DEPLOY_COPY:-}" ]; then
+  copy="$(mktemp -t agos-deploy-XXXXXX.sh)"
+  cp "$0" "$copy"
+  AGOS_DEPLOY_COPY="$copy" exec bash "$copy" "$@"
+fi
+trap 'rm -f "$AGOS_DEPLOY_COPY"' EXIT
+
 DIR="${AGOS_DIR:-/opt/agos-project}"
 cd "$DIR"
 P=(sudo docker compose -p agos)

@@ -34,11 +34,12 @@ def tdir(tmp_path, monkeypatch):
     d = tmp_path / "tools"
     monkeypatch.setenv("AGOS_TOOLS_DIR", str(d))
     monkeypatch.setenv("AGOS_VAULT_PATH", str(tmp_path / "vault" / "vault.json"))
-    monkeypatch.delenv("AGOS_BYOK_KEK", raising=False)
-    monkeypatch.delenv("AGOS_KEY_AUTHORITY", raising=False)
-    monkeypatch.delenv("AGOS_ENV", raising=False)
-    monkeypatch.delenv(receipts.TEST_KEY_ENV, raising=False)
-    monkeypatch.delenv(tool_contract.EPHEMERAL_ENV, raising=False)
+    # bootstrap.ensure() installs a development KEK into os.environ (key_authority.install_dev_kek). setenv first so
+    # monkeypatch records each variable and restores the original state (delenv of an absent variable records
+    # nothing, and the generated key would leak into every later test).
+    for name in ("AGOS_BYOK_KEK", "AGOS_KEY_AUTHORITY", "AGOS_ENV", receipts.TEST_KEY_ENV, tool_contract.EPHEMERAL_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     receipts._MAC_OK.clear()
     tool_loader._CACHE.clear()
     yield d

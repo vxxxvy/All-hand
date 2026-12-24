@@ -94,3 +94,8 @@ def test_runner_contract_pin_is_the_current_contract_everywhere():
             and old in p.read_text(encoding="utf-8", errors="replace")]
     assert not hits, hits
     assert new in (ROOT / "docs" / "PRIVATE_RUNNER.md").read_text(encoding="utf-8")
+
+
+def test_deploy_script_runs_from_a_copy_because_git_pull_rewrites_it():
+    s = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+    assert s.index("AGOS_DEPLOY_COPY") < s.index("pull --ff-only") and 'exec bash "$copy"' in s
