@@ -66,6 +66,7 @@ class Run:
     deliverable: str = ""  # the delivered file's content (stored, so it can be served after a restart)
     delta: dict | None = None  # assumption follow-up: {"from", "change", "old", "affected", "reused", "sections_changed"}
     source: str = "web"  # where the run was started: web | telegram | auto_resume
+    route: dict | None = None  # the smart router's decision (app/router.py): ai | hybrid, why, and the tool plan
     auto_resumes: int = 0  # how many times in a row the server resumed this work by itself (capped, app/resumer.py)
     _base: dict | None = field(default=None, repr=False)  # the previous run's data a delta follow-up builds on (not stored twice)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -132,6 +133,7 @@ class Run:
     def summary(self) -> dict:
         return {"id": self.id, "goal": self.goal, "status": self.status, "created_at": self.created_at,
                 "finished_at": self.finished_at, "agents_spawned": self.agents_spawned,
+                "route": (self.route or {}).get("route"),
                 "thread_id": self.thread_id, "follow_up_of": self.follow_up_of, "awaiting": self.awaiting,
                 "tasks_total": len(self.tasks),
                 "tasks_done": sum(1 for t in self.tasks.values() if t["status"] == "done"),
@@ -144,7 +146,7 @@ class Run:
                 "research": self.research, "prior_check": self.prior_check, "research_state": self.research_state,
                 "research_gate": self.research_gate, "pause": self.pause, "checkpoint": self.checkpoint,
                 "reviews": self.reviews, "report": self.report, "files": self.files, "deliverable": self.deliverable,
-                "delta": self.delta, "source": self.source, "auto_resumes": self.auto_resumes,
+                "delta": self.delta, "source": self.source, "auto_resumes": self.auto_resumes, "route_decision": self.route,
                 "chain": self.chain, "transitions": self.transitions,
                 "receipts": self._ledger.export() if self._ledger is not None else self.receipts,
                 "events": self.events}
@@ -326,6 +328,39 @@ def ground_meta(goal: str, tasks: list[dict]) -> list[dict]:
                               "كل معلومة من مصدر قرأته مع رابطه. لا تخترع أهدافًا أو تواريخ أو أمثلة لم ترد في المصادر."),
              "acceptance": "يجيب عن الطلب من المصادر المقروءة مع رابط لكل معلومة، بلا معلومات مخترعة",
              "depends_on": [], "decompose": False}]
+
+
+def research_first(goal: str, tasks: list[dict]) -> tuple[list[dict], bool]:
+    """Hybrid route (app/router.py): live data is gathered with the real tools before anything is reasoned over.
+    Code holds the rule, not the planner: at least one researcher task, and every other top-level task depends on
+    the researcher tasks, so analysis, planning and writing start from evidence the tools actually read.
+    -> (tasks, changed)."""
+    if not tasks:
+        return tasks, False
+    changed = False
+    res = [t for t in tasks if t.get("role") == "researcher"]
+    if not res:
+        g = " ".join((goal or "").split())
+        ids = {str(t.get("id")) for t in tasks}
+        rid = next(f"r{i}" for i in range(1, 99) if f"r{i}" not in ids)
+        res = [{"id": rid, "title": ("اجمع البيانات الحية اللازمة للطلب: " + g)[:120], "role": "researcher",
+                "instructions": (f"الطلب: {g[:1500]}\nاجمع بالأدوات (بحث، قراءة صفحات) البيانات والحقائق الحالية التي "
+                                 "يحتاجها باقي الفريق لهذا الطلب، واقرأ المصادر فعلًا. سلّم الحقائق مع رابط لكل منها، "
+                                 "وقل صراحة ما لم تجده. لا تحلل ولا تكتب الناتج النهائي: هذا عمل زملائك."),
+                "acceptance": "حقائق حالية من مصادر مقروءة فعلًا مع رابط لكل حقيقة، وما لم يوجد مذكور صراحة",
+                "depends_on": [], "decompose": False}]
+        tasks = res + tasks
+        changed = True
+    rids = [str(t["id"]) for t in res]
+    for t in tasks:
+        if t.get("role") == "researcher":
+            continue
+        deps = list(t.get("depends_on") or [])
+        missing = [d for d in rids if d not in deps]
+        if missing:
+            t["depends_on"] = deps + missing
+            changed = True
+    return tasks, changed
 
 
 def simple_allowed(goal: str, tasks: list[dict], claimed: bool) -> bool:
@@ -1193,6 +1228,12 @@ class Orchestrator:
             if dropped:
                 await r.emit("plan_adjusted", {"dropped": dropped, "reason": "مهمة تجميع: النظام يبني التقرير النهائي "
                                                                           "من أقسام المهام بنفسه دون وكيل"})
+            if (r.route or {}).get("route") == "hybrid":
+                tasks, changed = research_first(goal, tasks)
+                if changed:
+                    p = {**p, "simple": False}
+                    await r.emit("plan_adjusted", {"dropped": [], "reason": "مسار مختلط: الأدوات تجمع البيانات أولًا، "
+                                                                            "ثم يبني عليها باقي الوكلاء"})
         for t in tasks:
             t["id"] = prefix + t["id"]
             t["depends_on"] = [prefix + d for d in t["depends_on"]]
