@@ -24,10 +24,13 @@ Sources, each with its own name prefix so nothing can shadow a builtin or anothe
 - oss:<project>.<tool>   <tools dir>/oss/<project>/agos_tools.json: {"tools": [{"name", "description", "schema",
                  "entry": "module:function", "side_effect"}]}. Runs only on the private runner, which mounts the oss
                  directory read-only and calls only declared entries.
-- pip:<dist>.<tool>   Python packages installed in the image that declare the entry point group `agos.tools`. The
-                 object is a dict {"name", "description", "schema", "run": callable, "side_effect"} or a callable with
-                 an `agos_tool` dict. They run in-process (they are part of the image). Auto only if the
-                 distribution is pinned in requirements.txt (reviewed); otherwise approval.
+- pip:<dist>.<tool>   Python packages that declare the entry point group `agos.tools`, installed in the PRIVATE
+                 RUNNER image (github.com/vxxxvy/All-hand-private runner/pip_tools: hash-pinned requirements, read-only
+                 /runner/pip). The object is a dict {"name", "description", "schema", "run": callable, "side_effect"}
+                 or a callable with an `agos_tool` dict. agos never imports them: discovery asks the runner
+                 (kind pip_list), every call is a signed pip_tool job run in a child process with no network and no
+                 secrets, pinned to the sha256 of the distribution's RECORD (record_sha). Without a configured
+                 runner there are no pip tools; an unreachable runner leaves the known pip entries as they were.
 - MCP servers in mcp_servers.json: their tools (app/mcp_client.py, refreshed by the owner) are admitted by discovery
   into the runtime admission list (tool_discovery.json) like the others; their tier follows their side-effect class (mcp_client.classify, which
   never lowers a class from the server's own hints).
@@ -48,7 +51,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -77,7 +79,6 @@ TIMEOUT_S = 60
 AUTO_SIDES = ("read", "compute")
 _LOCK = threading.Lock()
 _CACHE: dict = {}
-_PIP: dict = {}  # name -> callable, filled by discover()
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -279,48 +280,35 @@ def _oss_specs(project: str) -> list[reg.ToolSpec]:
 
 
 # ------------------------------------------------------------------ pip entry points
-def _pinned() -> set[str]:
-    out = set()
-    try:
-        with open(os.path.join(REPO, "requirements.txt"), encoding="utf-8") as f:
-            for line in f:
-                m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*==", line)
-                if m:
-                    out.add(m.group(1).lower().replace("_", "-"))
-    except OSError:
-        pass
-    return out
-
-
 def _pip_specs(errors: list) -> list[reg.ToolSpec]:
-    from importlib import metadata  # noqa: PLC0415
-    try:
-        eps = metadata.entry_points(group=EP_GROUP)
-    except Exception:  # noqa: BLE001
+    """The pip tools the private runner lists (kind pip_list). Nothing is imported here."""
+    from . import private_runner  # noqa: PLC0415
+    if not private_runner.configured():
         return []
-    pinned, out = _pinned(), []
-    for ep in eps:
-        dist = (getattr(ep, "dist", None) and ep.dist.metadata["Name"]) or ep.module.split(".")[0]
-        dist_n = re.sub(r"[^a-z0-9_]", "_", str(dist).lower())
+    try:
+        listed_ = private_runner.list_pip(timeout_s=TIMEOUT_S)
+    except private_runner.RunnerError as e:
+        errors.append({"source": "pip", "where": "runner", "error": f"runner unreachable or refused: {e}"[:300],
+                       "keep": "pip:"})
+        return []
+    for e in listed_["errors"]:
+        errors.append({"source": "pip", "where": str(e.get("entry") or e.get("dist")), "error": str(e.get("error"))[:300]})
+    out = []
+    for t in listed_["tools"]:
         try:
-            obj = ep.load()
-            decl = obj if isinstance(obj, dict) else dict(getattr(obj, "agos_tool", None) or {})
-            fn = decl.get("run") if isinstance(obj, dict) else obj
-            if not callable(fn):
-                raise LoaderError("no callable run")
-            name, desc, schema = _check_decl({k: v for k, v in decl.items() if k != "run"}, where=f"pip:{dist_n}")
+            dist, entry, rsha = str(t["dist"]), str(t["entry"]), str(t["record_sha"])
+            if not (ENTRY_RE.fullmatch(entry) and re.fullmatch(r"[0-9a-f]{64}", rsha)):
+                raise LoaderError("bad entry or record_sha from the runner")
+            dist_n = re.sub(r"[^a-z0-9_]", "_", dist.lower())
+            decl = dict(t.get("decl") or {})
+            name, desc, schema = _check_decl(decl, where=f"pip:{dist_n}")
             side = str(decl.get("side_effect", "compute"))
             if side not in reg.SIDE_EFFECTS:
                 raise LoaderError("bad side_effect")
-            tier = _tier_for(side) if str(dist).lower().replace("_", "-") in pinned else "approval"
-            src = inspect.getsource(fn) if inspect.isfunction(fn) else repr(fn)
-            spec = reg.ToolSpec(f"pip:{dist_n}.{name}", desc, schema, "pip", tier, side, _roles(decl),
-                                server=dist_n, remote_name=f"{ep.module}:{ep.attr}" if ep.attr else ep.value,
-                                endpoint="sha256:" + sha256_bytes(src.encode()))
-            _PIP[spec.name] = fn
-            out.append(spec)
-        except Exception as e:  # noqa: BLE001  one broken package never stops discovery
-            errors.append({"source": "pip", "where": ep.value, "error": str(e)[:300]})
+            out.append(reg.ToolSpec(f"pip:{dist_n}.{name}", desc, schema, "pip", _tier_for(side), side, _roles(decl),
+                                    server=dist, remote_name=entry, endpoint="sha256:" + rsha))
+        except (LoaderError, KeyError, TypeError) as e:
+            errors.append({"source": "pip", "where": str(t.get("entry")), "error": str(e)[:300]})
     return out
 
 
@@ -369,7 +357,7 @@ def discover(accept: list[str] | None = None, actor: str = "system") -> dict:
     accept = {str(a) for a in (accept or [])}
     found, errors = scan()
     report = {"at": int(time.time()), "found": len(found), "added": [], "changed": [], "accepted": [], "missing": [],
-              "unchanged": 0, "errors": errors}
+              "unchanged": 0, "errors": [{k: v for k, v in e.items() if k != "keep"} for e in errors]}
     with _LOCK:
         m = dict(load_manifest())
         m.pop("error", None)
@@ -394,7 +382,10 @@ def discover(accept: list[str] | None = None, actor: str = "system") -> dict:
             else:
                 cur.update(status="changed", pending=doc, seen_at=report["at"])
                 report["changed"].append(spec.name)
+        keep = tuple(e["keep"] for e in errors if e.get("keep"))  # a source that could not be read this time
         for name, cur in tools.items():
+            if name not in live and keep and name.startswith(keep):
+                continue
             if name not in live and cur.get("status") != "missing":
                 cur["status"] = "missing"
                 report["missing"].append(name)
@@ -545,18 +536,23 @@ async def _run_oss(spec: reg.ToolSpec, args: dict) -> str:
 
 
 async def _run_pip(spec: reg.ToolSpec, args: dict) -> str:
-    fn = _PIP.get(spec.name)
-    if fn is None:
-        return f"خطأ: الأداة {spec.name} لم تُحمَّل في هذه العملية (أعد الاكتشاف)؛ لم يُنفَّذ شيء."
-    src = inspect.getsource(fn) if inspect.isfunction(fn) else repr(fn)
-    if "sha256:" + sha256_bytes(src.encode()) != spec.endpoint:
-        return _changed(spec, sha256_bytes(src.encode()))
+    """A pip tool runs only on the private runner, pinned to the RECORD hash seen at discovery."""
+    from . import private_runner  # noqa: PLC0415
+    if not private_runner.configured():
+        return (f"خطأ: الأداة {spec.name} حزمة pip وتعمل فقط على المشغّل الخاص (AGOS_RUNNER_URL)، وهو غير مضبوط "
+                "هنا؛ لا تُشغَّل حزم pip داخل عملية التطبيق أبدًا. لم يُنفَّذ شيء.")
     try:
-        r = fn(args)
-        if inspect.isawaitable(r):
-            r = await asyncio.wait_for(r, TIMEOUT_S)
-    except Exception as e:  # noqa: BLE001
-        return f"خطأ: فشلت الأداة {spec.name}: {type(e).__name__}: {str(e)[:300]}"
+        out = await private_runner.run_pip(spec.server, spec.remote_name, args,
+                                           record_sha=spec.endpoint.removeprefix("sha256:"), timeout_s=TIMEOUT_S)
+    except private_runner.RunnerError as e:
+        if e.status == 409:
+            return _changed(spec, str(e.doc.get("record_sha") or "")) + f" ({e.doc.get('differs') or 'RECORD'})"
+        if e.status == 404:
+            return f"خطأ: الأداة {spec.name} لم تعد مثبتة على المشغّل الخاص؛ لم يُنفَّذ شيء."
+        return f"خطأ: المشغّل الخاص رفض أو فشل في تشغيل {spec.name}: {e}"
+    if not out.get("ok"):
+        return f"خطأ: فشلت الأداة {spec.name} على المشغّل الخاص: {str(out.get('error') or out.get('stderr'))[-400:]}"
+    r = out.get("result")
     return r if isinstance(r, str) else json.dumps(r, ensure_ascii=False, default=str)[:20_000]
 
 
