@@ -40,6 +40,8 @@ from . import jellykit  # noqa: E402  (pure-compute tools, object input)
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
 GEN_PREFIX = "gen:"
+DISCOVERED_SOURCES = ("local", "oss", "pip")
+DISCOVERED_PREFIXES = ("local:", "oss:", "pip:")
 # Risk level shown with every tool (derived, never lower than the side effect implies)
 RISK = {"read": "low", "compute": "low", "write_external": "high", "money": "critical", "message": "high"}
 RISK_OVERRIDE = {"run_shell": "medium", "run_python": "medium", "read_with_session": "high",
@@ -80,10 +82,16 @@ class ToolSpec:
         return self.source == "generated"
 
     @property
+    def is_discovered(self) -> bool:
+        """Found on the owner's disk by app/tool_loader.py: local:<name>, oss:<project>.<tool>, pip:<dist>.<tool>."""
+        return self.source in DISCOVERED_SOURCES
+
+    @property
     def is_external(self) -> bool:
-        """Not a builtin: an MCP tool or a promoted generated tool (app/toolsmith.py). Approval unless the owner
-        explicitly sets auto; roles come from the spec, not from agents.ROLES."""
-        return self.is_mcp or self.is_generated
+        """Not a builtin: an MCP tool, a promoted generated tool (app/toolsmith.py) or a discovered tool
+        (app/tool_loader.py). Approval unless an explicit decision sets auto (the owner's, or discovery's default
+        tier for read/compute, bound to the spec); roles come from the spec, not from agents.ROLES."""
+        return self.is_mcp or self.is_generated or self.is_discovered
 
 
 # ------------------------------------------------------------------ builtins
@@ -684,8 +692,8 @@ def all_tools() -> dict[str, ToolSpec]:
 
 def _live_tools() -> dict[str, ToolSpec]:
     out = admitted(builtins())
-    from . import mcp_client, toolsmith
-    for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools()]:
+    from . import mcp_client, tool_loader, toolsmith
+    for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools(), *tool_loader.registered_tools()]:
         try:
             _check_new(out, spec)
         except ToolPolicyError:
@@ -741,7 +749,20 @@ def _source_fits(name: str, source: str) -> bool:
 
 
 def listed(spec: ToolSpec) -> dict | None:
-    """None when the manifest lists this exact spec; otherwise why not (`unlisted` / `spec_changed` / `manifest`)."""
+    """None when the manifest lists this exact spec; otherwise why not (`unlisted` / `spec_changed` / `manifest`).
+    Discovered tools are admitted by the runtime admission list (tool_discovery.json) of the tools directory (app/tool_loader.py), pinned to
+    their spec_sha; an MCP tool the repository manifest does not list may be admitted there too, once discovery has
+    seen it. Builtins only ever by the repository manifest."""
+    from . import tool_loader
+    if spec.is_discovered:
+        return tool_loader.listed(spec)
+    why = _listed_repo(spec)
+    if why is not None and spec.is_mcp and tool_loader.listed(spec) is None:
+        return None
+    return why
+
+
+def _listed_repo(spec: ToolSpec) -> dict | None:
     m = manifest()
     now = spec_sha(spec)
     if m.get("error"):
@@ -788,6 +809,10 @@ def _check_new(existing: dict, spec: ToolSpec) -> None:
         raise ToolPolicyError("mcp_name_must_be_prefixed")
     if spec.is_generated and not spec.name.startswith(GEN_PREFIX):
         raise ToolPolicyError("generated_name_must_be_prefixed")
+    if spec.is_discovered and not spec.name.startswith(spec.source + ":"):
+        raise ToolPolicyError("discovered_name_must_be_prefixed")
+    if spec.name.startswith(DISCOVERED_PREFIXES) and not spec.is_discovered:
+        raise ToolPolicyError("reserved_prefix")
     if spec.name in existing:
         raise ToolPolicyError("name_taken")
     if spec.tier not in TIERS or spec.side_effect not in SIDE_EFFECTS:
@@ -804,7 +829,7 @@ def register(registry: dict, spec: ToolSpec) -> dict:
 def get(name: str) -> ToolSpec | None:
     if not isinstance(name, str):
         return None
-    if name.startswith((MCP_PREFIX, GEN_PREFIX)):
+    if name.startswith((MCP_PREFIX, GEN_PREFIX, *DISCOVERED_PREFIXES)):
         return all_tools().get(name)
     spec = builtins().get(name)
     if spec is None or not admit(spec):
@@ -979,6 +1004,12 @@ def help_line(name: str) -> str:
     spec = get(name)
     if not spec:
         return f"- {name}"
+    if spec.is_discovered:
+        eff = effective(spec)
+        props = ", ".join(list((spec.schema.get("properties") or {}).keys())[:12])
+        note = " (تحتاج موافقة المالك: يُسجَّل طلب ولا تُنفَّذ فورًا)" if eff.tier == "approval" else ""
+        return (f"- {name}: [أداة مكتشفة ({spec.source})] {_one_line(spec.description)[:300]}{note}. "
+                f"المدخل: كائن JSON بالحقول: {props or '(لا شيء)'}")
     if not spec.is_mcp:
         return f"- {name}: {spec.description}"
     eff = effective(spec)
@@ -1080,6 +1111,11 @@ async def execute(spec: ToolSpec, args) -> str:
         audit("refused_direct_execute", spec.name, "agent", "", None)
         return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{spec.name}' خارج سجل الأدوات وعقدها مرفوض؛ "
                 "لم يُنفَّذ شيء.")
+    if spec.is_discovered:
+        from . import tool_loader
+        out = await tool_loader.execute(spec, _as_args(spec, args))
+        audit("discovered_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", _as_args(spec, args))
+        return out
     if spec.is_generated:
         from . import toolsmith
         out = await toolsmith.execute(spec, _as_args(spec, args))

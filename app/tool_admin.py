@@ -9,6 +9,13 @@ POST   /api/admin/mcp/servers                add {"name", "transport": "http"|"s
                                              "headers"? (stored in the vault), "roles"?} and list its tools
 POST   /api/admin/mcp/servers/{name}/refresh list its tools again
 DELETE /api/admin/mcp/servers/{name}         remove it, its vault secrets and its tools' overrides
+POST   /api/tools/discover                   scan the tools directory (local/, oss/, pip entry points, MCP) and
+                                             register what is new; {"accept": [names]} accepts changed specs
+GET    /api/admin/tools/discovered           the runtime admission list (tool_discovery.json): every discovered tool and its status
+POST   /api/admin/tools/import               {"kind": "git", "url", "project"?, "ref"?} copies an open-source project
+                                             into <tools dir>/oss/<project>/; {"kind": "mcp", ...ServerIn} adds a server
+GET    /api/admin/runner                     the private runner's configuration (never the key)
+POST   /api/admin/runner/ping                a signed round trip to the private runner
 
 All routes need the owner code (app/admin.py require_admin).
 """
@@ -17,7 +24,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import mcp_client, tool_contract, tool_registry
+from . import mcp_client, private_runner, tool_contract, tool_loader, tool_registry
 from .admin import require_admin
 
 router = APIRouter()
@@ -140,3 +147,69 @@ async def mcp_remove(name: str, request: Request, x_admin_code: str | None = Hea
     if not ok:
         raise HTTPException(404, mcp_client.err_text("not_found"))
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ discovery, import, private runner
+class DiscoverIn(BaseModel):
+    accept: list[str] | None = Field(None, max_length=200)
+
+
+class ImportIn(BaseModel):
+    kind: str = Field(max_length=10)
+    url: str | None = Field(None, max_length=500)
+    project: str | None = Field(None, max_length=64)
+    ref: str | None = Field(None, max_length=100)
+    server: ServerIn | None = None
+
+
+def _discover(accept, actor: str) -> dict:
+    try:
+        return tool_loader.discover(accept, actor)
+    except tool_loader.LoaderError as e:
+        raise HTTPException(503, f"مجلد الأدوات غير قابل للكتابة: {e}") from e
+
+
+@router.post("/api/tools/discover")
+async def tools_discover(request: Request, body: DiscoverIn | None = None, x_admin_code: str | None = Header(None)):
+    actor = require_admin(request, x_admin_code)
+    return {"report": _discover((body.accept if body else None) or [], actor), "tools": tool_loader.listing()}
+
+
+@router.get("/api/admin/tools/discovered")
+async def tools_discovered(request: Request, x_admin_code: str | None = Header(None)):
+    require_admin(request, x_admin_code)
+    return {"tools_dir": tool_loader.tools_dir(), "writable": tool_registry.writable(), "tools": tool_loader.listing()}
+
+
+@router.post("/api/admin/tools/import")
+async def tools_import(body: ImportIn, request: Request, x_admin_code: str | None = Header(None)):
+    actor = require_admin(request, x_admin_code)
+    if body.kind == "git":
+        import asyncio  # noqa: PLC0415
+        try:
+            out = await asyncio.to_thread(tool_loader.import_git, body.url or "", body.project or "", body.ref or "")
+        except tool_loader.LoaderError as e:
+            raise HTTPException(400, f"تعذر الاستيراد: {e}") from e
+        return {"imported": out, "report": _discover([], actor)}
+    if body.kind == "mcp" and body.server:
+        try:
+            srv = await mcp_client.add_server(body.server.model_dump(exclude_none=True), actor)
+        except mcp_client.McpError as e:
+            raise _mcp_http(e) from e
+        return {"server": srv, "report": _discover([], actor)}
+    raise HTTPException(400, "kind يجب أن يكون git أو mcp")
+
+
+@router.get("/api/admin/runner")
+async def runner_status(request: Request, x_admin_code: str | None = Header(None)):
+    require_admin(request, x_admin_code)
+    return private_runner.status()
+
+
+@router.post("/api/admin/runner/ping")
+async def runner_ping(request: Request, x_admin_code: str | None = Header(None)):
+    require_admin(request, x_admin_code)
+    try:
+        return await private_runner.ping()
+    except private_runner.RunnerError as e:
+        raise HTTPException(502, f"المشغّل الخاص: {e}") from e

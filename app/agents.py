@@ -172,12 +172,17 @@ def _tool_help(tools: tuple[str, ...]) -> str:
     return "\n".join(f"- {t}: {TOOLS[t]['desc']}" if t in TOOLS else tool_registry.help_line(t) for t in tools)
 
 
-def role_tools(role: Role, can_exec: bool) -> tuple[str, ...]:
-    """The role's tools as the tool registry allows them now (owner tiers/roles, registered MCP tools)."""
-    from . import telegram, tool_registry
+def role_tools(role: Role, can_exec: bool, task: str = "") -> tuple[str, ...]:
+    """The role's tools as the tool registry allows them now (owner tiers/roles, registered MCP tools), plus the
+    discovered tools that fit this task (app/tool_select.py: auto read/compute tools only)."""
+    from . import telegram, tool_registry, tool_select
     owner_reachable = telegram.enabled() and bool(telegram.link())  # no channel: the tool is not offered at all
     base = tuple(t for t in role.tools if exec_allowed(t, can_exec) and (t != "ask_owner" or owner_reachable))
-    return tool_registry.tools_for_role(role.id, base)
+    out = tool_registry.tools_for_role(role.id, base)
+    if task:
+        extra = tuple(s["tool"] for s in tool_select.suggest(task) if s["tool"] not in out)
+        out = out + extra
+    return out
 
 
 def _research_rules(tools: tuple[str, ...]) -> str:
@@ -200,8 +205,8 @@ def _research_rules(tools: tuple[str, ...]) -> str:
     return rules
 
 
-def system_prompt(role: Role, can_exec: bool) -> str:
-    tools = role_tools(role, can_exec)
+def system_prompt(role: Role, can_exec: bool, task: str = "", tools: tuple[str, ...] | None = None) -> str:
+    tools = role_tools(role, can_exec, task) if tools is None else tools
     return f"""أنت وكيل متخصص ضمن فريق يديره منسق. دورك: {role.name}.
 مهمتك: {role.mission}
 
@@ -285,8 +290,9 @@ async def run_agent(llm: LLM, role: Role, task: str, context: str, emit: EmitFn,
     """Tool-using loop. Returns {"output", "confidence", "sources", "steps"}."""
     searched, nudged = False, False
     can_search = bool({"web_search", "fetch_url"} & set(role.tools))
-    allowed = set(role_tools(role, can_exec))
-    messages = [{"role": "system", "content": system_prompt(role, can_exec)},
+    picked = role_tools(role, can_exec, task)
+    allowed = set(picked)
+    messages = [{"role": "system", "content": system_prompt(role, can_exec, task, picked)},
                 {"role": "user", "content": f"المهمة:\n{task}\n\nسياق من المنسق ونتائج زملائك:\n{context or '(لا يوجد)'}"}]
     steps, read = 0, []  # read: pages fetch_url actually returned (HTTP 2xx), kept as sources whatever the model claims
 

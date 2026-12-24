@@ -375,6 +375,8 @@ function Tools() {
           </li>
         ))}
       </ul>
+      <Discovered />
+      <Runner />
       <Mcp />
       <ToolAudit />
     </div>
@@ -509,6 +511,49 @@ function Mcp() {
         <div className="space-y-1 sm:col-span-2"><Label>الأدوار المسموح لها (اختياري، مفصولة بفواصل)</Label><Input value={f.roles} onChange={set("roles")} /></div>
         <div className="sm:col-span-2"><Button disabled={!f.name.trim() || (f.transport === "http" ? !f.url.trim() : !f.cmd.trim()) || !!busy} onClick={add} data-testid="mcp-add-btn"><Plus /> أضف الخادم</Button></div>
       </div>
+    </Section>
+  );
+}
+
+const STATUS_AR: Record<string, string> = { active: "مفعّلة", changed: "تغيّرت: تنتظر قبولك", missing: "غير موجودة" };
+function Discovered() {
+  const { d, err, load } = useLoad<any>("/api/admin/tools/discovered");
+  const { busy, run } = useAct(load);
+  const [url, setUrl] = React.useState("");
+  const summary = (x: any) => `اكتُشف ${fmtN(x.report?.found || 0)}: ${fmtN(x.report?.added?.length || 0)} جديدة، ${fmtN(x.report?.changed?.length || 0)} تغيّرت، ${fmtN(x.report?.errors?.length || 0)} خطأ`;
+  return (
+    <Section title="الأدوات المكتشفة" desc={d ? `مجلد الأدوات: ${d.tools_dir}${d.writable ? "" : " (غير قابل للكتابة)"} — local/ و oss/ وحزم agos.tools وخوادم MCP.` : ""}
+      actions={<Button size="sm" variant="outline" disabled={!!busy} onClick={() => run("discover", () => api("/api/tools/discover", { method: "POST", json: {} }), summary)} data-testid="discover-btn"><RefreshCw /> اكتشف الآن</Button>}>
+      {err ? <p className="text-sm text-destructive">{err}</p> : !d ? <Skeleton className="h-10" /> : (d.tools || []).length === 0 ? <p className="text-sm text-muted-foreground">لا أدوات مكتشفة بعد.</p> : (
+        <ul className="divide-y" data-testid="discovered-list">{d.tools.map((t: any) => (
+          <li key={t.name} className="py-2 flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm"><span dir="ltr" className="font-mono">{t.name}</span> <Pill tone={t.status === "active" ? "ok" : "warn"}>{STATUS_AR[t.status] || t.status}</Pill> <span className="text-xs text-muted-foreground">{t.side_effect} · {t.tier}</span></p>
+              <p className="text-[11px] text-muted-foreground line-clamp-1" dir="auto">{t.description}</p>
+            </div>
+            {t.status === "changed" && <Button size="sm" variant="outline" disabled={!!busy} onClick={() => run(t.name, () => api("/api/tools/discover", { method: "POST", json: { accept: [t.name] } }), "قُبلت النسخة الجديدة")}><Check /> اقبل</Button>}
+          </li>))}</ul>
+      )}
+      <div className="mt-3 flex flex-wrap gap-2" data-testid="tool-import">
+        <Input value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://github.com/owner/project" className="flex-1 min-w-[240px]" />
+        <Button size="sm" disabled={!url.trim() || !!busy} onClick={async () => { const r = await run("import", () => api("/api/admin/tools/import", { method: "POST", json: { kind: "git", url: url.trim() } }), (x) => `استُورد ${x.imported?.project}${x.imported?.has_declaration ? "" : " (بلا agos_tools.json بعد)"}`); if (r) setUrl(""); }}><Plus /> استورد مشروعًا</Button>
+      </div>
+    </Section>
+  );
+}
+
+function Runner() {
+  const { d, err, load } = useLoad<any>("/api/admin/runner");
+  const { busy, run } = useAct(load);
+  return (
+    <Section title="المشغّل الخاص" desc="ينفّذ الأدوات المحلية ومشاريع المصدر المفتوح معزولة، بطلبات موقّعة.">
+      {err ? <p className="text-sm text-destructive">{err}</p> : !d ? <Skeleton className="h-10" /> : (
+        <div className="flex flex-wrap items-center gap-2 text-sm" data-testid="runner-status">
+          <Pill tone={d.configured ? "ok" : "warn"}>{d.configured ? "مضبوط" : "غير مضبوط"}</Pill>
+          {d.contract_pinned && <Pill tone="run">العقد مثبّت</Pill>}
+          <Button size="sm" variant="outline" disabled={!d.configured || !!busy} onClick={() => run("ping", () => api("/api/admin/runner/ping", { method: "POST" }), (x) => `يعمل: ${x.runner?.version || ""} خلال ${x.ms} ms`)}><PlugZap /> اختبر</Button>
+        </div>
+      )}
     </Section>
   );
 }

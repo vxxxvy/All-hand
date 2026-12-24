@@ -155,6 +155,18 @@ Classification: name/description heuristic (`pay`, `transfer`, `invoice`, `send`
 `message`; annotations only lower the class to `read` when `readOnlyHint: true` and `openWorldHint: false`; otherwise
 `write_external`. Default tier stays `approval` regardless.
 
+## Discovered tools (`app/tool_loader.py`)
+
+Tools on the owner's disk join the registry by themselves: `local:<name>` (one-file tools in `<tools dir>/local/`),
+`oss:<project>.<tool>` (imported projects in `<tools dir>/oss/`, run only on the private runner), `pip:<dist>.<tool>`
+(entry point group `agos.tools`), and MCP servers. The repository manifest still governs builtins. A discovered tool
+is admitted by the runtime admission list `tool_discovery.json` and pinned by its `spec_sha` (code hash included).
+A tool whose code changes is refused until the owner accepts it. Default tiers: `auto` for read/compute,
+`approval` otherwise; the owner's own overrides always win. Discovery runs at start-up and through
+`POST /api/tools/discover`. After each discovery, `tool_contract.snapshot()` rewrites `tool_manifest.json` with every
+tool's description, schema and source. Full guide: [`docs/TOOLS_IMPORT.md`](../TOOLS_IMPORT.md). The isolated
+executor is described in [`docs/PRIVATE_RUNNER.md`](../PRIVATE_RUNNER.md).
+
 ## Admin API (owner code, `X-Admin-Code`)
 
 ```

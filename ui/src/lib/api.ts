@@ -124,7 +124,7 @@ export function streamEvents(id: string, onMsg: (e: any) => void, onEnd: () => v
 }
 
 /* smart routing: the server decides ai | tools | hybrid for a request (app/router.py), deterministic and free */
-export type RouteDecision = { route: "ai" | "tools" | "hybrid"; reason: string; mode: string; overridden: boolean; confidence: number; tool_plan: { tool: string; args: Record<string, any>; available?: boolean }[] };
+export type RouteDecision = { route: "ai" | "tools" | "hybrid"; reason: string; mode: string; overridden: boolean; confidence: number; tool_plan: { tool: string; args: Record<string, any>; available?: boolean }[]; decided_by?: "rules" | "classifier" | "user"; classifier?: { kind: string; scores: Record<string, number>; features: Record<string, number>; us: number; rules: { route: string; confidence: number; reason: string } } };
 export function route(text: string, mode?: string) {
   return api<RouteDecision>("/api/route", { method: "POST", json: { text, mode: mode || settings().routing || "auto" } });
 }
