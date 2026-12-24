@@ -304,8 +304,9 @@ def test_two_worlds_auto_routing_and_direct_tools(page, server):
     expect(page.get_by_test_id("arg-url")).to_be_visible()
     page.get_by_test_id("input-tool-filter").fill("vat")
     page.get_by_test_id("tool-vat_calculator").click()
+    expect(page.get_by_test_id("arg-amount")).to_have_value("100")  # the form starts from the tool's own example
     page.get_by_test_id("btn-run-tool").click()
-    expect(page.get_by_test_id("tool-result")).to_be_visible()
+    expect(page.get_by_test_id("tool-output")).to_contain_text("115")
     page.get_by_test_id("world-ai").click()
     expect(page.get_by_test_id("input-goal")).to_be_visible()
     page.get_by_test_id("input-goal").fill("صمم لي خطة تسويق كاملة لمتجر قهوة في جدة")

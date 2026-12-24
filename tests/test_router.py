@@ -129,3 +129,17 @@ def test_runs_record_their_route():
     run = Run(goal="صمم خطة", llm_public={})
     run.route = router.decide(run.goal, "ai")
     assert run.summary()["route"] == "ai" and run.full()["route_decision"]["route"] == "ai"
+
+
+def test_arabic_attached_prefixes_are_recognised():
+    assert router.decide("اقرأ https://example.com وحلله ولخصه")["route"] == "hybrid"
+    assert router.decide("فاكتب لي مقالًا عن القهوة المختصة")["route"] == "ai"
+    assert router.decide("وابحث عن أسعار القهوة ثم اكتب خطة")["route"] == "hybrid"
+
+
+def test_catalog_shows_the_real_fields_of_jellykit_tools_and_they_run():
+    c, h = _client()
+    vat = next(t for t in c.get("/api/tools").json()["tools"] if t["name"] == "vat_calculator")
+    assert set(vat["schema"]["properties"]) == {"amount", "rate"}
+    r = c.post("/api/tools/vat_calculator", json={"args": {"amount": "100", "rate": "15"}}, headers=h).json()
+    assert r["ok"] and "115" in r["output"]

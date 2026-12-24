@@ -41,10 +41,12 @@ function example(desc: string): string {
 function initial(t: ToolInfo, args?: Record<string, any>): Record<string, string> {
   const props = t.schema?.properties || {};
   const out: Record<string, string> = {};
+  let ex: Record<string, any> = {};
+  try { ex = JSON.parse(example(t.description)) || {}; } catch { ex = {}; }
   for (const [k, p] of Object.entries<any>(props)) {
-    const v = args?.[k];
+    const v = args?.[k] ?? (args ? undefined : ex[k]);  // the description's own example fills an empty form
     if (p.type === "object" || p.type === "array") out[k] = v !== undefined ? JSON.stringify(v, null, 2) : example(t.description);
-    else out[k] = v !== undefined ? String(v) : "";
+    else out[k] = v !== undefined ? (typeof v === "string" ? v : JSON.stringify(v)) : "";
   }
   return out;
 }

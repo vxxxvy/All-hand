@@ -39,23 +39,25 @@ _FENCE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S | re.I)
 _CODE_LINE = re.compile(r"^\s*(?:import \w|from \w+ import|def \w+\(|print\(|for \w+ in |class \w+[:(])", re.M)
 _ARITH_ONLY = re.compile(r"^[\d\s.,+\-*/×÷%()^]+$")
 
-# words are matched on normalize()d text (alef/yaa/taa-marbuta folded, no diacritics)
+# words are matched on normalize()d text (alef/yaa/taa-marbuta folded, no diacritics); an Arabic word may carry
+# an attached conjunction, preposition or article ("وحلله", "فاكتب", "بالسوق", "للتقرير")
+_P = r"\b(?:و|ف|ب|ل|ال|وال|فال|بال|لل)?"
 _AI = re.compile(
-    r"\b(?:ابن|ابني|انشئ|اصنع|صمم|طور|برمج|اكتب|صغ|حرر|خطط|خطه|استراتيجيه|حلل|تحليل|دراسه|ادرس|"
+    _P + r"(?:ابن|ابني|انشئ|اصنع|صمم|طور|برمج|اكتب|صغ|حرر|خطط|خطه|استراتيجيه|حلل|تحليل|دراسه|ادرس|"
     r"اقترح|لخص|تلخيص|ترجم|راجع|حسن|صحح|اشرح|قارن|مقارنه|جدول|تقرير|عرض تقديمي|ميزانيه|دراسه جدوي|"
     r"خطه عمل|نموذج عمل|سيناريو|توقع|تنبا|استشر|استشاره|نصيحه|مقال|محتوي تسويقي|قصه|سيره ذاتيه|"
     r"build|design|develop|create|write|draft|plan|strategy|analy[sz]e|analysis|evaluate|propose|summari[sz]e|"
     r"translate|review|improve|refactor|explain|compare|report|forecast|business plan|feasibility|essay|article)\w*", re.I)
 _RESEARCH = re.compile(
-    r"\b(?:ابحث|بحث|دور علي|فتش|تحري|تحر|استقص|استقصاء|اعثر|جد لي|ابحث عن|اخبار|سعر|اسعار|مصادر|مصدر|"
+    _P + r"(?:ابحث|بحث|دور علي|فتش|تحري|تحر|استقص|استقصاء|اعثر|جد لي|ابحث عن|اخبار|سعر|اسعار|مصادر|مصدر|"
     r"احصاءات|احصائيات|search|find|look ?up|google|news|price|prices|sources|statistics)\w*",
     re.I)
-_FRESH = re.compile(r"\b(?:احدث|اخر|حالي|الحاليه|اليوم|الان|هذا العام|هذه السنه|السوق|202\d|latest|current|today|now|"
+_FRESH = re.compile(_P + r"(?:احدث|اخر|حالي|الحاليه|اليوم|الان|هذا العام|هذه السنه|السوق|202\d|latest|current|today|now|"
                     r"this year|market)\w*", re.I)
 _QUESTION = re.compile(r"^\s*(?:ما هو|ما هي|ما معني|من هو|من هي|متي|اين|كم عدد|كم سعر|كم يبلغ|ما عاصمه|ما تعريف|عرف|"
                        r"what is|what are|who is|who are|when|where|how many|how much|define)\b", re.I)
-_FETCH = re.compile(r"\b(?:افتح|اجلب|اقرا|اعرض محتوي|محتوي الصفحه|fetch|open|read|get)\w*", re.I)
-_RUN = re.compile(r"\b(?:شغل|نفذ|run|execute|eval)\w*", re.I)
+_FETCH = re.compile(_P + r"(?:افتح|اجلب|اقرا|اعرض محتوي|محتوي الصفحه|fetch|open|read|get)\w*", re.I)
+_RUN = re.compile(_P + r"(?:شغل|نفذ|run|execute|eval)\w*", re.I)
 _CALC = re.compile(r"^\s*(?:احسب|كم يساوي|كم ناتج|ما ناتج|ناتج|calculate|compute|calc|what is)\s*[:：]?\s*", re.I)
 
 
