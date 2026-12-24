@@ -14,6 +14,7 @@
 | ملفات الاختبار `tests/test_*.py` | 155 |
 | الفروع البعيدة | 571 (منها `main`) |
 | الوسوم | 11 |
+| طلبات الدمج (refs/pull) | 613 |
 | طلبات الدمج المفتوحة | 1 (#612) |
 
 توزيع الملفات: `tests` 175، `app` 90، `docs` 76، `ui` 60، `web` 38، `deploy` 22، `sandbox_worker` 13، `migrations` 13، `browser_worker` 7، `scripts` 6، `security` 3، `.github` 3، `manifests` 2، `toolsmith_runtime` 1، وملفات الجذر 8.
@@ -167,7 +168,7 @@
 | | ناجح | متخطى | فاشل |
 |---|---|---|---|
 | قبل (`main` عند `9ce803c9`، دون Playwright محليًا) | 6161 | 118 | 0 |
-| بعد (مع Playwright وChromium) | انظر وصف PR | | 0 |
+| بعد (مع Playwright وChromium، أي اختبارات المتصفح السبعة) | 6198 | 116 | 0 |
 
 الاختبارات المتخطاة محليًا تحتاج خدمات حقيقية يوفرها CI: Postgres وPostgREST وVault ونموذج التضمين وDocker وnetns. وCI يجعل تخطيها فشلًا (`AGOS_REQUIRE_*`).
 
