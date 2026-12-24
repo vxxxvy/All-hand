@@ -57,25 +57,33 @@ _AI = re.compile(
     _P + r"(?:ابن|ابني|انشئ|اصنع|صمم|طور|برمج|اكتب|صغ|حرر|خطط|خطه|استراتيجيه|حلل|تحليل|دراسه|ادرس|"
     r"اقترح|لخص|تلخيص|ترجم|راجع|حسن|صحح|اشرح|قارن|مقارنه|جدول|تقرير|عرض تقديمي|ميزانيه|دراسه جدوي|"
     r"خطه عمل|نموذج عمل|سيناريو|توقع|تنبا|استشر|استشاره|نصيحه|مقال|محتوي تسويقي|قصه|سيره ذاتيه|"
-    r"build|design|develop|create|write|draft|plan|strategy|analy[sz]e|analysis|evaluate|propose|summari[sz]e|"
+    r"build|design(?!er)|develop|create|write|draft|plan|strategy|analy[sz]e|analysis|evaluate|propose|summari[sz]e|"
     r"translate|review|improve|refactor|explain|compare|report|forecast|business plan|feasibility|essay|article)\w*", re.I)
 _RESEARCH = re.compile(
-    _P + r"(?:ابحث|بحث|دور علي|فتش|تحري|تحر|استقص|استقصاء|اعثر|جد لي|ابحث عن|اخبار|سعر|اسعار|مصادر|مصدر|"
+    _P + r"(?:ابحث|دور علي|فتش|تحري|تحر|استقص|استقصاء|اعثر|جد لي|ابحث عن|اخبار|سعر|اسعار|مصادر|مصدر|"
     r"احصاءات|احصائيات|search|find|look ?up|google|news|price|prices|sources|statistics)\w*",
     re.I)
-_FRESH = re.compile(_P + r"(?:احدث|اخر|حالي|الحاليه|اليوم|الان|هذا العام|هذه السنه|السوق|202\d|latest|current|today|now|"
-                    r"this year|market)\w*", re.I)
+_FRESH = re.compile(_P + r"(?:احدث|اخر|حالي|الحاليه|اليوم|الان|هذا العام|هذه السنه|هذا الاسبوع|هذا الشهر|السوق|202\d|latest|current|today|now|"
+                    r"this year|this week|this month|market)\w*", re.I)
 _QUESTION = re.compile(r"^\s*(?:ما هو|ما هي|ما معني|من هو|من هي|متي|اين|كم عدد|كم سعر|كم يبلغ|ما عاصمه|ما تعريف|عرف|"
                        r"what is|what are|who is|who are|when|where|how many|how much|define)\b", re.I)
+# stable general knowledge (a definition, a capital, a cause): the agents answer it, no live data is needed
+_KNOWLEDGE = re.compile(_P + r"(?:عاصمه|تعريف|معني|يعني|لماذا|ليش|ليه|سبب|why|define|definition|meaning|capital of)\w*", re.I)
 _FETCH = re.compile(_P + r"(?:افتح|اجلب|اقرا|اعرض محتوي|محتوي الصفحه|fetch|open|read|get)\w*", re.I)
 _RUN = re.compile(_P + r"(?:شغل|نفذ|run|execute|eval)\w*", re.I)
-_CALC = re.compile(r"^\s*(?:احسب|كم يساوي|كم ناتج|ما ناتج|ناتج|calculate|compute|calc|what is)\s*[:：]?\s*", re.I)
+_CALC = re.compile(r"^\s*(?:[وف])?(?:احسب|حسب|كم يساوي|كم ناتج|ما ناتج|ناتج|ما هو|ما|كم|اكتب|اعطني|قل|calculate|compute|calc|"
+                   r"what is|what's|write)\s*(?:لي|me)?\s*[:：]?\s*", re.I)
+_NUMBER = r"(\d+(?:\.\d+)?)"
+_PERCENT_OF = re.compile(_NUMBER + r"\s*%\s*(?:من|of)\s*" + _NUMBER, re.I)
+_ROOT = re.compile(r"(?:(?:ال)?جذر(?:\s*التربيعي)?(?:\s*ل)?|square root of|sqrt)\s*\(?\s*" + _NUMBER + r"\s*\)?", re.I)
 
 
 def _calc_program(norm: str) -> str | None:
     """'احسب 12 * (3 + 4)' or a bare '12*7%' -> the expression for the exact calculator; None when not pure
     arithmetic (a word problem is reasoning, not arithmetic)."""
     body = _CALC.sub("", norm, count=1).strip().rstrip("؟?=").strip()
+    body = _PERCENT_OF.sub(lambda m: f"({m.group(2)} * {m.group(1)} / 100)", body)
+    body = _ROOT.sub(lambda m: f"({m.group(1)} ^ 0.5)", body)
     if not body or not re.search(r"\d", body) or not re.search(r"[+\-*/×÷%^]", body):
         return None
     if not _ARITH_ONLY.match(body):
@@ -107,6 +115,9 @@ def signals(text: str) -> dict:
         "research": sorted({m.group(0).lower() for m in _RESEARCH.finditer(norm)})[:8],
         "fresh": bool(_FRESH.search(norm)),
         "question": bool(_QUESTION.search(norm) or norm.endswith(("?", "؟"))),
+        "lookup": bool(_QUESTION.search(norm)),
+        "knowledge": bool(_KNOWLEDGE.search(norm)),
+        "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
     }
@@ -148,12 +159,21 @@ def _auto(text: str, sig: dict) -> dict:
         conf = 0.9 if sig["words"] > 6 else 0.7
         return _decision("ai", "طلب إبداعي أو تخطيطي أو تحليلي: المنسق يخطط ويوزع العمل على وكلاء متخصصين.", sig,
                          confidence=conf)
-    if research or sig["question"]:
+    if (research or sig["lookup"] or sig["question"]) and sig["how"] and (research or sig["fresh"]):
+        return _decision("hybrid", "سؤال عن معلومة حية مع طلب نصيحة أو شرح: بحث أولًا، ثم يجيب فريق الوكلاء.", sig,
+                         _search(text), confidence=0.75)
+    if sig["knowledge"] and not research and not sig["fresh"] and sig["words"] <= 15:
+        return _decision("ai", "سؤال معرفي ثابت (تعريف أو سبب أو معلومة عامة): يجيب فريق الوكلاء دون بحث حي.", sig,
+                         confidence=0.8)
+    if research or sig["lookup"]:
         if sig["words"] <= 40 and sig["lines"] <= 3:
             return _decision("tools", "بحث أو سؤال عن معلومة: محرك بحث AGOS يجيب من صفحات مقروءة دون نموذج.", sig,
                              _search(text), confidence=0.85)
         return _decision("hybrid", "سؤال بحثي طويل: الأدوات تجمع المصادر، ثم يصوغ الوكلاء جوابًا متحققًا منه.", sig,
                          _search(text), confidence=0.7)
+    if sig["question"]:
+        return _decision("tools", "سؤال قصير بلا إشارة واضحة: بحث سريع، أو يقرر المصنّف.", sig, _search(text),
+                         confidence=0.55)
     if sig["words"] <= 8 and sig["lines"] <= 1:
         return _decision("tools", "موضوع قصير بلا مهمة محددة: بحث سريع يكفي، ويمكن تحويله لفريق الوكلاء بنقرة.", sig,
                          _search(text), confidence=0.6)
@@ -163,11 +183,14 @@ def _auto(text: str, sig: dict) -> dict:
 # ------------------------------------------------------------------ the light classifier (low confidence only)
 CLASSIFIER_THRESHOLD = 0.7
 CLASSIFIER_KIND = "rules-v1"
-_GREETING = re.compile(r"^\s*(?:مرحبا|اهلا|السلام عليكم|صباح الخير|مساء الخير|شكرا|كيف حالك|hi|hello|hey|thanks|"
+_GREETING = re.compile(r"^\s*(?:[وف])?(?:مرحبا|اهلا|هلا|السلام عليكم|صباح|مساء|شكرا|تمام|كيف حالك|كيفك|شلون|شخبار|"
+                       r"اخبارك|ايش|وش|شو|يعطيك العافيه|hi|hello|hey|thanks|"
                        r"thank you|good (?:morning|evening))\b", re.I)
 _HOW = re.compile(_P + r"(?:كيف|لماذا|ليش|هل يمكن|هل استطيع|ما الفرق|ما افضل|افضل طريقه|نصائح|how|why|should i|"
                   r"which is better|best way|difference between|pros and cons)\w*", re.I)
 _BEST = re.compile(_P + r"(?:افضل|ارخص|اقرب|اشهر|ترشيح|رشح|توصيه|best|cheapest|top|recommend)\w*", re.I)
+_OPINION = re.compile(_P + r"(?:رايك|راي|تنصح|صحيح|منطقي|مقنع|ما تقول|what do you think|your opinion|is this right|"
+                      r"makes sense)\w*", re.I)
 _NUM = re.compile(r"\d")
 _ENUM = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+", re.M)
 _ENTITY = re.compile(r"[A-Z][a-z]{2,}|[A-Z]{2,}")
@@ -177,8 +200,10 @@ _WHO_WHAT = re.compile(r"\b(?:من|ما|ماذا|متي|اين|كم|who|what|whe
 CLASSIFIER_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "bias":        (0.30, 0.25, 0.10),
     "greeting":    (1.40, -0.60, -0.40),   # small talk: the assistant agent answers, a web search would not
+    "opinion":     (1.40, -0.50, -0.20),   # «what do you think / is this right»: judgement, not a lookup
+    "contextless": (1.60, -0.40, -0.30),   # one or two words ending in «?»: the agent asks what is meant
     "how_why":     (1.00, -0.20, 0.30),    # explanation / advice: reasoning
-    "best":        (0.20, 0.30, 0.90),     # a recommendation: live options, then judgement
+    "best":        (0.20, 0.30, 1.10),     # a recommendation: live options, then judgement
     "fresh":       (-0.10, 0.40, 0.80),
     "research":    (-0.10, 0.70, 0.50),
     "ai_words":    (1.10, -0.40, 0.40),
@@ -199,6 +224,9 @@ def _features(text: str, sig: dict) -> dict[str, float]:
          "greeting": 1.0 if _GREETING.search(norm) else 0.0,
          "how_why": 1.0 if _HOW.search(norm) else 0.0,
          "best": 1.0 if _BEST.search(norm) else 0.0,
+         "opinion": 1.0 if _OPINION.search(norm) else 0.0,
+         "contextless": 1.0 if (w <= 2 and norm.rstrip().endswith(("?", "؟")) and not _NUM.search(norm)
+                                and not _ENTITY.search(text or "") and not sig["research"]) else 0.0,
          "fresh": 1.0 if sig["fresh"] else 0.0,
          "research": min(1.0, len(sig["research"]) / 2),
          "ai_words": min(1.0, len(sig["ai"]) / 2),
@@ -212,7 +240,7 @@ def _features(text: str, sig: dict) -> dict[str, float]:
     return {k: v for k, v in f.items() if v}
 
 
-_REASON = {"greeting": "تحية أو محادثة", "how_why": "سؤال «كيف/لماذا» يحتاج شرحًا", "best": "طلب ترشيح أو مقارنة خيارات",
+_REASON = {"greeting": "تحية أو محادثة", "opinion": "طلب رأي أو حكم", "contextless": "سؤال بلا سياق يحتاج توضيحًا", "how_why": "سؤال «كيف/لماذا» يحتاج شرحًا", "best": "طلب ترشيح أو مقارنة خيارات",
            "fresh": "معلومة حديثة", "research": "كلمات بحث", "ai_words": "مهمة كتابة أو تحليل",
            "question": "سؤال", "who_what": "سؤال عن معلومة", "entity": "اسم علم", "numbers": "أرقام",
            "enumeration": "نقاط مرقمة", "long": "طلب طويل", "very_short": "موضوع قصير"}

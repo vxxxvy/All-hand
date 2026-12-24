@@ -1,0 +1,61 @@
+{
+ "name": "router-train-v1",
+ "rule": "the examples CLASSIFIER_WEIGHTS rules-v1 was first set from (directive 2)",
+ "examples": [
+  {
+   "text": "مرحبا",
+   "route": "ai",
+   "case": "train"
+  },
+  {
+   "text": "شكرا لك",
+   "route": "ai",
+   "case": "train"
+  },
+  {
+   "text": "hello there",
+   "route": "ai",
+   "case": "train"
+  },
+  {
+   "text": "لماذا السماء زرقاء",
+   "route": "ai",
+   "case": "train"
+  },
+  {
+   "text": "how do I learn piano",
+   "route": "ai",
+   "case": "train"
+  },
+  {
+   "text": "ما الفرق بين القهوة والشاي",
+   "route": "ai",
+   "case": "train"
+  },
+  {
+   "text": "ما أفضل هاتف 2026",
+   "route": "hybrid",
+   "case": "train"
+  },
+  {
+   "text": "أرخص رحلة إلى دبي",
+   "route": "hybrid",
+   "case": "train"
+  },
+  {
+   "text": "best laptop for students",
+   "route": "hybrid",
+   "case": "train"
+  },
+  {
+   "text": "مكة",
+   "route": "tools",
+   "case": "train"
+  },
+  {
+   "text": "Tesla",
+   "route": "tools",
+   "case": "train"
+  }
+ ]
+}
