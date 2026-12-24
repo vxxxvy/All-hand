@@ -164,6 +164,7 @@ def test_run_with_plan_approval_progress_reconnect_refresh_and_exports(page, ser
     page.get_by_test_id("plan-toggle").click()
     page.get_by_test_id("btn-save").click()
     page.goto(server["url"] + "/#/")
+    page.get_by_test_id("mode-task").click()  # the agent team explicitly (auto mode would route it by itself)
     page.get_by_test_id("input-goal").fill("دراسة تسعير كوب قهوة مختصة في جدة")
     page.get_by_test_id("btn-start").click()
     page.wait_for_url(re.compile(r"#/run/[0-9a-f]+"))
@@ -201,6 +202,7 @@ def test_run_with_plan_approval_progress_reconnect_refresh_and_exports(page, ser
 
 def test_error_states_server_down_and_failed_requests(page, server):
     _login(page, server)
+    page.get_by_test_id("mode-task").click()  # a short text: auto mode would send it to the tools world
     page.route(re.compile(r".*/api/runs$"), lambda r: r.fulfill(status=500, json={"detail": "تعطل اختباري"})
                if r.request.method == "POST" else r.continue_())
     page.get_by_test_id("input-goal").fill("مهمة ستفشل")
@@ -284,3 +286,28 @@ def test_quick_search_mode_streams_an_answer_on_the_search_page(page, server):
     page.goto(server["url"] + "/#/")
     page.get_by_test_id("mode-task").click()  # the agent-team mode is one click back
     expect(page.get_by_test_id("btn-start")).to_be_visible()
+
+
+def test_two_worlds_auto_routing_and_direct_tools(page, server):
+    """Smart routing in the browser: auto mode previews the route; a calculation goes to the Tools world and runs
+    there with no model; the world switch moves between agos AI and the Tools in one click."""
+    _login(page, server)
+    page.goto(server["url"] + "/#/")
+    page.get_by_test_id("mode-auto").click()
+    page.get_by_test_id("input-goal").fill("125 * 4 + 10")
+    expect(page.get_by_test_id("route-preview")).to_have_attribute("data-route", "tools")
+    page.get_by_test_id("btn-start").click()
+    page.wait_for_url(re.compile(r"#/tools"))
+    expect(page.get_by_test_id("tool-output")).to_contain_text("510")  # the calculator ran, through /api/tools
+    expect(page.get_by_test_id("world-tools")).to_have_attribute("aria-selected", "true")
+    page.get_by_test_id("tool-fetch_url").click()
+    expect(page.get_by_test_id("arg-url")).to_be_visible()
+    page.get_by_test_id("input-tool-filter").fill("vat")
+    page.get_by_test_id("tool-vat_calculator").click()
+    expect(page.get_by_test_id("arg-amount")).to_have_value("100")  # the form starts from the tool's own example
+    page.get_by_test_id("btn-run-tool").click()
+    expect(page.get_by_test_id("tool-output")).to_contain_text("115")
+    page.get_by_test_id("world-ai").click()
+    expect(page.get_by_test_id("input-goal")).to_be_visible()
+    page.get_by_test_id("input-goal").fill("صمم لي خطة تسويق كاملة لمتجر قهوة في جدة")
+    expect(page.get_by_test_id("route-preview")).to_have_attribute("data-route", "ai")

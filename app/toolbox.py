@@ -1,0 +1,130 @@
+"""The Tools world: the same tools the agents use, called directly by the user, with no model in the loop.
+
+Nothing here is a second tool stack. The catalog is a view of the tool registry (app/tool_registry.py) and every
+call goes through `tool_registry.call`, the one gate agents use too: name, tier, the tool's contract (input schema,
+limits, timeout, retry, output verification), the receipt and the usage log. What differs is who may call what:
+
+- only builtin tools whose effective tier is `auto` and whose side effect is `read` or `compute`: nothing that
+  messages, spends, writes outside AGOS or acts on the owner's accounts is reachable from here (those stay behind the
+  owner's approvals, inside runs);
+- `run_python` only for a caller that may execute code (the signed-in owner, the owner's admin code or an
+  owner-issued execution token; app/exec_guard.py), charged to that identity like a run's code;
+- tools that only make sense inside a run (asking the owner mid-task, the run's sandbox workspace, browser hand-off)
+  are not offered.
+
+`agos_search` is the no-model answer engine (app/search_engine.py, streamed by /api/search): listed first because
+it is the Tools world's quick-research entry, and the router's default tool plan for lookups.
+"""
+from __future__ import annotations
+
+import time
+
+from . import tool_registry
+
+RUN_ONLY = frozenset({"ask_owner", "browser_handoff", "run_shell", "write_file", "read_file", "toolsmith"})
+EXEC = frozenset({"run_python"})
+WEB = ("web_search", "fetch_url", "research_sources", "world_bank")
+CALLS_PER_MINUTE = 30
+_RECENT: dict[str, list[float]] = {}
+
+SEARCH_ENTRY = {
+    "name": "agos_search", "category": "web", "kind": "pipeline", "available": True, "why": "",
+    "title": "بحث AGOS", "side_effect": "read", "risk": "low",
+    "description": "محرك إجابات بلا نموذج: يبحث في عدة محركات، ويقرأ الصفحات، ويعطي الخلاصة مع المصادر خلال ثوانٍ.",
+    "schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+}
+TITLES = {"web_search": "بحث في الويب", "fetch_url": "قراءة صفحة", "research_sources": "مصادر متخصصة",
+          "world_bank": "بيانات البنك الدولي", "calculate": "حاسبة دقيقة", "run_python": "تشغيل Python"}
+
+
+def category(name: str) -> str:
+    if name in WEB:
+        return "web"
+    if name in EXEC:
+        return "code"
+    if name == "calculate":
+        return "compute"
+    from .jellykit import calculators, devdata, devtext, finstats, textutils  # noqa: PLC0415
+    for mod, cat in ((finstats, "finance"), (calculators, "compute"), (textutils, "text"), (devtext, "dev"),
+                     (devdata, "data")):
+        if name in getattr(mod, "FUNCS", {}):
+            return cat
+    return "other"
+
+
+def input_schema(name: str, spec) -> dict:
+    """The fields the tool's contract checks: a jellykit tool takes its fields flat ({"amount": "100", ...}), which
+    the registry's generic spec ({"spec": object}) does not show; the form is built from this."""
+    from . import jellykit  # noqa: PLC0415
+    if name in jellykit.JK_TOOLS:
+        return jellykit.schema(name)
+    return spec.schema
+
+
+def eligible(spec, eff) -> bool:
+    return (spec.source == "builtin" and eff.tier == "auto" and eff.side_effect in ("read", "compute")
+            and spec.name not in tool_registry.OWNER_ACTION_TOOLS and spec.name not in RUN_ONLY)
+
+
+def catalog(can_exec: bool) -> list[dict]:
+    """Every tool the Tools world offers, with whether this caller may run it now and why not."""
+    from . import tools  # noqa: PLC0415
+    ovs = tool_registry.overrides()
+    out = [dict(SEARCH_ENTRY)]
+    for name, spec in tool_registry.all_tools().items():
+        eff = tool_registry.effective(spec, ovs.get(name) or {})
+        if not eligible(spec, eff):
+            continue
+        why = ""
+        if name in EXEC and not (can_exec and tools.exec_allowed(name, True)):
+            why = "تشغيل الكود متاح للمالك فقط (سجّل الدخول، أو رمز تنفيذ من المالك)."
+        out.append({"name": name, "title": TITLES.get(name, name.replace("_", " ")), "category": category(name),
+                    "kind": "tool", "description": spec.description[:600], "schema": input_schema(name, spec),
+                    "side_effect": eff.side_effect, "risk": tool_registry.risk_of(spec, eff),
+                    "available": not why, "why": why})
+    order = {"web": 0, "compute": 1, "code": 2, "finance": 3, "data": 4, "text": 5, "dev": 6, "other": 7}
+    return sorted(out, key=lambda t: (t["name"] != "agos_search", order.get(t["category"], 9), t["name"]))
+
+
+def allowed(can_exec: bool) -> set[str]:
+    return {t["name"] for t in catalog(can_exec) if t["available"] and t["kind"] == "tool"}
+
+
+def rate_ok(owner: str, now: float | None = None) -> bool:
+    now = time.time() if now is None else now
+    recent = [t for t in _RECENT.get(owner, []) if now - t < 60]
+    if len(recent) >= CALLS_PER_MINUTE:
+        _RECENT[owner] = recent
+        return False
+    recent.append(now)
+    _RECENT[owner] = recent
+    if len(_RECENT) > 10_000:
+        _RECENT.clear()
+    return True
+
+
+async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) -> dict:
+    """One direct tool call through the registry gate. -> {tool, ok, status, output, ms}."""
+    from . import exec_guard, tool_contract  # noqa: PLC0415
+    names = allowed(can_exec)
+    if name not in names:  # never reaches the registry: the agents' refusal text would list the whole tool set
+        known = name in tool_registry.all_tools() or name == "agos_search"
+        why = ("تشغيل الكود متاح للمالك فقط." if name in EXEC else
+               "هذه الأداة تعمل داخل مهام الوكلاء فقط (بموافقة المالك عند الحاجة)." if known else "أداة غير معروفة.")
+        return {"tool": name, "ok": False, "status": "refused", "output": why, "ms": 0}
+    # the contract's per-run call limit is kept per owner and hour here (there is no run): CALLER keys the count
+    caller = f"tools:{owner[:12]}:{int(time.time() // 3600)}"
+    ctok = tool_contract.CALLER.set(caller)
+    itok = exec_guard.IDENTITY.set(ident) if name in EXEC else None
+    t0 = time.monotonic()
+    try:
+        tool_contract.LAST_STATUS.set("")
+        out = await tool_registry.call(name, args, names)
+        status = "refused" if name not in names else (tool_contract.LAST_STATUS.get() or "error")
+    finally:
+        if itok is not None:
+            exec_guard.IDENTITY.reset(itok)
+        tool_contract.CALLER.reset(ctok)
+    ok = status in ("ok", "replayed") and not str(out).startswith((tool_contract.ERROR_MARK, "خطأ"))
+    return {"tool": name, "ok": ok, "status": status, "output": str(out),
+            "ms": int((time.monotonic() - t0) * 1000)}

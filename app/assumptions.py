@@ -110,13 +110,6 @@ def fmt(v: float) -> str:
     return f"{v:,.0f}" if v == int(v) else f"{v:,.2f}"
 
 
-def _mentions(text: str, value: float | None) -> bool:
-    if value is None:
-        return False
-    t = (text or "").translate(_AR)
-    return any(abs(a["value"] - value) < 0.5 for a in amounts(t)) or fmt(value) in t
-
-
 _SENT = re.compile(r"(?<=[.!؟?؛;\n])\s+")
 
 

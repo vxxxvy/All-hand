@@ -37,8 +37,9 @@ export function adoptProfile(p: { client_key?: string | null; memory_space?: str
 export type Settings = {
   provider: "auto" | "free" | "byok" | "platform"; apiKey: string; baseUrl: string; model: string;
   maxAgents: string; memOn: boolean; memSpace: string; execToken: string; approvePlan: boolean;
+  routing: "auto" | "ai" | "tools"; /* smart routing (app/router.py): auto, or the user's fixed choice */
 };
-const DEF: Settings = { provider: "auto", apiKey: "", baseUrl: "", model: "", maxAgents: "", memOn: true, memSpace: "", execToken: "", approvePlan: false };
+const DEF: Settings = { provider: "auto", apiKey: "", baseUrl: "", model: "", maxAgents: "", memOn: true, memSpace: "", execToken: "", approvePlan: false, routing: "auto" };
 export function settings(): Settings {
   try {
     const old = JSON.parse(LS.get("ah_settings", "{}") || "{}");
@@ -121,3 +122,10 @@ export function streamEvents(id: string, onMsg: (e: any) => void, onEnd: () => v
   })();
   return () => ctl.abort();
 }
+
+/* smart routing: the server decides ai | tools | hybrid for a request (app/router.py), deterministic and free */
+export type RouteDecision = { route: "ai" | "tools" | "hybrid"; reason: string; mode: string; overridden: boolean; confidence: number; tool_plan: { tool: string; args: Record<string, any>; available?: boolean }[] };
+export function route(text: string, mode?: string) {
+  return api<RouteDecision>("/api/route", { method: "POST", json: { text, mode: mode || settings().routing || "auto" } });
+}
+export const ROUTE_LABEL: Record<string, string> = { ai: "فريق الوكلاء", tools: "الأدوات مباشرة", hybrid: "أدوات ثم وكلاء" };

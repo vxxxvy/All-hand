@@ -636,7 +636,10 @@ def test_claim_check_tells_the_reviewer_which_names_and_numbers_the_source_conta
 
 
 def test_an_unparsed_final_reply_hands_in_its_output_text():
-    from app.agents import _unwrap_final
+    from app.agents import _scan_final
+
+    def _unwrap_final(r):  # the live code path: agents.run hands in _scan_final(raw)[0]
+        return _scan_final(r)[0]
     raw = '{"action":"final","output":"# عنوان\\n\\n| أ | ب |\\n\\"نص\\" \\u0645","confidence":0.7}'
     assert _unwrap_final(raw) == '# عنوان\n\n| أ | ب |\n"نص" م'
     assert _unwrap_final('{"action":"final","output":"مقطوع في المنتصف') == "مقطوع في المنتصف"

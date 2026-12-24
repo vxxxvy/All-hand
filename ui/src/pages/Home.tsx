@@ -1,5 +1,6 @@
 import * as React from "react";
-import { ArrowUp, Beaker, ClipboardCheck, FileText, Loader2, Search as SearchIcon, Sparkles, Users, Wand2 } from "lucide-react";
+import { ArrowUp, Beaker, ClipboardCheck, FileText, Loader2, Route as RouteIcon, Search as SearchIcon, Sparkles, Users, Wand2, Wrench } from "lucide-react";
+import { queueTool } from "@/pages/Tools";
 import { queueSearch } from "@/pages/Search";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -7,7 +8,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useToast } from "@/hooks/use-toast";
 import { AppCtx } from "@/App";
 import { Pill } from "@/components/bits";
-import { api, memorySpace, saveSettings, settings, store } from "@/lib/api";
+import { api, memorySpace, route, ROUTE_LABEL, saveSettings, settings, store, type RouteDecision } from "@/lib/api";
 import { EXAMPLES, FORMAT_LABEL, RUN_STATUS, RUN_TONE, ago } from "@/lib/labels";
 
 export async function startRun(opts: { goal: string; resume_from?: string | null; follow_up_of?: string | null; approve_plan?: boolean; scenario?: boolean }) {
@@ -29,7 +30,14 @@ export default function Home() {
   const [approve, setApprove] = React.useState(settings().approvePlan);
   const [scenario, setScenario] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const [mode, setMode] = React.useState<"search" | "task">(() => (store.get("ah_mode", "task") === "search" ? "search" : "task"));
+  type Mode = "auto" | "search" | "task";
+  const [mode, setMode] = React.useState<Mode>(() => { const m = store.get("ah_mode", "auto"); return m === "search" || m === "task" ? m : "auto"; });
+  const [preview, setPreview] = React.useState<RouteDecision | null>(null);
+  React.useEffect(() => {  // the router's decision, shown while typing (deterministic, no model: cheap to ask)
+    if (mode !== "auto" || goal.trim().length < 3) { setPreview(null); return; }
+    const t = setTimeout(() => { route(goal.trim()).then(setPreview).catch(() => setPreview(null)); }, 350);
+    return () => clearTimeout(t);
+  }, [goal, mode]);
   React.useEffect(() => { store.set("ah_mode", mode); }, [mode]);
   const ta = React.useRef<HTMLTextAreaElement>(null);
   React.useEffect(() => { store.set("ah_draft", goal); const t = ta.current; if (t) { t.style.height = "auto"; t.style.height = Math.min(320, t.scrollHeight) + "px"; } }, [goal]);
@@ -39,6 +47,17 @@ export default function Home() {
     const g = goal.trim();
     if (!g) { ta.current?.focus(); toast({ title: mode === "search" ? "اكتب سؤالك أولًا" : "اكتب ما تريد إنجازه أولًا" }); return; }
     if (mode === "search") { queueSearch(g); setGoal(""); store.set("ah_draft", ""); go("search"); return; }
+    if (mode === "auto") {  // smart routing: tools answer lookups directly; the agent team takes the rest
+      let d: RouteDecision | null = null;
+      try { d = await route(g); } catch { d = null; }
+      const step = d?.tool_plan?.[0];
+      if (d?.route === "tools" && step && step.available !== false) {
+        setGoal(""); store.set("ah_draft", "");
+        if (step.tool === "agos_search") { queueSearch(step.args.query || g); go("search"); }
+        else { queueTool(step.tool, step.args); go("tools"); }
+        return;
+      }
+    }
     const s = settings();
     if (s.provider === "byok" && !s.apiKey) { toast({ title: "أدخل مفتاح API في الإعدادات أو اختر نموذجًا آخر", variant: "destructive" }); go("settings"); return; }
     setBusy(true);
@@ -65,12 +84,13 @@ export default function Home() {
       <div className="relative mx-auto max-w-3xl px-4 sm:px-6 pt-10 sm:pt-16 pb-10">
         <div className="text-center mb-7 rise">
           <p className="text-xs font-medium text-primary mb-2">{hello}</p>
-          <h2 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-balance">{mode === "search" ? "عمّ تبحث اليوم؟" : "ماذا ننجز اليوم؟"}</h2>
+          <h2 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-balance">{mode === "search" ? "عمّ تبحث اليوم؟" : mode === "auto" ? "اطلب أي شيء" : "ماذا ننجز اليوم؟"}</h2>
           <p className="text-sm text-muted-foreground mt-2 max-w-lg mx-auto leading-relaxed">{mode === "search"
             ? "يبحث AGOS في عدة محركات، ويقرأ الصفحات، ويعطيك الخلاصة مع جدول مقارنة والمصادر خلال ثوانٍ، دون انتظار أي نموذج."
+            : mode === "auto" ? "يختار المنسق الطريق بنفسه: سؤال أو بحث أو حساب تجيبه الأدوات فورًا دون نموذج، ومهمة تحتاج تفكيرًا أو بناءً يتولاها فريق وكلاء متخصصين يتحقق مدقق مستقل من كل نتيجة."
             : "صف هدفك كما تقوله لشخص. يخطط المنسق، ويوزع العمل على وكلاء متخصصين، ويتحقق من كل نتيجة قبل أن يسلمك ملفًا."}</p>
           <div className="mt-5 inline-flex rounded-full border bg-card p-1 text-[13px]" role="tablist" data-testid="mode-switch">
-            {([["search", "بحث سريع", <SearchIcon key="s" className="size-3.5" />], ["task", "مهمة لفريق الوكلاء", <Users key="u" className="size-3.5" />]] as const).map(([k, l, ic]) => (
+            {([["auto", "تلقائي", <RouteIcon key="a" className="size-3.5" />], ["search", "بحث سريع", <SearchIcon key="s" className="size-3.5" />], ["task", "مهمة لفريق الوكلاء", <Users key="u" className="size-3.5" />]] as const).map(([k, l, ic]) => (
               <button key={k} role="tab" aria-selected={mode === k} onClick={() => setMode(k)} className={`inline-flex items-center gap-1.5 rounded-full px-3.5 h-8 transition ${mode === k ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`} data-testid={`mode-${k}`}>{ic}{l}</button>
             ))}
           </div>
@@ -82,10 +102,16 @@ export default function Home() {
             placeholder={mode === "search" ? "مثال: أفضل أدوات الزحف على الويب مفتوحة المصدر لوكلاء الذكاء الاصطناعي" : "مثال: ادرس سوق المقاهي المختصة في جدة واقترح خطة إطلاق بميزانية 200 ألف ريال، وأعد تقريرًا ماليًا"}
             className="w-full resize-none bg-transparent px-4 sm:px-5 pt-4 pb-2 text-[15px] leading-relaxed outline-none placeholder:text-muted-foreground/70 min-h-[96px]" data-testid="input-goal" />
           <div className="flex flex-wrap items-center gap-2 px-3 sm:px-4 pb-3">
-            {mode === "task" ? <>
+            {mode !== "search" ? <>
               <Toggle on={approve} set={setApprove} icon={<ClipboardCheck />} label="اعرض الخطة قبل التنفيذ" tip="لن يعمل أي وكيل قبل أن تعتمد الخطة، ويمكنك حذف مهام منها." id="approve" />
               <Toggle on={scenario} set={setScenario} icon={<Beaker />} label="مهمة تجريبية" tip="تُحفظ في الذاكرة كتجربة، ولا تُعامل كحقائق عنك." id="scenario" />
             </> : <span className="text-[11px] text-muted-foreground px-1">بحث بلا نموذج ذكاء اصطناعي · نتائج مقتبسة من صفحات حقيقية</span>}
+            {mode === "auto" && preview && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground" title={preview.reason} data-testid="route-preview" data-route={preview.route}>
+                {preview.route === "tools" ? <Wrench className="size-3.5" /> : <Users className="size-3.5" />}
+                <Pill tone={preview.route === "tools" ? "ok" : preview.route === "hybrid" ? "warn" : "run"}>{ROUTE_LABEL[preview.route]}{preview.overridden ? " (يدوي)" : ""}</Pill>
+              </span>
+            )}
             <div className="ms-auto flex items-center gap-2">
               <span className="hidden sm:inline text-[11px] text-muted-foreground" dir="ltr">{mode === "search" ? "Enter" : "Ctrl + Enter"}</span>
               <Button onClick={submit} disabled={busy} className="rounded-xl h-10 px-4" data-testid={mode === "search" ? "btn-quick-search" : "btn-start"}>
