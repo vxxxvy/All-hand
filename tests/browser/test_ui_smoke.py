@@ -263,3 +263,24 @@ def test_owner_approves_a_tool_request_and_sees_tools(page, server):
     page.goto(server["url"] + "/#/owner/tools")
     for name in ("web_search", "fetch_url", "run_shell", "approved_mail_send"):
         expect(page.get_by_text(name, exact=True).first).to_be_visible()
+
+
+def test_quick_search_mode_streams_an_answer_on_the_search_page(page, server):
+    _login(page, server)
+    sse = "".join("data: " + json.dumps(e, ensure_ascii=False) + "\n\n" for e in [
+        {"type": "plan", "queries": ["أدوات الزحف"], "code": ""},
+        {"type": "results", "results": [{"n": 1, "url": "https://example.com/a", "title": "Example A", "host": "example.com"}]},
+        {"type": "answer", "id": "abcdefabcdef", "markdown": "**الخلاصة:** جواب تجريبي [1](https://example.com/a)",
+         "sources": [{"n": 1, "url": "https://example.com/a", "title": "Example A", "host": "example.com"}], "took_s": 0.2},
+        {"type": "done"}])
+    page.route(re.compile(r".*/api/search$"), lambda r: r.fulfill(status=200, body=sse, headers={"content-type": "text/event-stream"})
+               if r.request.method == "POST" else r.continue_())
+    page.get_by_test_id("mode-search").click()
+    expect(page.get_by_test_id("btn-start")).to_have_count(0)
+    page.get_by_test_id("input-goal").fill("أدوات الزحف")
+    page.get_by_test_id("btn-quick-search").click()
+    page.wait_for_url(re.compile(r"#/search"))
+    expect(page.get_by_text("جواب تجريبي").first).to_be_visible()
+    page.goto(server["url"] + "/#/")
+    page.get_by_test_id("mode-task").click()  # the agent-team mode is one click back
+    expect(page.get_by_test_id("btn-start")).to_be_visible()

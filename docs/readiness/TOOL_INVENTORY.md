@@ -31,7 +31,7 @@
 | uvicorn | 0.54.0 | BSD-3 | خادم ASGI | L4 |
 | httpx | 0.28.1 | BSD-3 | `fetch_url`، مزودو البحث، MCP، WhatsApp | L5 (عبر `fetch_url` builtin) |
 | pydantic | 2.14.4 | MIT | تحقق schema | L4 |
-| pypdf / pdfplumber | 7.1.1 / 0.11.11 | BSD-3 / MIT | قراءة PDF | L5 |
+| pypdf / pdfplumber | 7.2.0 / 0.11.11 | BSD-3 / MIT | قراءة PDF | L5 |
 | openpyxl | 3.1.5 | MIT | xlsx | L5 |
 | python-docx | 1.2.0 | MIT | docx | L5 |
 | python-pptx | 1.0.2 | MIT | pptx | L5 |
