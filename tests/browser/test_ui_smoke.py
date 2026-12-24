@@ -311,3 +311,41 @@ def test_two_worlds_auto_routing_and_direct_tools(page, server):
     expect(page.get_by_test_id("input-goal")).to_be_visible()
     page.get_by_test_id("input-goal").fill("صمم لي خطة تسويق كاملة لمتجر قهوة في جدة")
     expect(page.get_by_test_id("route-preview")).to_have_attribute("data-route", "ai")
+
+
+def test_discovered_tool_in_owner_page_and_tools_world_and_classifier_badge(page, server, tmp_path, monkeypatch):
+    """Directive 2: a tool dropped into the tools directory is discovered from the owner page, appears in the Tools
+    world with its source, runs there (isolated), and a low-confidence route shows the classifier badge."""
+    import subprocess
+    import sys
+
+    from app import bootstrap, tool_loader, toolsmith
+    from tests.test_tools_infra import LOCAL_TOOL
+
+    async def isolated(program, op_id):  # stands in for the sandbox: same program, a child process
+        p = subprocess.run([sys.executable, "-I", "-"], input=program, capture_output=True, text=True, timeout=30)
+        return "sandbox", {"exit": p.returncode, "stdout": p.stdout, "stderr": p.stderr, "timed_out": False}
+    monkeypatch.setattr(toolsmith, "isolation", lambda: "sandbox")
+    monkeypatch.setattr(toolsmith, "isolated", isolated)
+    tool_loader._CACHE.clear()
+    bootstrap.ensure_tools_dir()
+    with open(os.path.join(tool_loader.local_dir(), "word_count.py"), "w") as f:
+        f.write(LOCAL_TOOL)
+    _login(page, server)
+    page.goto(server["url"] + "/#/owner/tools")
+    page.get_by_test_id("discover-btn").click()
+    expect(page.get_by_test_id("discovered-list")).to_contain_text("local:word_count")
+    expect(page.get_by_test_id("runner-status")).to_be_visible()
+    page.goto(server["url"] + "/#/tools")
+    page.get_by_test_id("cat-discovered").click()
+    expect(page.get_by_test_id("tool-source-local:word_count")).to_be_visible()
+    page.get_by_test_id("tool-local:word_count").click()
+    page.get_by_test_id("arg-text").fill("واحد اثنان ثلاثة")
+    page.get_by_test_id("btn-run-tool").click()
+    expect(page.get_by_test_id("tool-output")).to_contain_text("\"words\": 3")
+    page.goto(server["url"] + "/#/")
+    page.get_by_test_id("mode-auto").click()
+    page.get_by_test_id("input-goal").fill("مرحبا")
+    expect(page.get_by_test_id("route-preview")).to_have_attribute("data-route", "ai")
+    expect(page.get_by_test_id("route-classifier")).to_be_visible()
+    tool_loader._CACHE.clear()

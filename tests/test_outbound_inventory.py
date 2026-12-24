@@ -54,6 +54,9 @@ CLASS_KINDS = {
     # the deny-by-default CONNECT proxy (#540): a separate process in front of the worker namespace, never imported
     # by the server (test_egress_proxy_is_not_imported_by_the_server)
     "egress_proxy": {"asyncio.start_server", "*.getaddrinfo", "asyncio.open_connection"},
+    # the owner's explicit import of an open-source project (POST /api/admin/tools/import, owner code): one shallow
+    # `git clone` of a validated https URL, no hooks, no submodules, no file protocol, clean environment
+    "owner_import": {"subprocess.run"},
 }
 
 SB = "f'{sb.URL}/rest/v1/{TABLE}'"
@@ -104,6 +107,7 @@ PINNED = {
     # internal_worker: AGOS's own workers, destination only from the server's environment / fixed socket URL
     "app/browser_sessions.py::_worker": ("internal_worker", {"httpx.AsyncClient"}, {"url.rstrip('/') + path"}),
     "app/monitor.py::_browser": ("internal_worker", {"httpx.AsyncClient"}, {"url.rstrip('/') + '/health'"}),
+    "app/private_runner.py::_post": ("internal_worker", {"httpx.AsyncClient"}, {"url() + path"}),
     "app/sandbox.py::call": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox' + path"}),
     "app/sandbox.py::status": ("internal_worker", {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"}, {"'http://sandbox/health'"}),
     # local_process / dns_validation / offline_cli
@@ -136,6 +140,7 @@ PINNED = {
     "sandbox_worker/mcp_stdio.py::run_session": ("worker_service", {"asyncio.create_subprocess_exec"}, set()),
     "sandbox_worker/server.py::exec_": ("worker_service", {"asyncio.create_subprocess_exec"}, set()),
     "sandbox_worker/gawk_compat/run.py::run_case": ("worker_service", {"subprocess.run"}, set()),
+    "app/tool_loader.py::import_git": ("owner_import", {"subprocess.run"}, set()),
     "app/toolsmith.py::_docker_rm": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
     "app/image_inventory.py::_files": ("offline_cli", {"subprocess.run"}, set()),
     "app/oss_bundle_backup.py::backup": ("offline_cli", {"subprocess.run"}, set()),
@@ -152,6 +157,9 @@ VIOLATIONS = {
     "app/verification_chain.py::calculations": {"eval"},
     # prctl(PR_SET_DUMPABLE, 0): no core dumps / ptrace of the server process
     "app/main.py::<module>": {"import:ctypes"},
+    # pip tool discovery: lists the `agos.tools` entry points of distributions installed in the image (reviewed
+    # requirements); only what is declared in that group is loaded (app/tool_loader.py _pip_specs)
+    "app/tool_loader.py::_pip_specs": {"import:metadata,importlib", "importlib.metadata.entry_points"},
 }
 
 

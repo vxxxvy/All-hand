@@ -14,12 +14,23 @@ Three routes, one deterministic rule set (no model, no network, microseconds):
 The user can override the automatic choice (setting "routing": auto | ai | tools). An override is honoured and
 recorded as such, so the decision shown to the user is always the one that ran.
 
+Low confidence (< 0.7, the rules could not tell): a light classifier decides instead (classify(), below). It is
+rule-based and deterministic like the rules (a weighted vote of independent features, no model, no network), so it
+stays fast (well under a millisecond) and reproducible; its decision carries `decided_by: "classifier"`, its scores
+and the features that drove it, it is logged (logger agos.router), and the UI marks it. Clear cases (>= 0.7) are
+untouched and carry `decided_by: "rules"`. Tuning: the weights in CLASSIFIER_WEIGHTS; tests/test_router_classifier.py
+holds the labelled examples every change must keep.
+
 The tool plan of the `tools` route names tools of the same registry agents use (app/tool_registry.py): the Tools
 world and the agent team share one set of tools, one gate, one audit log.
 """
 from __future__ import annotations
 
+import logging
 import re
+import time
+
+log = logging.getLogger("agos.router")
 
 ROUTES = ("ai", "tools", "hybrid")
 MODES = ("auto", "ai", "tools")
@@ -149,22 +160,128 @@ def _auto(text: str, sig: dict) -> dict:
     return _decision("ai", "طلب مركب أو طويل: يحتاج تخطيطًا وتقسيمًا إلى مهام.", sig, confidence=0.65)
 
 
+# ------------------------------------------------------------------ the light classifier (low confidence only)
+CLASSIFIER_THRESHOLD = 0.7
+CLASSIFIER_KIND = "rules-v1"
+_GREETING = re.compile(r"^\s*(?:مرحبا|اهلا|السلام عليكم|صباح الخير|مساء الخير|شكرا|كيف حالك|hi|hello|hey|thanks|"
+                       r"thank you|good (?:morning|evening))\b", re.I)
+_HOW = re.compile(_P + r"(?:كيف|لماذا|ليش|هل يمكن|هل استطيع|ما الفرق|ما افضل|افضل طريقه|نصائح|how|why|should i|"
+                  r"which is better|best way|difference between|pros and cons)\w*", re.I)
+_BEST = re.compile(_P + r"(?:افضل|ارخص|اقرب|اشهر|ترشيح|رشح|توصيه|best|cheapest|top|recommend)\w*", re.I)
+_NUM = re.compile(r"\d")
+_ENUM = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+", re.M)
+_ENTITY = re.compile(r"[A-Z][a-z]{2,}|[A-Z]{2,}")
+_WHO_WHAT = re.compile(r"\b(?:من|ما|ماذا|متي|اين|كم|who|what|when|where)\b", re.I)
+
+# feature -> (ai, tools, hybrid) weights. A feature fires with strength 0..1; the route with the highest total wins.
+CLASSIFIER_WEIGHTS: dict[str, tuple[float, float, float]] = {
+    "bias":        (0.30, 0.25, 0.10),
+    "greeting":    (1.40, -0.60, -0.40),   # small talk: the assistant agent answers, a web search would not
+    "how_why":     (1.00, -0.20, 0.30),    # explanation / advice: reasoning
+    "best":        (0.20, 0.30, 0.90),     # a recommendation: live options, then judgement
+    "fresh":       (-0.10, 0.40, 0.80),
+    "research":    (-0.10, 0.70, 0.50),
+    "ai_words":    (1.10, -0.40, 0.40),
+    "question":    (0.10, 0.60, 0.10),
+    "who_what":    (0.00, 0.50, 0.00),
+    "entity":      (0.00, 0.40, 0.20),     # a proper name / acronym: likely a lookup
+    "numbers":     (0.30, 0.10, 0.20),
+    "enumeration": (0.80, -0.30, 0.30),    # a structured brief with points
+    "long":        (0.90, -0.60, 0.40),    # many words or lines: a task, not a lookup
+    "very_short":  (-0.20, 0.70, -0.20),   # one to three words: a topic to look up
+}
+
+
+def _features(text: str, sig: dict) -> dict[str, float]:
+    norm = normalize(text)
+    w, lines = sig["words"], sig["lines"]
+    f = {"bias": 1.0,
+         "greeting": 1.0 if _GREETING.search(norm) else 0.0,
+         "how_why": 1.0 if _HOW.search(norm) else 0.0,
+         "best": 1.0 if _BEST.search(norm) else 0.0,
+         "fresh": 1.0 if sig["fresh"] else 0.0,
+         "research": min(1.0, len(sig["research"]) / 2),
+         "ai_words": min(1.0, len(sig["ai"]) / 2),
+         "question": 1.0 if sig["question"] else 0.0,
+         "who_what": 1.0 if _WHO_WHAT.search(norm) else 0.0,
+         "entity": 1.0 if _ENTITY.search(text or "") else 0.0,
+         "numbers": 1.0 if _NUM.search(norm) else 0.0,
+         "enumeration": min(1.0, len(_ENUM.findall(text or "")) / 3),
+         "long": min(1.0, max(0.0, (w - 12) / 40) + max(0.0, (lines - 2) / 6)),
+         "very_short": 1.0 if w <= 3 and lines <= 1 else 0.0}
+    return {k: v for k, v in f.items() if v}
+
+
+_REASON = {"greeting": "تحية أو محادثة", "how_why": "سؤال «كيف/لماذا» يحتاج شرحًا", "best": "طلب ترشيح أو مقارنة خيارات",
+           "fresh": "معلومة حديثة", "research": "كلمات بحث", "ai_words": "مهمة كتابة أو تحليل",
+           "question": "سؤال", "who_what": "سؤال عن معلومة", "entity": "اسم علم", "numbers": "أرقام",
+           "enumeration": "نقاط مرقمة", "long": "طلب طويل", "very_short": "موضوع قصير"}
+_ROUTE_AR = {"ai": "فريق الوكلاء", "tools": "الأدوات مباشرة", "hybrid": "بحث ثم وكلاء"}
+
+
+def classify(text: str, sig: dict | None = None) -> dict:
+    """{"route", "confidence", "scores", "features", "reason", "us"}: the classifier's vote alone."""
+    t0 = time.perf_counter()
+    sig = sig or signals(text)
+    feats = _features(text, sig)
+    totals = [0.0, 0.0, 0.0]
+    contrib: dict[str, list[float]] = {}
+    for k, v in feats.items():
+        wts = CLASSIFIER_WEIGHTS[k]
+        contrib[k] = [v * x for x in wts]
+        for i in range(3):
+            totals[i] += v * wts[i]
+    order = sorted(range(3), key=lambda i: -totals[i])
+    best, second = order[0], order[1]
+    margin = totals[best] - totals[second]
+    route = ROUTES[best]
+    conf = max(0.5, min(0.95, 0.5 + margin / 2))
+    top = sorted((k for k in feats if k != "bias"), key=lambda k: -(contrib[k][best] - contrib[k][second]))[:3]
+    why = "، ".join(_REASON[k] for k in top if contrib[k][best] > contrib[k][second]) or "لا إشارة واضحة"
+    return {"route": route, "confidence": round(conf, 2),
+            "scores": {ROUTES[i]: round(totals[i], 3) for i in range(3)},
+            "features": {k: round(v, 2) for k, v in feats.items() if k != "bias"},
+            "reason": f"المصنّف الخفيف: {_ROUTE_AR[route]} ({why}).",
+            "us": round((time.perf_counter() - t0) * 1e6, 1)}
+
+
+def _classified(text: str, sig: dict, auto: dict) -> dict:
+    c = classify(text, sig)
+    plan = auto["tool_plan"] if c["route"] == auto["route"] else ([] if c["route"] == "ai" else _search(text))
+    d = _decision(c["route"], c["reason"], sig, plan, confidence=c["confidence"])
+    d["decided_by"] = "classifier"
+    d["classifier"] = {"kind": CLASSIFIER_KIND, "threshold": CLASSIFIER_THRESHOLD, "scores": c["scores"],
+                       "features": c["features"], "us": c["us"],
+                       "rules": {"route": auto["route"], "confidence": auto["confidence"], "reason": auto["reason"]}}
+    log.info("router classifier: rules=%s(%.2f) -> %s(%.2f) %s features=%s", auto["route"], auto["confidence"],
+             c["route"], c["confidence"], c["scores"], sorted(c["features"]))
+    return d
+
+
+def _auto_decided(text: str, sig: dict) -> dict:
+    auto = _auto(text, sig)
+    if auto["confidence"] < CLASSIFIER_THRESHOLD:
+        return _classified(text, sig, auto)
+    auto["decided_by"] = "rules"
+    return auto
+
+
 def decide(text: str, mode: str | None = "auto") -> dict:
     """The route for one request. mode: auto (the rules above) | ai | tools (the user's explicit override)."""
     mode = (mode or "auto").lower()
     if mode not in MODES:
         mode = "auto"
     sig = signals(text)
-    auto = _auto(text, sig)
+    auto = _auto_decided(text, sig)
     if mode == "auto":
         return auto
     if mode == "ai":
         if auto["route"] in ("ai", "hybrid"):
             return {**auto, "mode": "ai"}
-        return _decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
-                         overridden=True, confidence=1.0)
+        return {**_decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
+                            overridden=True, confidence=1.0), "decided_by": "user"}
     plan = auto["tool_plan"] or _search(text)
     if auto["route"] == "tools":
         return {**auto, "mode": "tools"}
-    return _decision("tools", "اخترت الأدوات يدويًا: تُشغَّل مباشرة دون نموذج.", sig, plan, mode="tools",
-                     overridden=True, confidence=1.0)
+    return {**_decision("tools", "اخترت الأدوات يدويًا: تُشغَّل مباشرة دون نموذج.", sig, plan, mode="tools",
+                        overridden=True, confidence=1.0), "decided_by": "user"}
