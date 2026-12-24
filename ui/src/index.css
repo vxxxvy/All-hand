@@ -193,3 +193,10 @@ header.app-header, main { padding-left: max(var(--pad-x, 0px), env(safe-area-ins
   html { zoom: 1; } body { background: #fff; color: #000; }
   main { padding: 0 !important; }
 }
+
+/* numbered citations in answers: small pills like a search engine's */
+.prose-agos a.cite { display: inline-flex; align-items: center; justify-content: center; min-width: 1.15rem; height: 1.15rem; padding: 0 .3rem;
+  margin-inline: .1rem; border-radius: 9999px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); font-size: .68rem;
+  font-weight: 600; text-decoration: none; vertical-align: .15em; line-height: 1; }
+.prose-agos a.cite:hover { background: hsl(var(--primary) / .18); color: hsl(var(--primary)); }
+.search-answer table { display: block; overflow-x: auto; }

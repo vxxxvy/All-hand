@@ -22,6 +22,7 @@ import MemoryPage from "@/pages/Memory";
 import Owner from "@/pages/Owner";
 import SettingsPage from "@/pages/Settings";
 import Ops from "@/pages/Ops";
+import SearchPage from "@/pages/Search";
 
 export type RunRow = { id: string; goal: string; status: string; created_at: number; finished_at?: number; tasks_total?: number; tasks_done?: number; awaiting?: string | null };
 export const AppCtx = React.createContext<{ runs: RunRow[]; reloadRuns: () => void; health: any; auth: AuthState; go: (h: string) => void }>(null as any);
@@ -65,12 +66,13 @@ function Shell({ auth, onSignedOut }: { auth: AuthState; onSignedOut: () => void
   const [view, arg] = path;
   let page: React.ReactNode;
   if (view === "run" && arg) page = <RunView key={arg} id={arg} />;
+  else if (view === "search") page = <SearchPage />;
   else if (view === "memory") page = <MemoryPage />;
   else if (view === "ops") page = <Ops id={arg} />;
   else if (view === "owner") page = <Owner tab={arg || "overview"} />;
   else if (view === "settings") page = <SettingsPage onSignedOut={onSignedOut} />;
   else page = <Home />;
-  const title = view === "run" ? "مهمة" : view === "memory" ? "ذاكرة المنسق" : view === "ops" ? "عمليات AGOS" : view === "owner" ? "لوحة المالك" : view === "settings" ? "الإعدادات" : "مهمة جديدة";
+  const title = view === "search" ? "بحث AGOS" : view === "run" ? "مهمة" : view === "memory" ? "ذاكرة المنسق" : view === "ops" ? "عمليات AGOS" : view === "owner" ? "لوحة المالك" : view === "settings" ? "الإعدادات" : "مهمة جديدة";
   return (
     <AppCtx.Provider value={ctx}>
       <SidebarProvider>
@@ -142,6 +144,7 @@ function AppSidebar({ view, arg, openPalette, onSignedOut }: { view?: string; ar
           <SidebarGroupContent>
             <SidebarMenu>
               <NavItem icon={<HomeIcon />} label="الرئيسية" on={!view} onClick={() => nav("")} />
+              <NavItem icon={<Search />} label="بحث AGOS" on={view === "search"} onClick={() => nav("search")} />
               <NavItem icon={<Globe />} label="عمليات AGOS" on={view === "ops"} onClick={() => nav("ops")} />
               <NavItem icon={<Brain />} label="ذاكرة المنسق" on={view === "memory"} onClick={() => nav("memory")} />
               <NavItem icon={<ShieldCheck />} label="لوحة المالك" on={view === "owner"} onClick={() => nav("owner")} badge={pendingReq || undefined} />
@@ -206,6 +209,7 @@ function MobileBar({ view, go }: { view?: string; go: (h: string) => void }) {
   const { setOpenMobile } = useSidebar();
   const items: [string, string, React.ReactNode, () => void][] = [
     ["", "جديد", <Plus key="p" />, () => go("")],
+    ["search", "بحث", <Search key="s" />, () => go("search")],
     ["tasks", "المهام", <ListTodo key="t" />, () => setOpenMobile(true)],
     ["ops", "العمليات", <Globe key="g" />, () => go("ops")],
     ["memory", "الذاكرة", <Brain key="m" />, () => go("memory")],
@@ -213,7 +217,7 @@ function MobileBar({ view, go }: { view?: string; go: (h: string) => void }) {
   ];
   return (
     <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t bg-background/90 backdrop-blur pb-[env(safe-area-inset-bottom)]" data-testid="mobile-bar">
-      <div className="grid grid-cols-5">
+      <div className="grid grid-cols-6">
         {items.map(([k, l, ic, f]) => (
           <button key={k} onClick={f} className={cn("flex flex-col items-center gap-1 py-2.5 text-[11px] [&_svg]:size-5", (view || "") === k ? "text-primary" : "text-muted-foreground")} data-testid={`tab-${k || "new"}`}>{ic}{l}</button>
         ))}

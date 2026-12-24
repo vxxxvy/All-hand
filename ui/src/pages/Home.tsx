@@ -1,5 +1,6 @@
 import * as React from "react";
-import { ArrowUp, Beaker, ClipboardCheck, FileText, Loader2, Sparkles, Wand2 } from "lucide-react";
+import { ArrowUp, Beaker, ClipboardCheck, FileText, Loader2, Search as SearchIcon, Sparkles, Users, Wand2 } from "lucide-react";
+import { queueSearch } from "@/pages/Search";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -28,13 +29,16 @@ export default function Home() {
   const [approve, setApprove] = React.useState(settings().approvePlan);
   const [scenario, setScenario] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const [mode, setMode] = React.useState<"search" | "task">(() => (store.get("ah_mode", "task") === "search" ? "search" : "task"));
+  React.useEffect(() => { store.set("ah_mode", mode); }, [mode]);
   const ta = React.useRef<HTMLTextAreaElement>(null);
   React.useEffect(() => { store.set("ah_draft", goal); const t = ta.current; if (t) { t.style.height = "auto"; t.style.height = Math.min(320, t.scrollHeight) + "px"; } }, [goal]);
   React.useEffect(() => { ta.current?.focus(); }, []);
 
   async function submit() {
     const g = goal.trim();
-    if (!g) { ta.current?.focus(); toast({ title: "اكتب ما تريد إنجازه أولًا" }); return; }
+    if (!g) { ta.current?.focus(); toast({ title: mode === "search" ? "اكتب سؤالك أولًا" : "اكتب ما تريد إنجازه أولًا" }); return; }
+    if (mode === "search") { queueSearch(g); setGoal(""); store.set("ah_draft", ""); go("search"); return; }
     const s = settings();
     if (s.provider === "byok" && !s.apiKey) { toast({ title: "أدخل مفتاح API في الإعدادات أو اختر نموذجًا آخر", variant: "destructive" }); go("settings"); return; }
     setBusy(true);
@@ -61,22 +65,31 @@ export default function Home() {
       <div className="relative mx-auto max-w-3xl px-4 sm:px-6 pt-10 sm:pt-16 pb-10">
         <div className="text-center mb-7 rise">
           <p className="text-xs font-medium text-primary mb-2">{hello}</p>
-          <h2 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-balance">ماذا ننجز اليوم؟</h2>
-          <p className="text-sm text-muted-foreground mt-2 max-w-lg mx-auto leading-relaxed">صف هدفك كما تقوله لشخص. يخطط المنسق، ويوزع العمل على وكلاء متخصصين، ويتحقق من كل نتيجة قبل أن يسلمك ملفًا.</p>
+          <h2 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-balance">{mode === "search" ? "عمّ تبحث اليوم؟" : "ماذا ننجز اليوم؟"}</h2>
+          <p className="text-sm text-muted-foreground mt-2 max-w-lg mx-auto leading-relaxed">{mode === "search"
+            ? "يبحث AGOS في عدة محركات، ويقرأ الصفحات، ويعطيك الخلاصة مع جدول مقارنة والمصادر خلال ثوانٍ، دون انتظار أي نموذج."
+            : "صف هدفك كما تقوله لشخص. يخطط المنسق، ويوزع العمل على وكلاء متخصصين، ويتحقق من كل نتيجة قبل أن يسلمك ملفًا."}</p>
+          <div className="mt-5 inline-flex rounded-full border bg-card p-1 text-[13px]" role="tablist" data-testid="mode-switch">
+            {([["search", "بحث سريع", <SearchIcon key="s" className="size-3.5" />], ["task", "مهمة لفريق الوكلاء", <Users key="u" className="size-3.5" />]] as const).map(([k, l, ic]) => (
+              <button key={k} role="tab" aria-selected={mode === k} onClick={() => setMode(k)} className={`inline-flex items-center gap-1.5 rounded-full px-3.5 h-8 transition ${mode === k ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`} data-testid={`mode-${k}`}>{ic}{l}</button>
+            ))}
+          </div>
         </div>
 
         <div className="rounded-2xl border bg-card shadow-[0_10px_40px_-12px_rgba(0,0,0,0.25)] focus-within:ring-1 focus-within:ring-ring transition rise" style={{ animationDelay: "60ms" }}>
           <textarea ref={ta} value={goal} onChange={(e) => setGoal(e.target.value)} rows={3} dir="auto"
-            onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } }}
-            placeholder="مثال: ادرس سوق المقاهي المختصة في جدة واقترح خطة إطلاق بميزانية 200 ألف ريال، وأعد تقريرًا ماليًا"
+            onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey || (mode === "search" && !e.shiftKey))) { e.preventDefault(); submit(); } }}
+            placeholder={mode === "search" ? "مثال: أفضل أدوات الزحف على الويب مفتوحة المصدر لوكلاء الذكاء الاصطناعي" : "مثال: ادرس سوق المقاهي المختصة في جدة واقترح خطة إطلاق بميزانية 200 ألف ريال، وأعد تقريرًا ماليًا"}
             className="w-full resize-none bg-transparent px-4 sm:px-5 pt-4 pb-2 text-[15px] leading-relaxed outline-none placeholder:text-muted-foreground/70 min-h-[96px]" data-testid="input-goal" />
           <div className="flex flex-wrap items-center gap-2 px-3 sm:px-4 pb-3">
-            <Toggle on={approve} set={setApprove} icon={<ClipboardCheck />} label="اعرض الخطة قبل التنفيذ" tip="لن يعمل أي وكيل قبل أن تعتمد الخطة، ويمكنك حذف مهام منها." id="approve" />
-            <Toggle on={scenario} set={setScenario} icon={<Beaker />} label="مهمة تجريبية" tip="تُحفظ في الذاكرة كتجربة، ولا تُعامل كحقائق عنك." id="scenario" />
+            {mode === "task" ? <>
+              <Toggle on={approve} set={setApprove} icon={<ClipboardCheck />} label="اعرض الخطة قبل التنفيذ" tip="لن يعمل أي وكيل قبل أن تعتمد الخطة، ويمكنك حذف مهام منها." id="approve" />
+              <Toggle on={scenario} set={setScenario} icon={<Beaker />} label="مهمة تجريبية" tip="تُحفظ في الذاكرة كتجربة، ولا تُعامل كحقائق عنك." id="scenario" />
+            </> : <span className="text-[11px] text-muted-foreground px-1">بحث بلا نموذج ذكاء اصطناعي · نتائج مقتبسة من صفحات حقيقية</span>}
             <div className="ms-auto flex items-center gap-2">
-              <span className="hidden sm:inline text-[11px] text-muted-foreground" dir="ltr">Ctrl + Enter</span>
-              <Button onClick={submit} disabled={busy} className="rounded-xl h-10 px-4" data-testid="btn-start">
-                {busy ? <Loader2 className="animate-spin" /> : <ArrowUp />} ابدأ
+              <span className="hidden sm:inline text-[11px] text-muted-foreground" dir="ltr">{mode === "search" ? "Enter" : "Ctrl + Enter"}</span>
+              <Button onClick={submit} disabled={busy} className="rounded-xl h-10 px-4" data-testid={mode === "search" ? "btn-quick-search" : "btn-start"}>
+                {busy ? <Loader2 className="animate-spin" /> : mode === "search" ? <SearchIcon /> : <ArrowUp />} {mode === "search" ? "ابحث" : "ابدأ"}
               </Button>
             </div>
           </div>
