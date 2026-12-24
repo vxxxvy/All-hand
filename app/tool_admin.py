@@ -178,7 +178,9 @@ async def tools_discover(request: Request, body: DiscoverIn | None = None, x_adm
 @router.get("/api/admin/tools/discovered")
 async def tools_discovered(request: Request, x_admin_code: str | None = Header(None)):
     require_admin(request, x_admin_code)
-    return {"tools_dir": tool_loader.tools_dir(), "writable": tool_registry.writable(), "tools": tool_loader.listing()}
+    return {"tools_dir": tool_loader.tools_dir(), "writable": tool_registry.writable(), "tools": tool_loader.listing(),
+            "git_import": tool_loader.git_available(),
+            "git_import_hint": "" if tool_loader.git_available() else tool_loader.GIT_UNAVAILABLE}
 
 
 @router.post("/api/admin/tools/import")
@@ -186,6 +188,8 @@ async def tools_import(body: ImportIn, request: Request, x_admin_code: str | Non
     actor = require_admin(request, x_admin_code)
     if body.kind == "git":
         import asyncio  # noqa: PLC0415
+        if not tool_loader.git_available():
+            raise HTTPException(501, tool_loader.GIT_UNAVAILABLE)
         try:
             out = await asyncio.to_thread(tool_loader.import_git, body.url or "", body.project or "", body.ref or "")
         except tool_loader.LoaderError as e:

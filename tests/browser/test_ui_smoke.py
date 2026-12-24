@@ -349,3 +349,26 @@ def test_discovered_tool_in_owner_page_and_tools_world_and_classifier_badge(page
     expect(page.get_by_test_id("route-preview")).to_have_attribute("data-route", "ai")
     expect(page.get_by_test_id("route-classifier")).to_be_visible()
     tool_loader._CACHE.clear()
+
+
+def test_git_import_is_disabled_with_the_alternative_when_git_is_missing(page, server, monkeypatch):
+    """Directive 3, item 4: no button that fails when pressed. Without git (the production image) the import button
+    is disabled and the owner sees the alternative; with git it is enabled again."""
+    from app import bootstrap, tool_loader
+
+    bootstrap.ensure_tools_dir()
+    monkeypatch.setattr(tool_loader, "git_available", lambda: False)
+    _login(page, server)
+    page.goto(server["url"] + "/#/owner/tools")
+    hint = page.get_by_test_id("git-import-hint")
+    expect(hint).to_contain_text("استيراد git غير متاح في الإنتاج")
+    expect(hint).to_contain_text("data/vault/oss/<project>/")
+    expect(hint).to_contain_text("اكتشف الآن")
+    expect(page.get_by_test_id("git-import-btn")).to_be_disabled()
+    expect(page.get_by_test_id("tool-import").locator("input")).to_be_disabled()
+    expect(page.get_by_test_id("discover-btn")).to_be_enabled()  # the alternative itself works
+    monkeypatch.setattr(tool_loader, "git_available", lambda: True)
+    page.reload()
+    expect(page.get_by_test_id("git-import-hint")).to_have_count(0)
+    page.get_by_test_id("tool-import").locator("input").fill("https://github.com/owner/project")
+    expect(page.get_by_test_id("git-import-btn")).to_be_enabled()

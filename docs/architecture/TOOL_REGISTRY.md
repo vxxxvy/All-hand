@@ -159,7 +159,7 @@ Classification: name/description heuristic (`pay`, `transfer`, `invoice`, `send`
 
 Tools on the owner's disk join the registry by themselves: `local:<name>` (one-file tools in `<tools dir>/local/`),
 `oss:<project>.<tool>` (imported projects in `<tools dir>/oss/`, run only on the private runner), `pip:<dist>.<tool>`
-(entry point group `agos.tools`), and MCP servers. The repository manifest still governs builtins. A discovered tool
+(entry point group `agos.tools`, installed in the private runner image and run only there), and MCP servers. The repository manifest still governs builtins. A discovered tool
 is admitted by the runtime admission list `tool_discovery.json` and pinned by its `spec_sha` (code hash included).
 A tool whose code changes is refused until the owner accepts it. Default tiers: `auto` for read/compute,
 `approval` otherwise; the owner's own overrides always win. Discovery runs at start-up and through

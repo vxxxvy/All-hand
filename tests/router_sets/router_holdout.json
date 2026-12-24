@@ -1,0 +1,307 @@
+{
+ "name": "router-holdout-v1",
+ "frozen": "2026-12-24",
+ "rule": "never used to tune CLASSIFIER_WEIGHTS or the rules; measured, never edited",
+ "examples": [
+  {
+   "text": "صباح النور يا صديقي",
+   "route": "ai",
+   "case": "greeting"
+  },
+  {
+   "text": "شلونك اليوم",
+   "route": "ai",
+   "case": "dialect"
+  },
+  {
+   "text": "ايش رايك",
+   "route": "ai",
+   "case": "dialect-ambiguous"
+  },
+  {
+   "text": "تمام شكرا جزيلا",
+   "route": "ai",
+   "case": "thanks"
+  },
+  {
+   "text": "ما رأيك في فكرتي؟",
+   "route": "ai",
+   "case": "ambiguous"
+  },
+  {
+   "text": "هل كلامي منطقي؟",
+   "route": "ai",
+   "case": "ambiguous"
+  },
+  {
+   "text": "لماذا يتجمد الماء عند الصفر؟",
+   "route": "ai",
+   "case": "knowledge"
+  },
+  {
+   "text": "ما هي عاصمة اليابان؟",
+   "route": "ai",
+   "case": "knowledge"
+  },
+  {
+   "text": "ما معنى كلمة الاستدامة؟",
+   "route": "ai",
+   "case": "knowledge"
+  },
+  {
+   "text": "اكتب 10 عناوين جذابة لمتجر عطور",
+   "route": "ai",
+   "case": "numbers-ai"
+  },
+  {
+   "text": "أعطني 3 نصائح للنوم الجيد",
+   "route": "ai",
+   "case": "numbers-ai"
+  },
+  {
+   "text": "اشرح لي كيف يعمل محرك البحث في جوجل",
+   "route": "ai",
+   "case": "search-words-ai"
+  },
+  {
+   "text": "كيف أبحث عن عمل بطريقة ذكية؟",
+   "route": "ai",
+   "case": "search-words-ai"
+  },
+  {
+   "text": "رتب أفكاري في خطة من 4 مراحل",
+   "route": "ai",
+   "case": "numbers-ai"
+  },
+  {
+   "text": "how are you doing",
+   "route": "ai",
+   "case": "english-greeting"
+  },
+  {
+   "text": "write a short poem about rain",
+   "route": "ai",
+   "case": "english"
+  },
+  {
+   "text": "explain recursion to a child",
+   "route": "ai",
+   "case": "english"
+  },
+  {
+   "text": "ولخص لي فكرة كتاب العادات الذرية",
+   "route": "ai",
+   "case": "prefix"
+  },
+  {
+   "text": "ساعدني أختار اسمًا لشركتي",
+   "route": "ai",
+   "case": "ai"
+  },
+  {
+   "text": "وبعدين؟",
+   "route": "ai",
+   "case": "ambiguous-short"
+  },
+  {
+   "text": "وما سعر الذهب الآن؟",
+   "route": "tools",
+   "case": "prefix-fresh"
+  },
+  {
+   "text": "فاحسب 30% من 900",
+   "route": "tools",
+   "case": "prefix-calc"
+  },
+  {
+   "text": "احسب 18% من 350",
+   "route": "tools",
+   "case": "calc"
+  },
+  {
+   "text": "ما جذر 225؟",
+   "route": "tools",
+   "case": "calc"
+  },
+  {
+   "text": "45*12",
+   "route": "tools",
+   "case": "short-calc"
+  },
+  {
+   "text": "اكتب لي 300 / 4 - 7",
+   "route": "tools",
+   "case": "calc-looks-ai"
+  },
+  {
+   "text": "python: print(sum(range(5)))",
+   "route": "tools",
+   "case": "short-code"
+  },
+  {
+   "text": "ابحث عن آخر أخبار السيارات الكهربائية",
+   "route": "tools",
+   "case": "search"
+  },
+  {
+   "text": "ما سعر الإيثيريوم اليوم؟",
+   "route": "tools",
+   "case": "search"
+  },
+  {
+   "text": "كم عدد سكان مصر؟",
+   "route": "tools",
+   "case": "lookup"
+  },
+  {
+   "text": "search for the latest iPhone release date",
+   "route": "tools",
+   "case": "english-search"
+  },
+  {
+   "text": "bitcoin price now",
+   "route": "tools",
+   "case": "english-search"
+  },
+  {
+   "text": "https://example.org/about",
+   "route": "tools",
+   "case": "url"
+  },
+  {
+   "text": "افتح https://news.example.com",
+   "route": "tools",
+   "case": "url"
+  },
+  {
+   "text": "طقس الرياض اليوم",
+   "route": "tools",
+   "case": "lookup"
+  },
+  {
+   "text": "بكم الدولار مقابل الريال اليوم؟",
+   "route": "tools",
+   "case": "prefix-fresh"
+  },
+  {
+   "text": "نتائج مباريات الدوري السعودي اليوم",
+   "route": "tools",
+   "case": "lookup"
+  },
+  {
+   "text": "ابحث عن مطاعم في جدة",
+   "route": "tools",
+   "case": "search"
+  },
+  {
+   "text": "```python\nprint(7*6)\n```",
+   "route": "tools",
+   "case": "code"
+  },
+  {
+   "text": "ما ناتج 2^10؟",
+   "route": "tools",
+   "case": "calc"
+  },
+  {
+   "text": "ابحث عن أفضل 5 لابتوبات للبرمجة وقارن بينها",
+   "route": "hybrid",
+   "case": "search-compare"
+  },
+  {
+   "text": "اقرأ https://example.com/article ولخصها في نقاط",
+   "route": "hybrid",
+   "case": "url-summary"
+  },
+  {
+   "text": "ابحث عن أسعار الإيجارات الحالية في الرياض واكتب تحليلًا",
+   "route": "hybrid",
+   "case": "search-analysis"
+  },
+  {
+   "text": "ابحث عن منافسي متجري ثم اقترح خطة تسويق",
+   "route": "hybrid",
+   "case": "search-plan"
+  },
+  {
+   "text": "ما أرخص شركة طيران إلى القاهرة؟",
+   "route": "hybrid",
+   "case": "recommendation"
+  },
+  {
+   "text": "أفضل مطعم إيطالي في جدة",
+   "route": "hybrid",
+   "case": "recommendation"
+  },
+  {
+   "text": "ابحث عن آخر إحصاءات البطالة، ثم حللها، ثم اكتب تقريرًا قصيرًا",
+   "route": "hybrid",
+   "case": "multi-part"
+  },
+  {
+   "text": "find the best budget phones of 2026 and compare them",
+   "route": "hybrid",
+   "case": "english"
+  },
+  {
+   "text": "summarize https://example.com/news/123 and give me your opinion",
+   "route": "hybrid",
+   "case": "english-url"
+  },
+  {
+   "text": "ما هي أحدث اتجاهات التسويق الرقمي وكيف أطبقها في متجري؟",
+   "route": "hybrid",
+   "case": "fresh-advice"
+  },
+  {
+   "text": "قارن بين أسعار الذهب هذا العام والعام الماضي",
+   "route": "hybrid",
+   "case": "fresh-compare"
+  },
+  {
+   "text": "وابحث عن دراسات حديثة عن الصيام المتقطع ولخصها",
+   "route": "hybrid",
+   "case": "prefix"
+  },
+  {
+   "text": "حلل سوق القهوة المختصة الحالي في السعودية",
+   "route": "hybrid",
+   "case": "fresh-analysis"
+  },
+  {
+   "text": "recommend the top 3 CRM tools for small businesses today",
+   "route": "hybrid",
+   "case": "english"
+  },
+  {
+   "text": "اجمع آخر الأخبار عن شركة أبل واكتب ملخصًا",
+   "route": "hybrid",
+   "case": "search-summary"
+  },
+  {
+   "text": "ابحث في الإنترنت عن أفضل طرق تعلم اللغة الإنجليزية ورتبها",
+   "route": "hybrid",
+   "case": "search-rank"
+  },
+  {
+   "text": "ما أفضل بنك للتمويل الشخصي حاليًا؟",
+   "route": "hybrid",
+   "case": "recommendation"
+  },
+  {
+   "text": "اقرأ هذا الرابط https://example.com/pdf وحلل أرقامه",
+   "route": "hybrid",
+   "case": "url-analysis"
+  },
+  {
+   "text": "ابحث عن أسعار الشقق في دبي ثم احسب متوسطها واكتب توصية",
+   "route": "hybrid",
+   "case": "multi-part"
+  },
+  {
+   "text": "what are the current mortgage rates and should I refinance?",
+   "route": "hybrid",
+   "case": "english"
+  }
+ ]
+}
