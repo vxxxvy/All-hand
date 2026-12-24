@@ -52,6 +52,15 @@ def category(name: str) -> str:
     return "other"
 
 
+def input_schema(name: str, spec) -> dict:
+    """The fields the tool's contract checks: a jellykit tool takes its fields flat ({"amount": "100", ...}), which
+    the registry's generic spec ({"spec": object}) does not show; the form is built from this."""
+    from . import jellykit  # noqa: PLC0415
+    if name in jellykit.JK_TOOLS:
+        return jellykit.schema(name)
+    return spec.schema
+
+
 def eligible(spec, eff) -> bool:
     return (spec.source == "builtin" and eff.tier == "auto" and eff.side_effect in ("read", "compute")
             and spec.name not in tool_registry.OWNER_ACTION_TOOLS and spec.name not in RUN_ONLY)
@@ -70,7 +79,7 @@ def catalog(can_exec: bool) -> list[dict]:
         if name in EXEC and not (can_exec and tools.exec_allowed(name, True)):
             why = "تشغيل الكود متاح للمالك فقط (سجّل الدخول، أو رمز تنفيذ من المالك)."
         out.append({"name": name, "title": TITLES.get(name, name.replace("_", " ")), "category": category(name),
-                    "kind": "tool", "description": spec.description[:600], "schema": spec.schema,
+                    "kind": "tool", "description": spec.description[:600], "schema": input_schema(name, spec),
                     "side_effect": eff.side_effect, "risk": tool_registry.risk_of(spec, eff),
                     "available": not why, "why": why})
     order = {"web": 0, "compute": 1, "code": 2, "finance": 3, "data": 4, "text": 5, "dev": 6, "other": 7}
