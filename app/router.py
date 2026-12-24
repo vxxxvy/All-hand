@@ -182,7 +182,7 @@ def _auto(text: str, sig: dict) -> dict:
 
 # ------------------------------------------------------------------ the light classifier (low confidence only)
 CLASSIFIER_THRESHOLD = 0.7
-CLASSIFIER_KIND = "rules-v1"
+CLASSIFIER_KIND = "rules-v2"  # v2: directive 3, tuned on router_dev.json, measured on router_holdout.json
 _GREETING = re.compile(r"^\s*(?:[وف])?(?:مرحبا|اهلا|هلا|السلام عليكم|صباح|مساء|شكرا|تمام|كيف حالك|كيفك|شلون|شخبار|"
                        r"اخبارك|ايش|وش|شو|يعطيك العافيه|hi|hello|hey|thanks|"
                        r"thank you|good (?:morning|evening))\b", re.I)
