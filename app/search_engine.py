@@ -361,10 +361,10 @@ def compose(p: dict, sources: list[dict], passages: list[dict], repos: list[dict
     for i, s in enumerate(sources, 1):
         meta = " · ".join(x for x in (s.get("publisher") or _domain(s["url"]), s.get("published") or "") if x)
         lines.append(f"{i}. [{(s.get('title') or s['url']).strip()[:120]}]({s['url']}) — {meta}")
-    lines += ["", L(f"<sub>بحث آلي بلا نموذج ذكاء اصطناعي: كل نقطة مقتبسة من صفحة قُرئت فعلًا، والأرقام من GitHub مباشرة. "
-                    f"استغرق {took:.0f} ثانية.</sub>",
-                    f"<sub>Automated search with no AI model: every point is quoted from a page that was read; "
-                    f"GitHub numbers come from its API. Took {took:.0f}s.</sub>")]
+    lines += ["", L(f"بحث آلي بلا نموذج ذكاء اصطناعي: كل نقطة مقتبسة من صفحة قُرئت فعلًا، والأرقام من GitHub مباشرة. "
+                    f"استغرق {took:.0f} ثانية.",
+                    f"Automated search with no AI model: every point is quoted from a page that was read; "
+                    f"GitHub numbers come from its API. Took {took:.0f}s.")]
     return "\n".join(lines)
 
 
@@ -488,7 +488,9 @@ async def _run(sid: str, query: str, emit, t0: float) -> dict:
                     merged[k] = f
             repos = [f for f in merged.values() if f["sources"] or f["stars"] >= 500]
             repos.sort(key=lambda f: -(len(f["sources"]) * 2 + math.log10(f["stars"] + 1)))
-            repos = repos[:8]
+            per_owner: Counter = Counter()  # one vendor's client libraries (x-js, x-php, x-python...) are one tool
+            repos = [f for f in repos if per_owner.update([f["repo"].split("/")[0].lower()]) or
+                     per_owner[f["repo"].split("/")[0].lower()] <= 1][:8]
 
     # rank passages, then keep only the pages that answer the question
     scored = fit.score_all([(i, r["text"]) for i, r in enumerate(reads, 1)], p["terms"], [f["name"] for f in repos])

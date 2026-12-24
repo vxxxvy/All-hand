@@ -164,3 +164,21 @@ def test_price_answer_opens_with_the_amount_not_a_faq_line():
                     "published": "", "snippet": "", "method": ""}, {"n": 2, "url": "https://b.sa/y", "title": "B",
                     "publisher": "B", "published": "", "snippet": "", "method": ""}], ps, [], 1.0)
     assert md.startswith("**الخلاصة:** أرخص سعر") and "3799" in md.split("\n")[0]
+
+
+def test_answer_has_no_raw_html_and_one_repo_per_owner(monkeypatch):
+    calls = []
+    monkeypatch.setattr(se, "_call", _fake_call(calls))
+    monkeypatch.setattr(se, "_POLICY", {"at": 0.0, "acc": None})
+    se._GH_CACHE.clear()
+    PAGES["https://blog.example/crawlers"] += "\n\nAlso see github.com/scrapy/scrapy-playwright for browser pages."
+    GH["scrapy/scrapy-playwright"] = (1300, "BSD-3-Clause")
+
+    async def emit(ev):
+        pass
+    try:
+        md = asyncio.run(se.run(AR_Q, emit))["markdown"]
+    finally:
+        PAGES["https://blog.example/crawlers"] = PAGES["https://blog.example/crawlers"].split("\n\nAlso see")[0]
+        GH.pop("scrapy/scrapy-playwright")
+    assert "<sub>" not in md and "scrapy-playwright" not in md.split("## توصية")[0].split("## مقارنة")[1]
