@@ -393,3 +393,22 @@ def test_dev_kek_installer_refuses_production(monkeypatch):
         with pytest.raises(key_authority.KeyAuthorityError):
             key_authority.install_dev_kek("x" * 48)
     assert "AGOS_BYOK_KEK" not in os.environ
+
+
+def test_git_import_refused_with_the_alternative_when_git_is_missing(tdir, monkeypatch):
+    """Directive 3, item 4: the API says why and what to do instead (the UI disables the button on the same flag)."""
+    from fastapi.testclient import TestClient
+    from app import tool_admin
+    from app.main import app
+    monkeypatch.setattr(tool_admin, "require_admin", lambda request, code: "owner")
+    monkeypatch.setattr(tool_loader, "git_available", lambda: False)
+    bootstrap.ensure()
+    c = TestClient(app)
+    d = c.get("/api/admin/tools/discovered").json()
+    assert d["git_import"] is False and "data/vault/oss/<project>/" in d["git_import_hint"]
+    r = c.post("/api/admin/tools/import", json={"kind": "git", "url": "https://github.com/owner/project"})
+    assert r.status_code == 501 and "اكتشف الآن" in r.json()["detail"]
+    with pytest.raises(tool_loader.LoaderError, match="غير متاح"):
+        tool_loader.import_git("https://github.com/owner/project")
+    monkeypatch.setattr(tool_loader, "git_available", lambda: True)
+    assert c.get("/api/admin/tools/discovered").json()["git_import"] is True

@@ -557,6 +557,15 @@ async def _run_pip(spec: reg.ToolSpec, args: dict) -> str:
 
 
 # ------------------------------------------------------------------ import (owner)
+GIT_UNAVAILABLE = ("استيراد git غير متاح في الإنتاج. استخدم البديل: انسخ المشروع إلى data/vault/oss/<project>/ ثم "
+                   "اضغط \"اكتشف الآن\".")
+
+
+def git_available() -> bool:
+    """Whether import_git can work here: the production image has no git (docs/TOOLS_IMPORT.md)."""
+    return bool(shutil.which("git"))
+
+
 GIT_URL = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.\-/]+?(?:\.git)?$")
 
 
@@ -573,8 +582,8 @@ def import_git(url: str, project: str = "", ref: str = "") -> dict:
     dest = os.path.join(oss_dir(), project)
     if os.path.exists(dest):
         raise LoaderError(f"oss/{project} already exists (remove it first to re-import)")
-    if not shutil.which("git"):
-        raise LoaderError("git is not installed in this image")
+    if not git_available():
+        raise LoaderError(GIT_UNAVAILABLE)
     os.makedirs(oss_dir(), mode=0o755, exist_ok=True)
     cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never", "clone", "--depth", "1",
            "--no-recurse-submodules", *(["--branch", ref] if ref else []), "--", url, dest]

@@ -105,7 +105,17 @@ POST /api/admin/tools/import
 ```
 
 This runs a shallow clone with no hooks and no submodules into `oss/statkit/`, then discovery. The project becomes
-tools only once it has an `agos_tools.json`. Call it like this:
+tools only once it has an `agos_tools.json`.
+
+**In production, git import is not available** (decision for directive 3, item 4, option b): the app image ships
+without git, on purpose (no extra binary that can fetch code). The server reports `git_import: false` from
+`GET /api/admin/tools/discovered`. The owner page then disables the URL field and the import button and shows:
+«استيراد git غير متاح في الإنتاج. استخدم البديل: انسخ المشروع إلى `data/vault/oss/<project>/` ثم اضغط "اكتشف
+الآن"». `POST /api/admin/tools/import {"kind": "git"}` answers 501 with the same text. There is no button that fails
+when pressed (Playwright: `test_git_import_is_disabled_with_the_alternative_when_git_is_missing`). The alternative
+on the server: `git clone` (or `git archive`) the project somewhere outside the app, copy it to
+`/opt/agos-project/data/vault/oss/<project>/` owned by uid 10001 (the runner reads it read-only), then press
+"Discover now". Call it like this:
 
 ```
 POST /api/tools/oss:statkit.describe   {"args": {"values": [3, 5, 8, 13]}}
