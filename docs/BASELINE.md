@@ -121,7 +121,7 @@ format inside the Docker image (`ci.yml` step "the image can build every report 
 ## 9. UI
 
 `ui/` (Vite + React + Tailwind) is built into `web/v4` (committed build, served at `/`) and calls `/api/runs*`, `/api/memory*`, `/api/admin/*`, `/api/accounts*`,
-`/api/auth/*`, `/api/formats`; `web/index.html` is the classic page (`/classic`). Gap: CI neither builds nor tests `ui/`, and nothing checks that the committed `web/v4` matches `ui/src` — **UNVERIFIED** behaviour in the browser.
+`/api/auth/*`, `/api/formats`; the classic page (`web/index.html`, `/classic`) was retired on 2026-12-24. Gap: CI neither builds nor tests `ui/`, and nothing checks that the committed `web/v4` matches `ui/src` — **UNVERIFIED** behaviour in the browser.
 
 ## 10. Docker, CI, ops, backup
 

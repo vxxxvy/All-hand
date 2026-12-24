@@ -262,5 +262,6 @@ def test_invalid_review_reply_is_not_a_pause():
 def test_paused_runs_are_resumable_and_labelled():
     from app import main
     assert {"paused_quota", "paused_provider"} <= main.RESUMABLE
-    js = open("web/app.js", encoding="utf-8").read()
-    assert "paused_quota" in js and "run_paused" in js
+    import glob
+    js = open(glob.glob("web/v4/assets/index-*.js")[0], encoding="utf-8").read()
+    assert "paused_quota" in js and "paused_provider" in js

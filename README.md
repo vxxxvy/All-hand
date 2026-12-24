@@ -80,7 +80,6 @@ uvicorn app.main:app --port 8000   # ثم افتح http://localhost:8000
 | `app/store.py` | حفظ المهام (Postgres/Supabase) |
 | `app/main.py` | واجهة API والبث المباشر |
 | `ui/` ← `web/v4` | الواجهة (React + Vite)، تُبنى بـ `cd ui && npm ci && npm run build`، ويُرفع الناتج في git |
-| `web/index.html` وما معه | الواجهة الكلاسيكية على `/classic`، باقية حتى تُنقل جلسات المتصفح وWhatsApp |
 
 خريطة الاعتماديات الكاملة، وما حُذف ولماذا: [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md). لإعادة توليد الخريطة: `python scripts/depgraph.py .`
 
