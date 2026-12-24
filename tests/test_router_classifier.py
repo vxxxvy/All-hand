@@ -7,10 +7,15 @@ from app import router
 
 LABELLED = [  # text, expected route: every one of these falls below the rules' confidence threshold
     ("مرحبا", "ai"), ("شكرا لك", "ai"), ("hello there", "ai"),
-    ("لماذا السماء زرقاء", "ai"), ("how do I learn piano", "ai"), ("ما الفرق بين القهوة والشاي", "ai"),
+    ("how do I learn piano", "ai"), ("ما الفرق بين القهوة والشاي", "ai"),
     ("ما أفضل هاتف 2026", "hybrid"), ("أرخص رحلة إلى دبي", "hybrid"), ("best laptop for students", "hybrid"),
     ("مكة", "tools"), ("Tesla", "tools"),
+    # added in directive 3 (dialect, opinion, a contextless question, a recommendation with a time window)
+    ("شلون", "ai"), ("وش رأيك", "ai"), ("هل هذا صحيح؟", "ai"), ("كم؟", "ai"),
+    ("ما أرخص فندق في دبي هذا الأسبوع؟", "hybrid"),
 ]
+# «لماذا السماء زرقاء» left this list: since directive 3 a stable-knowledge rule answers it (still ai), see
+# tests/test_router.py::test_stable_knowledge_goes_to_ai_without_search.
 
 
 @pytest.mark.parametrize("text,route", LABELLED)

@@ -104,9 +104,9 @@ mkdir -p backups/offsite && chmod 700 backups/offsite
 sudo docker compose --profile offsite build offsite
 # one manual pass first (uses the latest local dump):
 sudo docker compose --profile offsite run --rm offsite once && cat backups/offsite/STATUS
-sudo docker compose --profile offsite up -d offsite
+sudo docker compose -p agos --profile offsite up -d --no-deps offsite
 # app: add OFFSITE_STATUS_PATH=/backup-status/OFFSITE_STATUS to its environment, then
-sudo docker compose up -d app
+sudo docker compose -p agos up -d --no-deps app
 # /health is public liveness only ({"status": "ok"}); the monitor's components are owner diagnostics:
 sudo docker compose exec -T app python -c 'import json, os, urllib.request; rq = urllib.request.Request("http://127.0.0.1:8000/api/admin/health", headers={"X-Admin-Code": os.environ["AGOS_ADMIN_CODE"]}); print(json.load(urllib.request.urlopen(rq, timeout=10))["monitor"]["components"].get("offsite"))'
 ```

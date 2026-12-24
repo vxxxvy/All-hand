@@ -17,12 +17,14 @@ vault value is ever sent: a job carries only its code (or the oss entry), its ar
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import secrets
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -34,7 +36,9 @@ TRANSPORT = None  # tests: an httpx transport standing in for the runner
 
 
 class RunnerError(Exception):
-    pass
+    def __init__(self, msg: str, status: int = 0, doc: dict | None = None):
+        super().__init__(msg)
+        self.status, self.doc = status, doc or {}
 
 
 def url() -> str:
@@ -86,7 +90,7 @@ def sign_response(k: bytes, nonce: str, body: bytes) -> str:
     return hmac.new(k, msg, hashlib.sha256).hexdigest()
 
 
-async def _post(path: str, job: dict, timeout_s: float) -> dict:
+def _request(job: dict) -> tuple[bytes, bytes, str, dict]:
     if not configured():
         raise RunnerError("runner_not_configured")
     k = key()
@@ -94,11 +98,10 @@ async def _post(path: str, job: dict, timeout_s: float) -> dict:
     ts, nonce = str(int(time.time())), secrets.token_hex(16)
     headers = {"Content-Type": "application/json", "X-Runner-Timestamp": ts, "X-Runner-Nonce": nonce,
                "X-Runner-Signature": sign(k, ts, nonce, body)}
-    try:
-        async with httpx.AsyncClient(timeout=timeout_s + 15, transport=TRANSPORT, follow_redirects=False) as c:
-            r = await c.post(url() + path, content=body, headers=headers)
-    except httpx.HTTPError as e:
-        raise RunnerError(f"unreachable: {type(e).__name__}") from None
+    return k, body, nonce, headers
+
+
+def _verify(k: bytes, nonce: str, r: httpx.Response) -> dict:
     raw = r.content[:MAX_RESPONSE + 1]
     if len(raw) > MAX_RESPONSE:
         raise RunnerError("response_too_large")
@@ -109,13 +112,41 @@ async def _post(path: str, job: dict, timeout_s: float) -> dict:
         d = json.loads(raw)
     except ValueError:
         raise RunnerError("bad_response") from None
-    if r.status_code != 200:
-        raise RunnerError(f"refused ({r.status_code}): {str(d.get('error', ''))[:200]}")
     want = (os.environ.get("AGOS_RUNNER_CONTRACT") or "").strip().lower()
     got = str((d.get("runner") or {}).get("contract_sha", ""))
     if want and got != want:
         raise RunnerError("contract_mismatch")
+    if r.status_code != 200:
+        raise RunnerError(f"refused ({r.status_code}): {str(d.get('error', ''))[:200]}", r.status_code, d)
     return d
+
+
+async def _post(path: str, job: dict, timeout_s: float) -> dict:
+    k, body, nonce, headers = _request(job)
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s + 15, transport=TRANSPORT, follow_redirects=False) as c:
+            r = await c.post(url() + path, content=body, headers=headers)
+    except httpx.HTTPError as e:
+        raise RunnerError(f"unreachable: {type(e).__name__}") from None
+    return _verify(k, nonce, r)
+
+
+def _blocking(make):
+    """Run make() (a coroutine factory) to completion on its own event loop in a worker thread, so a synchronous
+    caller (tool discovery) can use the one signed transport above whether or not its thread runs a loop."""
+    box: dict = {}
+
+    def work():
+        try:
+            box["v"] = asyncio.run(make())
+        except BaseException as e:  # noqa: BLE001  re-raised in the caller
+            box["e"] = e
+    t = threading.Thread(target=work, name="runner-sync", daemon=True)
+    t.start()
+    t.join()
+    if "e" in box:
+        raise box["e"]
+    return box["v"]
 
 
 async def run_python(program: str, timeout_s: int = 60) -> dict:
@@ -129,6 +160,22 @@ async def run_oss(project: str, entry: str, args: dict, *, tree_sha: str, timeou
     """{"ok", "result" | "error", ...}: a declared entry of an imported project, called on the runner."""
     return await _post("/v1/jobs", {"kind": "oss_tool", "project": project, "entry": entry,
                                     "args": args if isinstance(args, dict) else {}, "tree_sha": tree_sha,
+                                    "timeout_s": int(timeout_s)}, timeout_s)
+
+
+def list_pip(timeout_s: int = 60) -> dict:
+    """{"tools": [{"dist", "version", "ep", "entry", "decl", "record_sha"}], "errors": [...]}: the agos pip tools
+    installed in the runner image. The runner imports them in a job's child process; agos never imports them."""
+    d = _blocking(lambda: _post("/v1/jobs", {"kind": "pip_list", "timeout_s": int(timeout_s)}, timeout_s))
+    if not d.get("ok"):
+        raise RunnerError(f"pip_list failed: {str(d.get('error'))[:200]}")
+    return {"tools": list(d.get("tools") or []), "errors": list(d.get("errors") or []), "runner": d.get("runner")}
+
+
+async def run_pip(dist: str, entry: str, args: dict, *, record_sha: str, timeout_s: int = 60) -> dict:
+    """{"ok", "result" | "error", "record_sha", ...}: one agos pip tool called on the runner."""
+    return await _post("/v1/jobs", {"kind": "pip_tool", "dist": dist, "entry": entry,
+                                    "args": args if isinstance(args, dict) else {}, "record_sha": record_sha,
                                     "timeout_s": int(timeout_s)}, timeout_s)
 
 

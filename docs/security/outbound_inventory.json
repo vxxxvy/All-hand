@@ -515,7 +515,7 @@
     "app/private_runner.py::_post": {
       "class": "internal_worker",
       "dest": "AGOS_RUNNER_URL (the agos private runner on an internal network with no route out)",
-      "reason": "HMAC-signed job transport to the private runner (docs/PRIVATE_RUNNER.md), reached only from tool_registry.execute for an admitted local:/oss: tool and from the owner's runner ping."
+      "reason": "HMAC-signed job transport to the private runner (docs/PRIVATE_RUNNER.md), reached only from tool_registry.execute for an admitted local:/oss:/pip: tool (and, from tool discovery, the pip_list job) and from the owner's runner ping."
     },
     "app/tool_loader.py::import_git": {
       "class": "owner_import",

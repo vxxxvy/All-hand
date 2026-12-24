@@ -1,11 +1,12 @@
 """Smart routing (app/router.py), the hybrid research-first rule (orchestrator.research_first), and the API of the
 two worlds: /api/route, /api/tools (catalog) and /api/tools/{name} (a direct call through the registry gate)."""
+import asyncio
 import secrets
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import router, toolbox
+from app import router, toolbox, tools
 from app.main import app
 from app.orchestrator import research_first
 
@@ -21,10 +22,40 @@ def test_creative_building_and_planning_go_to_ai(text):
     assert router.decide(text)["route"] == "ai"
 
 
-@pytest.mark.parametrize("text", ["كم سعر الذهب اليوم", "ما عاصمة أستراليا؟", "what is the population of Japan"])
+@pytest.mark.parametrize("text", ["كم سعر الذهب اليوم", "كم عدد سكان السعودية؟", "what is the population of Japan"])
 def test_lookups_go_to_tools_with_search_plan(text):
     d = router.decide(text)
     assert d["route"] == "tools" and d["tool_plan"][0]["tool"] == "agos_search"
+
+
+# Directive 3: stable general knowledge (a capital, a definition, a cause) is answered by the agents, not by a live
+# search; volatile facts (prices, population, weather) stay with tools above.
+@pytest.mark.parametrize("text", ["ما عاصمة أستراليا؟", "ما هي عاصمة اليابان", "لماذا السماء زرقاء؟",
+                                  "ما تعريف التضخم؟", "why is the sea salty"])
+def test_stable_knowledge_goes_to_ai_without_search(text):
+    d = router.decide(text)
+    assert d["route"] == "ai" and d["tool_plan"] == [] and d["decided_by"] == "rules", d["reason"]
+
+
+def test_knowledge_words_with_live_data_still_search():
+    assert router.decide("لماذا ارتفع سعر الذهب اليوم؟")["route"] != "ai"
+
+
+@pytest.mark.parametrize("text,expr,value", [
+    ("احسب 15% من 240", "(240 * 15 / 100)", 36), ("فحسب لي 20% من 500", "(500 * 20 / 100)", 100),
+    ("ما جذر 144؟", "(144 ** 0.5)", 12), ("اكتب لي 125 * 4 + 10", "125 * 4 + 10", 510),
+    ("what is 10% of 80", "(80 * 10 / 100)", 8), ("sqrt(81)", "(81 ** 0.5)", 9),
+])
+def test_percent_root_and_filler_arithmetic_go_to_the_calculator(text, expr, value):
+    d = router.decide(text)
+    assert d["route"] == "tools" and d["tool_plan"][0] == {"tool": "calculate", "args": {"program": expr}}
+    out = asyncio.run(tools.calculate(expr))
+    assert float(out.split("=")[-1].strip()) == value, out
+
+
+def test_explaining_search_is_not_a_search():
+    assert router.decide("اشرح لي كيف يعمل البحث في agos")["route"] == "ai"
+    assert router.decide("اكتب 5 أفكار لمشروع")["route"] == "ai"
 
 
 def test_arithmetic_url_and_code_use_the_right_tool():

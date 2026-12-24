@@ -522,7 +522,7 @@ function Discovered() {
   const [url, setUrl] = React.useState("");
   const summary = (x: any) => `اكتُشف ${fmtN(x.report?.found || 0)}: ${fmtN(x.report?.added?.length || 0)} جديدة، ${fmtN(x.report?.changed?.length || 0)} تغيّرت، ${fmtN(x.report?.errors?.length || 0)} خطأ`;
   return (
-    <Section title="الأدوات المكتشفة" desc={d ? `مجلد الأدوات: ${d.tools_dir}${d.writable ? "" : " (غير قابل للكتابة)"} — local/ و oss/ وحزم agos.tools وخوادم MCP.` : ""}
+    <Section title="الأدوات المكتشفة" desc={d ? `مجلد الأدوات: ${d.tools_dir}${d.writable ? "" : " (غير قابل للكتابة)"} — local/ و oss/ وحزم agos.tools (على المشغّل الخاص) وخوادم MCP.` : ""}
       actions={<Button size="sm" variant="outline" disabled={!!busy} onClick={() => run("discover", () => api("/api/tools/discover", { method: "POST", json: {} }), summary)} data-testid="discover-btn"><RefreshCw /> اكتشف الآن</Button>}>
       {err ? <p className="text-sm text-destructive">{err}</p> : !d ? <Skeleton className="h-10" /> : (d.tools || []).length === 0 ? <p className="text-sm text-muted-foreground">لا أدوات مكتشفة بعد.</p> : (
         <ul className="divide-y" data-testid="discovered-list">{d.tools.map((t: any) => (
@@ -534,9 +534,10 @@ function Discovered() {
             {t.status === "changed" && <Button size="sm" variant="outline" disabled={!!busy} onClick={() => run(t.name, () => api("/api/tools/discover", { method: "POST", json: { accept: [t.name] } }), "قُبلت النسخة الجديدة")}><Check /> اقبل</Button>}
           </li>))}</ul>
       )}
+      {d && !d.git_import && <p className="mt-3 text-xs text-muted-foreground" dir="rtl" data-testid="git-import-hint">{d.git_import_hint}</p>}
       <div className="mt-3 flex flex-wrap gap-2" data-testid="tool-import">
-        <Input value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://github.com/owner/project" className="flex-1 min-w-[240px]" />
-        <Button size="sm" disabled={!url.trim() || !!busy} onClick={async () => { const r = await run("import", () => api("/api/admin/tools/import", { method: "POST", json: { kind: "git", url: url.trim() } }), (x) => `استُورد ${x.imported?.project}${x.imported?.has_declaration ? "" : " (بلا agos_tools.json بعد)"}`); if (r) setUrl(""); }}><Plus /> استورد مشروعًا</Button>
+        <Input value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://github.com/owner/project" className="flex-1 min-w-[240px]" disabled={!d?.git_import} />
+        <Button size="sm" data-testid="git-import-btn" disabled={!d?.git_import || !url.trim() || !!busy} title={d && !d.git_import ? d.git_import_hint : undefined} onClick={async () => { const r = await run("import", () => api("/api/admin/tools/import", { method: "POST", json: { kind: "git", url: url.trim() } }), (x) => `استُورد ${x.imported?.project}${x.imported?.has_declaration ? "" : " (بلا agos_tools.json بعد)"}`); if (r) setUrl(""); }}><Plus /> استورد مشروعًا</Button>
       </div>
     </Section>
   );
@@ -546,7 +547,7 @@ function Runner() {
   const { d, err, load } = useLoad<any>("/api/admin/runner");
   const { busy, run } = useAct(load);
   return (
-    <Section title="المشغّل الخاص" desc="ينفّذ الأدوات المحلية ومشاريع المصدر المفتوح معزولة، بطلبات موقّعة.">
+    <Section title="المشغّل الخاص" desc="ينفّذ الأدوات المحلية ومشاريع المصدر المفتوح وحزم pip معزولة، بطلبات موقّعة، بلا شبكة ولا أسرار.">
       {err ? <p className="text-sm text-destructive">{err}</p> : !d ? <Skeleton className="h-10" /> : (
         <div className="flex flex-wrap items-center gap-2 text-sm" data-testid="runner-status">
           <Pill tone={d.configured ? "ok" : "warn"}>{d.configured ? "مضبوط" : "غير مضبوط"}</Pill>

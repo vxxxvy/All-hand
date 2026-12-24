@@ -1,0 +1,256 @@
+{
+ "name": "router-dev-v1",
+ "rule": "tuning set: rules and CLASSIFIER_WEIGHTS may be changed to fit it",
+ "examples": [
+  {
+   "text": "ما رأيك في هذا؟",
+   "route": "ai",
+   "case": "ambiguous"
+  },
+  {
+   "text": "هل هذا صحيح؟",
+   "route": "ai",
+   "case": "ambiguous"
+  },
+  {
+   "text": "كم؟",
+   "route": "ai",
+   "case": "ambiguous-short"
+  },
+  {
+   "text": "كيفك",
+   "route": "ai",
+   "case": "dialect"
+  },
+  {
+   "text": "شلون",
+   "route": "ai",
+   "case": "dialect"
+  },
+  {
+   "text": "ايش",
+   "route": "ai",
+   "case": "dialect"
+  },
+  {
+   "text": "شكرًا",
+   "route": "ai",
+   "case": "thanks"
+  },
+  {
+   "text": "صباح الخير",
+   "route": "ai",
+   "case": "greeting"
+  },
+  {
+   "text": "لماذا السماء زرقاء؟",
+   "route": "ai",
+   "case": "knowledge"
+  },
+  {
+   "text": "ما هي عاصمة أستراليا؟",
+   "route": "ai",
+   "case": "knowledge"
+  },
+  {
+   "text": "ما تعريف الذكاء الاصطناعي؟",
+   "route": "ai",
+   "case": "knowledge"
+  },
+  {
+   "text": "اكتب 5 أفكار لمشروع",
+   "route": "ai",
+   "case": "numbers-ai"
+  },
+  {
+   "text": "اشرح لي كيف يعمل البحث في agos",
+   "route": "ai",
+   "case": "search-words-ai"
+  },
+  {
+   "text": "design a plan for a coffee shop",
+   "route": "ai",
+   "case": "english"
+  },
+  {
+   "text": "good morning",
+   "route": "ai",
+   "case": "english-greeting"
+  },
+  {
+   "text": "اقترح 7 أسماء لتطبيق توصيل",
+   "route": "ai",
+   "case": "numbers-ai"
+  },
+  {
+   "text": "وش رأيك",
+   "route": "ai",
+   "case": "dialect"
+  },
+  {
+   "text": "اكتب لي 125 * 4 + 10",
+   "route": "tools",
+   "case": "calc-looks-ai"
+  },
+  {
+   "text": "وكم سعر الذهب؟",
+   "route": "tools",
+   "case": "prefix-fresh"
+  },
+  {
+   "text": "فحسب لي 20% من 500",
+   "route": "tools",
+   "case": "prefix-calc"
+  },
+  {
+   "text": "احسب 15% من 240",
+   "route": "tools",
+   "case": "calc"
+  },
+  {
+   "text": "ما جذر 144؟",
+   "route": "tools",
+   "case": "calc"
+  },
+  {
+   "text": "ابحث عن آخر أخبار الذكاء الاصطناعي",
+   "route": "tools",
+   "case": "search"
+  },
+  {
+   "text": "ما سعر البيتكوين الآن؟",
+   "route": "tools",
+   "case": "search"
+  },
+  {
+   "text": "128*4",
+   "route": "tools",
+   "case": "short-calc"
+  },
+  {
+   "text": "python: print(2+2)",
+   "route": "tools",
+   "case": "short-code"
+  },
+  {
+   "text": "search for agos orchestrator",
+   "route": "tools",
+   "case": "english-search"
+  },
+  {
+   "text": "كم سعر الذهب اليوم",
+   "route": "tools",
+   "case": "lookup"
+  },
+  {
+   "text": "what is the population of Japan",
+   "route": "tools",
+   "case": "lookup"
+  },
+  {
+   "text": "https://example.com/page",
+   "route": "tools",
+   "case": "url"
+  },
+  {
+   "text": "فما سعر النفط اليوم؟",
+   "route": "tools",
+   "case": "prefix-fresh"
+  },
+  {
+   "text": "ابحث عن فنادق في مكة",
+   "route": "tools",
+   "case": "search"
+  },
+  {
+   "text": "كم عدد سكان السعودية؟",
+   "route": "tools",
+   "case": "lookup"
+  },
+  {
+   "text": "ما ناتج 7 * 8؟",
+   "route": "tools",
+   "case": "calc"
+  },
+  {
+   "text": "ابحث عن أفضل 3 هواتف وقارن بينها",
+   "route": "hybrid",
+   "case": "search-compare"
+  },
+  {
+   "text": "اقرأ هذا الرابط https://example.com/x ولخصه",
+   "route": "hybrid",
+   "case": "url-summary"
+  },
+  {
+   "text": "ابحث عن السوق الحالي واكتب خطة",
+   "route": "hybrid",
+   "case": "search-plan"
+  },
+  {
+   "text": "ابحث عن أسعار الإيجار، ثم حلل الفروق، ثم اكتب توصية",
+   "route": "hybrid",
+   "case": "multi-part"
+  },
+  {
+   "text": "ما أفضل سيارة عائلية في 2026؟",
+   "route": "hybrid",
+   "case": "recommendation"
+  },
+  {
+   "text": "أفضل مقهى في الرياض",
+   "route": "hybrid",
+   "case": "recommendation"
+  },
+  {
+   "text": "find the latest AI news and write a summary",
+   "route": "hybrid",
+   "case": "english"
+  },
+  {
+   "text": "وابحث عن منافسيني ثم اقترح أسعارًا",
+   "route": "hybrid",
+   "case": "prefix"
+  },
+  {
+   "text": "حلل أسعار العقار الحالية في جدة",
+   "route": "hybrid",
+   "case": "fresh-analysis"
+  },
+  {
+   "text": "ما أرخص فندق في دبي هذا الأسبوع؟",
+   "route": "hybrid",
+   "case": "recommendation"
+  },
+  {
+   "text": "recommend the best laptop for designers",
+   "route": "hybrid",
+   "case": "english"
+  },
+  {
+   "text": "اجمع مصادر عن الطاقة الشمسية واكتب تقريرًا",
+   "route": "hybrid",
+   "case": "search-report"
+  },
+  {
+   "text": "ما هي أحدث تقنيات الذكاء الاصطناعي وكيف أستفيد منها؟",
+   "route": "hybrid",
+   "case": "fresh-advice"
+  },
+  {
+   "text": "قارن بين أسعار الآيفون والسامسونج الحالية",
+   "route": "hybrid",
+   "case": "fresh-compare"
+  },
+  {
+   "text": "ابحث عن دراسات عن القهوة ولخصها",
+   "route": "hybrid",
+   "case": "search-summary"
+  },
+  {
+   "text": "summarize https://example.com/blog and suggest improvements",
+   "route": "hybrid",
+   "case": "english-url"
+  }
+ ]
+}

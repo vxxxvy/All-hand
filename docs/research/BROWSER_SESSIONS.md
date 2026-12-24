@@ -109,7 +109,7 @@ AGOS_DOCKER_E2E=1 AGOS_BROWSER_IMAGE=agos-browser:bs-e2e python -m pytest -q tes
    ```bash
    cd <agos-deploy-dir> && git -C app-src pull
    docker compose build app browser
-   docker compose up -d app browser
+   docker compose -p agos up -d --no-deps app browser
    ```
 2. تأكد أن `BROWSER_TEST_ALLOW_HOSTS` **غير مضبوط** في `browser.env` و`.env`.
 3. المجلد `/data/vault/browser_sessions/` يُنشأ تلقائيًا داخل حجم الخزنة الدائم الموجود (لا ترحيل).

@@ -158,7 +158,7 @@
 
 ### 2. التفعيل (فقط بقرار المالك)
 
-1. في `.env` الخاص بالتطبيق: `ALLOW_CODE_EXEC=1` (والحدود الافتراضية تكفي؛ أي `EXEC_*` اختياري). أعد تشغيل `app` فقط: `docker compose up -d app`.
+1. في `.env` الخاص بالتطبيق: `ALLOW_CODE_EXEC=1` (والحدود الافتراضية تكفي؛ أي `EXEC_*` اختياري). أعد تشغيل `app` فقط: `docker compose -p agos up -d --no-deps app`.
 2. تحقق: `/health` → `exec_guard.enabled: true` و`breaker.open: false`.
 3. أصدر رمز اختبار قصير:
    ```sh

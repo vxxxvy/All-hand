@@ -157,9 +157,6 @@ VIOLATIONS = {
     "app/verification_chain.py::calculations": {"eval"},
     # prctl(PR_SET_DUMPABLE, 0): no core dumps / ptrace of the server process
     "app/main.py::<module>": {"import:ctypes"},
-    # pip tool discovery: lists the `agos.tools` entry points of distributions installed in the image (reviewed
-    # requirements); only what is declared in that group is loaded (app/tool_loader.py _pip_specs)
-    "app/tool_loader.py::_pip_specs": {"import:metadata,importlib", "importlib.metadata.entry_points"},
 }
 
 
