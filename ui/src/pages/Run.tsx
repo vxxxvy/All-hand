@@ -14,7 +14,7 @@ import { useToast } from "@/hooks/use-toast";
 import { AppCtx } from "@/App";
 import { Empty, Md, Pill, Section, useAsk } from "@/components/bits";
 import { startRun } from "@/pages/Home";
-import { api, download, streamEvents } from "@/lib/api";
+import { api, download, ROUTE_LABEL, streamEvents } from "@/lib/api";
 import {
   CLARIFY_LABEL, FORMAT_LABEL, LABEL, MINOR, PHASES, RESUMABLE, ROLE, RUN_STATUS, RUN_TONE, STATUS, eventTone, fmtN, fmtT, phaseName, phaseOf,
 } from "@/lib/labels";
@@ -83,6 +83,7 @@ export default function RunView({ id }: { id: string }) {
           <Pill tone={RUN_TONE[r.status] || "idle"} dot={running}>{RUN_STATUS[r.status] || r.status}</Pill>
           {r.verdict?.draft ? <Pill tone="bad">مسودة غير متحقق منها</Pill> : r.verdict?.score != null ? <Pill tone={r.verdict.pass ? "ok" : "bad"}>تحقق نهائي {r.verdict.score}/10</Pill> : null}
           {r.scenario && <Pill tone="warn">تجريبية</Pill>}
+          {r.route_decision?.route && <Pill tone={r.route_decision.route === "hybrid" ? "warn" : "run"} title={r.route_decision.reason}><span data-testid="run-route">{ROUTE_LABEL[r.route_decision.route] || r.route_decision.route}</span></Pill>}
           {r.source === "telegram" && <Pill>من Telegram</Pill>}
           {r.source === "auto_resume" && <Pill>استئناف تلقائي</Pill>}
           <span className="text-[11px] text-muted-foreground font-mono" dir="ltr">{r.id}</span>

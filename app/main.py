@@ -24,7 +24,7 @@ from . import admin as admin_api
 from . import browser_sessions as browser_sessions_api
 from . import accounts as accounts_api
 from . import approvals
-from . import assumptions, exec_guard, export, intake, memory, store, tool_contract, tools, vault
+from . import assumptions, exec_guard, export, intake, memory, router, store, tool_contract, toolbox, tools, vault
 from . import report as report_mod
 from .research import browser, documents, evidence
 from .research import manager as research_manager
@@ -515,6 +515,8 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
               scenario=req.scenario or any(bool(d and d.get("scenario")) for d in (prior, prev)))  # tests stay tests
     if run_id:
         run.id = run_id
+    # smart routing (app/router.py): a run is the AI route; a hybrid decision holds the planner to research first
+    run.route = (prior.get("route_decision") if prior else None) or router.decide(run.goal, "ai")
     run.chain = (prior.get("chain") or prior.get("id")) if prior else run.id  # the side-effect ledger key (app/effects.py)
     if prior and gate is None and not await store.claim_continuation(prior["id"], run.id):
         raise ContinuationTaken(prior["id"])  # another run already continues it: nothing starts, nothing is saved
@@ -943,6 +945,65 @@ async def search_result(sid: str, x_client_key: str | None = Header(default=None
     if res is None:
         raise HTTPException(404, "انتهت صلاحية هذا البحث (يُحفظ في ذاكرة الخادم حتى إعادة تشغيله).")
     return res
+
+
+# ------------------------------------------------------------------ smart routing and the Tools world
+class RouteRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
+    mode: str = Field(default="auto", pattern="^(auto|ai|tools)$")  # the user's routing setting
+
+
+def _tools_identity(request: Request, x_exec_token: str | None, x_admin_code: str | None):
+    """(can_exec, exec identity) of a Tools-world caller: the signed-in owner, the owner's admin code or an
+    owner-issued execution token may run code; anyone else gets the read and compute tools only."""
+    owner_session = auth_api.enabled() and auth_api.session_ok(request)
+    ident = None
+    if exec_guard.active():
+        if owner_session:
+            ident = exec_guard.Identity("owner", "owner")
+        else:
+            ident = exec_guard.identify(request, "tools", x_exec_token, x_admin_code)
+    return bool(owner_session or ident is not None), ident
+
+
+@app.post("/api/route")
+async def route(req: RouteRequest, request: Request, x_exec_token: str | None = Header(default=None),
+                x_admin_code: str | None = Header(default=None)):
+    """The orchestrator's first decision (app/router.py): ai | tools | hybrid, why, and the tool plan. Deterministic,
+    no model, no side effect; the client shows it and dispatches to /api/runs, /api/search or /api/tools/{name}."""
+    d = router.decide(req.text, req.mode)
+    can_exec, _ = _tools_identity(request, None, None)
+    for step in d["tool_plan"]:
+        step["available"] = step["tool"] != "run_python" or can_exec
+    return d
+
+
+@app.get("/api/tools")
+async def tools_catalog(request: Request):
+    can_exec, _ = _tools_identity(request, None, None)
+    return {"can_exec": can_exec, "tools": toolbox.catalog(can_exec)}
+
+
+class ToolCall(BaseModel):
+    args: dict = Field(default_factory=dict)
+
+
+@app.post("/api/tools/{name}")
+async def tools_run(name: str, req: ToolCall, request: Request, x_client_key: str | None = Header(default=None),
+                    x_exec_token: str | None = Header(default=None), x_admin_code: str | None = Header(default=None)):
+    """One direct tool call (the Tools world) through the same registry gate agents use (app/toolbox.py)."""
+    owner = _owner(x_client_key)
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", name):
+        raise HTTPException(404, "أداة غير معروفة.")
+    from . import sensitive
+    if sensitive.detect(json.dumps(req.args, ensure_ascii=False)):
+        raise HTTPException(422, {"code": "goal_has_secret", "message": "يبدو أن المدخل يحوي كلمة مرور أو مفتاحًا؛ لم يُرسل."})
+    if len(json.dumps(req.args, ensure_ascii=False)) > 40_000:
+        raise HTTPException(413, "المدخل أكبر من الحد المسموح.")
+    if not toolbox.rate_ok(owner):
+        raise HTTPException(429, "استدعاءات كثيرة في دقيقة واحدة؛ انتظر قليلًا.")
+    can_exec, ident = _tools_identity(request, x_exec_token, x_admin_code)
+    return await toolbox.run(name, req.args, owner=owner, can_exec=can_exec, ident=ident)
 
 
 @app.exception_handler(memory.MemoryUnavailable)
