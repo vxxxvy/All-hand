@@ -193,11 +193,11 @@ def test_health_details_reports_the_build_commit(env, monkeypatch):
 
 
 def test_every_ui_reads_diagnostics_from_the_owner_route():
-    """The three UIs (classic app.js, shell.js, the built v4 bundle) read details from /api/admin/health and use
+    """The UI (the built v4 bundle) reads details from /api/admin/health and use
     the public /health only as a liveness fallback: a UI left on /health would silently show nothing."""
     import glob
     root = os.path.join(os.path.dirname(__file__), "..", "web")
     bundles = glob.glob(os.path.join(root, "v4", "assets", "index-*.js"))
     assert len(bundles) == 1, bundles
-    for p in [os.path.join(root, "app.js"), os.path.join(root, "shell.js"), bundles[0]]:
+    for p in [bundles[0]]:
         assert "/api/admin/health" in open(p, encoding="utf-8").read(), p

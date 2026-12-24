@@ -31,7 +31,7 @@
 | R-205 | خزنة المفاتيح | مثبت محليًا، منشور | `app/vault.py`، `tests/test_admin_vault.py` | لم يُخزن سر حقيقي على الإنتاج |
 | R-206 | بوابة النماذج الموحدة | مدمج ولم ينشر (#474) | `app/providers.py` (OpenRouter :free → Gemini → Groq → Pollinations)، `tests/test_providers_router.py` | مفاتيح Gemini/Groq المجانية من المالك (اختيارية) |
 | R-207 | مفاتيح المنصة والحصص | جزئي | حارس المدفوع `AGOS_ALLOW_PAID_MODELS` (#474) | لا ميزانية مدفوعة (بقرار المالك) |
-| R-208 | صفحة الإعدادات الحقيقية | منشور جزئيًا | `web/index.html` درج الإعدادات + حساب AGOS | قسم Telegram في #475 |
+| R-208 | صفحة الإعدادات الحقيقية | منشور جزئيًا | `ui/src/pages/Settings.tsx` + حساب AGOS | قسم Telegram في #475 |
 | R-209/R-210 | مواصفة الوكيل وحلقة التشغيل | منشور | `app/agents.py`، `app/orchestrator.py` | — |
 | R-211/R-212 | التنفيذ المعزول والأدوات | منشور | `sandbox_worker/`، `app/tools.py`، `/health` sandbox ok (شبكة none) | `ALLOW_CODE_EXEC` بقرار المالك |
 | R-213 | 8 أدوار حقيقية | منشور (9 أدوار) | `agents.ROLES` | — |
