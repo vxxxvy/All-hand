@@ -1,9 +1,10 @@
 import * as React from "react";
 import {
-  Activity, Check, ExternalLink, KeyRound, Loader2, Mail, MessageCircle, PlugZap, RefreshCw, Send, ShieldCheck, Trash2, Wrench, X, Inbox,
+  Activity, Check, ExternalLink, KeyRound, Loader2, Mail, MessageCircle, PlugZap, RefreshCw, Send, ShieldCheck, Trash2, Wrench, X, Inbox, Phone, Plus,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -16,7 +17,7 @@ import { fmtN, fmtT } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
 const TABS: [string, string, React.ElementType][] = [
-  ["overview", "حالة النظام", Activity], ["telegram", "Telegram", MessageCircle], ["requests", "طلبات الموافقة", Inbox],
+  ["overview", "حالة النظام", Activity], ["telegram", "Telegram", MessageCircle], ["requests", "طلبات الموافقة", Inbox], ["whatsapp", "WhatsApp", Phone],
   ["secrets", "الخزنة", KeyRound], ["google", "Google والبريد", Mail], ["tools", "الأدوات", Wrench], ["security", "الأمان", ShieldCheck],
 ];
 
@@ -27,7 +28,7 @@ export default function Owner({ tab }: { tab: string }) {
     <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-5">
       <div>
         <h2 className="text-xl font-semibold">لوحة المالك</h2>
-        <p className="text-sm text-muted-foreground mt-1">كل ما هنا متصل بالخادم مباشرة. للأجزاء غير المنقولة بعد (جلسات المتصفح، WhatsApp) استخدم <a href="/classic" className="text-primary hover:underline">الواجهة الكلاسيكية</a>.</p>
+        <p className="text-sm text-muted-foreground mt-1">كل ما هنا متصل بالخادم مباشرة. جلسات المتصفح المصرّح بها في صفحة «العمليات».</p>
       </div>
       <nav className="flex gap-1 overflow-x-auto scrollbar-thin -mx-1 px-1 pb-1" data-testid="owner-tabs">
         {TABS.map(([k, n, I]) => (
@@ -40,6 +41,7 @@ export default function Owner({ tab }: { tab: string }) {
       {t === "overview" && <Overview />}
       {t === "telegram" && <Telegram />}
       {t === "requests" && <Requests />}
+      {t === "whatsapp" && <WhatsApp />}
       {t === "secrets" && <Secrets />}
       {t === "google" && <Google />}
       {t === "tools" && <Tools />}
@@ -347,7 +349,6 @@ function Google() {
 
 function Tools() {
   const { d, err, load } = useLoad<any>("/api/admin/tools");
-  const mcp = useLoad<any>("/api/admin/mcp/servers");
   const { busy, run } = useAct(load);
   const [q, setQ] = React.useState("");
   if (err) return <Err text={err} retry={load} />;
@@ -374,11 +375,8 @@ function Tools() {
           </li>
         ))}
       </ul>
-      <Section title="خوادم MCP" desc="أدوات خارجية متصلة. للإضافة استخدم الواجهة الكلاسيكية حاليًا.">
-        {!mcp.d ? <Skeleton className="h-10" /> : mcp.d.servers.length === 0 ? <p className="text-sm text-muted-foreground">لا خوادم متصلة.</p> : (
-          <ul className="space-y-1.5">{mcp.d.servers.map((s: any) => <li key={s.name} className="flex items-center gap-2 text-sm"><Pill tone={s.enabled === false ? "idle" : "ok"}>{s.enabled === false ? "معطل" : "مفعّل"}</Pill><span dir="ltr" className="font-mono text-xs">{s.name}</span><span className="text-xs text-muted-foreground">{fmtN(s.tools?.length || 0)} أداة</span></li>)}</ul>
-        )}
-      </Section>
+      <Mcp />
+      <ToolAudit />
     </div>
   );
 }
@@ -410,5 +408,119 @@ function Security() {
       </Section>
       <p className="text-xs text-muted-foreground"><Label className="text-xs">ملاحظة:</Label> رمز المالك القديم (للطوارئ) ما زال يعمل للوصول الإداري من سطر الأوامر فقط.</p>
     </div>
+  );
+}
+
+function WhatsApp() {
+  const { d, err, load } = useLoad<any>("/api/admin/whatsapp");
+  const [inbox, setInbox] = React.useState<any[] | null>(null);
+  const loadInbox = React.useCallback(async () => { try { setInbox((await api<any>("/api/admin/whatsapp/inbox?limit=30")).messages || []); } catch { setInbox([]); } }, []);
+  React.useEffect(() => { if (d?.enabled) loadInbox(); }, [d?.enabled, loadInbox]);
+  const { busy, run } = useAct(() => { load(); loadInbox(); });
+  const [to, setTo] = React.useState("");
+  const [text, setText] = React.useState("");
+  if (err) return <Err text={err} retry={load} />;
+  if (!d) return <Loading />;
+  const u = d.usage || {};
+  return (
+    <div className="space-y-5" data-testid="wa">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2.5">
+        <Stat label="الحالة" value={d.enabled ? "مفعّل" : "غير مفعّل"} tone={d.enabled ? "ok" : "warn"} />
+        <Stat label="أُرسل اليوم" value={<span className="num">{fmtN(u.sent_today || 0)} / {fmtN(u.daily_cap || 0)}</span>} />
+        <Stat label="الرسائل المدفوعة" value={d.allow_paid ? "بموافقتك" : "محجوبة"} tone={d.allow_paid ? "warn" : "ok"} />
+      </div>
+      {!d.enabled ? (
+        <Section title="خطوة مطلوبة" desc="احفظ هذه الأسرار في «الخزنة»، واضبط عنوان Webhook هذا في Meta:">
+          <code className="block rounded-lg bg-muted px-3 py-2 text-xs break-all" dir="ltr">{d.webhook_url}</code>
+          <div className="flex flex-wrap gap-1.5 mt-2">{(d.missing || []).map((n: string) => <code key={n} dir="ltr" className="rounded bg-muted px-1.5 py-0.5 text-[11px]">{n}</code>)}</div>
+        </Section>
+      ) : (
+        <>
+          <Section title="طلب إرسال رسالة" desc="يُسجَّل طلبًا في «طلبات الموافقة»، ولا يُرسل شيء قبل موافقتك.">
+            <div className="space-y-2">
+              <Input value={to} onChange={(e) => setTo(e.target.value)} placeholder="الرقم الدولي بلا + (مثل 9665…)" dir="ltr" inputMode="tel" data-testid="wa-to" />
+              <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="نص الرسالة" rows={3} data-testid="wa-text" />
+              <Button disabled={!to.trim() || !text.trim() || !!busy} data-testid="wa-request"
+                onClick={async () => { const r = await run("req", () => api("/api/admin/whatsapp/request", { method: "POST", json: { to: to.trim(), text: text.trim() } }), (x) => `سُجّل الطلب ${x.request?.id || ""} بانتظار موافقتك`); if (r) setText(""); }}>
+                <Send /> سجّل الطلب
+              </Button>
+            </div>
+          </Section>
+          <Section title="الوارد" actions={<Button size="sm" variant="ghost" onClick={loadInbox}><RefreshCw /> حدّث</Button>}>
+            {inbox === null ? <Skeleton className="h-10" /> : inbox.length === 0 ? <p className="text-sm text-muted-foreground">لا رسائل واردة بعد.</p> : (
+              <ul className="divide-y">{inbox.map((m: any, i: number) => (
+                <li key={m.id || i} className="py-2 flex flex-wrap items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium" dir="auto">{m.name || ""} <span dir="ltr" className="text-muted-foreground">+{m.from}</span></p>
+                    <p className="text-sm" dir="auto">{m.text || `[${m.type}]`}</p>
+                    <p className="text-[11px] text-muted-foreground">{fmtT(m.received)} · {m.window?.open ? `النافذة مفتوحة (${fmtN(Math.floor((m.window.seconds_left || 0) / 3600))} س)` : "النافذة مغلقة"}</p>
+                  </div>
+                  {m.window?.open && <Button size="sm" variant="outline" onClick={() => setTo(m.from)}>رد</Button>}
+                </li>))}</ul>
+            )}
+          </Section>
+        </>
+      )}
+    </div>
+  );
+}
+
+function Mcp() {
+  const { d, err, load } = useLoad<any>("/api/admin/mcp/servers");
+  const { busy, run } = useAct(load);
+  const ask = useAsk();
+  const [f, setF] = React.useState({ name: "", transport: "http", url: "", hn: "", hv: "", cmd: "", roles: "" });
+  const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
+  async function add() {
+    const body: any = { name: f.name.trim(), transport: f.transport, roles: f.roles.split(/[,،]/).map((x) => x.trim()).filter(Boolean) };
+    if (f.transport === "http") { body.url = f.url.trim(); if (f.hn.trim() && f.hv) body.headers = { [f.hn.trim()]: f.hv }; }
+    else body.command = f.cmd.split("\n").map((x) => x.trim()).filter(Boolean);
+    const r = await run("add", () => api("/api/admin/mcp/servers", { method: "POST", json: body }),
+      (x) => x.server?.last_error ? `أُضيف ${x.server.name} وتعذّر جلب أدواته: ${x.server.last_error}` : `أُضيف ${x.server?.name} مع ${fmtN(x.server?.tools?.length || 0)} أداة (بموافقتك افتراضيًا)`);
+    if (r) setF({ ...f, hv: "" });
+  }
+  return (
+    <Section title="خوادم MCP" desc="أدوات خارجية متصلة. أدوات الخادم الجديد تحتاج موافقتك افتراضيًا." >
+      {err ? <p className="text-sm text-destructive">{err}</p> : !d ? <Skeleton className="h-10" /> : d.servers.length === 0 ? <p className="text-sm text-muted-foreground">لا خوادم متصلة.{d.stdio_available ? "" : " (stdio غير متاح: بيئة التنفيذ غير مفعّلة)"}</p> : (
+        <ul className="divide-y" data-testid="mcp-list">{d.servers.map((s: any) => (
+          <li key={s.name} className="py-2 flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm"><span dir="ltr" className="font-mono">{s.name}</span> <span className="text-xs text-muted-foreground">{s.transport} · {fmtN(s.tools?.length || 0)} أداة{s.refreshed ? " · " + fmtT(s.refreshed) : ""}</span></p>
+              <p className="text-[11px] text-muted-foreground truncate" dir="ltr">{s.url || (s.command || []).join(" ")}</p>
+              {s.last_error && <p className="text-xs text-destructive" dir="auto">{s.last_error}</p>}
+              {(s.rejected || []).length > 0 && <p className="text-xs text-muted-foreground">رُفضت {fmtN(s.rejected.length)} أداة لمخالفتها القيود.</p>}
+            </div>
+            <Button size="sm" variant="outline" disabled={!!busy} onClick={() => run(s.name, () => api(`/api/admin/mcp/servers/${encodeURIComponent(s.name)}/refresh`, { method: "POST" }), (x) => `${s.name}: ${fmtN(x.server?.tools?.length || 0)} أداة`)}><RefreshCw /> حدّث</Button>
+            <Button size="sm" variant="ghost" className="text-destructive" disabled={!!busy} onClick={async () => { if (await ask({ title: `حذف خادم ${s.name}؟`, text: "تُحذف أدواته وأسراره.", ok: "احذف", danger: true })) run(s.name, () => api(`/api/admin/mcp/servers/${encodeURIComponent(s.name)}`, { method: "DELETE" }), "حُذف"); }}><Trash2 /> احذف</Button>
+          </li>))}</ul>
+      )}
+      <div className="mt-4 grid gap-2 sm:grid-cols-2" data-testid="mcp-add">
+        <div className="space-y-1"><Label>الاسم</Label><Input value={f.name} onChange={set("name")} dir="ltr" placeholder="my-server" /></div>
+        <div className="space-y-1"><Label>النقل</Label>
+          <Select value={f.transport} onValueChange={(v) => setF({ ...f, transport: v })}><SelectTrigger><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="http">HTTP</SelectItem><SelectItem value="stdio" disabled={d && !d.stdio_available}>stdio</SelectItem></SelectContent></Select></div>
+        {f.transport === "http" ? (<>
+          <div className="space-y-1 sm:col-span-2"><Label>العنوان</Label><Input value={f.url} onChange={set("url")} dir="ltr" placeholder="https://…/mcp" /></div>
+          <div className="space-y-1"><Label>اسم ترويسة المصادقة (اختياري)</Label><Input value={f.hn} onChange={set("hn")} dir="ltr" placeholder="Authorization" /></div>
+          <div className="space-y-1"><Label>قيمتها (تُحفظ في الخزنة)</Label><Input type="password" value={f.hv} onChange={set("hv")} dir="ltr" autoComplete="off" /></div>
+        </>) : (
+          <div className="space-y-1 sm:col-span-2"><Label>الأمر (جزء في كل سطر)</Label><Textarea value={f.cmd} onChange={set("cmd")} dir="ltr" rows={3} /></div>
+        )}
+        <div className="space-y-1 sm:col-span-2"><Label>الأدوار المسموح لها (اختياري، مفصولة بفواصل)</Label><Input value={f.roles} onChange={set("roles")} /></div>
+        <div className="sm:col-span-2"><Button disabled={!f.name.trim() || (f.transport === "http" ? !f.url.trim() : !f.cmd.trim()) || !!busy} onClick={add} data-testid="mcp-add-btn"><Plus /> أضف الخادم</Button></div>
+      </div>
+    </Section>
+  );
+}
+
+function ToolAudit() {
+  const { d, err, load } = useLoad<any>("/api/admin/tools/audit?limit=40");
+  return (
+    <Section title="سجل الأدوات" desc="الرفض وطلبات الموافقة والتنفيذ وتغييرات السياسة وMCP." actions={<Button size="sm" variant="ghost" onClick={load}><RefreshCw /> حدّث</Button>}>
+      {err ? <p className="text-sm text-destructive">{err}</p> : !d ? <Skeleton className="h-10" /> : (d.audit || []).length === 0 ? <p className="text-sm text-muted-foreground">لا أحداث بعد.</p> : (
+        <ul className="space-y-1 text-xs" data-testid="tool-audit">{d.audit.map((x: any, i: number) => (
+          <li key={i} className="flex flex-wrap gap-1.5"><span className="text-muted-foreground">{fmtT(x.at)}</span><span>{x.event}</span><code dir="ltr">{x.tool}</code><span className="text-muted-foreground" dir="auto">{x.detail || ""}</span></li>))}</ul>
+      )}
+    </Section>
   );
 }
