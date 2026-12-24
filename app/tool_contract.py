@@ -389,9 +389,22 @@ def generated_contract(spec) -> Contract:
                             "note": "runs only in isolation, only if its sha256 equals the approved one"})
 
 
+def discovered_contract(spec) -> Contract:
+    """Discovered tools (app/tool_loader.py): code hash re-checked on every call; local/oss run isolated."""
+    return Contract("sha256", timeout_s=90, idempotent=False, limits=Limits(50_000, 20_000, 20), auth=_SANDBOX_AUTH,
+                    output={"type": "text", "verifier": "text_not_error",
+                            "note": "runs only if its code still has the sha256 seen at discovery"})
+
+
+def _object_input(spec) -> bool:
+    return spec.is_mcp or getattr(spec, "is_generated", False) or getattr(spec, "is_discovered", False)
+
+
 def contract_of(spec) -> Contract:
     if spec.is_mcp:
         return mcp_contract(spec)
+    if getattr(spec, "is_discovered", False):
+        return discovered_contract(spec)
     if getattr(spec, "is_generated", False):
         return generated_contract(spec)
     c = BUILTIN.get(spec.name)
@@ -401,7 +414,7 @@ def contract_of(spec) -> Contract:
 
 
 def input_schema(spec) -> dict:
-    if spec.is_mcp or getattr(spec, "is_generated", False):
+    if _object_input(spec):
         return spec.schema or {"type": "object"}
     return (BUILTIN.get(spec.name) or ({"type": "string", "maxLength": 10_000}, None))[0]
 
@@ -410,7 +423,7 @@ def input_schema(spec) -> dict:
 def canonical(spec, args):
     """The value the tool really receives, in the same way `tools.call_builtin` reads it (so validation checks what
     runs, and no previously accepted form is rejected): MCP -> the argument object; builtin -> the single value."""
-    if spec.is_mcp or getattr(spec, "is_generated", False):
+    if _object_input(spec):
         return args if isinstance(args, dict) else ({} if args in (None, "") else args)
     name, arg = spec.name, spec.arg
     if name in OBJECT_INPUT:

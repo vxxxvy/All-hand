@@ -58,6 +58,17 @@ async def lifespan(_app):
     ret = asyncio.create_task(_receipts_retention_loop())
     # the image: load the baked model off the event loop, at once
     warm = asyncio.create_task(_warm_embedder()) if os.environ.get("AGOS_EMBED_WARM") == "1" else None
+    from . import bootstrap, tool_loader
+    if bootstrap.should_run():  # the tools directory and the integrity key (app/bootstrap.py), then discovery
+        try:
+            bootstrap.log(bootstrap.ensure())
+            r = tool_loader.discover([], "system")
+            print(f"[tools] discovered {r['found']} tool(s): {len(r['added'])} new, {len(r['changed'])} changed "
+                  f"(refused until accepted), {len(r['missing'])} missing, {len(r['errors'])} error(s)", flush=True)
+            for e in r["errors"][:20]:
+                print(f"[tools] {e['source']} {e['where']}: {e['error']}", flush=True)
+        except Exception as e:  # noqa: BLE001  never stops the service; tools stay fail-closed and it is logged
+            print(f"[bootstrap] failed: {type(e).__name__}: {e}", flush=True)
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
         from . import tool_contract
         tool_contract.snapshot()
@@ -993,7 +1004,7 @@ async def tools_run(name: str, req: ToolCall, request: Request, x_client_key: st
                     x_exec_token: str | None = Header(default=None), x_admin_code: str | None = Header(default=None)):
     """One direct tool call (the Tools world) through the same registry gate agents use (app/toolbox.py)."""
     owner = _owner(x_client_key)
-    if not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", name):
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,63}|(?:local|oss|pip):[a-z0-9][a-z0-9_.-]{1,120}", name):
         raise HTTPException(404, "أداة غير معروفة.")
     from . import sensitive
     if sensitive.detect(json.dumps(req.args, ensure_ascii=False)):

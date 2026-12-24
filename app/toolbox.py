@@ -38,6 +38,8 @@ TITLES = {"web_search": "بحث في الويب", "fetch_url": "قراءة صف�
 
 
 def category(name: str) -> str:
+    if name.startswith(tool_registry.DISCOVERED_PREFIXES):
+        return "discovered"
     if name in WEB:
         return "web"
     if name in EXEC:
@@ -62,7 +64,9 @@ def input_schema(name: str, spec) -> dict:
 
 
 def eligible(spec, eff) -> bool:
-    return (spec.source == "builtin" and eff.tier == "auto" and eff.side_effect in ("read", "compute")
+    """Builtins and discovered tools (app/tool_loader.py) that run without a request: auto, read/compute only."""
+    return ((spec.source == "builtin" or spec.is_discovered) and eff.tier == "auto"
+            and eff.side_effect in ("read", "compute")
             and spec.name not in tool_registry.OWNER_ACTION_TOOLS and spec.name not in RUN_ONLY)
 
 
@@ -81,8 +85,8 @@ def catalog(can_exec: bool) -> list[dict]:
         out.append({"name": name, "title": TITLES.get(name, name.replace("_", " ")), "category": category(name),
                     "kind": "tool", "description": spec.description[:600], "schema": input_schema(name, spec),
                     "side_effect": eff.side_effect, "risk": tool_registry.risk_of(spec, eff),
-                    "available": not why, "why": why})
-    order = {"web": 0, "compute": 1, "code": 2, "finance": 3, "data": 4, "text": 5, "dev": 6, "other": 7}
+                    "available": not why, "why": why, "source": spec.source})
+    order = {"web": 0, "compute": 1, "code": 2, "finance": 3, "data": 4, "text": 5, "dev": 6, "discovered": 7, "other": 8}
     return sorted(out, key=lambda t: (t["name"] != "agos_search", order.get(t["category"], 9), t["name"]))
 
 

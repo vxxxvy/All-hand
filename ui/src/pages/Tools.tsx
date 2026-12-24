@@ -1,7 +1,7 @@
 /* The Tools world: the same tools the agents use, called directly, with no model in the loop (app/toolbox.py).
    Every call goes through the server's one tool gate (/api/tools/{name} -> tool_registry.call). */
 import * as React from "react";
-import { Calculator, Code2, Copy, Database, FileCode2, Globe, Landmark, Loader2, Play, Search as SearchIcon, Type, Wrench } from "lucide-react";
+import { Calculator, Code2, Copy, Database, FileCode2, Globe, Landmark, Loader2, PackageSearch, Play, Search as SearchIcon, Type, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -12,7 +12,7 @@ import { api, settings, store } from "@/lib/api";
 import { queueSearch } from "@/pages/Search";
 import { cn } from "@/lib/utils";
 
-export type ToolInfo = { name: string; title: string; category: string; kind: string; description: string; schema: any; side_effect: string; available: boolean; why: string };
+export type ToolInfo = { name: string; title: string; category: string; kind: string; description: string; schema: any; side_effect: string; available: boolean; why: string; source?: string };
 export type ToolResult = { tool: string; ok: boolean; status: string; output: string; ms: number };
 
 const PENDING = "ah_pending_tool";
@@ -22,8 +22,9 @@ export function queueTool(tool: string, args: Record<string, any>) { store.set(P
 export const CATS: Record<string, [string, React.ReactNode]> = {
   web: ["الويب والبحث", <Globe key="w" />], compute: ["حساب", <Calculator key="c" />], code: ["كود", <Code2 key="k" />],
   finance: ["مال وأعمال", <Landmark key="f" />], data: ["بيانات", <Database key="d" />], text: ["نصوص", <Type key="t" />],
-  dev: ["أدوات مطورين", <FileCode2 key="v" />], other: ["أخرى", <Wrench key="o" />],
+  dev: ["أدوات مطورين", <FileCode2 key="v" />], discovered: ["أدوات مكتشفة", <PackageSearch key="x" />], other: ["أخرى", <Wrench key="o" />],
 };
+const SOURCE_LABEL: Record<string, string> = { local: "محلية", oss: "مفتوحة المصدر", pip: "حزمة" };
 const LONG = new Set(["code", "program", "text", "csv", "json", "input", "content"]);
 
 /* the example the tool's own description gives ("المدخل: {...}"), so a spec field starts filled the right way */
@@ -140,7 +141,7 @@ export default function ToolsPage() {
               <button key={t.name} onClick={() => pick(t)} className={cn("w-full text-right px-3 py-2.5 hover:bg-muted/50 flex items-start gap-2", sel?.name === t.name && "bg-muted")} data-testid={`tool-${t.name}`}>
                 <span className="mt-0.5 text-muted-foreground [&_svg]:size-4">{t.name === "agos_search" ? <SearchIcon className="size-4" /> : CATS[t.category]?.[1]}</span>
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1.5 text-[13px] font-medium">{t.title}{!t.available && <Pill tone="warn">للمالك</Pill>}</span>
+                  <span className="flex items-center gap-1.5 text-[13px] font-medium">{t.title}{!t.available && <Pill tone="warn">للمالك</Pill>}{t.source && t.source !== "builtin" && <Pill tone="run"><span data-testid={`tool-source-${t.name}`}>{SOURCE_LABEL[t.source] || t.source}</span></Pill>}</span>
                   <span className="block text-[11px] text-muted-foreground font-mono" dir="ltr">{t.name}</span>
                 </span>
               </button>

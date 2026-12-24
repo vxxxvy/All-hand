@@ -94,6 +94,16 @@ def legacy_kek() -> str | None:
     return kek
 
 
+def install_dev_kek(kek: str) -> None:
+    """Development only (app/bootstrap.py ensure_dev_key): make a generated KEK the legacy KEK of this process.
+    Refused in production and in an external mode, where a generated key would shadow the real authority."""
+    if env_name().lower() in ("production", "prod") or external():
+        raise KeyAuthorityError("a development KEK is never installed in production or with an external authority")
+    if len(kek) < 32:
+        raise KeyAuthorityError("development KEK too short")
+    os.environ["AGOS_BYOK_KEK"] = kek
+
+
 def legacy_subkey(info: bytes) -> bytes | None:
     kek = legacy_kek()
     if kek is None:

@@ -109,7 +109,7 @@ export default function Home() {
             {mode === "auto" && preview && (
               <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground" title={preview.reason} data-testid="route-preview" data-route={preview.route}>
                 {preview.route === "tools" ? <Wrench className="size-3.5" /> : <Users className="size-3.5" />}
-                <Pill tone={preview.route === "tools" ? "ok" : preview.route === "hybrid" ? "warn" : "run"}>{ROUTE_LABEL[preview.route]}{preview.overridden ? " (يدوي)" : ""}</Pill>
+                <Pill tone={preview.route === "tools" ? "ok" : preview.route === "hybrid" ? "warn" : "run"}>{ROUTE_LABEL[preview.route]}{preview.overridden ? " (يدوي)" : ""}</Pill>{preview.decided_by === "classifier" && <span className="text-[10px] rounded border px-1" data-testid="route-classifier" title={preview.classifier ? `قواعد: ${preview.classifier.rules.route} (${preview.classifier.rules.confidence})` : ""}>المصنّف</span>}
               </span>
             )}
             <div className="ms-auto flex items-center gap-2">
