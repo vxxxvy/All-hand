@@ -1,42 +1,8 @@
-"""Static checks for the web shell: every id app.js binds exists once, and no native dialogs remain."""
+"""Static checks for the web interface (the React build committed under web/v4)."""
 import re
 from pathlib import Path
 
 WEB = Path(__file__).resolve().parent.parent / "web"
-
-
-def _ids():
-    html = (WEB / "index.html").read_text(encoding="utf-8")
-    return html, re.findall(r'\bid="([^"]+)"', html)
-
-
-def test_ids_unique():
-    _, ids = _ids()
-    dup = {i for i in ids if ids.count(i) > 1}
-    assert not dup, dup
-
-
-def test_every_bound_id_exists():
-    html, ids = _ids()
-    js = (WEB / "app.js").read_text(encoding="utf-8") + (WEB / "shell.js").read_text(encoding="utf-8")
-    # ids created dynamically by app.js itself
-    dynamic = {"bannerSettings", "resumeBtn", "rerunBtn"}
-    used = set(re.findall(r'[$q]\("#([A-Za-z][\w-]*)', js))
-    missing = sorted(used - set(ids) - dynamic)
-    assert not missing, missing
-
-
-def test_no_native_dialogs():
-    js = (WEB / "app.js").read_text(encoding="utf-8") + (WEB / "shell.js").read_text(encoding="utf-8")
-    code = "\n".join(l for l in js.splitlines() if not l.strip().startswith("//"))
-    assert not re.search(r'(?<![\w.])(confirm|prompt|alert)\(', code)
-
-
-def test_shell_loaded_and_mobile_ready():
-    html, _ = _ids()
-    assert "/static/shell.js" in html and "viewport-fit=cover" in html
-    for needle in ('class="tabbar', 'id="palette"', 'id="memSheet"', 'data-stab="owner"', 'data-otab="telegram"'):
-        assert needle in html, needle
 
 
 def test_v4_build_present_and_served():
@@ -49,4 +15,14 @@ def test_v4_build_present_and_served():
     from app.main import app
     c = TestClient(app)
     assert "/static/v4/assets/" in c.get("/").text
-    assert c.get("/classic").status_code == 200 and 'id="' in c.get("/classic").text
+    assert c.get("/classic").status_code == 404  # the classic page was retired; everything lives in v4
+
+
+def test_v4_owner_panel_covers_former_classic_features():
+    """WhatsApp, MCP servers and the tool audit moved from the retired classic page into the owner panel."""
+    import glob
+    js = open(glob.glob(str(WEB / "v4" / "assets" / "index-*.js"))[0], encoding="utf-8").read()
+    for path in ("/api/admin/whatsapp/request", "/api/admin/whatsapp/inbox", "/api/admin/mcp/servers",
+                 "/refresh", "/api/admin/tools/audit", "/api/admin/browser-sessions"):
+        assert path in js, path
+    assert "/classic" not in js

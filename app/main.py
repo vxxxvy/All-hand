@@ -1077,9 +1077,8 @@ async def memory_clear(x_memory_space: str | None = Header(default=None)):
 
 @app.get("/")
 async def index():
-    """The current interface (React, built into web/v4); the previous one stays at /classic."""
-    v4 = WEB / "v4" / "index.html"
-    return FileResponse(v4 if v4.exists() else WEB / "index.html", headers={"Cache-Control": "no-cache"})
+    """The interface (React, built into web/v4)."""
+    return FileResponse(WEB / "v4" / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/sw.js")
@@ -1091,11 +1090,6 @@ async def service_worker():
         raise HTTPException(404, "not found")
     body = f.read_text(encoding="utf-8").replace("__BUILD__", (os.environ.get("AGOS_BUILD_COMMIT") or "dev")[:12])
     return Response(body, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/classic")
-async def classic():
-    return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=WEB), name="static")
