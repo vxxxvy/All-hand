@@ -247,6 +247,26 @@ def test_discovered_names_cannot_be_claimed_by_other_sources():
         reg.register({}, spec)
 
 
+def test_tree_sha_refuses_what_it_does_not_hash(tmp_path):
+    """C-3: a symlink, __pycache__ or .pyc would run code the pinned hash never saw: refused, not skipped."""
+    (tmp_path / "tool.py").write_text("print(1)\n")
+    clean = tool_loader.tree_sha(str(tmp_path))
+    cases = [lambda d: (d / "__pycache__").mkdir(), lambda d: (d / "tool.cpython-312.pyc").write_bytes(b"x"),
+             lambda d: os.symlink("/etc/passwd", d / "link.py"), lambda d: os.symlink("/etc", d / "linkdir"),
+             lambda d: os.mkfifo(d / "fifo")]
+    for make in cases:
+        for p in list(tmp_path.iterdir()):
+            if p.name != "tool.py":
+                p.rmdir() if p.is_dir() and not p.is_symlink() else p.unlink()
+        make(tmp_path)
+        with pytest.raises(tool_loader.LoaderError):
+            tool_loader.tree_sha(str(tmp_path))
+    for p in list(tmp_path.iterdir()):
+        if p.name != "tool.py":
+            p.rmdir() if p.is_dir() and not p.is_symlink() else p.unlink()
+    assert tool_loader.tree_sha(str(tmp_path)) == clean
+
+
 def test_tree_sha_is_stable_and_ignores_git(tmp_path):
     (tmp_path / "a.py").write_text("x = 1\n")
     a = tool_loader.tree_sha(str(tmp_path))
@@ -292,8 +312,28 @@ def fake_runner(handler):
         code, doc = handler(job)
         raw = json.dumps(doc).encode()
         return httpx.Response(code, content=raw, headers={
-            "X-Runner-Signature": private_runner.sign_response(KEY.encode(), nonce, raw)})
+            "X-Runner-Signature": private_runner.sign_response(KEY.encode(), nonce, raw),
+            "X-Runner-Signature-2": private_runner.sign_response_2(KEY.encode(), nonce, code, raw)})
     return httpx.MockTransport(t)
+
+
+def test_runner_reply_without_status_signature_or_with_another_status_is_refused(runner_env):
+    """L-2: a signed refusal must not pass as a success: sig-2 binds the HTTP status, and it is required."""
+    def make(status_signed, status_sent, with2=True):
+        def t(request):
+            nonce = request.headers["X-Runner-Nonce"]
+            raw = json.dumps({"ok": True}).encode()
+            h = {"X-Runner-Signature": private_runner.sign_response(KEY.encode(), nonce, raw)}
+            if with2:
+                h["X-Runner-Signature-2"] = private_runner.sign_response_2(KEY.encode(), nonce, status_signed, raw)
+            return httpx.Response(status_sent, content=raw, headers=h)
+        return httpx.MockTransport(t)
+    for tr in (make(200, 200, with2=False), make(403, 200), make(200, 403)):
+        private_runner.TRANSPORT = tr
+        with pytest.raises(private_runner.RunnerError, match="bad_response_signature"):
+            asyncio.run(private_runner.ping())
+    private_runner.TRANSPORT = make(200, 200)
+    assert asyncio.run(private_runner.ping())["ok"]
 
 
 @pytest.fixture()

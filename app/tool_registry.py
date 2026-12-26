@@ -48,7 +48,7 @@ RISK_OVERRIDE = {"run_shell": "medium", "run_python": "medium", "read_with_sessi
                  "registration_verify_read": "high", "owner_browser_input": "high", "owner_browser_fill": "high",
                  "owner_mailbox_read": "high", "credential_probe_read": "high", "owner_browser_login": "medium",
                  "browser_handoff": "medium", "account_register": "high", "toolsmith": "medium"}
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()  # re-entrant: overrides() may audit while a writer holds it
 _AUDIT_MEM: list[dict] = []
 AUDIT_KEEP = 1000
 
@@ -553,10 +553,108 @@ def write_json(p: str, d: dict) -> None:
             os.remove(tmp)
 
 
-def overrides() -> dict:
+# ------------------------------------------------------------------ the signed policy (audit C-6)
+# tool_policy.json is next to the vault, so anything running as the app's uid can rewrite it. Every write by the
+# owner's API carries an HMAC (key_authority.integrity, HKDF info POLICY_INFO; outside it: a per-process key) over the
+# canonical overrides. A file whose MAC does not verify (hand-edited, rewritten by agent code, deleted) is not
+# trusted to grant anything: its entries lose their spec_sha, so every loosening is "unbound" and fails closed to
+# needs-approval (binding()), while its tightenings still apply. And while the process runs, the last verified
+# policy is kept in memory: removing an owner's "forbidden" from the file (or the file itself) does not lift it.
+POLICY_INFO = b"agos-tool-policy-v1"
+_PROC_KEY = os.urandom(32)
+_SIGNED: dict = {}  # policy path -> last verified overrides
+_VERIFIED: dict = {}  # policy path -> (stat signature, mac) already checked
+
+
+def _policy_signer():
+    from . import key_authority
+    try:
+        return key_authority.integrity(POLICY_INFO)
+    except Exception:  # noqa: BLE001  (no KEK / authority: development or tests)
+        import hmac as _hmac
+
+        class _Proc:
+            def mac(self, msg: bytes) -> str:
+                return _hmac.new(_PROC_KEY, msg, hashlib.sha256).hexdigest()
+
+            def verify(self, msg: bytes, tag: str) -> bool:
+                return _hmac.compare_digest(str(tag or ""), self.mac(msg))
+        return _Proc()
+
+
+def _policy_body(ov: dict) -> bytes:
+    return b"agos-tool-policy-v1\n" + json.dumps(ov, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                                 default=str).encode("utf-8")
+
+
+def write_policy(d: dict) -> None:
+    """Write tool_policy.json with its MAC (the only way the policy is written)."""
+    ov = d.get("overrides") if isinstance(d.get("overrides"), dict) else {}
+    out = {k: v for k, v in d.items() if k != "mac"}
+    out["overrides"] = ov
+    out["mac"] = _policy_signer().mac(_policy_body(ov))
+    write_json(policy_path(), out)
+    _SIGNED[policy_path()] = json.loads(json.dumps(ov))
+
+
+def policy_signed() -> bool:
+    """Does the file on disk carry a valid MAC (an empty or missing file counts as signed: nothing to grant)?"""
     d = read_json(policy_path(), {"overrides": {}})
+    ov = d.get("overrides") if isinstance(d.get("overrides"), dict) else {}
+    mac = str(d.get("mac") or "")
+    if not ov and not mac:
+        return not _SIGNED.get(policy_path())  # empty and unsigned: fine on a fresh install, not after a grant
+    return _verify_policy(policy_path(), ov, mac)
+
+
+def _verify_policy(p: str, ov: dict, mac: str) -> bool:
+    try:
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        sig = None
+    if sig is not None and _VERIFIED.get(p) == (sig, mac):
+        return True
+    try:
+        ok = bool(mac) and _policy_signer().verify(_policy_body(ov), mac)
+    except Exception:  # noqa: BLE001
+        ok = False
+    if ok and sig is not None:
+        _VERIFIED[p] = (sig, mac)
+    return ok
+
+
+def overrides() -> dict:
+    p = policy_path()
+    d = read_json(p, {"overrides": {}})
     ov = d.get("overrides")
-    return ov if isinstance(ov, dict) else {}
+    ov = ov if isinstance(ov, dict) else {}
+    mac = str(d.get("mac") or "")
+    if not ov and not mac and p not in _SIGNED:
+        return {}  # nothing granted, nothing to protect (a fresh install)
+    if mac and _verify_policy(p, ov, mac):
+        _SIGNED[p] = ov
+        return ov
+    # unsigned or tampered: the last verified policy of this process, plus only the tightenings of the file
+    out = {k: dict(v) for k, v in (_SIGNED.get(p) or {}).items() if isinstance(v, dict)}
+    for name, o in ov.items():
+        if not isinstance(o, dict):
+            continue
+        o = {k: v for k, v in o.items() if k != "spec_sha"}  # not an owner decision about any spec
+        if name not in out:
+            out[name] = o
+        elif o.get("tier") == "forbidden":
+            out[name] = {**out[name], "tier": "forbidden"}
+    if ov or p in _SIGNED:
+        key = ("policy_unsigned", p, str(d.get("mac") or "")[:16], len(ov))
+        if key not in _STALE_SEEN:
+            _STALE_SEEN.add(key)
+            try:
+                audit("policy_unsigned", "", "system", "tool_policy.json changed outside the owner API: grants in it "
+                      "are not honoured", run_id="")
+            except Exception:  # noqa: BLE001
+                pass
+    return out
 
 
 def audit(event: str, tool: str = "", actor: str = "", detail: str = "", args=None, run_id: str | None = None) -> dict:
@@ -902,9 +1000,9 @@ def set_override(name: str, actor: str, tier: str | None = None, side_effect: st
         raise ToolPolicyError("store_unavailable")
     cur.update(by=actor[:20], at=int(time.time()), spec_sha=spec_sha(spec))  # the decision is about this exact spec
     with _LOCK:
-        d = read_json(policy_path(), {"overrides": {}})
-        d.setdefault("overrides", {})[name] = cur
-        write_json(policy_path(), d)
+        d = {"overrides": dict(overrides())}  # what is in force (a tampered file is not taken as the base)
+        d["overrides"][name] = cur
+        write_policy(d)
     audit("override_set", name, actor, json.dumps({k: cur[k] for k in ("tier", "side_effect", "roles") if k in cur},
                                                   ensure_ascii=False), run_id="")
     return describe(name)
@@ -914,11 +1012,11 @@ def reset_override(name: str, actor: str) -> bool:
     if not writable():
         raise ToolPolicyError("store_unavailable")
     with _LOCK:
-        d = read_json(policy_path(), {"overrides": {}})
-        if name not in (d.get("overrides") or {}):
+        d = {"overrides": dict(overrides())}
+        if name not in d["overrides"]:
             return False
         del d["overrides"][name]
-        write_json(policy_path(), d)
+        write_policy(d)
     audit("override_reset", name, actor, run_id="")
     return True
 
@@ -928,11 +1026,10 @@ def drop_overrides(prefix: str) -> None:
     if not writable():
         return
     with _LOCK:
-        d = read_json(policy_path(), {"overrides": {}})
-        ov = d.get("overrides") or {}
+        ov = dict(overrides())
         keep = {k: v for k, v in ov.items() if not k.startswith(prefix)}
         if len(keep) != len(ov):
-            write_json(policy_path(), {**d, "overrides": keep})
+            write_policy({"overrides": keep})
 
 
 def allowed_tiers(spec: ToolSpec) -> list[str]:

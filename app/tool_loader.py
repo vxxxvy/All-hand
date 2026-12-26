@@ -234,20 +234,38 @@ def _local_spec(path: str) -> reg.ToolSpec:
 
 # ------------------------------------------------------------------ oss/<project>/
 def tree_sha(root: str) -> str:
-    """sha256 over every file of the project (relative path + content), .git excluded. Deterministic."""
+    """sha256 over every file of the project (relative path + content), .git excluded. Deterministic, and the same
+    algorithm as the runner's (All-hand-private runner/runner.py tree_sha).
+
+    What the hash does not cover cannot run, so it is refused, never skipped: a symlink (file or directory), a
+    __pycache__ directory, a compiled .pyc/.pyo file, anything that is not a regular file. Python follows symlinks and
+    loads __pycache__ when importing, so skipping them let code run that the pinned hash never saw (audit C-3)."""
     h = hashlib.sha256()
     n = size = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git" and d != "__pycache__")
+        for d in dirnames:
+            rel = os.path.relpath(os.path.join(dirpath, d), root)
+            if d == ".git":
+                continue
+            if os.path.islink(os.path.join(dirpath, d)):
+                raise LoaderError(f"symlink not allowed in a project: {rel}")
+            if d == "__pycache__":
+                raise LoaderError(f"__pycache__ not allowed in a project: {rel}")
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
         for fn in sorted(filenames):
             p = os.path.join(dirpath, fn)
-            if os.path.islink(p) or not os.path.isfile(p):
-                continue
+            rel = os.path.relpath(p, root)
+            if os.path.islink(p):
+                raise LoaderError(f"symlink not allowed in a project: {rel}")
+            if not os.path.isfile(p):
+                raise LoaderError(f"not a regular file: {rel}")
+            if fn.endswith((".pyc", ".pyo")):
+                raise LoaderError(f"compiled file not allowed in a project: {rel}")
             n += 1
             size += os.path.getsize(p)
             if n > MAX_TREE_FILES or size > MAX_TREE_BYTES:
                 raise LoaderError("project too large")
-            h.update(os.path.relpath(p, root).replace(os.sep, "/").encode() + b"\0")
+            h.update(rel.replace(os.sep, "/").encode() + b"\0")
             with open(p, "rb") as f:
                 h.update(sha256_bytes(f.read()).encode() + b"\n")
     return h.hexdigest()
@@ -598,6 +616,11 @@ def import_git(url: str, project: str = "", ref: str = "") -> dict:
         raise LoaderError("git clone failed: " + (p.stderr or "")[-300:])
     commit = subprocess.run(["git", "-C", dest, "rev-parse", "HEAD"], capture_output=True, text=True, env=env,
                             check=False).stdout.strip()
+    try:
+        tree_sha(dest)  # a symlink, __pycache__ or .pyc in the clone: refused at import, not at the first call
+    except LoaderError as e:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise LoaderError(f"import refused: {e}") from None
     for dirpath, dirnames, filenames in os.walk(dest):  # the runner reads the tree as another uid: world-readable
         for n in dirnames:
             os.chmod(os.path.join(dirpath, n), 0o755)

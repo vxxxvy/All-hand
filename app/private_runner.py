@@ -11,7 +11,8 @@ Configuration (environment only; nothing is stored in the repository):
 Every request is signed: X-Runner-Timestamp, X-Runner-Nonce (random, single use) and
 X-Runner-Signature = hex HMAC-SHA256(key, "agos-runner-v1\\n<ts>\\n<nonce>\\n<sha256(body)>"). The runner refuses an
 old timestamp (> 60 s), a reused nonce and a wrong signature. Its response is signed over the request's nonce
-(X-Runner-Signature = HMAC(key, "agos-runner-v1-response\\n<nonce>\\n<sha256(body)>")), so a reply cannot be forged or
+(X-Runner-Signature = HMAC(key, "agos-runner-v1-response\\n<nonce>\\n<sha256(body)>")) and, binding the HTTP status,
+X-Runner-Signature-2 = HMAC(key, "agos-runner-v1-response-2\\n<nonce>\\n<status>\\n<sha256(body)>"); both are required, so a reply cannot be forged or
 replayed onto another request; an unsigned or mis-signed reply is refused here. No secret, environment variable or
 vault value is ever sent: a job carries only its code (or the oss entry), its arguments and its limits.
 """
@@ -90,6 +91,12 @@ def sign_response(k: bytes, nonce: str, body: bytes) -> str:
     return hmac.new(k, msg, hashlib.sha256).hexdigest()
 
 
+def sign_response_2(k: bytes, nonce: str, status: int, body: bytes) -> str:
+    """v2 also binds the HTTP status, so a signed refusal cannot be replayed as a success (or the reverse)."""
+    msg = f"{VERSION}-response-2\n{nonce}\n{int(status)}\n{hashlib.sha256(body).hexdigest()}".encode()
+    return hmac.new(k, msg, hashlib.sha256).hexdigest()
+
+
 def _request(job: dict) -> tuple[bytes, bytes, str, dict]:
     if not configured():
         raise RunnerError("runner_not_configured")
@@ -107,6 +114,9 @@ def _verify(k: bytes, nonce: str, r: httpx.Response) -> dict:
         raise RunnerError("response_too_large")
     sig = r.headers.get("X-Runner-Signature", "")
     if not sig or not hmac.compare_digest(sig, sign_response(k, nonce, raw)):
+        raise RunnerError("bad_response_signature")
+    sig2 = r.headers.get("X-Runner-Signature-2", "")
+    if not sig2 or not hmac.compare_digest(sig2, sign_response_2(k, nonce, r.status_code, raw)):
         raise RunnerError("bad_response_signature")
     try:
         d = json.loads(raw)

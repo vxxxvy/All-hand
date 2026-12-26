@@ -86,9 +86,9 @@ def test_runner_deploy_guide_lists_the_options_and_the_owner_steps():
 
 
 def test_runner_contract_pin_is_the_current_contract_everywhere():
-    """The contract with PYTHONDONTWRITEBYTECODE (directive 3, item 7): every pin in this repo is the same sha."""
-    new = "fa3190e3e416e261c9a2b5bec5f7b56a40143e0a0c96825d749b4fec3cbaa20e"
-    old = "c592e86"
+    """The contract after the adversarial audit (key file, seccomp, status signature): every pin is the same sha."""
+    new = "0276358e668ac7440016fc0c672928c979a15fb0e86e5d306b6f6ac2f62f865b"
+    old = "fa3190e3e416"
     hits = [str(p.relative_to(ROOT)) for d in ("app", "docs", "deploy", "scripts", "tests") for p in (ROOT / d).rglob("*")
             if p.is_file() and p.suffix in (".py", ".md", ".json", ".sh", ".yml") and p.name != "test_deploy_guide.py"
             and old in p.read_text(encoding="utf-8", errors="replace")]

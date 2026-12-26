@@ -20,6 +20,18 @@ DIR="${AGOS_DIR:-/opt/agos-project}"
 
 git -C "$REPO" fetch -q origin
 commit="$(git -C "$REPO" rev-parse --verify "$REV^{commit}")"
+
+# The private repository has no branch protection (GitHub Free): a commit is deployed only if it came from a merged
+# pull request and the runner CI job passed on it (All-hand-private REPO_DECISIONS.md, "Branch protection").
+PRIV="${AGOS_RUNNER_REPO:-vxxxvy/All-hand-private}"
+if [ "${AGOS_DEPLOY_UNREVIEWED:-0}" != 1 ]; then
+  command -v gh >/dev/null || { echo "gh is needed to check the commit (or AGOS_DEPLOY_UNREVIEWED=1, owner only)"; exit 1; }
+  merged="$(gh api "repos/$PRIV/commits/$commit/pulls" -q '[.[] | select(.merged_at != null)] | length')"
+  [ "${merged:-0}" -ge 1 ] || { echo "runner $commit is not part of a merged pull request: refusing to deploy"; exit 1; }
+  ci="$(gh api "repos/$PRIV/commits/$commit/check-runs?check_name=test" -q '[.check_runs[].conclusion] | first // ""')"
+  [ "$ci" = success ] || { echo "runner CI (test) on $commit is '${ci:-missing}', not success: refusing to deploy"; exit 1; }
+  echo "runner $commit: merged PR, CI test success"
+fi
 tar="$(mktemp -t agos-runner-XXXXXX.tar)"
 trap 'rm -f "$tar"' EXIT
 git -C "$REPO" archive --format=tar "$commit" runner > "$tar"
@@ -52,7 +64,9 @@ for i in \$(seq 1 45); do
 done
 [ "\$(sudo docker inspect -f '{{.State.Health.Status}}' \$("\${P[@]}" ps -q runner))" = healthy ] || { echo "runner not healthy"; exit 1; }
 "\${P[@]}" logs --tail 5 runner | grep -q "contract ${contract:0:16} egress none" || { echo "runner did not start with contract ${contract:0:16} and egress none"; exit 1; }
-"\${P[@]}" exec -T runner python3 - < runner-src/runner/tests/smoke_image.py
+"\${P[@]}" logs --tail 5 runner | grep -q "key: file, then uid 10001; uid 10001; seccomp on; reaper on" || { echo "runner key is not a root-only file, or seccomp/reaper is off (docs/PRIVATE_RUNNER.md, Deployment)"; exit 1; }
+! "\${P[@]}" exec -T runner env | grep -q 'RUNNER_KEY=' || { echo "the runner key is in the container environment"; exit 1; }
+"\${P[@]}" exec -T -u 0 runner python3 - < runner-src/runner/tests/smoke_image.py
 [ "\$(sudo docker inspect -f '{{.Created}}' \$("\${P[@]}" ps -q db))" = "\$db_before" ] || { echo "db was recreated"; exit 1; }
 if [ "$PIN" = 1 ]; then
   install -m 600 .env "backups/env_prerunnerpin_\$ts"

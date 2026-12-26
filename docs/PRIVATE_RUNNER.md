@@ -9,7 +9,8 @@ execution service for agos. It runs code that must never run inside the agos app
 
 ```
  agos app ── HMAC-signed POST /v1/jobs ──► runner (agos-runner)
-   │      ◄── signed response (nonce) ────   │  python3 -I in a fresh temp dir, rlimits, process group killed on timeout
+   │      ◄── signed response (nonce+status)   │  python3 -I -B in a fresh temp dir, rlimits, seccomp (no IP sockets),
+   │                                          │  subreaper: every process of a job killed when it ends
    │                                          │  /oss mounted read-only (same files agos discovered)
    │                                          │  /runner/pip in the read-only image (hash-pinned pip tools)
    └── network agos_runner_net (internal: true) — the runner has no route out
@@ -30,12 +31,12 @@ execution service for agos. It runs code that must never run inside the agos app
 
 | Area | Rule |
 |---|---|
-| Authentication | `HMAC-SHA256(key, "agos-runner-v1\n<ts>\n<nonce>\n<sha256(body)>")`, 60 s skew, single-use nonce. The reply is signed over `"agos-runner-v1-response\n<nonce>\n<sha256(body)>"` and agos refuses an unsigned or forged reply. |
-| Allowed work | `python` programs; `oss_tool` only for entries declared in `agos_tools.json`, and only if the tree still hashes to the `tree_sha` agos pinned at discovery; `pip_list`; `pip_tool` only for an `agos.tools` entry point, only if the distribution's RECORD still hashes to the `record_sha` agos pinned and every file matches RECORD |
+| Authentication | `HMAC-SHA256(key, "agos-runner-v1\n<ts>\n<nonce>\n<sha256(body)>")`, 60 s skew, single-use nonce. The reply carries two signatures, both required: `X-Runner-Signature` over `"agos-runner-v1-response\n<nonce>\n<sha256(body)>"` and `X-Runner-Signature-2` over `"agos-runner-v1-response-2\n<nonce>\n<status>\n<sha256(body)>"` (binds the HTTP status). Unsigned, forged or status-swapped replies are refused. At most 32 connections, 10 s socket timeout, 20 s to send a body. |
+| Allowed work | `python` programs; `oss_tool` only for entries declared in `agos_tools.json`, and only if the tree still hashes to the `tree_sha` agos pinned at discovery (a symlink, `__pycache__`, `.pyc` or non-regular file refuses the tree, on both sides); `pip_list`; `pip_tool` only for an `agos.tools` entry point, only if the distribution's RECORD still hashes to the `record_sha` agos pinned and every file matches RECORD |
 | Limits | 60 s wall, 30 s CPU, 512 MiB memory, 16 MiB files, 64 fds, 64 KiB stdout, 2 concurrent jobs; container pids/memory/CPU caps |
-| Network | none: an internal Docker network only. The runner probes egress at start and refuses to serve if it can reach out. |
+| Network | jobs: none at all (seccomp allows only AF_UNIX sockets, so not even the agos app on the shared internal network). The runner itself is on an internal Docker network only, probes egress at start and every 5 minutes, and refuses to serve (503) if it can reach out. |
 | Secrets | none. Jobs get only PATH/HOME/LANG/TMPDIR/PYTHONDONTWRITEBYTECODE. agos never sends environment values or vault values. |
-| Identity | uid 10001, `cap_drop: ALL`, `no-new-privileges`, read-only root, tmpfs `/tmp` |
+| Identity | the container starts as root with only `SETUID`/`SETGID`, reads the root-only key file, then drops to uid 10001 for good; jobs run as 10001, non-dumpable runner (jobs cannot read its `/proc/<pid>/environ` or memory), no signals to the runner, `no-new-privileges`, read-only root, tmpfs `/tmp` scrubbed of leftovers |
 
 ## Configuration (agos)
 
@@ -43,7 +44,7 @@ execution service for agos. It runs code that must never run inside the agos app
 |---|---|
 | `AGOS_RUNNER_URL` | `http://runner:8100` (an internal name or private IP may use http; a public host must use https) |
 | `AGOS_RUNNER_KEY` / `AGOS_RUNNER_KEY_FILE` | shared key, at least 32 characters; the same value as the runner's |
-| `AGOS_RUNNER_CONTRACT` | optional sha256 of the runner's contract. Any other contract is refused. Current contract: `fa3190e3e416e261c9a2b5bec5f7b56a40143e0a0c96825d749b4fec3cbaa20e` (kinds ping, python, oss_tool, pip_list, pip_tool). |
+| `AGOS_RUNNER_CONTRACT` | optional sha256 of the runner's contract. Any other contract is refused. Current contract: `0276358e668ac7440016fc0c672928c979a15fb0e86e5d306b6f6ac2f62f865b` (kinds ping, python, oss_tool, pip_list, pip_tool). |
 
 ## Deployment (compose service `runner`)
 
@@ -58,15 +59,30 @@ runner:
   pids_limit: 128
   mem_limit: 1g
   cpus: 1.0
-  user: "10001"
-  env_file: ./runner.env        # AGOS_RUNNER_KEY=... (mode 600)
-  volumes: ["./data/vault/oss:/oss:ro"]
+  user: "0"                     # starts as root only to read the key file, then drops to 10001 for good
+  cap_add: [SETUID, SETGID]     # the only capabilities, used once for that drop
+  environment:
+    AGOS_RUNNER_KEY_FILE: /run/secrets/runner_key
+  volumes:
+    - "./data/vault/oss:/oss:ro"
+    - "./runner_key:/run/secrets/runner_key:ro"   # owner root, mode 0400 (never env_file: docker exec would carry it)
   networks: [agos_runner_net]
 networks:
   agos_runner_net: {internal: true}
 ```
 
-The app joins `agos_runner_net` as well, in addition to its own network.
+The app joins `agos_runner_net` as well, in addition to its own network. The start log line must read
+`agos-runner key: file, then uid 10001; uid 10001; seccomp on; reaper on`; `scripts/deploy_runner.sh` refuses any
+other.
+
+### Migrating from `env_file` (once, on the server)
+
+1. `sudo install -o root -g root -m 0400 /dev/null runner_key`, then write the value of `AGOS_RUNNER_KEY` from
+   `runner.env` into it (`sudo tee runner_key < <(sed -n 's/^AGOS_RUNNER_KEY=//p' runner.env) >/dev/null`), and
+   delete `runner.env`.
+2. Replace the `runner` service with the block above.
+3. Deploy the runner first (`scripts/deploy_runner.sh ... --pin`), then the app (`scripts/deploy.sh`): the new app
+   requires the status signature that only the new runner sends.
 
 ## Owner view
 
@@ -75,7 +91,9 @@ The owner page has a "Private runner" section that shows configured/URL/key/cont
 
 ## Tests
 
-- Runner: `runner/tests/test_runner.py` (CI workflow `runner` in the private repo) covers signatures, replay,
+- Runner: `runner/tests/test_runner.py` and `runner/tests/test_runner_hardening.py` (one test per audit finding:
+  key not readable by jobs, setsid escape, `.pyc`/symlink trees, IP sockets, signals to the runner, slow bodies,
+  connection cap, status signature) (CI workflow `runner` in the private repo) cover signatures, replay,
   staleness, kinds, secret isolation, timeout, memory, declared entries only, tree hash, traversal and the egress
   probe, pip listing and calls, RECORD tampering, and the job environment matching the contract. The CI image test
   (`runner/tests/smoke_image.py`) lists and calls both pip tools inside the built image with `--network none`.

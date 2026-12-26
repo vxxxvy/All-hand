@@ -16,7 +16,10 @@ export type ToolInfo = { name: string; title: string; category: string; kind: st
 export type ToolResult = { tool: string; ok: boolean; status: string; output: string; ms: number };
 
 const PENDING = "ah_pending_tool";
-/* the router (or another page) hands a tool call to this page: it opens with the tool chosen and runs it once */
+/* the router (or another page) hands a tool call to this page: it opens with the tool chosen and its arguments
+   filled in. Only read-only lookups run at once (AUTO_RUN); anything else, code above all (run_python), waits for
+   the user to press Run: text the router mistook for code must never execute unasked (audit H-7). */
+export const AUTO_RUN = new Set(["calculate", "fetch_url", "web_search", "agos_search"]);
 export function queueTool(tool: string, args: Record<string, any>) { store.set(PENDING, JSON.stringify({ tool, args })); }
 
 export const CATS: Record<string, [string, React.ReactNode]> = {
@@ -91,7 +94,7 @@ export default function ToolsPage() {
       try { pend = JSON.parse(store.get(PENDING, "") || "null"); } catch { pend = null; }
       store.del(PENDING);
       const t = d.tools.find((x) => x.name === (pend?.tool || "web_search")) || d.tools[1] || d.tools[0];
-      if (t) { pick(t, pend?.args); if (pend) auto.current = pend.args || {}; }
+      if (t) { pick(t, pend?.args); if (pend && AUTO_RUN.has(t.name)) auto.current = pend.args || {}; }
     }).catch((e) => setErr((e as Error).message));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
