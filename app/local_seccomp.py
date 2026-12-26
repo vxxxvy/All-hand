@@ -116,12 +116,13 @@ def _children() -> list[int]:
 JOB_EXTRA_PROCS = 32  # how many more processes the job may start (fork-bomb bound)
 
 
-def _uid_procs() -> int:
+def _uid_procs() -> int:  # the kernel's RLIMIT_NPROC count: every task (thread) of the real uid
     uid, n = os.getuid(), 0
     for d in os.listdir("/proc"):
         if d.isdigit():
             try:
-                n += os.stat(f"/proc/{d}").st_uid == uid
+                if os.stat(f"/proc/{d}").st_uid == uid:
+                    n += len(os.listdir(f"/proc/{d}/task"))
             except OSError:
                 pass
     return n
