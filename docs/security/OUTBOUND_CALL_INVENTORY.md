@@ -104,6 +104,7 @@
 | `app/tools.py::_gnews` | gated | Google News RSS | Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank). |
 | `app/tools.py::_gnews_decode` | gated | news.google.com | Uses the client passed by _gnews (gated); reached only from _gnews. |
 | `app/tools.py::_resolve_public` | dns_validation | system resolver | DNS resolution used to refuse non-public targets and pin the address (fetch_url, browser render, hand-off URL check); no request to the target. |
+| `app/local_seccomp.py::reap_main` | local_process | the job's own Python (os.execv of sys.executable) | Subreaper of the opt-in local run_python (AGOS_LOCAL_EXEC=1): execs the job under a seccomp filter that refuses every IP socket; no network contact of its own. |
 | `app/tools.py::_run_local` | local_process | local subprocess (run_python fallback) | Local, resource-limited process inside run_python (builtin, gated by call_builtin); no network contact of its own. |
 | `app/tools.py::_tavily` | gated | Tavily API | Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank). |
 | `app/tools.py::_wikipedia` | gated | Wikipedia API | Agent-facing read egress: _net_gate asserts GATEWAY in tools.NET_TOOLS (web_search, fetch_url, research_sources, world_bank). |

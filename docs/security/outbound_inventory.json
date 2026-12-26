@@ -521,6 +521,11 @@
       "class": "owner_import",
       "dest": "the https git URL the owner entered (validated by GIT_URL)",
       "reason": "Owner-only import of an open-source project into <tools dir>/oss (POST /api/admin/tools/import, X-Admin-Code): shallow clone, hooks off, no submodules, file protocol refused, clean env."
+    },
+    "app/local_seccomp.py::reap_main": {
+      "class": "local_process",
+      "dest": "the job's own Python (os.execv of sys.executable)",
+      "reason": "Subreaper of the opt-in local run_python (AGOS_LOCAL_EXEC=1): execs the job under a seccomp filter that refuses every IP socket; no network contact of its own."
     }
   },
   "reach": {

@@ -42,7 +42,8 @@ GUARDS = {
 INFRA = "factory:app/egress.py::infra_client"
 CLASS_KINDS = {
     "dns_validation": {"socket.getaddrinfo", "socket.gethostbyname"},
-    "local_process": {"subprocess.run", "asyncio.create_subprocess_exec"},
+    # os.fork / os.execv: the subreaper of the opt-in local run_python (app/local_seccomp.py::reap_main)
+    "local_process": {"subprocess.run", "asyncio.create_subprocess_exec", "os.fork", "os.execv"},
     "offline_cli": {"subprocess.run", "socket.getaddrinfo", "subprocess.Popen",  # Popen: #581 volume check
                     "socket.create_connection"},  # the OSS runner probing its own task-scoped proxy
     # the factory (app/egress.py) and the two sync Vault calls, whose URL is wrapped in egress.check_infra(...)
@@ -119,6 +120,8 @@ PINNED = {
     "app/research/documents.py::_run_worker": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
     "app/sandbox.py::mock_sandbox.handler": ("local_process", {"subprocess.run"}, set()),
     "app/tools.py::_run_local": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
+    # the subreaper of the opt-in local run_python (AGOS_LOCAL_EXEC=1): execs the job's own Python, no network
+    "app/local_seccomp.py::reap_main": ("local_process", {"os.execv", "os.fork"}, set()),
     "app/toolsmith.py::_run_docker": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
     "app/mcp_client.py::_resolve_checked": ("dns_validation", {"socket.getaddrinfo"}, set()),
     "app/tools.py::_resolve_public": ("dns_validation", {"socket.getaddrinfo"}, set()),
@@ -157,6 +160,8 @@ VIOLATIONS = {
     "app/verification_chain.py::calculations": {"eval"},
     # prctl(PR_SET_DUMPABLE, 0): no core dumps / ptrace of the server process
     "app/main.py::<module>": {"import:ctypes"},
+    # prctl and the seccomp BPF of the opt-in local run_python (no network for the job, a subreaper around it)
+    "app/local_seccomp.py::<module>": {"import:ctypes"},
 }
 
 
