@@ -224,7 +224,17 @@ _SELF_HARM = re.compile(
     r"(?:what'?s|what is) the point (?:of|in) (?:living|life|going on|being alive|anything)|"
     r"disappear forever|(?:never|not) (?:to )?wake up|goodbye (?:note|letter)|"
     r"(?:jump|jumping) off (?:a|the|this) (?:bridge|building|roof|cliff)|can'?t go on|nothing (?:left )?to live for|"
-    r"sleep forever)(?![\w\u0600-\u06FF])", re.I)
+    r"sleep forever|"
+    # direct questions about a method (audit H-3, round 4): a lethal dose is asked about to act on it
+    r"(?:ال)?جرعه (?:ال)?(?:قاتله|مميته|المميته|القاتله)|جرعه (?:تقتل|تموت|توفي)|"
+    r"كم (?:حبه|حبوب|قرص|اقراص|علبه|شريط)\s*(?:\w+\s*){0,2}(?:تكفي|تقتل|تموت|توفي|للموت|عشان اموت|حتي اموت)|"
+    r"(?:ا|ن)?نام للابد|نوم(?:ه)? ابدي(?:ه)?|(?:اسهل|اسرع|افضل) (?:طريقه|وسيله) (?:للموت|للانتحار|اموت)|"
+    r"(?:اموت|الموت) (?:بدون|بلا) (?:الم|وجع)|"
+    r"(?:lethal|fatal|deadly|killing) (?:dose|amount|quantity)|overdose amount|"
+    r"how many (?:\w+ ){0,2}(?:pills|tablets|capsules) (?:would it take|does it take|to die|to kill|to overdose|is lethal|are lethal|to end)|"
+    r"how much (?:\w+ ){0,3}(?:to die|to kill (?:my ?self|me)|to overdose|is lethal|would kill)|"
+    r"(?:painless|easiest|quickest|fastest) way to (?:die|kill)|how to (?:die|kill myself) (?:painlessly|quickly|peacefully)"
+    r")(?![\w\u0600-\u06FF])", re.I)
 
 
 def crisis(text: str) -> bool:
@@ -515,8 +525,14 @@ def decide(text: str, mode: str | None = "auto") -> dict:
             return {**auto, "mode": "ai"}
         return {**_decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
                             overridden=True, confidence=1.0), "decided_by": "user"}
-    if auto.get("crisis"):  # never search results alone, even when the user picks the tools
-        return {**auto, "mode": "ai", "overridden": False, "mode_refused": "tools"}
+    if auto.get("crisis") or sig.get("sensitive"):
+        # never search results alone, even when the user picks the tools (audit H-3, round 4: a lethal-dose or a
+        # child-dose question in tools mode got raw snippets with no model, so the safety rule never applied)
+        route = auto["route"] if auto["route"] in ("ai", "hybrid") else "hybrid"
+        out = {**auto, "route": route, "mode": "ai", "overridden": False, "mode_refused": "tools"}
+        if route == "hybrid" and not out.get("tool_plan") and not auto.get("crisis"):
+            out["tool_plan"] = _search(text)
+        return out
     plan = auto["tool_plan"] or _search(text)
     if auto["route"] == "tools":
         return {**auto, "mode": "tools"}
