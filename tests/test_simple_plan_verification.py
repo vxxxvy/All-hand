@@ -4,7 +4,14 @@ import json
 
 from app import verification_chain as chain
 from app.orchestrator import Orchestrator, Run, SIMPLE_SUPERVISOR
-from tests.test_core import FakeLLM, T, plan_of, run_with
+from tests.test_core import FakeLLM, T, plan_of, run_with as _run_with
+
+# Only small talk may take the simple path now (audit H-3, round 2: default-deny), so these runs greet.
+SMALLTALK = "مرحبا"
+
+
+async def run_with(fake, goal=SMALLTALK, **kw):
+    return await _run_with(fake, goal=goal, **kw)
 
 FALSE_CLAIM = "كتبت الملف app/x.py وشغلت الاختبارات: 12 passed."
 FINAL_OK = {"pass": True, "chain": {"supervisor": {"pass": True}, "chief_auditor": {"pass": True},
@@ -43,7 +50,7 @@ async def test_simple_plan_with_real_evidence_is_done():
                   {"action": "final", "output": "شغّلت الكود بـ run_python ونجح التنفيذ وطبع 42.", "confidence": 0.9}])
     fake = FakeLLM(plan_of(T("a", role="coder"), simple=True),
                    agent=lambda m: json.dumps(next(steps), ensure_ascii=False))
-    run = Run(goal="هدف", llm_public={"provider": "fake"}, can_exec=True)
+    run = Run(goal=SMALLTALK, llm_public={"provider": "fake"}, can_exec=True)
     await Orchestrator(run, fake).execute()
     v = run.tasks["a"]["attempts"][-1]["verdict"]
     assert run.status == "done", run.verdict

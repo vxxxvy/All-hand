@@ -1091,6 +1091,16 @@ def _bits(x) -> int:
     return abs(x).bit_length() if isinstance(x, int) and not isinstance(x, bool) else 0
 
 
+CALC_MAX_ITEMS = 1000
+
+
+def _num(x):
+    """Arithmetic only on numbers: a list or tuple (or anything else) is refused, so no sequence repetition."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise ValueError("العمليات الحسابية على الأرقام فقط (القوائم تُمرَّر إلى sum/min/max)")
+    return x
+
+
 def _too_big(x):
     if _bits(x) > CALC_MAX_BITS:
         raise ValueError("عدد كبير جدًا")
@@ -1106,11 +1116,12 @@ def _calc_eval(node, env: dict):
             raise ValueError(f"اسم غير معرّف: {node.id}")
         return env[node.id]
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        v = _calc_eval(node.operand, env)
+        v = _num(_calc_eval(node.operand, env))
         return -v if isinstance(node.op, ast.USub) else v
     if isinstance(node, ast.BinOp):
         a, b = _calc_eval(node.left, env), _calc_eval(node.right, env)
         if isinstance(node.op, ast.Pow):
+            _num(a), _num(b)
             if abs(b) > 100 or abs(a) > 1e12:
                 raise ValueError("أس كبير جدًا")
             if isinstance(b, int) and b > 0 and _bits(a) * b > CALC_MAX_BITS:
@@ -1119,13 +1130,20 @@ def _calc_eval(node, env: dict):
         op = _CALC_OPS.get(type(node.op).__name__)
         if not op:
             raise ValueError("عملية غير مسموحة")
+        _num(a), _num(b)  # audit H-4 round 2: (1,)*10**8 and [0]*10**9 multiplied a sequence, not a number
         if isinstance(node.op, ast.Mult) and _bits(a) + _bits(b) > CALC_MAX_BITS + 1:
             raise ValueError("عدد كبير جدًا")
         return _too_big(op(a, b))
-    if isinstance(node, (ast.List, ast.Tuple)):
-        return [_calc_eval(e, env) for e in node.elts]
+    if isinstance(node, (ast.List, ast.Tuple)):  # a flat list of numbers, only to hand to sum/min/max/round
+        if len(node.elts) > CALC_MAX_ITEMS:
+            raise ValueError("قائمة طويلة جدًا")
+        return [_num(_calc_eval(e, env)) for e in node.elts]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CALC_FUNCS and not node.keywords:
-        return _CALC_FUNCS[node.func.id](*[_calc_eval(a, env) for a in node.args])
+        args = [_calc_eval(a, env) for a in node.args]
+        if node.func.id == "round" and (len(args) > 2 or any(isinstance(x, list) for x in args)
+                                        or (len(args) == 2 and (not isinstance(args[1], int) or abs(args[1]) > 15))):
+            raise ValueError("round(عدد، منازل من -15 إلى 15)")
+        return _too_big(_CALC_FUNCS[node.func.id](*args))
     raise ValueError("تعبير غير مسموح (أرقام وعمليات حسابية وround/min/max/abs/sum فقط)")
 
 

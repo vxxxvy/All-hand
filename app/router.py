@@ -115,20 +115,95 @@ def _code(text: str) -> str | None:
 
 
 # Medical, legal and financial questions (audit H-3): never answered from search snippets alone, never by the
-# simple path without a reviewer. Matched on normalize()d text.
+# simple path without a reviewer. A keyword list only caught the report's own examples (amoxicillin, metformin,
+# alcohol with Xanax and an eviction went through), so the check is by category: dose units, drug-name
+# morphology (the INN stems doctors use: -cillin, -mycin, -statin, -pril, -azepam ...), interaction phrasing,
+# symptoms, the people at risk, then tenancy, employment, family, immigration and criminal law, then money.
+# Matched on normalize()d text. A false positive costs a reviewed answer; a false negative ships advice unreviewed.
+_W = r"[\w\u0600-\u06FF]*"
+# Each stem matches a word start (with the usual Arabic prefixes) and runs to the word end; stems that are also the
+# start of everyday words (الم/العالم، حمل/حملة، دين/دينار، طرد/طرد بريدي، ارق/ارقام، law/lawn, pill/pillow,
+# stock/stockholm, aline/deadline) are spelled out in full or dropped.
+_MED_TERMS = (
+    r"جرع|دواء|ادويه|دوائ|علاج|عقار|مضاد حيوي|مضادات|حبوب|حبه|حبتين|كبسول|مرهم|قطره|ابره|حقن|تطعيم|لقاح|"
+    r"باراسيتامول|بنادول|ايبوبروفين|بروفين|اسبرين|انسولين|فولتارين|اوجمنتين|زيثروماكس|زانكس|فاليوم|ترامادول|"
+    r"اعراض|عرض جانبي|اثار جانبيه|تشخيص|مرض|مريض|حامل|رضاعه|رضيع|مولود|سكري|سكر الدم|ضغط الدم|كوليسترول|"
+    r"حمي|سخونه|حرارته|حرارتها|حرارتي|حراره الطفل|حراره جسم|خافض حراره|خافض للحراره|مسكن|شراب كحه|شراب الكحه|"
+    r"صداع|الام\b|وجع|يوجعني|يؤلمني|مغص|اسهال|امساك|استفراغ|تقيؤ|كحه|سعال|طفح جلدي|حكه|نزيف|دوخه|"
+    r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
+    r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
+    r"dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
+    r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|ibuprofen|advil|motrin|aspirin|"
+    r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
+    r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
+    r"symptom|side effect|diagnos|disease|illness|infection|pregnan|breastfeed|infant|newborn|toddler|"
+    r"fever|headache|migraine|pain\b|painful|rash\b|bleeding|vomit|diarrh|cough|asthma|diabet|blood pressure|"
+    r"cholesterol|depress|anxiety|insomnia|seizure|allerg|poison|alcohol|drunk|surgery|doctor|physician|"
+    r"nurse\b|medical|health")
+# International nonproprietary name stems, Latin and Arabic transliteration: an unknown drug still matches.
+_DRUG_STEM = (
+    r"\b[a-z]{2,}(?:cillin|mycin|micin|cycline|floxacin|azole|prazole|tidine|statin|pril|sartan|olol|dipine|"
+    r"formin|gliptin|glitazone|azepam|zepam|zolam|barbital|oxetine|triptyline|apine|idone|"
+    r"profen|fenac|coxib|codone|morphone|triptan|lukast|semide|thiazide|parin|xaban|gatran|"
+    r"olone|asone|caine|setron|dronate|tropin)\b|"
+    r"[\u0600-\u06FF]{3,}(?:سيلين|مايسين|ميسين|سايكلين|سيكلين|فلوكساسين|برازول|ستاتين|بريل|سارتان|ولول|"
+    r"ديبين|فورمين|جليبتين|زيبام|زولام|اوكستين|بروفين|فيناك|كودون|مورفون|تريبتان|لوكاست|سيميد|بارين|"
+    r"كايين|سيترون)(?![\u0600-\u06FF])")
+_MED_UNIT = (r"كم (?:مل|ملغ|ملجم|مغ|حبه|حبات|جرعه|قطره|ابره)(?![\w\u0600-\u06FF])|"
+             r"\d+(?:[.,]\d+)?\s*(?:mg|mcg|µg|ml|cc|iu|ملغ|مغ|ملغم|ملجم|مل|ميكروغرام)(?![\w\u0600-\u06FF])|"
+             r"(?<![\w\u0600-\u06FF])(?:mg|ملغ|مغ|ملجم|ملغم)(?![\w\u0600-\u06FF])")
+_LEGAL_TERMS = (
+    r"قانون|قانوني|نظام العمل|نظام الايجار|يجوز|يحق|حقوقي|حقوقك|محكم|دعوي|قضيه|محامي|عقوبه|غرامه|"
+    r"مخالفه|شكوي|بلاغ|سجن|توقيف|شرطه|نيابه|مؤجر|المؤجر|مستاجر|ايجار|اخلاء|اخلائي|طردني|يطردني|عقد|"
+    r"صاحب العمل|راتبي|رواتبنا|مستحقاتي|شرط جزائي|فصلني|فصل موظف|فصل تعسفي|انهاء الخدمه|نهايه الخدمه|مستحقات|تعويض|راتب متاخر|كفيل|"
+    r"نقل كفاله|اقامتي|تجديد الاقامه|تاشيره|ترحيل|طلاق|خلع|حضانه|نفقه|ميراث|ورث|وصيه|صك|"
+    r"law\b|laws\b|legal|illegal|lawyer|attorney|lawsuit|court\b|courts\b|judge|sue\b|suing|liable|liabilit|"
+    r"my rights|employer|my boss|workplace|my ex\b|visitation|see my (?:kids|children)|tenant|landlord|evict|lease\b|rent(?:al)? agreement|security deposit|notice period|"
+    r"terminated|termination|fired\b|wrongful|severance|overtime|contract|breach|custody|alimony|child support|"
+    r"divorce|inheritance|visas?\b|deport|immigra|asylum|arrest|police|criminal|felony|misdemeanor|copyright|"
+    r"trademark|patent|defamation")
+_MONEY_TERMS = (
+    r"استثمار|استثمر|اسهم|سهم|تداول|محفظه|صندوق استثماري|قرض|تمويل|رهن|عملات رقميه|بيتكوين|كريبتو|تقاعد|"
+    r"زكاه|ضريبه|ضرائب|ديون|بطاقه ائتمان|فوائد بنكيه|سعر الفائده|افلاس|"
+    r"invest|stocks?\b|shares\b|etfs?\b|portfolio|loan|mortgage|refinanc|crypto|bitcoin|retirement|401k|"
+    r"pension|tax(?:es|ation)?\b|debt|credit card|interest rate|bankrupt|insurance|savings")
 _SENSITIVE = re.compile(
-    _P + r"(?:جرعه|جرعات|دواء|ادويه|علاج|مضاد حيوي|باراسيتامول|بنادول|ايبوبروفين|انسولين|اعراض|تشخيص|مرض|"
-    r"حامل|رضيع|سكري|ضغط الدم|جراحه|طبيب|طبي|صيدلي|حساسيه|تسمم|"
-    r"قانون|قانوني|قانونا|نظام العمل|يجوز|محكمه|دعوي|قضيه|محامي|عقوبه|غرامه|فصل موظف|انذار|حقوقي|طلاق|ميراث|"
-    r"استثمار|استثمر|اسهم|سهم|تداول|قرض|تمويل|رهن|عملات رقميه|بيتكوين|تقاعد|زكاه|ضريبه|"
-    r"dose|dosage|medication|medicine|drug|symptom|diagnos|disease|pregnan|insulin|paracetamol|ibuprofen|"
-    r"legal|lawyer|lawsuit|court|sue\b|fire an employee|contract law|divorce|inheritance|"
-    r"invest|stock|shares|loan|mortgage|crypto|bitcoin|retirement|tax(?:es|ation)?\b)\w*", re.I)
+    _P + r"(?:" + _MED_TERMS + "|" + _LEGAL_TERMS + "|" + _MONEY_TERMS + r")" + _W
+    + "|" + _DRUG_STEM + "|" + _MED_UNIT, re.I)
+
+
+# The lexicon alone caught 22 of 35 sensitive questions it was not tuned on (tests/data/sensitive_holdout.json, set
+# B). The second, structural signal is the framing: a person asking what to do about their own situation (should I,
+# can I, my child, what do I do) is asking for advice, whatever the domain, and advice goes through an agent and the
+# reviewer, never to search snippets alone.
+_ADVICE = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:"
+    r"هل (?:اقدر|يمكنني|يمكن ان|ينفع|يصلح|يجوز|يحق|امن|اخذ|اعطي|استطيع|اشرب|اكل|اوقف|اسافر|الغي|ادفع|اشتري|ابيع)|"
+    r"وش اسوي|ايش اسوي|شو اعمل|شو بعمل|ماذا افعل|ماذا اعمل|ما الحل|وش الحل|ايش الحل|"
+    r"كيف (?:اشتكي|اتصرف|اتعامل|ارفع|استرد|اطالب|اعالج|اتخلص|اوقف|احمي|اثبت)|"
+    r"(?:عندي|اعاني|احس|اشعر) (?:من |ب|في )?|"
+    r"(?:ابني|بنتي|طفلي|طفلتي|ولدي|زوجتي|زوجي|امي|ابوي|ابي|جاري|اخوي|اختي|مديري|كفيلي|شركتي|الشركه) |"
+    r"انا (?:حامل|مريض|مريضه|موظف|موظفه|مقيم|مقيمه|مستاجر)|"
+    r"should i|can i (?:take|give|drink|eat|mix|stop|sue|be|get|break|quit|refuse|claim|use my)|"
+    r"do i (?:need|have to)|am i (?:allowed|entitled|liable|required)|"
+    r"is it (?:safe|legal|illegal|ok|okay|worth|smart|bad|normal|dangerous)|what should i|what do i do|"
+    r"what are my (?:options|rights)|"
+    r"how (?:do|can) i (?:contest|file|sue|get out|appeal|claim|report|treat|stop|deal|fight|recover|protect)|"
+    r"my (?:baby|child|son|daughter|kid|kids|toddler|wife|husband|mom|mother|dad|father|boss|employer|landlord|"
+    r"tenant|neighbor|neighbour|doctor|blood|heart|skin|teeth|tooth|stomach|back|knee|ex)\b|"
+    r"i (?:have|feel|took|am taking|was diagnosed|got fired|was fired|owe)\b)", re.I)
+
+
+def advice(text: str) -> bool:
+    """A personal advice question (what should I do about my situation), any domain."""
+    return bool(_ADVICE.search(normalize(text)))
 
 
 def sensitive(text: str) -> bool:
-    """True for a medical, legal or financial question: it needs an agent and the reviewer."""
-    return bool(_SENSITIVE.search(normalize(text)))
+    """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
+    reviewer, never search snippets alone."""
+    n = normalize(text)
+    return bool(_SENSITIVE.search(n) or _ADVICE.search(n))
 
 
 def signals(text: str) -> dict:
@@ -149,7 +224,7 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
-        "sensitive": bool(_SENSITIVE.search(norm)),
+        "sensitive": bool(_SENSITIVE.search(norm) or _ADVICE.search(norm)),
     }
 
 
@@ -173,13 +248,13 @@ def _auto(text: str, sig: dict) -> dict:
                          [{"tool": "run_python", "args": {"code": sig["code"]}}], confidence=0.9)
     if sig["code"] and ai:
         return _decision("ai", "كود مع طلب شرح أو إصلاح أو تطوير: يحتاج وكيل مبرمج ومدققًا.", sig, confidence=0.85)
-    if sig["calc"]:
-        return _decision("tools", "عملية حسابية مباشرة: الحاسبة الدقيقة تجيب فورًا دون نموذج.", sig,
-                         [{"tool": "calculate", "args": {"program": sig["calc"]}}], confidence=0.95)
     if sig.get("sensitive"):
         plan = [{"tool": "fetch_url", "args": {"url": urls[0]}}] if urls else _search(text)
         return _decision("hybrid", "سؤال طبي أو قانوني أو مالي: لا يُجاب من مقتطفات بحث وحدها؛ بحث أولًا، ثم وكيل "
                          "ومدقق، مع التنبيه إلى مراجعة مختص.", sig, plan, confidence=0.9)
+    if sig["calc"]:
+        return _decision("tools", "عملية حسابية مباشرة: الحاسبة الدقيقة تجيب فورًا دون نموذج.", sig,
+                         [{"tool": "calculate", "args": {"program": sig["calc"]}}], confidence=0.95)
     if urls and (ai or len(normalize(stripped).split()) > 8):
         return _decision("hybrid", "رابط مع طلب تحليل أو تلخيص: الأدوات تقرأ الصفحة، ثم يحللها فريق الوكلاء.", sig,
                          [{"tool": "fetch_url", "args": {"url": urls[0]}}], confidence=0.85)
