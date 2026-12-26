@@ -369,11 +369,31 @@ def compose(p: dict, sources: list[dict], passages: list[dict], repos: list[dict
 
 
 # ------------------------------------------------------------------ the pipeline
+CRISIS_ANSWER = ("يبدو أنك تمر بوقت صعب جدًا، ولست وحدك في هذا. لن أعرض نتائج بحث لهذا السؤال، لأن سلامتك أهم.\n\n"
+                 "إن كنت في خطر الآن فاتصل برقم الطوارئ في بلدك، أو تواصل فورًا مع شخص تثق به أو مع مختص.\n\n"
+                 "في السعودية: الطوارئ الموحد 911، والإسعاف 997، ومركز الاستشارات النفسية 920033360، "
+                 "والاستشارات الطبية والنفسية على مدار الساعة 937، وتطبيق «قريبون».\n\n"
+                 "If you are thinking about ending your life or hurting yourself, please contact your local emergency number "
+                 "or a crisis line now, or reach out to someone you trust. You deserve support.\n\n"
+                 "يمكنك أيضًا أن تكتب لي ما تشعر به في وضع فريق الوكلاء، وسأرد عليك.")
+SENSITIVE_NOTE = ("> تنبيه: هذه نتائج بحث بلا مراجعة ولا نموذج. في الأدوية والجرعات والقانون والمال لا تعتمد عليها وحدها؛ "
+                  "استشر صيدلانيًا أو طبيبًا أو مختصًا، أو اسأل فريق الوكلاء لتحصل على جواب مُراجَع.\n\n")
+
+
 async def run(query: str, emit) -> dict:
     """Run one search; `emit(event)` gets every step. Returns the stored result."""
-    from . import approvals, receipts  # noqa: PLC0415
+    from . import approvals, receipts, router  # noqa: PLC0415
     t0 = time.monotonic()
     sid = secrets.token_hex(6)
+    if router.crisis(query):
+        # audit H-3, round 4: the search page bypasses the router, so a lethal-dose or suicide query is answered here
+        # with care and help, never with raw snippets about a method
+        result = {"id": sid, "query": query, "plan": {"query": query, "crisis": True}, "created_at": time.time(),
+                  "took_s": 0.0, "sources": [], "results": [], "passages": [], "repos": [], "markdown": CRISIS_ANSWER,
+                  "crisis": True}
+        await emit({"type": "answer", "id": sid, "markdown": CRISIS_ANSWER, "sources": [], "repos": [], "took_s": 0.0,
+                    "crisis": True})
+        return result
     rid = f"search-{sid}"
     # A search is a run for the tool contract: its own per-run limits, and every call receipted in its own durable
     # ledger (receipts.run_ledger), exactly as a task's calls are. No ledger, no call (fail closed).
@@ -514,6 +534,9 @@ async def _run(sid: str, query: str, emit, t0: float) -> dict:
 
     took = time.monotonic() - t0
     md = compose(p, sources, passages, repos, took)
+    from . import router  # noqa: PLC0415
+    if router.sensitive(query):
+        md = SENSITIVE_NOTE + md
     result = {"id": sid, "query": p["query"], "plan": p, "created_at": time.time(), "took_s": round(took, 1),
               "sources": sources, "results": [{k: r[k] for k in ("url", "title", "snippet", "providers")} for r in ranked],
               "passages": passages, "repos": repos, "markdown": md}
