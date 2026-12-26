@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import resource
 import signal
 import sys
 import time
@@ -112,6 +113,20 @@ def _children() -> list[int]:
     return out
 
 
+JOB_EXTRA_PROCS = 32  # how many more processes the job may start (fork-bomb bound)
+
+
+def _uid_procs() -> int:
+    uid, n = os.getuid(), 0
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                n += os.stat(f"/proc/{d}").st_uid == uid
+            except OSError:
+                pass
+    return n
+
+
 def reap_main(argv: list[str]) -> int:
     """python -I -B local_seccomp.py <agos pid> <timeout s> <script>: a child subreaper that runs the job, so a
     process the job detaches (setsid, double fork) is re-parented here instead of escaping, and is killed with
@@ -127,6 +142,8 @@ def reap_main(argv: list[str]) -> int:
     pid = os.fork()
     if pid == 0:
         try:
+            n = _uid_procs() + JOB_EXTRA_PROCS  # RLIMIT_NPROC is per uid: a fixed 64 fails on a busy host
+            resource.setrlimit(resource.RLIMIT_NPROC, (n, n))
             install_seccomp(os.getppid())
             os.execv(sys.executable, [sys.executable, "-I", "-B", script])
         finally:

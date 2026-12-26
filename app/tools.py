@@ -880,6 +880,14 @@ def _limits():  # runs in the child before exec
     os.setsid()
 
 
+def _reaper_limits():  # the local run_python reaper: RLIMIT_NPROC counts every process of the uid, so the reaper
+    # still needs its one fork; the job itself gets NPROC in app/local_seccomp.py right before exec.
+    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 2**20, 512 * 2**20))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 2**20, 10 * 2**20))
+    os.setsid()
+
+
 SANDBOX_TRANSPORT = None  # tests: sandbox.mock_sandbox(...)
 
 
@@ -978,7 +986,7 @@ async def _run_local(code: str) -> str:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-I", "-B", reaper, str(me), "20", path, cwd=d,
                 env={"PATH": "/usr/bin:/bin", "HOME": d},
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, preexec_fn=_limits)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, preexec_fn=_reaper_limits)
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=25)
             except asyncio.TimeoutError:
