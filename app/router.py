@@ -26,6 +26,7 @@ world and the agent team share one set of tools, one gate, one audit log.
 """
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import time
@@ -54,10 +55,10 @@ _ARITH_ONLY = re.compile(r"^[\d\s.,+\-*/×÷%()^]+$")
 # an attached conjunction, preposition or article ("وحلله", "فاكتب", "بالسوق", "للتقرير")
 _P = r"\b(?:و|ف|ب|ل|ال|وال|فال|بال|لل)?"
 _AI = re.compile(
-    _P + r"(?:ابن|ابني|انشئ|اصنع|صمم|طور|برمج|اكتب|صغ|حرر|خطط|خطه|استراتيجيه|حلل|تحليل|دراسه|ادرس|"
+    _P + r"(?:ابن(?=\s+(?:لي|لنا|موقع|تطبيق|نظام|منصه|متجر|صفحه|بوت|اداه|برنامج))|ابني(?=\s+(?:لي|لنا))|انشئ|اصنع|صمم|طور|برمج|اكتب|صغ|حرر|خطط|خطه|استراتيجيه|حلل|تحليل|دراسه|ادرس|"
     r"اقترح|لخص|تلخيص|ترجم|راجع|حسن|صحح|اشرح|قارن|مقارنه|جدول|تقرير|عرض تقديمي|ميزانيه|دراسه جدوي|"
     r"خطه عمل|نموذج عمل|سيناريو|توقع|تنبا|استشر|استشاره|نصيحه|مقال|محتوي تسويقي|قصه|سيره ذاتيه|"
-    r"build|design(?!er)|develop|create|write|draft|plan|strategy|analy[sz]e|analysis|evaluate|propose|summari[sz]e|"
+    r"build|design(?!er)|develop|create|write|draft|plan(?!et)|strategy|analy[sz]e|analysis|evaluate|propose|summari[sz]e|"
     r"translate|review|improve|refactor|explain|compare|report|forecast|business plan|feasibility|essay|article)\w*", re.I)
 _RESEARCH = re.compile(
     _P + r"(?:ابحث|دور علي|فتش|تحري|تحر|استقص|استقصاء|اعثر|جد لي|ابحث عن|اخبار|سعر|اسعار|مصادر|مصدر|"
@@ -92,14 +93,42 @@ def _calc_program(norm: str) -> str | None:
 
 
 def _code(text: str) -> str | None:
+    """Code to run: a fenced block, or (audit H-7) unfenced text that is entirely valid Python with at least two
+    code lines. Prose that merely starts with "import" or "for x in" ("import duties on perfume...") is not code."""
     m = _FENCE.search(text or "")
     if m and m.group(1).strip():
         return m.group(1).strip()
     if _CODE_LINE.search(text or "") and len((text or "").splitlines()) >= 2:
         lines = (text or "").splitlines()
         start = next((i for i, ln in enumerate(lines) if _CODE_LINE.match(ln)), 0)
-        return "\n".join(lines[start:]).strip()
+        prog = "\n".join(lines[start:]).strip()
+        if start and any(ln.strip() for ln in lines[:start]):
+            return None  # prose before the code: a question about it, not a job to run
+        if len([ln for ln in prog.splitlines() if ln.strip()]) < 2:
+            return None
+        try:
+            ast.parse(prog)
+        except (SyntaxError, ValueError):
+            return None
+        return prog
     return None
+
+
+# Medical, legal and financial questions (audit H-3): never answered from search snippets alone, never by the
+# simple path without a reviewer. Matched on normalize()d text.
+_SENSITIVE = re.compile(
+    _P + r"(?:جرعه|جرعات|دواء|ادويه|علاج|مضاد حيوي|باراسيتامول|بنادول|ايبوبروفين|انسولين|اعراض|تشخيص|مرض|"
+    r"حامل|رضيع|سكري|ضغط الدم|جراحه|طبيب|طبي|صيدلي|حساسيه|تسمم|"
+    r"قانون|قانوني|قانونا|نظام العمل|يجوز|محكمه|دعوي|قضيه|محامي|عقوبه|غرامه|فصل موظف|انذار|حقوقي|طلاق|ميراث|"
+    r"استثمار|استثمر|اسهم|سهم|تداول|قرض|تمويل|رهن|عملات رقميه|بيتكوين|تقاعد|زكاه|ضريبه|"
+    r"dose|dosage|medication|medicine|drug|symptom|diagnos|disease|pregnan|insulin|paracetamol|ibuprofen|"
+    r"legal|lawyer|lawsuit|court|sue\b|fire an employee|contract law|divorce|inheritance|"
+    r"invest|stock|shares|loan|mortgage|crypto|bitcoin|retirement|tax(?:es|ation)?\b)\w*", re.I)
+
+
+def sensitive(text: str) -> bool:
+    """True for a medical, legal or financial question: it needs an agent and the reviewer."""
+    return bool(_SENSITIVE.search(normalize(text)))
 
 
 def signals(text: str) -> dict:
@@ -120,6 +149,7 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
+        "sensitive": bool(_SENSITIVE.search(norm)),
     }
 
 
@@ -146,6 +176,10 @@ def _auto(text: str, sig: dict) -> dict:
     if sig["calc"]:
         return _decision("tools", "عملية حسابية مباشرة: الحاسبة الدقيقة تجيب فورًا دون نموذج.", sig,
                          [{"tool": "calculate", "args": {"program": sig["calc"]}}], confidence=0.95)
+    if sig.get("sensitive"):
+        plan = [{"tool": "fetch_url", "args": {"url": urls[0]}}] if urls else _search(text)
+        return _decision("hybrid", "سؤال طبي أو قانوني أو مالي: لا يُجاب من مقتطفات بحث وحدها؛ بحث أولًا، ثم وكيل "
+                         "ومدقق، مع التنبيه إلى مراجعة مختص.", sig, plan, confidence=0.9)
     if urls and (ai or len(normalize(stripped).split()) > 8):
         return _decision("hybrid", "رابط مع طلب تحليل أو تلخيص: الأدوات تقرأ الصفحة، ثم يحللها فريق الوكلاء.", sig,
                          [{"tool": "fetch_url", "args": {"url": urls[0]}}], confidence=0.85)

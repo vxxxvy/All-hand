@@ -156,11 +156,22 @@ def whole_view(secs: list[dict], parts: list[dict], verdicts: list[dict], read: 
     return "\n".join(out)
 
 
+def _score(x) -> float:
+    """C-5: a score from 0 to 10; text, a bool, NaN or out of range is 0."""
+    if isinstance(x, bool):
+        return 0.0
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if 0.0 <= f <= 10.0 else 0.0
+
+
 def combine(parts: list[dict], verdicts: list[dict], whole: dict) -> dict:
     if whole.get("unreviewed") or any(v.get("unreviewed") for v in verdicts):
         bad = next(v for v in [whole, *verdicts] if v.get("unreviewed"))
         return {**bad, "pass": False, "unreviewed": True}
-    scores = [float(v.get("score") or 0) for v in [*verdicts, whole]]
+    scores = [_score(v.get("score")) for v in [*verdicts, whole]]
     issues = list(whole.get("issues") or [])
     failed: list[str] = []
     for p, v in zip(parts, verdicts):
@@ -172,7 +183,7 @@ def combine(parts: list[dict], verdicts: list[dict], whole: dict) -> dict:
             issues.append(f"[{'، '.join(p['titles'])}] {i}")
     fixes = [whole.get("fix") or ""] + [f"[{'، '.join(p['titles'])}] {v['fix']}" for p, v in zip(parts, verdicts)
                                         if v.get("fix") and not v.get("pass")]
-    return {"pass": bool(whole.get("pass")) and all(v.get("pass") for v in verdicts), "score": min(scores),
+    return {"pass": whole.get("pass") is True and all(v.get("pass") is True for v in verdicts), "score": min(scores),
             "issues": issues[:10], "fix": "\n".join(f for f in fixes if f).strip(),
             "failed_sections": list(dict.fromkeys(failed)),
             "sectioned": {"parts": len(parts), "part_scores": [v.get("score") for v in verdicts],

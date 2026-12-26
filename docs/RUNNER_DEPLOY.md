@@ -3,8 +3,15 @@
 كود المشغّل في المستودع الخاص [`vxxxvy/All-hand-private`](https://github.com/vxxxvy/All-hand-private)، في المجلد `runner/`،
 وعقده في [`PRIVATE_RUNNER.md`](PRIVATE_RUNNER.md). على الخادم يُبنى من `/opt/agos-project/runner-src/runner`، والملف
 `runner-src/REVISION` يحفظ الـcommit المنشور. الخدمة `runner` على شبكة داخلية بلا مخرج، وبلا أسرار عدا مفتاح HMAC
-المشترك مع التطبيق `AGOS_RUNNER_KEY`. هذا المفتاح في `runner.env` بصلاحية 600 للمستخدم root، وليس في المستودع ولا في
-`docker-compose.yml`.
+المشترك مع التطبيق. هذا المفتاح في الملف `runner_key` (مالكه root، بصلاحية 0400)، يُركَّب للقراءة فقط في
+`/run/secrets/runner_key` ويُدلّ عليه بـ`AGOS_RUNNER_KEY_FILE`. يقرؤه العداء كـroot ثم ينزل نهائيًا إلى uid 10001، فلا
+يراه أي job ولا أي عملية `docker exec`. لم يعد في `runner.env` ولا في بيئة الحاوية، وليس في المستودع ولا في
+`docker-compose.yml`. خطوات الانتقال من `runner.env` في [`PRIVATE_RUNNER.md`](PRIVATE_RUNNER.md) (Migrating from
+`env_file`). **الترتيب:** العداء أولًا ثم التطبيق، لأن التطبيق الجديد يشترط التوقيع الثاني الذي يرسله العداء الجديد فقط.
+
+**بديل حماية الفرع:** المستودع الخاص بلا branch protection (خطة GitHub المجانية). لذلك لا ينشر السكربت commit إلا إذا
+أكد GitHub أنه من pull request مدموج، وأن وظيفة CI `test` نجحت عليه (يحتاج `gh` على جهاز المشغّل؛ والتجاوز
+`AGOS_DEPLOY_UNREVIEWED=1` للمالك فقط).
 
 **القاعدة:** لا يُخزَّن على الخادم ولا في أي مستودع أي مفتاح أو token لـGitHub. المشغّل يُنشر بالأمر
 `sudo docker compose -p agos up -d --no-deps runner` فقط، ولا يمس `db` ولا التطبيق.
@@ -35,7 +42,7 @@ scripts/deploy_runner.sh ~/All-hand-private origin/main --pin   # ويثبت AGO
 ```
 
 ماذا يفعل:
-1. ينشئ `git archive` لمجلد `runner/` من الـcommit المحدد، ويحسب sha256 للأرشيف ولـ`contract.json`.
+1. يتحقق أن الـcommit من PR مدموج وأن CI نجح عليه، ثم ينشئ `git archive` لمجلد `runner/` منه، ويحسب sha256 للأرشيف ولـ`contract.json`.
 2. على الخادم:
    - فحص مسبق بـ`ps`، وتسجيل وقت إنشاء `db`.
    - التحقق من sha256 للأرشيف بعد وصوله.
@@ -44,7 +51,8 @@ scripts/deploy_runner.sh ~/All-hand-private origin/main --pin   # ويثبت AGO
 4. التحقق:
    - الحالة healthy.
    - السجل يذكر `contract <sha16> egress none`.
-   - `runner/tests/smoke_image.py` يعمل داخل الحاوية بمفتاحها هي، فلا يمر المفتاح في سطر أوامر.
+   - والسجل يذكر `key: file, then uid 10001; uid 10001; seccomp on; reaper on`، وبيئة الحاوية خالية من المفتاح.
+   - `runner/tests/smoke_image.py` يعمل داخل الحاوية كـroot (`exec -u 0`) ويقرأ ملف المفتاح بنفسه، فلا يمر المفتاح في سطر أوامر. ويتحقق من التوقيع الثاني ومن صد هجمات التدقيق (قراءة `/proc/1/environ`، وsocket شبكي، والإفلات بـsetsid).
    - وقت إنشاء `db` لم يتغير.
 5. مع `--pin`:
    - نسخة من `.env` إلى `backups/env_prerunnerpin_<ts>`.

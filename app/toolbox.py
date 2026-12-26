@@ -25,6 +25,7 @@ RUN_ONLY = frozenset({"ask_owner", "browser_handoff", "run_shell", "write_file",
 EXEC = frozenset({"run_python"})
 WEB = ("web_search", "fetch_url", "research_sources", "world_bank")
 CALLS_PER_MINUTE = 30
+IP_CALLS_PER_MINUTE = 60  # all keys from one address together
 _RECENT: dict[str, list[float]] = {}
 
 SEARCH_ENTRY = {
@@ -94,16 +95,17 @@ def allowed(can_exec: bool) -> set[str]:
     return {t["name"] for t in catalog(can_exec) if t["available"] and t["kind"] == "tool"}
 
 
-def rate_ok(owner: str, now: float | None = None) -> bool:
+def rate_ok(owner: str, now: float | None = None, limit: int | None = None) -> bool:
     now = time.time() if now is None else now
     recent = [t for t in _RECENT.get(owner, []) if now - t < 60]
-    if len(recent) >= CALLS_PER_MINUTE:
+    if len(recent) >= (CALLS_PER_MINUTE if limit is None else limit):
         _RECENT[owner] = recent
         return False
     recent.append(now)
     _RECENT[owner] = recent
-    if len(_RECENT) > 10_000:
-        _RECENT.clear()
+    if len(_RECENT) > 10_000:  # drop the stale buckets, not the live ones (clearing all reset every limit)
+        for k in [k for k, v in _RECENT.items() if not v or now - v[-1] >= 60]:
+            del _RECENT[k]
     return True
 
 

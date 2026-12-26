@@ -1011,7 +1011,9 @@ async def tools_run(name: str, req: ToolCall, request: Request, x_client_key: st
         raise HTTPException(422, {"code": "goal_has_secret", "message": "يبدو أن المدخل يحوي كلمة مرور أو مفتاحًا؛ لم يُرسل."})
     if len(json.dumps(req.args, ensure_ascii=False)) > 40_000:
         raise HTTPException(413, "المدخل أكبر من الحد المسموح.")
-    if not toolbox.rate_ok(owner):
+    from .client_ip import client_ip
+    # the key is chosen by the client, so the limit is also per address (audit H-4): a new key per call is no way out
+    if not toolbox.rate_ok(owner) or not toolbox.rate_ok("ip:" + client_ip(request), limit=toolbox.IP_CALLS_PER_MINUTE):
         raise HTTPException(429, "استدعاءات كثيرة في دقيقة واحدة؛ انتظر قليلًا.")
     can_exec, ident = _tools_identity(request, x_exec_token, x_admin_code)
     return await toolbox.run(name, req.args, owner=owner, can_exec=can_exec, ident=ident)

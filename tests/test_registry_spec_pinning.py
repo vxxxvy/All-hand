@@ -82,6 +82,9 @@ def test_unbound_hand_edited_grant_is_not_honoured(live):
     d = json.loads(open(p).read())
     d["overrides"]["mcp:t.echo"] = {"tier": "auto"}  # no spec_sha: not an owner decision about any spec
     open(p, "w").write(json.dumps(d))
+    assert reg.tier_of("mcp:t.echo") == "approval"  # the signed decision of this process stays in force
+    assert not reg.policy_signed()
+    reg._SIGNED.clear()  # as after a restart: the unsigned file alone grants nothing
     assert reg.tier_of("mcp:t.echo") == "approval"
     assert reg.describe("mcp:t.echo")["override_stale"]["reason"] == "unbound"
 

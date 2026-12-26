@@ -30,6 +30,13 @@ def _fresh_search_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _local_exec_opt_in(monkeypatch):
+    """The local run_python fallback is off by default (audit C-6/H-5). Tests that run code without a sandbox opt
+    in here; tests/test_audit_regressions.py checks the default."""
+    monkeypatch.setenv("AGOS_LOCAL_EXEC", "1")
+
+
+@pytest.fixture(autouse=True)
 def _ephemeral_tool_log(monkeypatch):
     """Most tests have no data directory: the tool usage log may stay in memory here, and only here (the flag is
     honoured inside a pytest process only; app/tool_contract.py ephemeral_log_allowed). Tests of the fail-closed

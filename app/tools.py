@@ -9,6 +9,7 @@ import os
 import re
 import resource
 import socket
+import signal
 import sys
 import tempfile
 import time
@@ -901,14 +902,49 @@ def sandbox_on() -> bool:
     return sandbox.configured() or SANDBOX_TRANSPORT is not None
 
 
+def local_exec_enabled() -> bool:
+    """The in-process fallback (a child of the agos process, same uid) runs only when the owner opts in with
+    AGOS_LOCAL_EXEC=1 (audit C-6/H-5): it shares the app's uid and files, so code there can read and write what agos
+    can (the vault directory, tool_policy.json). Even then: no network (seccomp), a new session killed as a whole,
+    and agos is non-dumpable (app/main.py) so /proc/<agos>/environ is not readable. It is a development convenience, not isolation."""
+    return os.environ.get("AGOS_LOCAL_EXEC") == "1"
+
+
+def _runner_on() -> bool:
+    from . import private_runner
+    return private_runner.configured()
+
+
+def python_available() -> bool:
+    return sandbox_on() or _runner_on() or local_exec_enabled()
+
+
+NO_ISOLATION = ("خطأ: لا توجد بيئة تنفيذ معزولة على هذا الخادم (sandbox أو العداء الخاص)، والتنفيذ المحلي معطل "
+                "افتراضيًا (AGOS_LOCAL_EXEC=1 لتفعيله في التطوير).")
+
+
 async def run_python(code: str) -> str:
-    """Execute Python. With the sandbox (sandbox_worker/: no network, no secrets, own uid per run) it runs there, in
-    the run's workspace. Without it: an isolated child here (empty env, temp dir, CPU/memory limits, 20s)."""
+    """Execute Python: in the sandbox (sandbox_worker/: no network, no secrets, own uid per run) when configured,
+    else on the private runner (app/private_runner.py), else locally only with AGOS_LOCAL_EXEC=1, else refused."""
     if not code:
         return "خطأ: لا يوجد كود."
     if sandbox_on():
         from . import sandbox
         return _clip(sandbox.format_exec(await _sandbox("/exec", {"language": "python", "code": code, "timeout_s": 60})))
+    if _runner_on():
+        from . import private_runner
+        try:
+            r = await private_runner.run_python(code, timeout_s=60)
+        except private_runner.RunnerError as e:
+            return f"خطأ في العداء الخاص: {e}"
+        if r.get("timed_out"):
+            return "خطأ: تجاوز الحد الزمني (60 ثانية)."
+        res = f"exit={r.get('exit')}\n--- stdout ---\n{r.get('stdout', '')}"
+        if r.get("stderr"):
+            res += f"\n--- stderr ---\n{r['stderr']}"
+        return _clip(res)
+    if not local_exec_enabled():
+        return NO_ISOLATION
     from . import exec_guard
     if exec_guard.active():  # in-process fallback: owner identities only, still under the caps and breaker
         from . import sandbox
@@ -921,22 +957,41 @@ async def run_python(code: str) -> str:
     return await _run_local(code)
 
 
+def _kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 async def _run_local(code: str) -> str:
+    me = os.getpid()  # agos is non-dumpable already (app/main.py: PR_SET_DUMPABLE 0)
+
+    from . import local_seccomp
+    reaper = local_seccomp.__file__  # a subreaper runs the job: nothing it spawns outlives it (audit H-5)
+
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "main.py")
         with open(path, "w", encoding="utf-8") as f:
             f.write(code)
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-I", path, cwd=d, env={"PATH": "/usr/bin:/bin", "HOME": d},
+                sys.executable, "-I", "-B", reaper, str(me), "20", path, cwd=d,
+                env={"PATH": "/usr/bin:/bin", "HOME": d},
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, preexec_fn=_limits)
             try:
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=20)
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=25)
             except asyncio.TimeoutError:
+                _kill_group(proc.pid)  # the whole group, not only the parent (audit H-5)
                 proc.kill()
+                await proc.wait()
                 return "خطأ: تجاوز الحد الزمني (20 ثانية)."
+            finally:
+                _kill_group(proc.pid)  # descendants left in the group do not outlive the job
         except Exception as e:  # noqa: BLE001
             return f"خطأ في التشغيل: {e}"
+    if proc.returncode == 124 and err.rstrip().endswith(b"reaper: timeout"):
+        return "خطأ: تجاوز الحد الزمني (20 ثانية)."
     res = f"exit={proc.returncode}\n--- stdout ---\n{out.decode(errors='replace')}"
     if err:
         res += f"\n--- stderr ---\n{err.decode(errors='replace')}"
@@ -1011,6 +1066,8 @@ def exec_allowed(tool: str, can_exec: bool) -> bool:
         return approvals.enabled() and bool(toolsmith.isolation())
     if tool not in EXEC_TOOLS:
         return True
+    if tool == "run_python" and not python_available():
+        return False  # no isolation and no opt-in: not offered at all
     return can_exec and (tool not in SANDBOX_ONLY or sandbox_on())
 
 
@@ -1018,6 +1075,18 @@ _CALC_FUNCS = {"round": round, "min": min, "max": max, "abs": abs, "sum": lambda
 _CALC_OPS = {"Add": lambda a, b: a + b, "Sub": lambda a, b: a - b, "Mult": lambda a, b: a * b,
              "Div": lambda a, b: a / b, "FloorDiv": lambda a, b: a // b, "Mod": lambda a, b: a % b}
 CALC_MAX_LINES = 60
+CALC_MAX_BITS = 4096  # about 1233 decimal digits: far past any real figure, and fast (audit H-4: a*a repeated froze
+#                       the event loop for every user)
+
+
+def _bits(x) -> int:
+    return abs(x).bit_length() if isinstance(x, int) and not isinstance(x, bool) else 0
+
+
+def _too_big(x):
+    if _bits(x) > CALC_MAX_BITS:
+        raise ValueError("عدد كبير جدًا")
+    return x
 
 
 def _calc_eval(node, env: dict):
@@ -1036,11 +1105,15 @@ def _calc_eval(node, env: dict):
         if isinstance(node.op, ast.Pow):
             if abs(b) > 100 or abs(a) > 1e12:
                 raise ValueError("أس كبير جدًا")
-            return a ** b
+            if isinstance(b, int) and b > 0 and _bits(a) * b > CALC_MAX_BITS:
+                raise ValueError("عدد كبير جدًا")
+            return _too_big(a ** b)
         op = _CALC_OPS.get(type(node.op).__name__)
         if not op:
             raise ValueError("عملية غير مسموحة")
-        return op(a, b)
+        if isinstance(node.op, ast.Mult) and _bits(a) + _bits(b) > CALC_MAX_BITS + 1:
+            raise ValueError("عدد كبير جدًا")
+        return _too_big(op(a, b))
     if isinstance(node, (ast.List, ast.Tuple)):
         return [_calc_eval(e, env) for e in node.elts]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CALC_FUNCS and not node.keywords:
@@ -1324,7 +1397,8 @@ async def _jellykit_dispatch(name: str, args) -> str:
     if fn is None:
         return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
     try:
-        return str(fn(args if isinstance(args, dict) else {}))
+        # off the event loop (audit H-4): a slow pure-compute call must not stall every other request
+        return str(await asyncio.to_thread(fn, args if isinstance(args, dict) else {}))
     except Exception as e:
         return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
 
@@ -1613,7 +1687,7 @@ async def call_builtin(name: str, args) -> str:
             return f"{tool_contract.ERROR_MARK}: أداة غير مسجلة: {name}"
         arg = args if isinstance(args, dict) else (val or {})
         try:
-            return str(fn(arg if isinstance(arg, dict) else {}))
+            return str(await asyncio.to_thread(fn, arg if isinstance(arg, dict) else {}))
         except Exception as e:  # the function already returns error text for known bad input; this is the last resort
             return f"{tool_contract.ERROR_MARK}: فشل تنفيذ {name}: {e}"
     return await spec["fn"](str(val or ""))

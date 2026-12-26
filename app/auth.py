@@ -75,7 +75,8 @@ def enabled() -> bool:
 
 
 def _ip(request: Request) -> str:
-    return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+    from .client_ip import client_ip  # cf-connecting-ip only from a trusted proxy (audit M-1)
+    return client_ip(request)
 
 
 def _sha(s: str) -> str:
