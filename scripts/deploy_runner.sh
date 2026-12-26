@@ -63,10 +63,15 @@ for i in \$(seq 1 45); do
   sleep 2
 done
 [ "\$(sudo docker inspect -f '{{.State.Health.Status}}' \$("\${P[@]}" ps -q runner))" = healthy ] || { echo "runner not healthy"; exit 1; }
-"\${P[@]}" logs --tail 5 runner | grep -q "contract ${contract:0:16} egress none" || { echo "runner did not start with contract ${contract:0:16} and egress none"; exit 1; }
-"\${P[@]}" logs --tail 5 runner | grep -q "key: file, then uid 10001; uid 10001; seccomp on; reaper on" || { echo "runner key is not a root-only file, or seccomp/reaper is off (docs/PRIVATE_RUNNER.md, Deployment)"; exit 1; }
-! "\${P[@]}" exec -T runner env | grep -q 'RUNNER_KEY=' || { echo "the runner key is in the container environment"; exit 1; }
-"\${P[@]}" exec -T -u 0 runner python3 - < runner-src/runner/tests/smoke_image.py
+# captured, then matched: "cmd | grep -q" can exit 141 under pipefail, and "! cmd | grep" is exempt from set -e
+logs="\$("\${P[@]}" logs --tail 20 runner 2>&1)"
+grep -qF "contract ${contract:0:16} egress none" <<<"\$logs" || { echo "runner did not start with contract ${contract:0:16} and egress none"; exit 1; }
+grep -qF "key: file, then uid 10001; uid 10001; seccomp on; reaper on" <<<"\$logs" || { echo "runner key is not a root-only file, or seccomp/reaper is off (docs/PRIVATE_RUNNER.md, Deployment)"; exit 1; }
+envs="\$("\${P[@]}" exec -T runner env)"
+if grep -q 'RUNNER_KEY=' <<<"\$envs"; then echo "the runner key is in the container environment"; exit 1; fi
+smoke="\$("\${P[@]}" exec -T -u 0 runner python3 - < runner-src/runner/tests/smoke_image.py)"
+printf '%s\\n' "\$smoke"
+grep -qF "hardening smoke ok" <<<"\$smoke" || { echo "smoke_image.py did not finish"; exit 1; }
 [ "\$(sudo docker inspect -f '{{.Created}}' \$("\${P[@]}" ps -q db))" = "\$db_before" ] || { echo "db was recreated"; exit 1; }
 if [ "$PIN" = 1 ]; then
   install -m 600 .env "backups/env_prerunnerpin_\$ts"
