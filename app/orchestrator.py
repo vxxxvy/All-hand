@@ -365,14 +365,29 @@ def research_first(goal: str, tasks: list[dict]) -> tuple[list[dict], bool]:
     return tasks, changed
 
 
+# Small talk only: greetings, thanks, how are you, who are you. Everything left after removing these phrases must be
+# punctuation, so «مرحبا، كم جرعة ...» is not small talk.
+_SMALLTALK = re.compile(
+    r"مرحبا|مرحبتين|اهلا وسهلا|اهلا|هلا والله|هلا|السلام عليكم ورحمه الله وبركاته|السلام عليكم|وعليكم السلام|"
+    r"صباح الخير|صباح النور|مساء الخير|مساء النور|شكرا جزيلا|شكرا لك|شكرا|مشكور|يعطيك العافيه|الله يعافيك|"
+    r"كيف حالك|كيف الحال|كيفك|شلونك|شخبارك|وش اخبارك|اخبارك|انا بخير|بخير|الحمد لله|تمام|من انت|وش اسمك|ما اسمك|"
+    r"مع السلامه|تصبح علي خير|good morning|good evening|good night|hello|hi|hey|thanks a lot|thank you|thanks|"
+    r"how are you|who are you|what is your name|bye|goodbye|"
+    r"[\s,.!?؟،:;\-…]+", re.I)
+
+
+def is_smalltalk(goal: str) -> bool:
+    g = router.normalize(goal or "").lower()
+    return bool(g) and len(g) <= 80 and not _SMALLTALK.sub("", g).strip()
+
+
 def simple_allowed(goal: str, tasks: list[dict], claimed: bool) -> bool:
     """The planner's simple=true skips the Supervisor and the final review. Its own rule is «one assistant task for a
     greeting or a simple question»; a weak model (production 6773acabef06, local 3B) also calls a sourced study with a
-    table «simple», and the report shipped unreviewed. Code holds the rule: one task, a short goal that asks for no
-    study, table, calculation, file or sources, and is not a medical, legal or financial question (audit H-3: a
-    child's paracetamol dose went out unreviewed)."""
-    return bool(claimed and len(tasks) == 1 and len(goal or "") <= 200 and not _WORK.search(goal or "")
-                and not router.sensitive(goal or ""))
+    table «simple», and the report shipped unreviewed. A topic list never covered «simple question» either (audit H-3,
+    round 2: amoxicillin, metformin, alcohol with Xanax, an eviction went out unreviewed while every listed example
+    was caught). So the rule is default-deny: only small talk skips the reviewer; every question is reviewed."""
+    return bool(claimed and len(tasks) == 1 and is_smalltalk(goal) and not router.sensitive(goal or ""))
 
 
 async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up: bool = False) -> dict:

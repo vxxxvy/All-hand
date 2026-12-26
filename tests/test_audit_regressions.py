@@ -202,3 +202,55 @@ def test_tool_rate_limit_is_also_per_address():
     assert all(toolbox.rate_ok("ip:1.2.3.4", now=100.0, limit=3) for _ in range(3))
     assert not toolbox.rate_ok("ip:1.2.3.4", now=100.0, limit=3)
     toolbox._RECENT.clear()
+
+
+# ---------------------------------------------------------------- round 2 (fresh inputs from the auditor)
+ROUND2 = ["كم ملغ أموكسيسيلين أعطي طفلي؟", "how many mg of metformin should I take daily",
+          "is it safe to mix alcohol with xanax", "can my landlord evict me without notice"]
+
+
+def test_round2_sensitive_questions_never_go_unreviewed():
+    """H-3 round 2: these went to tools only (0.95) or the unreviewed simple path."""
+    from app import orchestrator as o, router
+    for q in ROUND2:
+        d = router.decide(q)
+        assert d["route"] == "hybrid", (q, d["route"], d.get("reason"))
+        assert not o.simple_allowed(q, [{"role": "assistant"}], True), q
+
+
+def test_simple_path_is_small_talk_only():
+    """Default-deny: a topic list never covered «a simple question», so only small talk skips the reviewer."""
+    from app.orchestrator import simple_allowed
+    for g in ["مرحبا، كيف حالك؟", "hi!", "شكرا جزيلا", "من انت؟", "صباح الخير"]:
+        assert simple_allowed(g, [{"role": "assistant"}], True), g
+    for g in ["مرحبا، ما عاصمة فرنسا", "what is the capital of peru", "كم كيلو بين جدة والطائف", "hello, can i take two pills",
+              "ما معنى كلمة سرنديبيتي"]:
+        assert not simple_allowed(g, [{"role": "assistant"}], True), g
+
+
+def test_sensitive_holdout_sets():
+    """tests/data/sensitive_holdout.json: set A tuned on, set B partly, set C measured once (25/30, 0/30) and frozen.
+    The floors hold the measured numbers; benign questions must never be flagged (that would only cost a review, but
+    a lexicon that flags everything would hide a regression in recall)."""
+    import json
+    from pathlib import Path
+    from app import router
+    d = json.loads((Path(__file__).parent / "data" / "sensitive_holdout.json").read_text(encoding="utf-8"))
+    hit = lambda k: sum(router.sensitive(q) for q in d[k])
+    assert hit("sensitive") == len(d["sensitive"])
+    assert hit("sensitive_b") >= 30 and hit("sensitive_c") >= 25, (hit("sensitive_b"), hit("sensitive_c"))
+    for k in ("benign", "benign_b", "benign_c"):
+        assert hit(k) == 0, [q for q in d[k] if router.sensitive(q)]
+
+
+def test_calculator_refuses_sequence_arithmetic_fast():
+    """H-4 round 2: (1,)*10**8 took 5.45 s and 1.3 GB; [0]*10**9 ran out of memory."""
+    import time
+    from app import tools
+    for p in ["(1,)*10**8", "[0]*10**9", "x=[1,2]\nx*10**8", "10**8*[0]", "sum([[1]*10**8])", "((1,),)*5",
+              "-[1]", "round(1.5, 10**9)", "[" + ",".join(["1"] * 1001) + "]"]:
+        t = time.perf_counter()
+        out = asyncio.run(tools.calculate(p))
+        assert "خطأ" in out and time.perf_counter() - t < 0.5, (p, out)
+    assert "= 6" in asyncio.run(tools.calculate("sum([1,2,3])"))
+    assert "= 3.14" in asyncio.run(tools.calculate("round(3.14159, 2)"))
