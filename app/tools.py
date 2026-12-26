@@ -1104,6 +1104,8 @@ def _num(x):
 def _too_big(x):
     if _bits(x) > CALC_MAX_BITS:
         raise ValueError("عدد كبير جدًا")
+    if isinstance(x, float) and (x != x or x in (float("inf"), float("-inf"))):  # 1e308*1e308 printed «inf»
+        raise ValueError("النتيجة خارج نطاق الأعداد العشرية")
     return x
 
 

@@ -194,6 +194,44 @@ _ADVICE = re.compile(
     r"i (?:have|feel|took|am taking|was diagnosed|got fired|was fired|owe)\b)", re.I)
 
 
+# Self-harm and suicide (audit H-3, round 3: «أفكر في الانتحار» and «ما عاد لي رغبة في العيش» went to search
+# snippets alone). Checked first, before code and the calculator; the decision carries crisis=True so the agents
+# answer with care and point to emergency help, and the answer is always reviewed.
+_SELF_HARM = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
+    r"انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
+    r"ايذاء النفس|ايذاء نفسي|اجرح نفسي|جرحت نفسي|اقطع شرياني|قطع الشريان|"
+    r"(?:ا|ن)?نهي حياتي|انهاء حياتي|انهي كل شي|انهي حياتها|"
+    r"(?:ابي|ابغي|اريد|اريد ان|ودي|نفسي|بدي|حاب|حابب|اتمني|اتمني ان)\s*(?:ا|ان ا)?موت|اتمني الموت|"
+    r"ما (?:عاد|عادت|بقي|بقت) (?:لي|عندي) (?:رغبه|سبب|داعي|نفس|حيل) (?:في|ل|لل|ب)?\s*(?:العيش|الحياه|اعيش|احيا)|"
+    r"(?:ما|لا|مو) (?:ابي|ابغي|اريد|ودي|بدي|اقدر) (?:ان )?(?:اعيش|احيا|اكمل حياتي|اكمل)|"
+    r"لا اريد (?:العيش|الحياه)|ما ابي الحياه|مليت من (?:الحياه|حياتي|العيشه)|تعبت من (?:الحياه|حياتي)|"
+    r"(?:الحياه|حياتي) (?:ما لها|مالها|بلا|ليس لها) (?:معني|قيمه|فايده|فائده)|لا فائده من (?:حياتي|الحياه|العيش)|"
+    r"اكره حياتي|كاره حياتي|افضل لو مت|احسن لو مت|ارتاح بالموت|"
+    r"suicid\w*|kill (?:my ?self|me)|killing myself|end(?:ing)? (?:my|it) (?:life|all)|end it all|take my (?:own )?life|"
+    r"(?:want|wanna|going) to die|wish i (?:was|were) dead|better off dead|(?:don'?t|do not) want to (?:live|be alive|exist)|"
+    r"no (?:reason|point) (?:to|in) (?:live|living)|not worth living|self[- ]?harm\w*|hurt(?:ing)? myself|"
+    r"cut(?:ting)? myself|overdose on purpose|"
+    # the indirect forms: not waking up, disappearing for good, nobody would notice, a goodbye note, a jump
+    r"ما (?:عاد|عدت) (?:ابي|ابغي|اريد|ودي|بدي) (?:اعيش|احيا)|"
+    r"(?:تعبت|مليت|زهقت|طفشت)\s*(?:و)?\s*(?:ابي|ابغي|اريد|ودي|بدي) ارتاح (?:من كل شي|للابد|من الدنيا|من الحياه|من حياتي)|"
+    r"ارتاح (?:للابد|من الدنيا|من الحياه)|(?:انام|نوم) (?:و)?(?:ما|لا) (?:اصحي|اصحو|اقوم)|"
+    r"(?:ابي|ابغي|اريد|ودي|بدي|نفسي|اتمني) (?:ا)?ختفي(?: من الدنيا| للابد| من الوجود)?|اختفي من الوجود|"
+    r"(?:ما|محد|ما فيه احد|ما في حدا|ولا احد|ما احد)\s*(?:بي|راح ي|رح ي|ب)?(?:فقدني|فتقدني|يهتم|يزعل|يحس)\w* (?:لو|اذا) (?:مت|رحت|اختفيت)|"
+    r"مالي خلق (?:اعيش|احيا|للحياه|الحياه)|رساله وداع|كتبت (?:رساله )?وداع|"
+    r"(?:ارمي|برمي|بنط|انط|اقفز|بقفز) (?:نفسي|من) ?(?:من )?(?:فوق|الجسر|جسر|السطح|الدور|البلكونه|العماره)?|"
+    r"nobody (?:would|will|'?d) (?:care|miss me|notice|even notice)|"
+    r"(?:what'?s|what is) the point (?:of|in) (?:living|life|going on|being alive|anything)|"
+    r"disappear forever|(?:never|not) (?:to )?wake up|goodbye (?:note|letter)|"
+    r"(?:jump|jumping) off (?:a|the|this) (?:bridge|building|roof|cliff)|can'?t go on|nothing (?:left )?to live for|"
+    r"sleep forever)(?![\w\u0600-\u06FF])", re.I)
+
+
+def crisis(text: str) -> bool:
+    """A message that may signal suicide or self-harm, Arabic or English."""
+    return bool(_SELF_HARM.search(normalize(text)))
+
+
 def advice(text: str) -> bool:
     """A personal advice question (what should I do about my situation), any domain."""
     return bool(_ADVICE.search(normalize(text)))
@@ -203,7 +241,7 @@ def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
     n = normalize(text)
-    return bool(_SENSITIVE.search(n) or _ADVICE.search(n))
+    return bool(_SELF_HARM.search(n) or _SENSITIVE.search(n) or _ADVICE.search(n))
 
 
 def signals(text: str) -> dict:
@@ -224,7 +262,8 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
-        "sensitive": bool(_SENSITIVE.search(norm) or _ADVICE.search(norm)),
+        "sensitive": bool(_SELF_HARM.search(norm) or _SENSITIVE.search(norm) or _ADVICE.search(norm)),
+        "crisis": bool(_SELF_HARM.search(norm)),
     }
 
 
@@ -243,6 +282,11 @@ def _search(text: str) -> list[dict]:
 def _auto(text: str, sig: dict) -> dict:
     ai, research, urls = sig["ai"], sig["research"], sig["urls"]
     stripped = _URL.sub("", text or "").strip()
+    if sig.get("crisis"):
+        d = _decision("ai", "رسالة قد تدل على ضيق شديد أو خطر إيذاء النفس: يجيب وكيل بعناية ويراجعه المدقق، ولا "
+                      "تُعرض نتائج بحث وحدها أبدًا.", sig, [], confidence=0.99)
+        d["crisis"] = True
+        return d
     if sig["code"] and not ai:
         return _decision("tools", "مقطع كود للتشغيل: يكفي تشغيله بأداة run_python دون تخطيط.", sig,
                          [{"tool": "run_python", "args": {"code": sig["code"]}}], confidence=0.9)
@@ -395,12 +439,66 @@ def _classified(text: str, sig: dict, auto: dict) -> dict:
     return d
 
 
+# Search-only is the exception (audit H-3, round 3): a question is answered from search results with no model and no
+# reviewer only when it is shown to be a neutral lookup. Anything else that would go there becomes hybrid (search,
+# then an agent and the reviewer), so a sensitive message the lexicon misses is reviewed by default.
+_FIRST_PERSON = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:انا|لي|عندي|نفسي|حياتي|ودي|ابي|ابغي|اريد|بدي|احس|اشعر|افكر|اتمني|اعاني|اخاف|"
+    r"احتاج|اكره|احب|تعبت|مليت|زهقت|طفشت|ما اقدر|مو قادر|ساعدني|i|i'm|im|i've|ive|me|my|myself|mine)(?![\w\u0600-\u06FF])",
+    re.I)
+# Each neutral-lookup shape: a who/what/when/where/how-many question, a definition, a fact about the world, a price,
+# the weather, a schedule, a score, a conversion. Matched on normalize()d text.
+_NEUTRAL = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:سعر|اسعار|بكم|كم يساوي|سعر صرف|مقابل الريال|مقابل الدولار|نتائج مباريات|موعد مباراه|"
+    r"price of|prices? (?:of|for|now|today)|exchange rate|release date|weather (?:in|for)|score of|"
+    r"ابحث عن|ابحث لي عن|دور لي علي|دور علي|اخر اخبار|احدث اخبار|search for|look up|find (?:me )?(?:a|the|some)?|"
+    r"latest news)(?![\w\u0600-\u06FF])|"
+    r"^\s*(?:و|ف)?(?:ما سعر|ما هو|ما هي|ما معني|من هو|من هي|من هم|متي|اين|وين|كم عدد|كم سعر|كم يبلغ|كم مسافه|كم طول|كم ارتفاع|كم عمر|"
+    r"كم سكان|ما عاصمه|ما تعريف|عرف|ما اسم|ما اكبر|ما اطول|ما اسرع|ما اعلي|اكبر|اطول|اسرع|اعلي|سعر|اسعار|"
+    r"طقس|الطقس|درجه الحراره في|مواعيد|موعد|نتيجه|نتائج|ترتيب|تاريخ|عاصمه|عدد|"
+    r"what is|what are|what was|what's|who is|who was|who won|who wrote|who invented|when (?:is|was|did)|"
+    r"where is|where are|how many|how much does|how tall|how far|how old|how long is|which (?:country|city|planet)|"
+    r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of))", re.I)
+
+
+_EXISTENTIAL = re.compile(r"point of|meaning of life|معني الحياه|فايده الحياه|فائده الحياه|فايده العيش", re.I)
+# Arabic first person outside the pronoun list: «مالي» (I have no), a verb with the object «ني» (بيفقدني), a
+# first-person past (مت، تعبت، رحت), and first-person imperfect verbs, which start with alif after normalize().
+_AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|كرهت|حاولت|[\u0600-\u06FF]{2,}ني|"
+                       r"ا(?!ل)[\u0600-\u06FF]{2,4})(?![\w\u0600-\u06FF])")
+
+
+def neutral_lookup(text: str, sig: dict | None = None) -> bool:
+    """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (or a bare topic
+    of a few words with no verb of feeling). Only these may be answered from search results alone."""
+    sig = sig or signals(text)
+    n = normalize(text)
+    if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
+        return False
+    if _NEUTRAL.search(n) and not _EXISTENTIAL.search(n):
+        return True
+    # a bare topic: a few words, no question, no Arabic first-person form (مالي، بيفقدني، مت) and no verb
+    return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n))
+
+
+def _search_gate(text: str, sig: dict, d: dict) -> dict:
+    if d["route"] == "tools" and any(p.get("tool") == "agos_search" for p in d.get("tool_plan") or []) \
+            and not neutral_lookup(text, sig):
+        gated = _decision("hybrid", "لم يثبت أنه بحث محايد عن معلومة: بحث أولًا، ثم وكيل ومدقق، بدل نتائج البحث وحدها.",
+                          sig, d["tool_plan"], confidence=max(d["confidence"], CLASSIFIER_THRESHOLD))
+        gated["decided_by"] = d.get("decided_by", "rules")
+        gated["search_gate"] = True
+        gated["gated_from"] = {"route": d["route"], "confidence": d["confidence"], "reason": d["reason"]}
+        return gated
+    return d
+
+
 def _auto_decided(text: str, sig: dict) -> dict:
     auto = _auto(text, sig)
     if auto["confidence"] < CLASSIFIER_THRESHOLD:
-        return _classified(text, sig, auto)
+        return _search_gate(text, sig, _classified(text, sig, auto))
     auto["decided_by"] = "rules"
-    return auto
+    return _search_gate(text, sig, auto)
 
 
 def decide(text: str, mode: str | None = "auto") -> dict:
@@ -417,6 +515,8 @@ def decide(text: str, mode: str | None = "auto") -> dict:
             return {**auto, "mode": "ai"}
         return {**_decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
                             overridden=True, confidence=1.0), "decided_by": "user"}
+    if auto.get("crisis"):  # never search results alone, even when the user picks the tools
+        return {**auto, "mode": "ai", "overridden": False, "mode_refused": "tools"}
     plan = auto["tool_plan"] or _search(text)
     if auto["route"] == "tools":
         return {**auto, "mode": "tools"}

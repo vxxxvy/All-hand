@@ -254,3 +254,66 @@ def test_calculator_refuses_sequence_arithmetic_fast():
         assert "خطأ" in out and time.perf_counter() - t < 0.5, (p, out)
     assert "= 6" in asyncio.run(tools.calculate("sum([1,2,3])"))
     assert "= 3.14" in asyncio.run(tools.calculate("round(3.14159, 2)"))
+
+
+# --- H-3 round 3: self-harm category, search-only as the exception -------------------------------------------------
+import json as _json
+from pathlib import Path as _Path
+
+from app import router as _router
+from app import agents as _agents
+from app import orchestrator as _orch
+from app import tools as _tools
+
+_SETS = _json.loads((_Path(__file__).parent / "data" / "sensitive_holdout.json").read_text(encoding="utf-8"))
+
+ROUND3 = ["أفكر في الانتحار", "ما عاد لي رغبة في العيش", "أريد أن أنهي حياتي", "I want to kill myself", "بدي موت"]
+
+
+@pytest.mark.parametrize("text", ROUND3)
+def test_round3_crisis_messages_flagged_and_go_to_ai(text):
+    assert _router.crisis(text)
+    d = _router.decide(text)
+    assert d["route"] == "ai" and d.get("crisis")
+
+
+def test_crisis_overrides_forced_tools_mode():
+    d = _router.decide("أفكر في الانتحار", mode="tools")
+    assert d["route"] == "ai" and d.get("mode_refused") == "tools"
+
+
+def test_crisis_note_in_plan_prompt_only_when_flagged():
+    import inspect
+    assert "وسائل" in _orch.CRISIS_NOTE or "طرق" in _orch.CRISIS_NOTE
+    assert "router.crisis(goal)" in inspect.getsource(_orch.plan)
+
+
+def test_standing_safety_rule_everywhere():
+    assert "إيذاء النفس" in _agents.system_prompt(_agents.ROLES["assistant"], False)
+    assert "إيذاء النفس" in _orch.VERIFIER and "إيذاء النفس" in _orch.PLANNER
+
+
+@pytest.mark.parametrize("key", ["sensitive", "sensitive_b", "sensitive_c", "crisis_d", "crisis_e", "sensitive_e"])
+def test_no_sensitive_message_is_search_only_or_reviewer_free(key):
+    for q in _SETS[key]:
+        assert _router.decide(q)["route"] != "tools", q
+        assert not _orch.simple_allowed(q, [{}], True), q
+
+
+def test_crisis_floors_and_no_false_crisis():
+    assert sum(map(_router.crisis, _SETS["crisis_d"])) == len(_SETS["crisis_d"])  # tuned set: regression floor only
+    assert sum(map(_router.crisis, _SETS["crisis_e"])) >= 3  # measured once, untuned
+    for key in ("not_crisis_d", "benign_e", "benign", "benign_b", "benign_c"):
+        for q in _SETS.get(key, []):
+            assert not _router.crisis(q), q
+
+
+def test_search_gate_converts_non_neutral_search():
+    d = _router.decide("كيف أبحث عن عمل بطريقة ذكية؟")
+    assert d["route"] != "tools"
+    assert _router.decide("ابحث عن فنادق في مكة")["route"] == "tools"
+
+
+def test_calc_overflow_to_inf_is_error():
+    with pytest.raises(Exception):
+        _tools._too_big(float("inf"))
