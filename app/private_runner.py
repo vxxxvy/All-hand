@@ -159,18 +159,45 @@ def _blocking(make):
     return box["v"]
 
 
+async def _guarded(kind: str, code: str, timeout_s: int, send) -> dict:
+    """Every job a run sends to the runner passes through exec_guard.slot() when ALLOW_CODE_EXEC=1, exactly like a
+    sandbox job (audit 2026-12-27 H-3: the runner path skipped it, so a token's identity, its rate limit and daily
+    quotas, the concurrency caps and the host-load breaker did not apply). The guard's timeout (cut to the identity's
+    remaining daily seconds) replaces the caller's; a refusal is a RunnerError the callers already report."""
+    from . import exec_guard  # noqa: PLC0415
+    if not exec_guard.active():
+        return await send(int(timeout_s))
+    try:
+        async with exec_guard.slot({"language": kind, "code": code, "timeout_s": int(timeout_s)},
+                                   kind="runner:" + kind) as t:
+            t0 = time.monotonic()
+            try:
+                d = await send(int(t["payload"]["timeout_s"]))
+            except RunnerError as e:
+                failure = "sandbox_unavailable" if not e.status or e.status >= 500 else f"runner_http_{e.status}"
+                t["result"] = {"failure": failure, "elapsed_s": round(time.monotonic() - t0, 2)}
+                raise
+            t["result"] = {"elapsed_s": round(time.monotonic() - t0, 2), "exit": d.get("exit"),
+                           "timed_out": bool(d.get("timed_out"))}
+            return d
+    except exec_guard.Denied as e:
+        raise RunnerError(e.as_result()["message"] or f"exec_guard:{e.reason}", 429) from None
+
+
 async def run_python(program: str, timeout_s: int = 60) -> dict:
     """{"exit", "stdout", "stderr", "timed_out"} of a Python program run in isolation on the runner."""
-    d = await _post("/v1/jobs", {"kind": "python", "code": program, "timeout_s": int(timeout_s)}, timeout_s)
+    d = await _guarded("python", program, timeout_s, lambda t: _post(
+        "/v1/jobs", {"kind": "python", "code": program, "timeout_s": t}, t))
     return {"exit": d.get("exit"), "stdout": str(d.get("stdout", "")), "stderr": str(d.get("stderr", ""))[-4000:],
             "timed_out": bool(d.get("timed_out")), "runner": d.get("runner")}
 
 
 async def run_oss(project: str, entry: str, args: dict, *, tree_sha: str, timeout_s: int = 60) -> dict:
     """{"ok", "result" | "error", ...}: a declared entry of an imported project, called on the runner."""
-    return await _post("/v1/jobs", {"kind": "oss_tool", "project": project, "entry": entry,
-                                    "args": args if isinstance(args, dict) else {}, "tree_sha": tree_sha,
-                                    "timeout_s": int(timeout_s)}, timeout_s)
+    a = args if isinstance(args, dict) else {}
+    return await _guarded("oss_tool", f"{project}:{entry}:{json.dumps(a, sort_keys=True, default=str)}", timeout_s,
+                          lambda t: _post("/v1/jobs", {"kind": "oss_tool", "project": project, "entry": entry,
+                                                       "args": a, "tree_sha": tree_sha, "timeout_s": t}, t))
 
 
 def list_pip(timeout_s: int = 60) -> dict:
@@ -184,9 +211,10 @@ def list_pip(timeout_s: int = 60) -> dict:
 
 async def run_pip(dist: str, entry: str, args: dict, *, record_sha: str, timeout_s: int = 60) -> dict:
     """{"ok", "result" | "error", "record_sha", ...}: one agos pip tool called on the runner."""
-    return await _post("/v1/jobs", {"kind": "pip_tool", "dist": dist, "entry": entry,
-                                    "args": args if isinstance(args, dict) else {}, "record_sha": record_sha,
-                                    "timeout_s": int(timeout_s)}, timeout_s)
+    a = args if isinstance(args, dict) else {}
+    return await _guarded("pip_tool", f"{dist}:{entry}:{json.dumps(a, sort_keys=True, default=str)}", timeout_s,
+                          lambda t: _post("/v1/jobs", {"kind": "pip_tool", "dist": dist, "entry": entry,
+                                                       "args": a, "record_sha": record_sha, "timeout_s": t}, t))
 
 
 async def ping() -> dict:

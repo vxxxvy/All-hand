@@ -155,7 +155,7 @@ def test_resume_of_84cca6feac24_shape_keeps_settled_and_reviews_quota_victims():
              "tasks": {"t1": _old_task("t1", "done", [{**_att(8, "ت1"), "verdict": {"pass": True, "score": 8, "issues": []}}], "ت1"),
                        "t2": _old_task("t2", "failed", [_att(5, "ت2-1"), _att(6, "ت2-2"), _att(4, "ت2-3")], "ت2-2", ["t1"]),
                        "t4": _old_task("t4", "failed", [_att(5, "ت4-1"), _att(0, "ت4-2", QUOTA_VERDICT), _att(0, "ت4-3", QUOTA_VERDICT)],
-                                       "ت4-1", ["t1", "t2"])}}
+                                       "ت4-1", ["t1"])}}  # depends on t1 only: a dependent of failed t2 is skipped (below)
     assert unreviewed(prior["tasks"]["t4"]["attempts"][1]) and not unreviewed(prior["tasks"]["t2"]["attempts"][0])
     m = Model(P("t1"))
     run, _ = go(m, prior=prior)
@@ -165,6 +165,19 @@ def test_resume_of_84cca6feac24_shape_keeps_settled_and_reviews_quota_victims():
     assert t4["status"] == "done" and t4["output"] == "ت4-3"  # the quota victim was reviewed, not rewritten
     assert m.kinds.count("agent") == 0  # no agent call at all
     assert len([a for a in t4["attempts"] if unreviewed(a)]) == 0 and len(t4["attempts"]) == 2
+
+
+def test_a_dependent_of_a_failed_task_is_skipped_even_with_output():
+    """Audit 2026-12-27 M-1: the output of a task that failed review used to be handed to its dependents."""
+    prior = {"id": "dep-failed", "goal": "ادرس السوق", "status": "failed", "events": [{"type": "plan", "scope": "root", "simple": False}],
+             "research_state": None,
+             "tasks": {"t1": _old_task("t1", "done", [{**_att(8, "ت1"), "verdict": {"pass": True, "score": 8, "issues": []}}], "ت1"),
+                       "t2": _old_task("t2", "failed", [_att(5, "ت2-1"), _att(6, "ت2-2"), _att(4, "ت2-3")], "ت2-2", ["t1"]),
+                       "t3": _old_task("t3", "pending", [], "", ["t2"])}}
+    m = Model(P("t1"))
+    run, _ = go(m, prior=prior)
+    assert run.tasks["t3"]["status"] == "skipped"
+    assert any(e["type"] == "task_skipped" and e.get("task") == "t3" for e in run.events)
 
 
 # ---- 4. reviewer reuse and its limits -----------------------------------------------------------------------------

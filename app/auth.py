@@ -15,8 +15,18 @@ Flow
 When sign-in is enabled (an owner ID and a bot token are configured), every /api route needs the session except the
 sign-in routes themselves and the webhooks and callbacks that outside services call. /health, the static files and
 the page itself stay open, because the sign-in screen needs them. A signed-in session also counts as the admin code for
-the owner console, and as the access code for the platform (server key) models. Without an owner ID nothing changes,
-which keeps local development and the tests as they were.
+the owner console, and as the access code for the platform (server key) models.
+
+Without sign-in configured the API is closed (audit 2026-12-27 H-4: it used to be open to anyone who reached the
+port, with "ownership" a client-chosen X-Client-Key header). Open mode is a development opt-in, AGOS_OPEN_MODE=1, and
+is refused in production (AGOS_ENV=production): every /api route except the sign-in routes and the webhooks answers
+503 «sign-in not configured». The emergency X-Admin-Code path for /api/admin/ stays.
+
+Codes (audit 2026-12-27 M-4): the Telegram ID is not a secret, so a request must not be able to replace or burn the
+owner's code. Each request gets its own code (8 digits) bound to a random challenge returned to that browser only;
+verify needs both, and wrong tries count against that challenge only. New requests never invalidate a live code. At
+most MAX_LIVE codes are live at once, at most DAY_MAX are sent per day (bounding Telegram spam and the guessing budget:
+DAY_MAX × CODE_TRIES guesses a day against 10^8), and the per-address tables are bounded.
 
 Telegram rule: a bot can message a person only after that person has pressed Start in the bot. If not, the sign-in
 screen says so and links to the bot.
@@ -46,7 +56,12 @@ MAX_SESSIONS = 20
 RESEND_GAP = 45
 IP_WINDOW, IP_MAX = 900, 6
 OPEN = ("/api/auth/", "/api/telegram/webhook", "/api/whatsapp/webhook", "/api/oauth/google/callback")
-_CODE: dict = {}  # {"sha", "salt", "until", "tries"}
+CODE_DIGITS = 8
+MAX_LIVE = 5
+DAY_MAX = 100
+TABLE_MAX = 4096  # addresses kept in _REQS / _FAILS; the oldest are dropped beyond it
+_CODE: dict = {}  # challenge sha -> {"sha", "salt", "until", "tries", "at"}
+_SENT: list[float] = []  # send times, last 24 h (DAY_MAX)
 _REQS: dict[str, list[float]] = {}
 _FAILS: dict[str, list[float]] = {}
 _CACHE: dict = {"at": 0.0, "sessions": None}
@@ -72,6 +87,33 @@ def bot_username() -> str:
 def enabled() -> bool:
     from . import telegram
     return bool(re.fullmatch(r"\d{4,15}", owner_id())) and telegram.enabled()
+
+
+def open_mode() -> bool:
+    """Without sign-in, the API is open only on an explicit development opt-in, never in production."""
+    from .bootstrap import production
+    return os.environ.get("AGOS_OPEN_MODE") == "1" and not production()
+
+
+def _window(table: dict, key: str, now: float) -> list[float]:
+    """The times in the last IP_WINDOW for key; the table never holds more than TABLE_MAX addresses."""
+    if len(table) >= TABLE_MAX and key not in table:
+        for k in [k for k, v in table.items() if not v or now - v[-1] >= IP_WINDOW]:
+            table.pop(k, None)
+        while len(table) >= TABLE_MAX:
+            table.pop(min(table, key=lambda k: table[k][-1] if table[k] else 0.0))
+    v = [t for t in table.get(key, []) if now - t < IP_WINDOW]
+    table[key] = v
+    return v
+
+
+def _secure(request: Request) -> bool:
+    from .bootstrap import production
+    from .client_ip import trusted_peer
+    if production() or request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else None
+    return trusted_peer(peer) and request.headers.get("x-forwarded-proto") == "https"
 
 
 def _ip(request: Request) -> str:
@@ -158,10 +200,16 @@ def gate(request: Request) -> JSONResponse | None:
     path = request.url.path
     if not path.startswith("/api/") or path.startswith(OPEN) or path == "/api/formats":
         return None
-    if not enabled() or session_ok(request):
+    if enabled():
+        if session_ok(request):
+            return None
+    elif open_mode():
         return None
     if path.startswith("/api/admin/") and request.headers.get("x-admin-code"):
         return None  # emergency CLI access; admin.require_admin checks the code (constant time, rate-limited)
+    if not enabled():
+        return JSONResponse({"detail": "تسجيل الدخول غير مهيأ على هذا الخادم (معرّف Telegram للمالك وتوكن البوت)، "
+                                       "فالواجهة مغلقة.", "auth": "unconfigured"}, status_code=503)
     return JSONResponse({"detail": "سجّل الدخول أولًا.", "auth": "required"}, status_code=401)
 
 
@@ -172,7 +220,8 @@ class RequestIn(BaseModel):
 
 class VerifyIn(BaseModel):
     telegram_id: str = Field(min_length=3, max_length=20)
-    code: str = Field(min_length=4, max_length=10)
+    code: str = Field(min_length=4, max_length=12)
+    challenge: str = Field(default="", max_length=100)
     client_key: str | None = Field(default=None, max_length=200)
     memory_space: str | None = Field(default=None, max_length=200)
 
@@ -180,7 +229,8 @@ class VerifyIn(BaseModel):
 @router.get("/api/auth/state")
 async def state(request: Request):
     on = enabled()
-    return {"enabled": on, "signed_in": (not on) or session_ok(request), "bot": bot_username() or None}
+    return {"enabled": on, "signed_in": session_ok(request) if on else open_mode(), "bot": bot_username() or None,
+            **({} if on or open_mode() else {"unconfigured": True})}
 
 
 @router.post("/api/auth/request")
@@ -189,19 +239,24 @@ async def request_code(body: RequestIn, request: Request):
     if not enabled():
         raise HTTPException(503, "تسجيل الدخول عبر Telegram غير مهيأ على هذا الخادم.")
     ip, now = _ip(request), time.time()
-    reqs = [t for t in _REQS.get(ip, []) if now - t < IP_WINDOW]
-    _REQS[ip] = reqs
+    reqs = _window(_REQS, ip, now)
     if len(reqs) >= IP_MAX:
         raise HTTPException(429, "طلبات كثيرة. حاول بعد 15 دقيقة.")
     reqs.append(now)
     tid = re.sub(r"\D", "", body.telegram_id)
     if not hmac.compare_digest(tid.encode(), owner_id().encode()):
         raise HTTPException(403, "هذا المعرّف غير مسموح له بالدخول إلى AGOS.")
-    if _CODE and now - (_CODE["until"] - CODE_TTL) < RESEND_GAP:
-        wait = int(RESEND_GAP - (now - (_CODE["until"] - CODE_TTL)))
+    for k in [k for k, v in _CODE.items() if now > v["until"] or v["tries"] >= CODE_TRIES]:
+        _CODE.pop(k, None)
+    _SENT[:] = [t for t in _SENT if now - t < 86400]
+    if _CODE and now - max(v["at"] for v in _CODE.values()) < RESEND_GAP:
+        wait = int(RESEND_GAP - (now - max(v["at"] for v in _CODE.values())))
         raise HTTPException(429, f"أُرسل رمز قبل قليل. انتظر {wait} ثانية قبل طلب رمز جديد.")
-    code = f"{secrets.randbelow(10**6):06d}"
+    if len(_CODE) >= MAX_LIVE or len(_SENT) >= DAY_MAX:
+        raise HTTPException(429, "رموز كثيرة قيد الصلاحية أو أُرسلت اليوم. استعمل الرمز الذي وصلك، أو حاول لاحقًا.")
+    code = f"{secrets.randbelow(10**CODE_DIGITS):0{CODE_DIGITS}d}"
     salt = secrets.token_hex(8)
+    challenge = secrets.token_urlsafe(24)
     try:  # through the outbox like every message; a code Telegram refuses now is cancelled, never sent late
         r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
                                           "إن لم تطلبه فتجاهل هذه الرسالة.", idem=f"otp:{salt}", retry=False)
@@ -213,9 +268,10 @@ async def request_code(body: RequestIn, request: Request):
             raise HTTPException(409, {"msg": "افتح البوت في Telegram واضغط «Start» مرة واحدة، ثم اطلب الرمز من جديد.",
                                       "bot": bot, "link": f"https://t.me/{bot}" if bot else None})
         raise HTTPException(502, "تعذر إرسال الرمز عبر Telegram الآن. حاول بعد دقيقة.")
-    _CODE.clear()
-    _CODE.update(sha=_sha(salt + code), salt=salt, until=now + CODE_TTL, tries=0)
-    return {"sent": True, "expires_in": CODE_TTL}
+    _SENT.append(now)
+    # a new code never replaces a live one: each is bound to the challenge only this browser received
+    _CODE[_sha(challenge)] = {"sha": _sha(salt + code), "salt": salt, "until": now + CODE_TTL, "tries": 0, "at": now}
+    return {"sent": True, "expires_in": CODE_TTL, "challenge": challenge, "digits": CODE_DIGITS}
 
 
 @router.post("/api/auth/verify")
@@ -223,25 +279,26 @@ async def verify(body: VerifyIn, request: Request, response: Response):
     if not enabled():
         raise HTTPException(503, "تسجيل الدخول عبر Telegram غير مهيأ على هذا الخادم.")
     ip, now = _ip(request), time.time()
-    fails = [t for t in _FAILS.get(ip, []) if now - t < IP_WINDOW]
-    _FAILS[ip] = fails
+    fails = _window(_FAILS, ip, now)
     if len(fails) >= 10:
         raise HTTPException(429, "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة.")
     tid = re.sub(r"\D", "", body.telegram_id)
-    if not _CODE or now > _CODE["until"]:
-        _CODE.clear()
-        raise HTTPException(400, "انتهت صلاحية الرمز أو لم يُطلب. اطلب رمزًا جديدًا.")
+    ch = _sha(body.challenge or "")
+    entry = _CODE.get(ch)
+    if not entry or now > entry["until"]:
+        _CODE.pop(ch, None)
+        raise HTTPException(400, "انتهت صلاحية الرمز أو لم يُطلب من هذا المتصفح. اطلب رمزًا جديدًا.")
     ok = hmac.compare_digest(tid.encode(), owner_id().encode()) and \
-        hmac.compare_digest(_sha(_CODE["salt"] + re.sub(r"\D", "", body.code)), _CODE["sha"])
+        hmac.compare_digest(_sha(entry["salt"] + re.sub(r"\D", "", body.code)), entry["sha"])
     if not ok:
         fails.append(now)
-        _CODE["tries"] += 1
-        left = CODE_TRIES - _CODE["tries"]
+        entry["tries"] += 1
+        left = CODE_TRIES - entry["tries"]
         if left <= 0:
-            _CODE.clear()
+            _CODE.pop(ch, None)
             raise HTTPException(400, "الرمز غير صحيح. انتهت المحاولات؛ اطلب رمزًا جديدًا.")
         raise HTTPException(400, f"الرمز غير صحيح. بقي {left} محاولات.")
-    _CODE.clear()
+    _CODE.clear()  # signed in: every other outstanding code is void
     tok = secrets.token_urlsafe(32)
     d = dict(_sessions())
     d[_sha(tok)] = {"created": int(now), "exp": int(now + SESSION_TTL), "ip": _sha(ip)[:8],
@@ -249,14 +306,15 @@ async def verify(body: VerifyIn, request: Request, response: Response):
     _save_sessions(d)
     p = _adopt(profile(body.client_key, body.memory_space), body.client_key)
     _link_telegram(int(tid), p)
-    response.set_cookie(COOKIE, tok, max_age=SESSION_TTL, httponly=True, secure=request.url.scheme == "https" or
-                        request.headers.get("x-forwarded-proto") == "https", samesite="strict", path="/")
+    # x-forwarded-proto counts only from a trusted proxy (the cloudflared tunnel); always Secure in production
+    response.set_cookie(COOKIE, tok, max_age=SESSION_TTL, httponly=True, secure=_secure(request), samesite="strict",
+                        path="/")
     return {"ok": True, "client_key": p["client_key"], "memory_space": p["memory_space"]}
 
 
 @router.get("/api/auth/me")
 async def me(request: Request):
-    if enabled() and not session_ok(request):
+    if not ((enabled() and session_ok(request)) or (not enabled() and open_mode())):
         raise HTTPException(401, "سجّل الدخول أولًا.")
     p = profile() if enabled() else None
     return {"enabled": enabled(), "client_key": p and p["client_key"], "memory_space": p and p["memory_space"],
@@ -275,7 +333,7 @@ async def logout(request: Request, response: Response):
 
 @router.post("/api/auth/logout-all")
 async def logout_all(request: Request, response: Response):
-    if enabled() and not session_ok(request):
+    if not (enabled() and session_ok(request)):
         raise HTTPException(401, "سجّل الدخول أولًا.")
     _save_sessions({})
     response.delete_cookie(COOKIE, path="/")

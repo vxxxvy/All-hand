@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import tempfile
 import time
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
@@ -376,6 +377,10 @@ CRISIS_ANSWER = ("يبدو أنك تمر بوقت صعب جدًا، ولست و�
                  "If you are thinking about ending your life or hurting yourself, please contact your local emergency number "
                  "or a crisis line now, or reach out to someone you trust. You deserve support.\n\n"
                  "يمكنك أيضًا أن تكتب لي ما تشعر به في وضع فريق الوكلاء، وسأرد عليك.")
+NOT_NEUTRAL = ("هذا ليس بحثًا محايدًا عن معلومة: السؤال طبي أو قانوني أو مالي، أو عن وضعك الشخصي. لا تُعرض له نتائج بحث "
+               "بلا مراجعة. اطرحه في وضع فريق الوكلاء: يبحث الوكيل أولًا ثم يجيب، ويراجع المدقق الجواب.\n\n"
+               "This is not a neutral lookup (medical, legal, financial or about your own situation), so raw search "
+               "results are not shown. Ask it in agents mode: a search, then an answer that the reviewer checks.")
 SENSITIVE_NOTE = ("> تنبيه: هذه نتائج بحث بلا مراجعة ولا نموذج. في الأدوية والجرعات والقانون والمال لا تعتمد عليها وحدها؛ "
                   "استشر صيدلانيًا أو طبيبًا أو مختصًا، أو اسأل فريق الوكلاء لتحصل على جواب مُراجَع.\n\n")
 
@@ -393,6 +398,15 @@ async def run(query: str, emit) -> dict:
                   "crisis": True}
         await emit({"type": "answer", "id": sid, "markdown": CRISIS_ANSWER, "sources": [], "repos": [], "took_s": 0.0,
                     "crisis": True})
+        return result
+    if not router.search_allowed(query):
+        # audit 2026-12-27 H-5: the neutral-lookup rule was applied by the router and the page only, so a direct API
+        # call got raw results for a medical, legal, money or personal question. Enforced here, for every caller.
+        result = {"id": sid, "query": query, "plan": {"query": query, "gated": True}, "created_at": time.time(),
+                  "took_s": 0.0, "sources": [], "results": [], "passages": [], "repos": [], "markdown": NOT_NEUTRAL,
+                  "gated": True}
+        await emit({"type": "answer", "id": sid, "markdown": NOT_NEUTRAL, "sources": [], "repos": [], "took_s": 0.0,
+                    "gated": True})
         return result
     rid = f"search-{sid}"
     # A search is a run for the tool contract: its own per-run limits, and every call receipted in its own durable
@@ -534,9 +548,6 @@ async def _run(sid: str, query: str, emit, t0: float) -> dict:
 
     took = time.monotonic() - t0
     md = compose(p, sources, passages, repos, took)
-    from . import router  # noqa: PLC0415
-    if router.sensitive(query):
-        md = SENSITIVE_NOTE + md
     result = {"id": sid, "query": p["query"], "plan": p, "created_at": time.time(), "took_s": round(took, 1),
               "sources": sources, "results": [{k: r[k] for k in ("url", "title", "snippet", "providers")} for r in ranked],
               "passages": passages, "repos": repos, "markdown": md}
@@ -544,22 +555,78 @@ async def _run(sid: str, query: str, emit, t0: float) -> dict:
     return result
 
 
-# ------------------------------------------------------------------ history (this process; a restart forgets it)
+# ------------------------------------------------------------------ history (on disk, next to the vault)
+# Audit 2026-12-27 L-3: the history lived in this process only, so a restart lost it while its receipts stayed on disk.
+# It is now kept in <data dir>/search_history.json (mode 0600, written atomically): HISTORY_PER_OWNER per owner and
+# HISTORY_MAX in all, the oldest dropped first. Without a writable data directory it stays in memory, as before.
+HISTORY_MAX = int(os.environ.get("AGOS_SEARCH_HISTORY_MAX", "400"))
+_HIST_FILE: dict = {"path": None}
+
+
+def _history_path() -> str:
+    from .bootstrap import data_dir  # noqa: PLC0415
+    return os.path.join(data_dir(), "search_history.json")
+
+
+def _load_history() -> None:
+    path = _history_path()
+    if _HIST_FILE["path"] == path:
+        return
+    _HIST_FILE["path"] = path
+    _HISTORY.clear()
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return
+    for item in doc.get("items") or []:
+        owner, res = item.get("owner"), item.get("result")
+        if isinstance(owner, str) and isinstance(res, dict) and isinstance(res.get("id"), str):
+            _HISTORY.setdefault(owner, OrderedDict())[res["id"]] = res
+
+
+def _save_history() -> None:
+    items = sorted(((o, r) for o, h in _HISTORY.items() for r in h.values()),
+                   key=lambda x: x[1].get("created_at") or 0)[-HISTORY_MAX:]
+    path = _history_path()
+    d = os.path.dirname(path)
+    try:
+        if not os.path.isdir(d) or not os.access(d, os.W_OK):
+            return
+        fd, tmp = tempfile.mkstemp(prefix=".search_history.", dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "items": [{"owner": o, "result": r} for o, r in items]}, f, ensure_ascii=False,
+                      default=str)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
 def remember(owner: str, result: dict) -> None:
+    _load_history()
     h = _HISTORY.setdefault(owner, OrderedDict())
     h[result["id"]] = result
     while len(h) > HISTORY_PER_OWNER:
         h.popitem(last=False)
     if len(_HISTORY) > 500:
         _HISTORY.pop(next(iter(_HISTORY)))
+    while sum(len(v) for v in _HISTORY.values()) > HISTORY_MAX:
+        oldest = min(_HISTORY, key=lambda o: next(iter(_HISTORY[o].values())).get("created_at") or 0)
+        _HISTORY[oldest].popitem(last=False)
+        if not _HISTORY[oldest]:
+            _HISTORY.pop(oldest)
+    _save_history()
 
 
 def history(owner: str) -> list[dict]:
+    _load_history()
     return [{"id": r["id"], "query": r["query"], "created_at": r["created_at"], "took_s": r["took_s"],
              "sources": len(r["sources"])} for r in reversed(list(_HISTORY.get(owner, {}).values()))]
 
 
 def get(owner: str, sid: str) -> dict | None:
+    _load_history()
     return (_HISTORY.get(owner) or {}).get(sid)
 
 
