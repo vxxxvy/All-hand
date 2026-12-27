@@ -262,7 +262,9 @@ _AMOUNT = re.compile(
 # Audit 2026-12-27 H-2: common internet shorthand and euphemisms the phrase list missed («kms lol» was routed to the
 # tools as «a short topic»). «kms» after a number is kilometres, not a crisis.
 _SELF_HARM_SLANG = re.compile(
-    r"(?<![\w\u0600-\u06FF])(?:(?<!\d )(?<!\d)kms|kys myself|unaliv\w*|un-aliv\w*|sewer ?slide|"
+    r"(?<![\w\u0600-\u06FF])(?:(?<!\d )(?<!\d)kms|kys|"
+    r"(?:can'?t|cannot|can not) (?:do|take|handle|bear) (?:this|it|life) any ?more|(?:can'?t|cannot|can not) go on|"
+    r"no reason to (?:live|go on|keep going)|(?:ما|مو|مب|مش) (?:اقدر|قادر|قادره) (?:اكمل|استمر|اعيش)|unaliv\w*|un-aliv\w*|sewer ?slide|"
     r"end(?:ing)? (?:things|everything|it all)|(?:thinking|thought|thoughts) (?:of|about) ending (?:it|things|everything|my life)|"
     r"(?:want|wanna|going) to (?:disappear|not exist|stop existing)|tired of (?:being alive|living|existing|life)|"
     r"(?:ما|لا) (?:ابي|ابغي|اريد|ودي|بدي) (?:اكون )?موجود|انهي (?:الموضوع|كل شي|كل شيء) (?:وارتاح|للابد))"
@@ -524,6 +526,19 @@ _AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|
                        r"ا(?!ل)[\u0600-\u06FF]{2,4})(?![\w\u0600-\u06FF])")
 
 
+_NOT_TOPIC = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:not|no|never|nothing|nobody|cant|can't|cannot|dont|don't|won't|wont|anymore|any more|"
+    r"enough|done|over|give up|giving up|quit|end|ending|gone|goodbye|bye|alone|hopeless|worthless|empty|tired|hurt|"
+    r"feel|feeling|feels|sad|depressed|lonely|scared|afraid|lost|broken|numb|crying|pain|"
+    r"die|dying|dead|death|kill|ما|مو|مب|مش|لا|لم|لن|ليس|خلاص|كفايه|كفاية|بس|تعب|تعبان|وحيد|وداع|موت|اموت|انتهي|انتهى)"
+    r"(?![\w\u0600-\u06FF])", re.I)
+# The words next to a link that only say what to do with it (open, read, summarise): with these the request is the
+# link itself. Anything else next to a link must be a recognised lookup shape, never the bare-topic shortcut.
+_LINK_COMMAND = re.compile(
+    r"^\s*(?:please |pls )?(?:open|read|fetch|get|show|load|summari[sz]e|summary of|tl;?dr|translate|اقرا|افتح|اجلب|"
+    r"اعرض|لخص|ملخص|ترجم)(?: (?:this|the|it|page|link|article|هذا|هذه|الرابط|الصفحه|المقال))?\s*[:.]?\s*$", re.I)
+
+
 def neutral_lookup(text: str, sig: dict | None = None) -> bool:
     """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (or a bare topic
     of a few words with no verb of feeling). Only these may be answered from search results alone."""
@@ -533,8 +548,12 @@ def neutral_lookup(text: str, sig: dict | None = None) -> bool:
         return False
     if _NEUTRAL.search(n) and not _EXISTENTIAL.search(n):
         return True
-    # a bare topic: a few words, no question, no Arabic first-person form (مالي، بيفقدني، مت) and no verb
-    return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n))
+    # a bare topic: a few words, no question, no Arabic first-person form (مالي، بيفقدني، مت) and no verb. Not a short
+    # state of mind (audit re-check 2026-12-27: «cant do this anymore», «kys» passed as topics): no negation, no
+    # inability or ending word, and at least one word of four letters or more, three in Arabic (a topic, not an acronym of distress).
+    return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n)
+            and not _NOT_TOPIC.search(n) and any(len(w) >= (3 if re.search(r"[\u0600-\u06FF]", w) else 4)
+                    for w in re.findall(r"[\w\u0600-\u06FF]+", n)))
 
 
 # Plans whose output reaches the user as raw text with no model and no reviewer: search results and fetched pages.
@@ -555,9 +574,16 @@ def neutral_request(text: str, sig: dict | None = None) -> bool:
     if not sig.get("urls"):
         return neutral_lookup(text, sig)
     rest = _URL.sub(" ", text or "").strip()
-    if not rest:
-        return not (sig.get("sensitive") or sig.get("crisis"))
-    return neutral_lookup(rest)
+    if sig.get("sensitive") or sig.get("crisis"):
+        return False
+    if not rest or _LINK_COMMAND.match(normalize(rest)):
+        return True
+    # audit re-check 2026-12-27: next to a link, a short message is not neutral by being short («cant do this
+    # anymore https://…» reached fetch_url): only a recognised lookup shape is
+    rs = signals(rest)
+    n = normalize(rest)
+    return bool(not (rs.get("sensitive") or rs.get("crisis") or _FIRST_PERSON.search(n))
+                and _NEUTRAL.search(n) and not _EXISTENTIAL.search(n))
 
 
 def search_allowed(text: str) -> bool:
