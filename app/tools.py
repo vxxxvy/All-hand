@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import json
 import ipaddress
@@ -757,6 +758,13 @@ def search_meta(result: str) -> dict:
             "read": re.findall(re.escape(READ_MARK) + r"([^\]\s]+)\]", result or ""), "found": found_links(result)}
 
 
+# report 7 re-audit 2, N-1b: the goal of the run this search belongs to (set by the orchestrator), so a query that is
+# only the words of a goal the allowlist does not accept never leaves the server
+SEARCH_GOAL: contextvars.ContextVar[str] = contextvars.ContextVar("agos_search_goal", default="")
+OUTBOUND_REFUSED = ("لم يُرسل هذا الاستعلام إلى محرك البحث: صياغته مأخوذة من نص الطلب أو تمس إيذاء النفس. "
+                    "أعد صياغته موضوعًا محايدًا بكلماتك، أو أجب دون بحث.")
+
+
 async def search_results(query: str) -> tuple[list, str, str]:
     """The general search chain as data: (results, source label, error). Shared by web_search (agents) and the
     research manager, so both use the same providers, breakers, gates and cache.
@@ -764,6 +772,10 @@ async def search_results(query: str) -> tuple[list, str, str]:
     query = re.sub(r"\s+", " ", str(query or "")).strip()[:200]
     if not query:
         return [], "", "empty"
+    from . import router as _router  # noqa: PLC0415
+    if not _router.outbound_query_ok(query, SEARCH_GOAL.get() or None):
+        STATS["outbound_refused"] = STATS.get("outbound_refused", 0) + 1
+        return [], "", OUTBOUND_REFUSED
     key = query.lower()
     hit = _cache.get(key)
     if hit and time.monotonic() - hit[0] < CACHE_TTL:

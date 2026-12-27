@@ -380,8 +380,12 @@ class ResearchManager:
         st["facets"] = choose_facets(self.goal)
         st["country"] = st.get("country") or detect_country(self.goal)
         subj = st.get("subject") or {}
+        from .. import router as _router  # noqa: PLC0415
+        neutral = _router.verbatim_search_ok(self.goal)  # report 7 re-audit 2, N-1b
         if not subj.get("ar"):
             ar, how = subject_from_goal(self.goal)
+            if not neutral and how == "guess":
+                ar = ""  # the leftover words of a non-neutral message are not sent out; the planner's name may be
             subj = {"ar": ar, "en": "", "from": how}
         st["subject"] = subj
         queries = await self._llm_queries() if self.llm else {}
@@ -403,7 +407,8 @@ class ResearchManager:
                 t = _clean_q(t)
                 if t and t not in st["queries"][k] and len(st["queries"][k]) < 4:
                     st["queries"][k].append(t)
-            if k in ("overview", "technology"):  # the owner's own words too
+            st["queries"][k] = [q for q in st["queries"][k] if _router.outbound_query_ok(q, self.goal)]
+            if k in ("overview", "technology") and neutral:  # the owner's own words too, only for a neutral request
                 own = _clean_q(re.sub(r"\s+", " ", self.goal.splitlines()[0] if self.goal.strip() else ""), 90)
                 if own and own not in st["queries"][k] and len(own.split()) <= 12:
                     st["queries"][k].append(own)

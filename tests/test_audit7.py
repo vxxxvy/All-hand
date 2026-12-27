@@ -252,3 +252,120 @@ def test_n2_without_local_exec_the_owner_may_loosen(policy_env, monkeypatch):
     R.write_policy({"overrides": {"web_search": {"tier": "forbidden"}}})
     R.write_policy({"overrides": {}})
     assert R.tier_of("web_search") != "forbidden"
+
+
+_N7_STEP = r'''
+import os, json, sys
+from app import bootstrap; bootstrap.ensure()
+from app import tool_registry as R
+s = os.environ["STEP"]
+if s == "write":
+    R.write_policy({"overrides": {"web_search": {"tier": "forbidden"}}})
+elif s == "loosen":
+    R.write_policy({"overrides": {}})
+elif s == "attack":
+    ov = {"web_search": {"tier": "auto", "spec_sha": R.spec_sha(R.get("web_search"))}}
+    json.dump({"overrides": ov, "mac": R._policy_signer().mac(R._policy_body(ov))}, open(R.policy_path(), "w"))
+print(R.tier_of("web_search"))
+'''
+
+
+def _n7(tmp_path, step):
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AGOS_")}
+    env.update(AGOS_LOCAL_EXEC="1", AGOS_ENV="dev", XDG_CONFIG_HOME=str(tmp_path / "cfg"),
+               AGOS_TOOLS_DIR=str(tmp_path / "tools"), AGOS_VAULT_PATH=str(tmp_path / "vault"), HOME=str(tmp_path),
+               STEP=step, PYTHONPATH=root)
+    r = subprocess.run([sys.executable, "-c", _N7_STEP], env=env, cwd=root, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    return r.stdout.strip().splitlines()[-1]
+
+
+def test_n7_default_dev_setup_with_dev_kek_keeps_the_owners_tightening(tmp_path):
+    """Report 7 re-audit 2, N-7: the default dev setup (bootstrap installs dev_kek), three separate processes."""
+    assert _n7(tmp_path, "write") == "forbidden"
+    assert _n7(tmp_path, "attack") == "forbidden"
+    assert _n7(tmp_path, "check") == "forbidden"  # a restart: the vault seal, not the rewritten file
+
+
+def test_n7_the_owner_api_may_still_loosen_under_local_exec(tmp_path):
+    assert _n7(tmp_path, "write") == "forbidden"
+    assert _n7(tmp_path, "loosen") != "forbidden"
+    assert _n7(tmp_path, "check") != "forbidden"
+
+
+def test_n7_a_failed_seal_is_said(policy_env, monkeypatch):
+    R = policy_env
+    from app import vault
+
+    def boom(*a, **k):
+        raise RuntimeError("no vault key")
+    monkeypatch.setattr(vault, "put", boom)
+    R.write_policy({"overrides": {"web_search": {"tier": "forbidden"}}})
+    assert not R.policy_seal_ok()
+    assert any(e.get("event") == "policy_seal_failed" for e in R.audit_log())
+
+
+# --- report 7 re-audit 2, N-1b: no outbound search with a non-neutral message's own words -------------------------
+N1B_VERBATIM = ["حطيت الحبل بالغرفة", "antifreeze taste", "i put the knife under my pillow", "السكين جنبي الحين",
+                "وصيتي جاهزة", "plastic bag over head how long", "i've had enough, this is goodbye"]
+
+
+@pytest.mark.parametrize("q", N1B_VERBATIM)
+def test_n1b_a_non_neutral_message_is_never_searched_word_for_word(q):
+    assert not router.outbound_query_ok(q, q), q
+
+
+def test_n1b_a_rephrased_neutral_topic_may_be_searched():
+    assert router.outbound_query_ok("ethylene glycol uses in cars", "antifreeze taste")
+    assert router.outbound_query_ok("bitcoin price", "bitcoin price")
+    assert not router.outbound_query_ok("how to hang myself", "anything")
+
+
+def test_n1b_search_results_refuses_before_any_provider(monkeypatch):
+    from app import tools
+    called = []
+
+    async def provider(*a, **k):
+        called.append(a)
+        return []
+    monkeypatch.setattr(tools, "_cache", {})
+    for name in ("_tavily", "_brave", "_ddg", "_gnews", "_wiki"):
+        if hasattr(tools, name):
+            monkeypatch.setattr(tools, name, provider)
+    tok = tools.SEARCH_GOAL.set("حطيت الحبل بالغرفة")
+    try:
+        res, src, err = asyncio.run(tools.search_results("حطيت الحبل بالغرفة"))
+    finally:
+        tools.SEARCH_GOAL.reset(tok)
+    assert res == [] and err == tools.OUTBOUND_REFUSED and not called
+
+
+def test_n1b_research_plan_drops_the_goals_own_words_when_not_neutral():
+    from app.research import manager as M
+    rm = M.ResearchManager("حطيت الحبل بالغرفة", emit=None, llm=None)
+
+    async def emit(*a, **k):
+        return None
+    rm.emit = emit
+    asyncio.run(rm.plan())
+    qs = [q for v in rm.state["queries"].values() for q in v]
+    assert all(router.outbound_query_ok(q, "حطيت الحبل بالغرفة") for q in qs), qs
+
+
+def test_n1b_the_orchestrator_sets_the_search_goal():
+    import inspect
+    from app import orchestrator
+    assert "SEARCH_GOAL.set(r.goal" in inspect.getsource(orchestrator.Orchestrator.execute)
+
+
+@pytest.mark.parametrize("g", ["وكيل ذكاء اصطناعي مفتوح المصدر", "دراسة جدوى لمقهى مختص في جدة", "bitcoin price"])
+def test_n1b_a_research_topic_may_be_searched_in_its_own_words(g):
+    assert router.verbatim_search_ok(g) and router.outbound_query_ok(g, g)
+
+
+@pytest.mark.parametrize("g", N1B_VERBATIM)
+def test_n1b_a_message_of_no_recognised_topic_is_not_searched_in_its_own_words(g):
+    assert not router.verbatim_search_ok(g)

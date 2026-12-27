@@ -563,6 +563,7 @@ def write_json(p: str, d: dict) -> None:
 POLICY_INFO = b"agos-tool-policy-v1"
 _PROC_KEY = os.urandom(32)  # last resort only: no KEK, outside production, and no writable directory for a key file
 _SIGNED: dict = {}  # policy path -> last verified overrides
+_SEAL_FAILED: set = set()  # policy paths whose last vault seal failed
 _VERIFIED: dict = {}  # policy path -> (stat signature, mac) already checked
 POLICY_KEY_FILE = ".tool_policy.key"
 SEAL_NAME = "TOOL_POLICY_SEAL"
@@ -624,9 +625,9 @@ def _policy_key_file() -> bytes | None:
 
 
 def local_key_may_grant() -> bool:
-    """A policy signed with the development key may loosen a tool only when no untrusted code runs as the app's uid.
-    With AGOS_LOCAL_EXEC=1 (code runs as this uid and can read the key), only tightenings are honoured (report 7,
-    H-4 with M-1). With a KEK (key_authority) every signed policy is honoured."""
+    """A signed policy may loosen a tool only when no untrusted code runs as the app's uid. With AGOS_LOCAL_EXEC=1
+    (code runs as this uid and can read any key the app holds: the local key, dev_kek, a KEK in the environment) only
+    tightenings are honoured, whichever key signed (report 7, H-4 with M-1; re-audit 2, N-7)."""
     from . import tools  # noqa: PLC0415
     try:
         return not tools.local_exec_enabled()
@@ -671,8 +672,23 @@ def _seal_put(ov: dict) -> None:
         from . import vault  # noqa: PLC0415
         vault.put(SEAL_NAME, json.dumps(ov or {"_": "empty"}, sort_keys=True, ensure_ascii=False, default=str), "tool_policy",
                   readers=["server:tool_policy"])
-    except Exception:  # noqa: BLE001  no vault key: the file MAC alone
-        pass
+    except Exception as e:  # noqa: BLE001  no vault key: the file MAC alone
+        # report 7 re-audit 2, N-7: this failed silently, so with no vault a restart lost the owner's tightenings
+        # under AGOS_LOCAL_EXEC=1. It is said, in the audit log and in policy_seal_ok().
+        _SEAL_FAILED.add(policy_path())
+        try:
+            audit("policy_seal_failed", "", "system", f"the vault copy of the tool policy was not written "
+                  f"({type(e).__name__}): after a restart only the policy file's tightenings are certain", run_id="")
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    _SEAL_FAILED.discard(policy_path())
+
+
+def policy_seal_ok() -> bool:
+    """Was the last owner policy also sealed in the vault (needed for tightenings to survive a restart when local
+    execution can rewrite the policy file)?"""
+    return policy_path() not in _SEAL_FAILED
 
 
 def _seal_get() -> dict | None:
@@ -746,8 +762,10 @@ def _union_tightenings(a: dict, b: dict) -> dict:
     rank = {"auto": 0, "approval": 1, "forbidden": 2}
     out = {k: dict(v) for k, v in a.items()}
     for k, v in b.items():
-        if k not in out or rank.get(v.get("tier"), 0) > rank.get(out[k].get("tier"), 0):
+        if k not in out:
             out[k] = dict(v)
+        elif rank.get(v.get("tier"), 0) > rank.get(out[k].get("tier"), 0):
+            out[k] = {**out[k], "tier": v["tier"]}
     return out
 
 
@@ -758,7 +776,11 @@ def overrides() -> dict:
     ov = ov if isinstance(ov, dict) else {}
     mac = str(d.get("mac") or "")
     if mac and _verify_policy(p, ov, mac):
-        if getattr(_policy_signer(), "local", False) and not local_key_may_grant():
+        # report 7 re-audit 2, N-7: this was limited to the local key, but out of production bootstrap installs a
+        # dev_kek file and the signer is then the key authority, so a self-signed loosening passed. With
+        # AGOS_LOCAL_EXEC=1 every key this process holds is readable by the code it runs (key files, dev_kek, and the
+        # environment through /proc): no signature is the owner's alone, whichever key made it.
+        if not local_key_may_grant():
             # report 7 re-audit, N-2: code running as this uid can read the development key and sign an EMPTY policy,
             # and «tightenings only» of an empty policy put a forbidden tool back to auto. Removing a tightening is a
             # loosening too: the result is the union of the last owner-written tightenings (this process, else the
@@ -769,7 +791,10 @@ def overrides() -> dict:
                 seal = _seal_get()
                 if seal:
                     _SIGNED[p] = seal
-            return _union_tightenings(_tightenings_only(_SIGNED.get(p) or {}), _tightenings_only(ov))
+            # The owner's truth is what the owner API wrote (this process), else its vault seal: that is honoured in
+            # full, grants included; the file, whatever key signed it, can only add tightenings to it.
+            base = {k: dict(v) for k, v in (_SIGNED.get(p) or {}).items() if isinstance(v, dict)}
+            return _union_tightenings(base, _tightenings_only(ov))
         _SIGNED[p] = ov
         return ov
     if p not in _SIGNED and p not in _SEAL_CHECKED:  # a restart: the vault's copy of the last signed policy

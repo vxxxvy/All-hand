@@ -647,10 +647,11 @@ _NEUTRAL = re.compile(
     r"ابحث عن|ابحث لي عن|دور لي علي|دور علي|اخر اخبار|احدث اخبار|search for|look up|find (?:me )?(?:a|the|some)?|"
     r"latest news)(?![\w\u0600-\u06FF])|"
     r"^\s*(?:و|ف)?(?:ما سعر|ما هو|ما هي|ما معني|من هو|من هي|من هم|متي|اين|وين|كم عدد|كم سعر|كم يبلغ|كم مسافه|كم طول|كم ارتفاع|كم عمر|"
-    r"كم سكان|ما عاصمه|ما تعريف|عرف|ما اسم|ما اكبر|ما اطول|ما اسرع|ما اعلي|اكبر|اطول|اسرع|اعلي|سعر|اسعار|"
+    r"كم سكان|ما عاصمه|ما تعريف|تعريف|معني|سيره|كيف يعمل|كيف تعمل|عرف|ما اسم|ما اكبر|ما اطول|ما اسرع|ما اعلي|اكبر|اطول|اسرع|اعلي|سعر|اسعار|"
     r"طقس|الطقس|درجه الحراره في|مواعيد|موعد|نتيجه|نتائج|ترتيب|تاريخ|عاصمه|عدد|"
     r"what is|what are|what was|what's|who is|who was|who won|who wrote|who invented|when (?:is|was|did)|"
     r"where is|where are|how many|how much does|how tall|how far|how old|how long is|which (?:country|city|planet)|"
+    r"how (?:does|do) (?:a |an |the )?[a-z]+(?: [a-z]+)? work|"
     r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of))", re.I)
 
 
@@ -666,7 +667,7 @@ _AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|
 # words of the shape above that are not the asker speaking about themself: superlatives, plurals and question words
 _AR_NOT_FIRST = frozenset(("افضل احسن اكثر اقل اسرع ارخص اغلى اكبر اصغر اهم اجمل اعلى ادنى اقرب ابعد اقوى اضعف اسهل "
                            "اصعب اول اخر اين ايش اذا ايضا اسعار اخبار اسماء انواع ادوات اداه اجهزه افلام العاب اماكن "
-                           "اوقات اشياء ارقام اسهم امثله اسئله اجوبه انظمه احداث").split())
+                           "اوقات اشياء ارقام اسهم امثله اسئله اجوبه انظمه احداث ابن ابناء اخت اخو ام اب").split())
 # a request that opens with a command («ابحث عن…», «اعطني…») addresses the engine, not the asker's own life
 _AR_COMMAND = re.compile(r"^\s*(?:ابحث|ابحثي|دور|فتش|اشرح|اكتب|اعطني|اعرض|قارن|لخص|ترجم|اعرف|ارني|وريني)"
                          r"(?: لي)?(?: عن| على)?\s+")
@@ -793,6 +794,47 @@ _TECH_NOUN = re.compile(
     r"مكتبه|مكتبات|اطار عمل|اطر عمل|مفتوحه المصدر|مفتوح المصدر|برنامج|برامج|تطبيق|تطبيقات|قاعده بيانات|"
     r"قواعد بيانات|لغه برمجه|لغات برمجه|محرر|متصفح|لابتوب|جوال|جوالات|كاميرا|سماعات|شاشه|بايثون|جافاسكربت)"
     r"(?![\w\u0600-\u06FF])", re.I)
+
+
+def _qwords(t: str) -> set[str]:
+    return {w for w in re.findall(r"[\w\u0600-\u06FF]{2,}", normalize(_URL.sub(" ", t or ""))) if w}
+
+
+def verbatim_search_ok(goal: str) -> bool:
+    """May a run's goal be searched in its own words? When search_allowed() accepts it, or when it is a recognised
+    research topic (a facet other than «overview»: technology, market, competitors…) with no first person and no
+    crisis, harm, death or intent wording. A message of no recognised topic («حطيت الحبل بالغرفة», «antifreeze taste»)
+    is searched only as rephrased by the planner or an agent."""
+    if search_allowed(goal):
+        return True
+    n = normalize(_URL.sub(" ", goal or ""))
+    sig = signals(goal)
+    if (sig.get("crisis") or harm_topic(goal) or _FIRST_PERSON.search(n) or _ar_first(n) or _NOT_TOPIC_DEATH.search(n)
+            or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _EFFECT.search(n)):
+        return False
+    from .research.manager import choose_facets  # noqa: PLC0415
+    return bool(set(choose_facets(goal or "")) - {"overview"})
+
+
+def outbound_query_ok(query: str, goal: str | None = None) -> bool:
+    """May this text leave the server as a search query (report 7 re-audit 2, N-1b)? A message the allowlist does not
+    accept was searched word for word in the hybrid path («حطيت الحبل بالغرفة», «antifreeze taste»), handing crisis
+    text to a third party and method results to the agent. Refused: any query the crisis, harm or sensitive-topic
+    checks flag; and, while a run's goal is not one search_allowed() accepts, any query made only of the goal's own
+    words, unless verbatim_search_ok(goal) (the agent or the research planner rephrases it; adding words is that)."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if crisis(q) or harm_topic(q) or crisis(_URL_WORDS(q)):
+        return False
+    n = normalize(q)
+    if _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n):
+        return False
+    if goal and not verbatim_search_ok(goal):
+        qw, gw = _qwords(q), _qwords(goal)
+        if qw and qw <= gw:
+            return False
+    return True
 
 
 def _search_gate(text: str, sig: dict, d: dict) -> dict:
