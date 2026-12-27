@@ -10,6 +10,9 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
   const [step, setStep] = React.useState<"id" | "code">("id");
   const [tid, setTid] = React.useState(store.get("agos_tid", "") || "");
   const [code, setCode] = React.useState("");
+  // the challenge binds the code to this browser (a request from elsewhere cannot replace or burn it, audit M-4)
+  const [challenge, setChallenge] = React.useState("");
+  const [digits, setDigits] = React.useState(8);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState<{ msg: string; link?: string | null } | null>(null);
   const [left, setLeft] = React.useState(0);
@@ -21,7 +24,8 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
     if (id.length < 4) { setErr({ msg: "اكتب معرّف Telegram الرقمي." }); return; }
     setBusy(true); setErr(null);
     try {
-      await api("/api/auth/request", { method: "POST", json: { telegram_id: id } });
+      const r = await api<{ challenge: string; digits?: number }>("/api/auth/request", { method: "POST", json: { telegram_id: id } });
+      setChallenge(r.challenge); setDigits(r.digits || 8);
       store.set("agos_tid", id); setStep("code"); setCode(""); setLeft(45);
     } catch (x) {
       const a = x as ApiError;
@@ -32,11 +36,11 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
     } finally { setBusy(false); }
   }
   async function verify(v = code) {
-    if (v.length !== 6) return;
+    if (v.length !== digits) return;
     setBusy(true); setErr(null);
     try {
       const r = await api<{ client_key: string; memory_space: string }>("/api/auth/verify", {
-        method: "POST", json: { telegram_id: tid.replace(/\D/g, ""), code: v, client_key: clientKey(), memory_space: settings().memSpace || null },
+        method: "POST", json: { telegram_id: tid.replace(/\D/g, ""), code: v, challenge, client_key: clientKey(), memory_space: settings().memSpace || null },
       });
       adoptProfile(r); onDone();
     } catch (x) { setErr({ msg: (x as Error).message }); setCode(""); }
@@ -75,15 +79,15 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
             <div className="space-y-5 rise" data-testid="login-code">
               <div>
                 <h1 className="text-xl font-semibold">أدخل الرمز</h1>
-                <p className="text-sm text-muted-foreground mt-1.5">أرسلنا رمزًا من 6 أرقام إلى Telegram <span dir="ltr" className="num">{tid}</span>.</p>
+                <p className="text-sm text-muted-foreground mt-1.5">أرسلنا رمزًا من {digits} أرقام إلى Telegram <span dir="ltr" className="num">{tid}</span>.</p>
               </div>
               <div dir="ltr" className="flex justify-center">
-                <InputOTP maxLength={6} value={code} onChange={(v) => { setCode(v); if (v.length === 6) verify(v); }} autoFocus inputMode="numeric" data-testid="input-otp">
-                  <InputOTPGroup>{[0, 1, 2, 3, 4, 5].map((i) => <InputOTPSlot key={i} index={i} className="size-12 text-lg" />)}</InputOTPGroup>
+                <InputOTP maxLength={digits} value={code} onChange={(v) => { setCode(v); if (v.length === digits) verify(v); }} autoFocus inputMode="numeric" data-testid="input-otp">
+                  <InputOTPGroup>{Array.from({ length: digits }, (_, i) => <InputOTPSlot key={i} index={i} className="size-10 sm:size-11 text-lg" />)}</InputOTPGroup>
                 </InputOTP>
               </div>
               {err && <Err msg={err.msg} />}
-              <Button className="w-full h-11" disabled={busy || code.length !== 6} onClick={() => verify()} data-testid="btn-verify">
+              <Button className="w-full h-11" disabled={busy || code.length !== digits} onClick={() => verify()} data-testid="btn-verify">
                 {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />} دخول
               </Button>
               <div className="flex items-center justify-between text-xs">

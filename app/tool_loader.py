@@ -388,11 +388,16 @@ def discover(accept: list[str] | None = None, actor: str = "system") -> dict:
             doc = {"spec": _spec_doc(spec), "spec_sha": sha, "status": "active", "seen_at": report["at"],
                    "default_tier": _tier_for(spec.side_effect) if spec.is_mcp else spec.tier}
             if cur is None:
-                tools[spec.name] = {**doc, "discovered_at": report["at"], "accepted_by": "discovery"}
+                tools[spec.name] = {**doc, "discovered_at": report["at"],
+                                    "accepted_by": actor[:20] if spec.name in accept else "discovery"}
                 report["added"].append(spec.name)
             elif cur.get("spec_sha") == sha and cur.get("status") == "active":
                 cur["seen_at"] = report["at"]
-                report["unchanged"] += 1
+                if spec.name in accept and cur.get("accepted_by") in (None, "", "discovery"):
+                    cur["accepted_by"] = actor[:20]  # audit 2026-12-27 M-2: the owner accepts what discovery found
+                    report["accepted"].append(spec.name)
+                else:
+                    report["unchanged"] += 1
             elif spec.name in accept or (cur.get("spec_sha") == sha and cur.get("status") == "missing"):
                 tools[spec.name] = {**doc, "discovered_at": cur.get("discovered_at", report["at"]),
                                     "accepted_by": actor[:20] if spec.name in accept else "discovery"}
@@ -432,8 +437,13 @@ def _default_tier(name: str, actor: str) -> None:
     ov = reg.overrides().get(name) or {}
     if ov.get("by") not in (None, "discovery"):
         return  # the owner decided this tool himself: discovery never overwrites his decision
+    # audit 2026-12-27 M-2: a tool that discovery found by itself (accepted_by "discovery") is never "auto": each call
+    # waits for the owner's approval until the owner accepts the tool (accept=[name]), which gives its default tier
+    tier = e.get("default_tier") or spec.tier
+    if e.get("accepted_by") in (None, "discovery") and tier == "auto":
+        tier = "approval"
     try:
-        reg.set_override(name, "discovery", tier=e.get("default_tier") or spec.tier)
+        reg.set_override(name, "discovery", tier=tier)
     except reg.ToolPolicyError:
         pass
 

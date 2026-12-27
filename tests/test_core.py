@@ -92,9 +92,9 @@ async def test_honest_failure_and_skip_dependents():
                    agent=lambda m: (n.append(1), json.dumps({"action": "final", "output": f"ناتج {len(n)}"}))[1])
     run = await run_with(fake)
     assert run.tasks["a"]["status"] == "failed" and len(run.tasks["a"]["attempts"]) == 3
-    # b still runs on a's best-effort output (flagged unverified) instead of being dropped
-    assert run.tasks["b"]["status"] == "done"
-    assert run.status == "partial"
+    # audit 2026-12-27 M-1: b is not built on a's rejected output; it is skipped and the run says so
+    assert run.tasks["b"]["status"] == "skipped"
+    assert run.status == "failed"  # nothing was verified
 
 
 async def test_dependent_skipped_when_dependency_has_no_output():

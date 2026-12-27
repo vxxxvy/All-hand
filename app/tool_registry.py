@@ -561,25 +561,98 @@ def write_json(p: str, d: dict) -> None:
 # needs-approval (binding()), while its tightenings still apply. And while the process runs, the last verified
 # policy is kept in memory: removing an owner's "forbidden" from the file (or the file itself) does not lift it.
 POLICY_INFO = b"agos-tool-policy-v1"
-_PROC_KEY = os.urandom(32)
+_PROC_KEY = os.urandom(32)  # last resort only: no KEK, outside production, and no writable directory for a key file
 _SIGNED: dict = {}  # policy path -> last verified overrides
 _VERIFIED: dict = {}  # policy path -> (stat signature, mac) already checked
+POLICY_KEY_FILE = ".tool_policy.key"
+SEAL_NAME = "TOOL_POLICY_SEAL"
+_SEAL_CHECKED: set = set()
+
+
+class PolicyKeyMissing(ToolPolicyError):
+    pass
+
+
+def _policy_key_file() -> bytes | None:
+    """Audit 2026-12-27 M-3: the fallback key was random per process, so after a restart no MAC verified and the
+    in-memory copy that kept an owner's "forbidden" was gone. Outside production without a KEK the key is now kept in
+    a 0600 file next to the policy, created once."""
+    path = os.path.join(os.path.dirname(policy_path()) or ".", POLICY_KEY_FILE)
+    try:
+        with open(path, "rb") as f:
+            k = f.read()
+        if len(k) >= 32:
+            return k[:64]
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        k = os.urandom(32)
+        with os.fdopen(fd, "wb") as f:
+            f.write(k)
+        return k
+    except FileExistsError:
+        try:
+            with open(path, "rb") as f:
+                k = f.read()
+            return k[:64] if len(k) >= 32 else None
+        except OSError:
+            return None
+    except OSError:
+        return None
 
 
 def _policy_signer():
     from . import key_authority
     try:
         return key_authority.integrity(POLICY_INFO)
-    except Exception:  # noqa: BLE001  (no KEK / authority: development or tests)
+    except Exception:  # noqa: BLE001  (no KEK / authority)
         import hmac as _hmac
 
-        class _Proc:
+        from .bootstrap import production  # noqa: PLC0415
+        if production():
+            class _Closed:  # production without a key: nothing verifies, nothing can be signed (fail closed)
+                def mac(self, msg: bytes) -> str:
+                    raise PolicyKeyMissing("tool policy key missing in production (AGOS_BYOK_KEK or the key authority)")
+
+                def verify(self, msg: bytes, tag: str) -> bool:
+                    return False
+            return _Closed()
+        key = _policy_key_file() or _PROC_KEY
+
+        class _Local:
             def mac(self, msg: bytes) -> str:
-                return _hmac.new(_PROC_KEY, msg, hashlib.sha256).hexdigest()
+                return _hmac.new(key, msg, hashlib.sha256).hexdigest()
 
             def verify(self, msg: bytes, tag: str) -> bool:
                 return _hmac.compare_digest(str(tag or ""), self.mac(msg))
-        return _Proc()
+        return _Local()
+
+
+def _seal_put(ov: dict) -> None:
+    """A copy of the last owner-signed policy in the encrypted vault: after a restart, a tampered or deleted
+    tool_policy.json still cannot lift a tightening the owner made (the vault, unlike the policy file, is
+    authenticated with the KEK)."""
+    try:
+        from . import vault  # noqa: PLC0415
+        vault.put(SEAL_NAME, json.dumps(ov or {"_": "empty"}, sort_keys=True, ensure_ascii=False, default=str), "tool_policy",
+                  readers=["server:tool_policy"])
+    except Exception:  # noqa: BLE001  no vault key: the file MAC alone
+        pass
+
+
+def _seal_get() -> dict | None:
+    try:
+        from . import vault  # noqa: PLC0415
+        raw = vault.read(SEAL_NAME, "server:tool_policy", "policy seal")
+        d = json.loads(raw) if raw else None
+        if isinstance(d, dict):
+            d.pop("_", None)
+            return d
+        return None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _policy_body(ov: dict) -> bytes:
@@ -595,6 +668,7 @@ def write_policy(d: dict) -> None:
     out["mac"] = _policy_signer().mac(_policy_body(ov))
     write_json(policy_path(), out)
     _SIGNED[policy_path()] = json.loads(json.dumps(ov))
+    _seal_put(ov)
 
 
 def policy_signed() -> bool:
@@ -630,12 +704,17 @@ def overrides() -> dict:
     ov = d.get("overrides")
     ov = ov if isinstance(ov, dict) else {}
     mac = str(d.get("mac") or "")
-    if not ov and not mac and p not in _SIGNED:
-        return {}  # nothing granted, nothing to protect (a fresh install)
     if mac and _verify_policy(p, ov, mac):
         _SIGNED[p] = ov
         return ov
-    # unsigned or tampered: the last verified policy of this process, plus only the tightenings of the file
+    if p not in _SIGNED and p not in _SEAL_CHECKED:  # a restart: the vault's copy of the last signed policy
+        _SEAL_CHECKED.add(p)
+        seal = _seal_get()
+        if seal:
+            _SIGNED[p] = seal
+    if not ov and not mac and p not in _SIGNED:
+        return {}  # nothing granted, nothing to protect (a fresh install)
+    # unsigned or tampered: the last verified policy (this process, else the vault seal), plus only the file's tightenings
     out = {k: dict(v) for k, v in (_SIGNED.get(p) or {}).items() if isinstance(v, dict)}
     for name, o in ov.items():
         if not isinstance(o, dict):
