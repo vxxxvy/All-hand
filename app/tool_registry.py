@@ -573,34 +573,65 @@ class PolicyKeyMissing(ToolPolicyError):
     pass
 
 
-def _policy_key_file() -> bytes | None:
-    """Audit 2026-12-27 M-3: the fallback key was random per process, so after a restart no MAC verified and the
-    in-memory copy that kept an owner's "forbidden" was gone. Outside production without a KEK the key is now kept in
-    a 0600 file next to the policy, created once."""
-    path = os.path.join(os.path.dirname(policy_path()) or ".", POLICY_KEY_FILE)
+def policy_key_path() -> str:
+    """Where the development key lives. Report 7, H-4: it sat next to tool_policy.json, so whoever could write the
+    policy could read the key and sign anything. It is now kept outside the tools folder: AGOS_TOOL_POLICY_KEY_FILE,
+    else ~/.config/agos/ (one key per tools folder). Same-uid code can still reach it: that is why a policy signed with
+    this key never loosens a tool while same-uid execution is on (local_key_may_grant) and why production needs a KEK."""
+    explicit = os.environ.get("AGOS_TOOL_POLICY_KEY_FILE", "").strip()
+    if explicit:
+        return explicit
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    tag = hashlib.sha256(os.path.realpath(os.path.dirname(policy_path()) or ".").encode()).hexdigest()[:16]
+    return os.path.join(base, "agos", f"tool_policy.{tag}.key")
+
+
+def _read_key(path: str) -> bytes | None:
     try:
         with open(path, "rb") as f:
             k = f.read()
-        if len(k) >= 32:
-            return k[:64]
+        return k[:64] if len(k) >= 32 else None
     except OSError:
-        pass
+        return None
+
+
+def _policy_key_file() -> bytes | None:
+    """Audit 2026-12-27 M-3: the fallback key was random per process, so after a restart no MAC verified. Outside
+    production without a KEK the key is kept in a 0600 file created once, outside the tools folder (report 7, H-4).
+    A key left next to the policy by an older version is moved out, then deleted."""
+    path = policy_key_path()
+    k = _read_key(path)
+    if k:
+        return k
+    old = os.path.join(os.path.dirname(policy_path()) or ".", POLICY_KEY_FILE)
+    legacy = _read_key(old)
     try:
         os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        k = os.urandom(32)
+        k = legacy or os.urandom(32)
         with os.fdopen(fd, "wb") as f:
             f.write(k)
-        return k
     except FileExistsError:
-        try:
-            with open(path, "rb") as f:
-                k = f.read()
-            return k[:64] if len(k) >= 32 else None
-        except OSError:
-            return None
+        k = _read_key(path)
     except OSError:
         return None
+    if legacy and os.path.exists(old):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    return k
+
+
+def local_key_may_grant() -> bool:
+    """A policy signed with the development key may loosen a tool only when no untrusted code runs as the app's uid.
+    With AGOS_LOCAL_EXEC=1 (code runs as this uid and can read the key), only tightenings are honoured (report 7,
+    H-4 with M-1). With a KEK (key_authority) every signed policy is honoured."""
+    from . import tools  # noqa: PLC0415
+    try:
+        return not tools.local_exec_enabled()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _policy_signer():
@@ -622,6 +653,8 @@ def _policy_signer():
         key = _policy_key_file() or _PROC_KEY
 
         class _Local:
+            local = True
+
             def mac(self, msg: bytes) -> str:
                 return _hmac.new(key, msg, hashlib.sha256).hexdigest()
 
@@ -682,20 +715,31 @@ def policy_signed() -> bool:
 
 
 def _verify_policy(p: str, ov: dict, mac: str) -> bool:
-    try:
-        st = os.stat(p)
-        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
-        sig = None
-    if sig is not None and _VERIFIED.get(p) == (sig, mac):
+    # report 7, H-2: the cache was keyed on (mtime, size, inode), so a same-size edit with the mtime put back kept the
+    # old verdict. It is keyed on a hash of the content that is verified, so any change of a byte re-verifies.
+    sig = hashlib.sha256(_policy_body(ov)).hexdigest()
+    if _VERIFIED.get(p) == (sig, mac):
         return True
     try:
         ok = bool(mac) and _policy_signer().verify(_policy_body(ov), mac)
     except Exception:  # noqa: BLE001
         ok = False
-    if ok and sig is not None:
+    if ok:
         _VERIFIED[p] = (sig, mac)
     return ok
+
+
+def _tightenings_only(ov: dict) -> dict:
+    """Of a policy, what can only restrict: forbidden tiers and approval tiers, no roles added, no auto."""
+    rank = {"auto": 0, "approval": 1, "forbidden": 2}
+    out = {}
+    for name, o in ov.items():
+        if not isinstance(o, dict) or o.get("tier") not in ("forbidden", "approval"):
+            continue
+        spec = get(name)
+        if o["tier"] == "forbidden" or (spec is not None and rank[o["tier"]] > rank.get(getattr(spec, "tier", "auto"), 0)):
+            out[name] = {"tier": o["tier"]}
+    return out
 
 
 def overrides() -> dict:
@@ -705,6 +749,8 @@ def overrides() -> dict:
     ov = ov if isinstance(ov, dict) else {}
     mac = str(d.get("mac") or "")
     if mac and _verify_policy(p, ov, mac):
+        if getattr(_policy_signer(), "local", False) and not local_key_may_grant():
+            return _tightenings_only(ov)
         _SIGNED[p] = ov
         return ov
     if p not in _SIGNED and p not in _SEAL_CHECKED:  # a restart: the vault's copy of the last signed policy
@@ -721,7 +767,9 @@ def overrides() -> dict:
             continue
         o = {k: v for k, v in o.items() if k != "spec_sha"}  # not an owner decision about any spec
         if name not in out:
-            out[name] = o
+            # report 7, M-4: an unsigned file granted a tool it did not know before. Only a tightening is taken.
+            if o.get("tier") == "forbidden":
+                out[name] = {"tier": "forbidden"}
         elif o.get("tier") == "forbidden":
             out[name] = {**out[name], "tier": "forbidden"}
     if ov or p in _SIGNED:
@@ -1229,6 +1277,14 @@ async def call(name: str, args, allowed) -> str:
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused", "detail": "forbidden",
                                  "attempts": 0})
         return f"خطأ: الأداة '{name}' محظورة بقرار المالك ولا يمكن تشغيلها. أكمل دونها واذكر ذلك في إجابتك."
+    if name in ("web_search", "research_sources") and isinstance(args, dict):
+        from . import router  # noqa: PLC0415
+        if router.crisis(" ".join(str(v) for v in args.values() if isinstance(v, str))):
+            # report 7, C-2: a crisis message is not sent to a search engine word for word, by any caller
+            tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
+                                     "detail": "crisis_query", "attempts": 0})
+            return ("خطأ: لم يُرسل هذا البحث لأن نصه يتعلق بإيذاء النفس أو وسيلة له. لا تبحث عن وسائل؛ أجب الكاتب "
+                    "بعناية واقترح عليه طلب المساعدة الآن (الطوارئ 911 أو 937 في السعودية).")
     if eff.tier == "approval" and not spec.native_approval:
         async def runner(s, a):
             return file_request(s, a)

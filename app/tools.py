@@ -915,7 +915,11 @@ def local_exec_enabled() -> bool:
     AGOS_LOCAL_EXEC=1 (audit C-6/H-5): it shares the app's uid and files, so code there can read and write what agos
     can (the vault directory, tool_policy.json). Even then: no network (seccomp), a new session killed as a whole,
     and agos is non-dumpable (app/main.py) so /proc/<agos>/environ is not readable. It is a development convenience, not isolation."""
-    return os.environ.get("AGOS_LOCAL_EXEC") == "1"
+    if os.environ.get("AGOS_LOCAL_EXEC") != "1":
+        return False
+    from .bootstrap import production  # noqa: PLC0415
+    # report 7, M-1: described as development only but honoured in production too. Refused there, always.
+    return not production()
 
 
 def _runner_on() -> bool:

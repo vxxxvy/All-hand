@@ -13,6 +13,13 @@ from tests.test_core import FakeLLM, T, plan_of
 pytestmark = pytest.mark.usefixtures("manifest_lists_external_tools")  # see tests/conftest.py
 
 
+@pytest.fixture(autouse=True)
+def _no_same_uid_exec(monkeypatch):
+    """These tests grant tools with the development policy key. With AGOS_LOCAL_EXEC=1 (tests/conftest.py) that key
+    only tightens (report 7, H-4: same-uid code can read it), so the grants are tested with local execution off."""
+    monkeypatch.delenv("AGOS_LOCAL_EXEC", raising=False)
+
+
 def _mcp(name="echo", desc="echo the text", schema=None, roles=("writer",)):
     return reg.ToolSpec(name=f"mcp:t.{name}", description=desc, schema=schema or {"type": "object", "properties": {
         "text": {"type": "string"}}}, source="mcp:t", tier="approval", side_effect="read", roles=frozenset(roles),
@@ -86,7 +93,8 @@ def test_unbound_hand_edited_grant_is_not_honoured(live):
     assert not reg.policy_signed()
     reg._SIGNED.clear()  # as after a restart: the unsigned file alone grants nothing
     assert reg.tier_of("mcp:t.echo") == "approval"
-    assert reg.describe("mcp:t.echo")["override_stale"]["reason"] == "unbound"
+    # report 7, M-4: an unsigned file can no longer add a grant at all, so there is no stale grant left to report
+    assert "mcp:t.echo" not in reg.overrides() or reg.describe("mcp:t.echo")["override_stale"]["reason"] == "unbound"
 
 
 def test_reapproval_binds_the_new_spec(live):

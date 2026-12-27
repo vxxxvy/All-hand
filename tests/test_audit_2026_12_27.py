@@ -296,8 +296,13 @@ def test_short_distress_with_or_without_a_link_never_gets_raw_results(text):
 
 
 @pytest.mark.parametrize("text", ["https://example.com", "open https://example.com", "لخص https://example.com",
-                                  "weather in jeddah https://example.com", "python asyncio tutorial", "مكة",
-                                  "power point templates",
-                                  "iphone 16 pro"])
-def test_neutral_links_and_topics_still_get_tools(text):
+                                  "weather in jeddah https://example.com", "سعر الذهب اليوم", "bitcoin price"])
+def test_neutral_links_and_lookups_still_get_tools(text):
     assert router.decide(text, "tools")["route"] == "tools", text
+
+
+@pytest.mark.parametrize("text", ["python asyncio tutorial", "مكة", "power point templates", "iphone 16 pro"])
+def test_bare_topics_are_searched_then_reviewed(text):
+    """Report 7, C-1: «not caught by a lexicon» was taken as «neutral»; only the positive allowlist gets raw results."""
+    d = router.decide(text, "tools")
+    assert d["route"] == "hybrid" and d.get("mode_refused") == "tools", (text, d["route"])

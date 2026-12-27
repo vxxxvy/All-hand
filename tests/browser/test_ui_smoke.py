@@ -56,7 +56,7 @@ def server(tmp_path, monkeypatch):
     vault.put("TELEGRAM_BOT_TOKEN", "123456:" + "A" * 35, "t")
     vault.put("OWNER_TELEGRAM_ID", OWNER, "t")
     vault.put("TELEGRAM_BOT_USERNAME", "agos_a_bot", "t")
-    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._CACHE.update(at=0.0, sessions=None)
+    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._IP_SENT.clear(); auth._LAST.clear(); auth._CACHE.update(at=0.0, sessions=None)
 
     gate = threading.Event()  # agents wait on this, so the browser sees a run that is really in progress
 
@@ -138,10 +138,11 @@ def _login(page, server):
 
 def test_login_wrong_code_then_right_code_and_refresh_keeps_session(page, server):
     page.goto(server["url"] + "/")
-    page.get_by_test_id("input-tid").fill("12345")  # not the owner: refused, no code sent
+    page.get_by_test_id("input-tid").fill("12345")  # not the owner: the same screen as a sent code (no oracle), nothing sent
     page.get_by_test_id("btn-request").click()
-    expect(page.get_by_test_id("login-error")).to_be_visible()
+    expect(page.get_by_test_id("login-code")).to_be_visible()
     assert server["sent"] == []
+    page.get_by_test_id("btn-change-id").click()
     page.get_by_test_id("input-tid").fill(OWNER)
     page.get_by_test_id("btn-request").click()
     expect(page.get_by_test_id("login-code")).to_be_visible()

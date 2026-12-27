@@ -22,8 +22,11 @@ RUN dpkg --purge --force-remove-essential --force-depends perl-base \
  && ! dpkg-query -W -f '${db:Status-Abbrev}' perl-base 2>/dev/null | grep -q '^ii' \
  && ! ls /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/aarch64-linux-gnu/perl-base >/dev/null 2>&1
 WORKDIR /app
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# report 7, M-9: every package, the transitive ones included, is installed at one version and one set of sha256
+# hashes (requirements.lock, `uv pip compile requirements.txt --generate-hashes --universal --python-version 3.12`),
+# so two builds of the same commit install the same files. tests/test_requirements_lock.py keeps the two files in step.
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock && pip check
 # The embedding model of the vector memory (app/memory_hybrid.py), downloaded once at build time and read-only at
 # run time: no network is needed (HF_HUB_OFFLINE) and the build fails if the model cannot be loaded.
 ENV AGOS_EMBED_CACHE=/opt/models

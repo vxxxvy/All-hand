@@ -134,7 +134,12 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
     if router.crisis(text):
         return {"tool": name, "ok": False, "status": "crisis", "output": search_engine.CRISIS_ANSWER, "ms": 0,
                 "crisis": True}
-    note = search_engine.SENSITIVE_NOTE if router.sensitive(text) else ""
+    if text and (not router.search_allowed(text) if _web(name) else router.sensitive(text)):
+        # report 7, H-1: the direct path got a note on sensitive input and raw results for means the crisis check
+        # missed. It now takes the search page's verdict (router.search_allowed): refused, never a note on raw text.
+        return {"tool": name, "ok": False, "status": "gated", "output": search_engine.NOT_NEUTRAL, "ms": 0,
+                "gated": True}
+    note = ""
     # the contract's per-run call limit is kept per owner and hour here (there is no run): CALLER keys the count
     caller = f"tools:{owner[:12]}:{int(time.time() // 3600)}"
     ctok = tool_contract.CALLER.set(caller)
@@ -154,6 +159,14 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
 
 
 RETRIEVAL = frozenset({"web_search", "fetch_url", "research_sources", "agos_search"})
+
+
+def _web(name: str) -> bool:
+    """A tool that returns web content: its input gets the search page's whole verdict (report 7, H-1). Any other
+    retrieving tool (an imported or discovered one) is refused crisis and sensitive input, not ordinary text."""
+    from . import tools  # noqa: PLC0415
+    return (name in RETRIEVAL or name in WEB or name in tools.NET_TOOLS
+            or bool(re.search(r"search|fetch|browse|crawl|news|wiki|bank|web|url|page", name)))
 
 
 def _retrieves(name: str) -> bool:

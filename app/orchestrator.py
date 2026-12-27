@@ -555,7 +555,24 @@ def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
     a, b = getattr(llm, "cfg", None), getattr(vllm, "cfg", None)
     if vllm is llm or a is None or b is None:
         return False
-    return (a.model, a.base_url.rstrip("/")) != (b.model, b.base_url.rstrip("/"))
+    # report 7, M-3: a text comparison counted «GPT-4o» against «gpt-4o», a dated alias, a vendor prefix or the same
+    # model behind another gateway as independent. Independence is a different model, whatever the endpoint.
+    return model_family(a.model) != model_family(b.model)
+
+
+_MODEL_SUFFIX = re.compile(r"(?:[-_@:](?:\d{4}-?\d{2}-?\d{2}|\d{6,8}|latest|preview|v\d+(?:\.\d+)*|\d{3,4}))+$")
+
+
+def model_family(model: str) -> str:
+    """The model a name stands for: case, a vendor or router prefix (openai/, models/), a date, version or «latest»
+    suffix and a quantisation tag do not make another model."""
+    m = (model or "").strip().lower().rstrip("/")
+    m = m.rsplit("/", 1)[-1]
+    m = re.sub(r"[:@](?:free|beta|nitro|extended|q\d\w*|fp\d+|int\d+)$", "", m)
+    prev = None
+    while prev != m:
+        prev, m = m, _MODEL_SUFFIX.sub("", m)
+    return m
 
 
 def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
@@ -1292,6 +1309,12 @@ class Orchestrator:
         return "\n".join(f"[مرفوض من الدراسة السابقة — لا تستخدم أرقام هذا السطر] {ln}" if ln.strip()[:200] in bad else ln
                          for ln in text.splitlines())
 
+    def simple_reviewed(self, goal: str) -> bool:
+        """Report 7, M-3: a one-task plan skipped the LLM reviewer. A crisis, a sensitive (medical, legal, money,
+        advice, harmful) request and a hybrid route are always reviewed, simple or not; AGOS_REVIEW_SIMPLE=1 reviews all."""
+        return (os.environ.get("AGOS_REVIEW_SIMPLE") == "1" or router.crisis(goal) or router.sensitive(goal)
+                or (self.run.route or {}).get("route") == "hybrid")
+
     def crisis_note(self) -> str:
         return CRISIS_NOTE if router.crisis(self.run.goal) else ""
 
@@ -1413,7 +1436,7 @@ class Orchestrator:
                 return {"ok": False, "output": "رفضتَ الخطة، فلم يُنفَّذ شيء.", "rejected": True}
 
         if p["simple"] and len(tasks) == 1:
-            await self.run_task(tasks[0], goal, verify_it=False)
+            await self.run_task(tasks[0], goal, verify_it=self.simple_reviewed(goal))
             return self._simple_result(tasks[0])
 
         if depth == 0:
@@ -1654,7 +1677,7 @@ class Orchestrator:
         if p["simple"]:
             t = tasks[0]
             if t["status"] == "pending":
-                await self.run_task(t, goal, verify_it=False)
+                await self.run_task(t, goal, verify_it=self.simple_reviewed(goal))
             return self._simple_result(t)
         await self.research(tasks)
         await self.mark("analysis", "analysis")

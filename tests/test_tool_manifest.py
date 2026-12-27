@@ -209,9 +209,10 @@ def _agent(tool):
     return lambda m: json.dumps(next(steps, {"action": "final", "output": "انتهيت", "confidence": 0.9}))
 
 
-def test_orchestrator_agent_registry_contract_execution_receipt_for_a_listed_tool(world):
+def test_orchestrator_agent_registry_contract_execution_receipt_for_a_listed_tool(world, monkeypatch):
     """Orchestrator -> Agent -> Tool Registry (manifest) -> Tool Contract -> policy (owner auto, read) -> execution
     -> receipt -> verification."""
+    monkeypatch.delenv("AGOS_LOCAL_EXEC", raising=False)  # report 7, H-4: with same-uid exec the dev key only tightens
     live, write, calls = world
     write(extra=[live[0]])
     reg.set_override("mcp:t.echo", "owner", tier="auto")
