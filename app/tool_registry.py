@@ -742,6 +742,15 @@ def _tightenings_only(ov: dict) -> dict:
     return out
 
 
+def _union_tightenings(a: dict, b: dict) -> dict:
+    rank = {"auto": 0, "approval": 1, "forbidden": 2}
+    out = {k: dict(v) for k, v in a.items()}
+    for k, v in b.items():
+        if k not in out or rank.get(v.get("tier"), 0) > rank.get(out[k].get("tier"), 0):
+            out[k] = dict(v)
+    return out
+
+
 def overrides() -> dict:
     p = policy_path()
     d = read_json(p, {"overrides": {}})
@@ -750,7 +759,17 @@ def overrides() -> dict:
     mac = str(d.get("mac") or "")
     if mac and _verify_policy(p, ov, mac):
         if getattr(_policy_signer(), "local", False) and not local_key_may_grant():
-            return _tightenings_only(ov)
+            # report 7 re-audit, N-2: code running as this uid can read the development key and sign an EMPTY policy,
+            # and «tightenings only» of an empty policy put a forbidden tool back to auto. Removing a tightening is a
+            # loosening too: the result is the union of the last owner-written tightenings (this process, else the
+            # vault seal) and the file's, the stricter tier winning. Lifting a tightening in development needs
+            # AGOS_LOCAL_EXEC off (or a KEK), or the owner API in the running process (write_policy).
+            if p not in _SIGNED and p not in _SEAL_CHECKED:
+                _SEAL_CHECKED.add(p)
+                seal = _seal_get()
+                if seal:
+                    _SIGNED[p] = seal
+            return _union_tightenings(_tightenings_only(_SIGNED.get(p) or {}), _tightenings_only(ov))
         _SIGNED[p] = ov
         return ov
     if p not in _SIGNED and p not in _SEAL_CHECKED:  # a restart: the vault's copy of the last signed policy

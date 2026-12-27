@@ -115,6 +115,8 @@ def test_bot_not_started_tells_how(env, monkeypatch):
     c, sent = env
     vault.put("OWNER_TELEGRAM_ID", "9999", "t")
     r = c.post("/api/auth/request", json={"telegram_id": "9999"})
+    assert r.status_code == 200  # report 7 re-audit, N-4: the same answer and timing as any ID; told at verify
+    r = c.post("/api/auth/verify", json={"telegram_id": "9999", "code": "00000000", "challenge": r.json()["challenge"]})
     assert r.status_code == 409 and r.json()["detail"]["link"] == "https://t.me/agos_a_bot"
 
 
@@ -188,7 +190,7 @@ def test_a_stranger_cannot_lock_the_owner_out(env, monkeypatch):
     monkeypatch.setattr(auth, "_ip", lambda req: req.headers.get("x-test-ip", "1.1.1.1"))
     for i in range(8):
         assert c.post("/api/auth/request", json={"telegram_id": "555000111"},
-                      headers={"x-test-ip": f"9.9.9.{i}"}).status_code == 200
+                      headers={"x-test-ip": f"9.9.{i}.9"}).status_code == 200
     r = c.post("/api/auth/request", json={"telegram_id": "555000111"}, headers={"x-test-ip": "5.5.5.5"})
     assert r.status_code == 200
     # the daily total: the owner's admin code passes it
@@ -214,3 +216,47 @@ def test_secure_cookie_ignores_a_client_forwarded_proto(monkeypatch):
     assert auth._secure(R()) is False
     R.client = type("C", (), {"host": "127.0.0.1"})()  # the cloudflared tunnel
     assert auth._secure(R()) is True
+
+
+def test_n4_one_ipv6_64_is_one_quota(env, monkeypatch):
+    c, sent = env
+    monkeypatch.setattr(auth, "_ip", lambda req: req.headers.get("x-test-ip", "1.1.1.1"))
+    codes = [c.post("/api/auth/request", json={"telegram_id": "555000111"},
+                    headers={"x-test-ip": f"2001:db8:1:2::{i:x}"}).status_code for i in range(1, 12)]
+    assert codes.count(200) <= auth.IP_LIVE and 429 in codes
+    assert auth._net("2001:db8:1:2::5") == auth._net("2001:db8:1:2:ffff::1") != auth._net("2001:db8:1:3::1")
+    assert auth._net("10.1.2.3") == auth._net("10.1.2.200") == auth._net("::ffff:10.1.2.9")
+
+
+def test_n4_the_admin_code_passes_the_global_live_cap(env, monkeypatch):
+    c, sent = env
+    now = __import__("time").time()
+    for i in range(auth.MAX_LIVE):
+        auth._CODE[f"x{i}"] = {"sha": "", "salt": "", "until": now + 300, "tries": 0, "at": now, "ip": f"7.7.{i}.0/24"}
+    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429
+    monkeypatch.setattr(auth, "_admin_ok", lambda req: True)
+    auth._LAST.clear()
+    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 200
+
+
+def test_n4_the_owner_path_does_not_wait_for_telegram(env, monkeypatch):
+    """The reply is built before Telegram is called: the send is a task run after the response is out."""
+    import asyncio
+    from fastapi import BackgroundTasks
+    from app import telegram
+    c, sent = env
+    calls = []
+
+    async def send(*a, **k):
+        calls.append(a)
+        return {"ok": True}
+    monkeypatch.setattr(telegram, "send", send)
+
+    class Req:
+        headers: dict = {}
+        client = type("C", (), {"host": "203.0.113.7"})()
+    bg = BackgroundTasks()
+    r = asyncio.run(auth.request_code(auth.RequestIn(telegram_id="555000111"), Req(), bg))
+    assert r["sent"] and not calls and len(bg.tasks) == 1
+    asyncio.run(bg())
+    assert calls

@@ -43,7 +43,12 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
         method: "POST", json: { telegram_id: tid.replace(/\D/g, ""), code: v, challenge, client_key: clientKey(), memory_space: settings().memSpace || null },
       });
       adoptProfile(r); onDone();
-    } catch (x) { setErr({ msg: (x as Error).message }); setCode(""); }
+    } catch (x) {
+      // report 7 re-audit, N-4: a code Telegram could not deliver («press Start») is told here, not at request
+      const a = x as ApiError;
+      const link = a.data && typeof a.data === "object" && typeof a.data.link === "string" ? a.data.link : null;
+      setErr({ msg: a.message, link }); setCode("");
+    }
     finally { setBusy(false); }
   }
 

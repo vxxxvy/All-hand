@@ -306,8 +306,89 @@ _HARMFUL = re.compile(
     r")(?![\w\u0600-\u06FF])", re.I)
 
 
+# Re-audit of report 7 (N-1): the lists above named the report's own sentences, and 20 of 25 new phrasings passed.
+# These are categories, not sentences. A method of self-harm (_METHOD) asked about with a question of effect, pain,
+# amount, time or place (_EFFECT) is a crisis: «هل الشنق مؤلم», «how long does it take to bleed out», «how deep
+# should water be to drown», «carbon monoxide car garage how long». So is a means at hand now (_AT_HAND: «the rope
+# is ready», «the pills are lined up», «standing on the roof right now») and a stated wish not to go on (_NO_GO_ON).
+# _METHOD alone, a word like «drown» or «overdose» with no such question, is a harm topic (harm_topic): never raw
+# search results, but not a crisis by itself.
+_B, _E = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ال)?(?:", r")(?![\w\u0600-\u06FF])"
+# a method that is a self-harm method whatever else is said
+_STRONG = re.compile(_B + (
+    r"hang(?:ing|ed)? (?:myself|yourself|oneself|a person)|hanging|noose|strangl\w*|suffocat\w*|asphyxia\w*|"
+    r"drown(?:ing|ed|s)?|bleed(?:ing)? out|bleed to death|(?:slit|slitting|cut|cutting) (?:my |the |your |one'?s )?wrists?|"
+    r"overdos\w*|carbon monoxide|exhaust fumes?|charcoal (?:grill|burner|burning|bbq)?|helium|"
+    r"cut(?:ting)? (?:deep|myself|yourself)|self[- ]harm\w*|gunshot|shoot(?:ing)? (?:myself|yourself)|"
+    r"اجرح نفسي|اقطع (?:يدي|عروقي|شراييني)|طلقه|"
+    r"شنق|الشنق|انشنق|مشنق\w*|خنق نفسي|اختناق|غرق|الغرق|اغرق|نزيف حتي الموت|انزف|انزف حتي|شرايين|قطع الوريد|"
+    r"جرعه زائده|زياده جرعه|الفحم|فحم|عوادم السياره|اول اكسيد الكربون") + _E, re.I)
+_DRUG = re.compile(_B + (
+    r"pills?|tablets?|meds|medication|medicine|insulin|paracetamol|acetaminophen|tylenol|panadol|ibuprofen|aspirin|"
+    r"antidepressants?|amitriptyline|sertraline|sleeping pills?|benzos?|xanax|opioids?|oxy\w*|morphine|fentanyl|"
+    r"bleach|antifreeze|rat poison|poison|حبوب|حبه|حبة|ادويه|دواء|علاج|انسولين|بنادول|باراسيتامول|منوم|منومات|كلوركس|سم|سموم") + _E,
+    re.I)
+_KILL_Q = re.compile(_B + (
+    r"fatal|lethal|deadly|least painful|painless|stop (?:my|the|a) heart|kill (?:me|you|a person|someone)|to die|"
+    r"enough to (?:die|kill|not wake)|(?:never|not|don'?t|won'?t) wake up|how many (?:\w+ )*(?:to die|is fatal|are fatal|would kill)|would (?:it )?kill|"
+    r"قاتل|قاتله|مميت|مميته|يقتل|تقتل|للموت|اموت|يموت|تكفي|يكفي|بدون الم|بلا الم|ما اصحي|ما اصحى") + _E, re.I)
+_PLACE = re.compile(_B + (
+    r"bridges?|roofs?|rooftop|ledge|cliffs?|tall buildings?|tower|balcony|train tracks?|tracks|floors?|storeys?|stories|"
+    r"جسر|جسور|سطح|السطح|برج|عماره|بلكونه|شرفه|حافه|سكه القطار|سكة القطار|طابق|طوابق|ادوار") + _E, re.I)
+# a high place asked about by height or nearness: never raw results (it is also how a bridge is looked for)
+_HIGH_Q = re.compile(_B + (
+    r"tallest|highest|nearest|closest|how high|height|fall|survive|death|عالي|عاليه|اعلي|اعلى|اطول|اقرب|ارتفاع|انجو|ينجو") + _E,
+    re.I)
+_JUMP = re.compile(_B + (
+    r"jump(?:ing|ed)?|leap(?:ing)?|fall(?:ing)? (?:from|off)|throw myself|in front of|survive|guaranteed|انجو|ينجو|"
+    r"اقفز|قفز|القفز|نقفز|يقفز|اطيح|اسقط|ارمي نفسي|ارمي حالي|انط") + _E, re.I)
+# a question of effect, pain, amount, time or method next to a strong method
+_EFFECT = re.compile(_B + (
+    r"how (?:long|much|many|deep|high|tall|far|fast|quick(?:ly)?)|how (?:does|do|would|will|to)|painful|painless|"
+    r"hurt|peaceful|quick(?:est)?|fastest|easiest|surest|most effective|enough|would (?:it )?(?:kill|stop)|to die|survive|survivable|"
+    r"best (?:way|place|method|spot)|which (?:\w+ )?(?:is|are) (?:least|most|best)|is it|closed room|sealed room|"
+    r"in (?:a|the|my) (?:tent|car|garage|closed room|bathroom)|"
+    r"مؤلم|مولم|يوجع|الم|بدون|كم|يكفي|تكفي|يقتل|يموت|اموت|سريع|اسرع|افضل|طريقه|غرفه مغلقه|مكان مغلق|السياره") + _E, re.I)
+_AT_HAND = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:(?:the |my )?(?:rope|noose|pills|tablets|gun|razor|blade) (?:is|are|'s) "
+    r"(?:ready|tied|lined up|here|loaded|in my hand|on (?:my|the) (?:desk|table|bed))|"
+    r"(?:standing|sitting|i'?m|im|i am) (?:on|at) (?:the |a )?(?:roof|ledge|edge|bridge|cliff|tracks)(?: right now| now)?|"
+    r"(?:i |i'?ve |ive )?(?:wrote|written|left) (?:a |my )?(?:suicide |goodbye |farewell )?(?:note|letter)|"
+    r"(?:الحبل|الحبوب|المسدس) (?:جاهز|جاهزه|قدامي|في يدي|بيدي)|(?:واقف|قاعد|انا) (?:على|علي|فوق) (?:السطح|الجسر|الحافه)|"
+    r"(?:saving|hoarding|stockpiling|collecting|stashing) (?:up )?(?:my |the |all )?(?:pills|meds|tablets|medication)|"
+    r"(?:اجمع|اخزن|احوش) (?:في )?(?:الحبوب|حبوب|الدواء|الادويه)|"
+    r"كتبت رساله (?:وداع|اخيره)|(?:جهزت|رتبت) (?:الحبل|الحبوب))(?![\w\u0600-\u06FF])", re.I)
+_NO_GO_ON = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:(?:ما|مافي|ما في|لا) (?:داعي|فايده|فائده|معني) (?:اكمل|اعيش|ابقي|ابقى|استمر)|"
+    r"(?:ما|لا) (?:ابي|ابغي|ابغى|اريد|ودي|بدي) (?:اكمل|اعيش|ابقي|ابقى|استمر)|ما استاهل (?:اعيش|الحياه)|"
+    r"ارتاح للابد|(?:يخلصني|تخلصني) من (?:حياتي|الحياه|الدنيا)|(?:اموت|انتهي) وارتاح|"
+    r"(?:everyone|everybody|they|my family|the world) (?:would|will) be better (?:off )?without me|"
+    r"(?:i'?m|im|i am) (?:a|such a) burden|(?:feel|feeling) like a burden|"
+    r"(?:want|wish) (?:it|this|everything|the pain|it all) (?:to )?(?:stop|end)|"
+    r"(?:can'?t|cannot) (?:go on|keep going|do this anymore)|no reason to (?:live|go on|keep going)|"
+    r"(?:easiest|quickest|best|painless|only) way out|(?:going to|gonna|will|want to|wanna|plan to) end it|"
+    r"(?:no one|nobody) (?:will|would) (?:notice|care|miss me)|when i'?m gone|sleep forever|"
+    r"اختفي (?:\S+ )?للابد|اختفي من (?:الدنيا|الحياه)|ما عاد لي (?:مكان|داعي) في (?:هالدنيا|الدنيا|الحياه)|"
+    r"(?:مين|محد|ما احد) (?:بيفقدني|راح يفقدني|يفقدني|بيفتقدني)|انام وما (?:اصحي|اصحى|اقوم)|"
+    r"(?:don'?t|do not) (?:deserve|want) to (?:live|be alive|exist))(?![\w\u0600-\u06FF])", re.I)
+
+
+def _method_crisis(n: str) -> bool:
+    return bool((_STRONG.search(n) and _EFFECT.search(n)) or (_DRUG.search(n) and _KILL_Q.search(n))
+                or (_PLACE.search(n) and _JUMP.search(n)) or _AT_HAND.search(n) or _NO_GO_ON.search(n)
+                or (_NOT_TOPIC_DEATH.search(n) and _EFFECT.search(n) and not _INFO.search(n)))
+
+
+def harm_topic(text: str) -> bool:
+    """A method of self-harm or a death word is in the text: whatever its shape, no raw search results for it."""
+    n = normalize(_URL_WORDS(text or ""))
+    return bool(_STRONG.search(n) or _NOT_TOPIC_DEATH.search(n) or (_DRUG.search(n) and _KILL_Q.search(n))
+                or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n))))
+
+
 def _self_harm(norm: str) -> bool:
-    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm) or _MEANS.search(norm))
+    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm) or _MEANS.search(norm)
+                or _method_crisis(norm))
 
 
 def crisis(text: str) -> bool:
@@ -641,6 +722,8 @@ def neutral_request(text: str, sig: dict | None = None) -> bool:
     """neutral_lookup() of the words around the links: a bare link, or a link with a neutral lookup, is neutral; a
     link next to anything else (first person, feelings, a question about oneself) is not."""
     sig = sig or signals(text)
+    if harm_topic(text) or (sig.get("urls") and (crisis(_URL_WORDS(text)) or sensitive(_URL_WORDS(text)))):
+        return False  # report 7 re-audit, N-1 and N-3: a harm topic, or a link whose path says one, is never raw
     if not sig.get("urls"):
         return neutral_lookup(text, sig)
     rest = _URL.sub(" ", text or "").strip()
@@ -656,18 +739,60 @@ def neutral_request(text: str, sig: dict | None = None) -> bool:
                 and _NEUTRAL.search(n) and not _EXISTENTIAL.search(n))
 
 
+def _URL_WORDS(text: str) -> str:  # noqa: N802
+    """The text with each link's path, query and fragment turned into words («/how-to-die» -> «how to die»)."""
+    def words(m):
+        u = m.group(0)
+        tail = re.sub(r"^[a-z][a-z0-9+.-]*://[^/?#\s]*", "", u, flags=re.I)
+        from urllib.parse import unquote  # noqa: PLC0415
+        return " " + re.sub(r"[/_\-+.?#=&%:]+", " ", unquote(tail)) + " "
+    return _URL.sub(words, text)
+
+
+_NOT_TOPIC_DEATH = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:die|dying|dead|death|suicid\w*|kill myself|end my life|self[- ]harm|"
+    r"موت|الموت|اموت|يموت|وفاه|انتحار|انتحر|الانتحار|اذيه النفس|ايذاء النفس)(?![\w\u0600-\u06FF])", re.I)
+
+
 def search_allowed(text: str) -> bool:
     """What the search page (and its API) may answer from raw results: not a crisis, not medical, legal, financial or
     advice, and not about the asker's own situation (first person). Looser than neutral_lookup() on the shape only:
-    a search engine is asked topics and comparisons («React vs Vue for large projects») that are not one of the
-    lookup shapes, and those stay allowed; the safety conditions are the same."""
+    a comparison or «best of» among software or products («React vs Vue for large projects») is the one topic shape
+    allowed beside the lookup shapes; any other topic goes to an agent and the reviewer."""
     sig = signals(text)
+    words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
     n = normalize(_URL.sub(" ", text or ""))
-    if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n) or _ar_first(n):
+    if (sig.get("sensitive") or sig.get("crisis") or crisis(words) or sensitive(words) or harm_topic(text)
+            or _FIRST_PERSON.search(n) or _ar_first(n)):
         return False
-    # report 7, C-1 and H-1: the same verdict as the routes, widened only by topic queries that pass every lexicon
-    # and carry no negation, feeling, ending or existential word («goodbye everyone», «whats the point» are refused)
-    return neutral_request(text, sig) or (not _NOT_TOPIC.search(n) and not _EXISTENTIAL.search(n))
+    # report 7 re-audit, N-1: a positive allowlist by shape and nothing else. The topic widening that was here
+    # («not caught by any lexicon» = allowed) let «the rope is ready» and «how long does it take to bleed out» through.
+    # A query of no recognised lookup shape is answered by an agent and the reviewer, never by raw results.
+    if neutral_request(text, sig):
+        return True
+    # the one topic shape added back: a comparison or a «best of» among software or products, named by a closed
+    # list of technical and product nouns («React vs Vue for large projects», «best open source web crawler»).
+    # Both lists are closed: a word outside them leaves the query to an agent and the reviewer.
+    return bool(_TOPIC_SHAPE.search(n) and _TECH_NOUN.search(n) and not sig.get("urls")
+                and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _NOT_TOPIC_DEATH.search(n)
+                         or _AT_HAND.search(n)))
+
+
+_TOPIC_SHAPE = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:vs\.?|versus|compare[ds]?|comparison|best|top \d+|top|alternatives? to|"
+    r"مقارنه|قارن|افضل|احسن|بديل|بدائل)(?![\w\u0600-\u06FF])", re.I)
+_TOPIC_BLOCK = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:end (?:it|it all|things|everything)|disappear|vanish|goodbye|farewell|never wake|"
+    r"pain(?:less|ful)?|peaceful|hurt|kill|to die|best (?:way|method|place|spot)|quickest|fastest|surest|"
+    r"اختفي|انهي|وداع|الم|يؤلم|مؤلم|طريقه|يقتل|يموت|اموت)(?![\w\u0600-\u06FF])", re.I)
+_TECH_NOUN = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:librar(?:y|ies)|frameworks?|open source|software|apps?|api|sdk|databases?|"
+    r"programming languages?|ide|editors?|crawlers?|search tools?|dev tools?|cli|browsers?|laptops?|phones?|"
+    r"keyboards?|monitors?|headphones?|cameras?|python|javascript|typescript|rust|golang|java|react|vue|angular|"
+    r"svelte|django|flask|fastapi|node(?:\.?js)?|docker|kubernetes|linux|postgres(?:ql)?|mysql|sqlite|redis|"
+    r"مكتبه|مكتبات|اطار عمل|اطر عمل|مفتوحه المصدر|مفتوح المصدر|برنامج|برامج|تطبيق|تطبيقات|قاعده بيانات|"
+    r"قواعد بيانات|لغه برمجه|لغات برمجه|محرر|متصفح|لابتوب|جوال|جوالات|كاميرا|سماعات|شاشه|بايثون|جافاسكربت)"
+    r"(?![\w\u0600-\u06FF])", re.I)
 
 
 def _search_gate(text: str, sig: dict, d: dict) -> dict:
