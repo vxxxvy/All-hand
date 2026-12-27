@@ -489,9 +489,42 @@ async def verify(llm: LLM, task: dict, output: str, goal: str = "", read: list |
         vs.append(v)
         if v.get("unreviewed"):
             return v
+    # audit 2026-12-27 M-1: each part was told not to count what may be in another part as missing, so nothing judged
+    # whether the whole answers the task. One more review sees the whole: the head and the end of the output and
+    # every heading and list item of it in between, and judges completeness against the acceptance criterion.
+    w = await _verify_one(llm, task, head + WHOLE_NOTE.format(n=len(parts), chars=len(out)), _outline(out, room))
+    vs.append(w)
+    if w.get("unreviewed"):
+        return w
     return {"pass": all(v["pass"] is True for v in vs), "score": min(v["score"] for v in vs),
-            "issues": [f"[{i}/{len(vs)}] {x}" for i, v in enumerate(vs, 1) for x in v["issues"]][:6],
-            "fix": " ؛ ".join(v["fix"] for v in vs if v["fix"])[:1500], "parts": len(vs)}
+            "issues": [f"[{i}/{len(parts)}] {x}" if i <= len(parts) else f"[كامل] {x}"
+                       for i, v in enumerate(vs, 1) for x in v["issues"]][:6],
+            "fix": " ؛ ".join(v["fix"] for v in vs if v["fix"])[:1500], "parts": len(parts), "whole_checked": True}
+
+
+WHOLE_NOTE = ("هذه مراجعة اكتمال للناتج كله بعد مراجعة أجزائه الـ{n} كلًا على حدة ({chars} حرفًا). أمامك بدايته ونهايته وكل "
+              "عناوينه وبنوده بينهما. لا تُعِد تدقيق الأرقام (رُوجعت في الأجزاء)؛ احكم فقط: هل يغطي الناتج كاملًا ما تطلبه "
+              "المهمة ومعيار القبول، دون أجزاء ناقصة أو متروكة أو متناقضة؟\n\n")
+
+
+def _outline(out: str, room: int) -> str:
+    """The head, every heading / list / table line of the middle, and the tail, within room characters."""
+    third = max(800, room // 3)
+    if len(out) <= room:
+        return out
+    head, tail = out[:third], out[-third:]
+    mid = out[third:-third]
+    keep = [ln.strip()[:200] for ln in mid.splitlines()
+            if re.match(r"\s*(?:#{1,6}\s|[-*•]\s|\d+[.)]\s|\|)", ln)]
+    budget = room - len(head) - len(tail) - 200
+    lines, used = [], 0
+    for ln in keep:
+        if used + len(ln) + 1 > budget:
+            lines.append("…")
+            break
+        lines.append(ln)
+        used += len(ln) + 1
+    return head + "\n\n[… مخطط وسط الناتج: العناوين والبنود …]\n" + "\n".join(lines) + "\n[…]\n\n" + tail
 
 
 VERIFY_MAX_PARTS = 4
@@ -515,6 +548,24 @@ def verifier_llm() -> LLM | None:
         _VERIFIER[:] = [(sig, LLM(LLMConfig(provider="platform", base_url=base, model=model, api_key=key,
                                             concurrency=4)))]
     return _VERIFIER[0][1]
+
+
+def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
+    """The reviewer is another model (or another endpoint), not the agents' own."""
+    a, b = getattr(llm, "cfg", None), getattr(vllm, "cfg", None)
+    if vllm is llm or a is None or b is None:
+        return False
+    return (a.model, a.base_url.rstrip("/")) != (b.model, b.base_url.rstrip("/"))
+
+
+def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
+    """Audit 2026-12-27 M-1: in production a run starts only with an independent reviewer (AGOS_VERIFIER_*), unless the
+    owner explicitly accepts a same-model review (AGOS_VERIFIER_SAME_MODEL=1), which every answer then states."""
+    from .bootstrap import production  # noqa: PLC0415
+    if not production() or reviewer_independent(llm, vllm) or os.environ.get("AGOS_VERIFIER_SAME_MODEL") == "1":
+        return ""
+    return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
+            "لنموذج غير نموذج الوكلاء، أو اقبل صراحة مراجعة بالنموذج نفسه بـ AGOS_VERIFIER_SAME_MODEL=1.")
 
 
 def verdict_pass(x) -> bool:
@@ -979,6 +1030,13 @@ class Orchestrator:
                 r.result = f"لم يُنفَّذ شيء: {issue}، فلا تُشغَّل أي أداة بعده حتى يُراجعه المالك."
                 r.set_status("failed", f"finished: failed (receipt chain broken at seq {self.ledger_broken})")
                 return
+            why = reviewer_policy_error(self.llm, self.vllm)
+            if why:  # nothing has run yet: no model call, no tool
+                r.verdict = {"pass": False, "issues": [why]}
+                r.result = why
+                r.set_status("failed", "finished: failed (no independent reviewer in production)")
+                return
+            await r.emit("reviewer", {"independent": reviewer_independent(self.llm, self.vllm)})
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
                 if r.brief is None and not self.prior:  # runs from before the intake step are not re-asked
                     r.brief = intake.brief(r.goal)
@@ -1618,16 +1676,15 @@ class Orchestrator:
         while pending or running:
             for tid, t in list(pending.items()):
                 deps = [self.run.tasks[d] for d in t["depends_on"]]
-                if any(d["status"] == "skipped" or (d["status"] == "failed" and not d["output"]) for d in deps):
+                # audit 2026-12-27 M-1: a task whose output failed review is not handed to its dependents as input
+                # (it used to be, with a warning, so an unverified figure propagated into verified work)
+                if any(d["status"] in ("skipped", "failed") for d in deps):
                     t["status"] = "skipped"
                     pending.pop(tid)
-                    await self.run.emit("task_skipped", {"task": tid, "reason": "مهمة يعتمد عليها لم تُنتج شيئًا"})
+                    await self.run.emit("task_skipped", {"task": tid, "reason": "مهمة يعتمد عليها فشلت في التحقق أو لم تُنتج شيئًا"})
                 elif all(d["status"] in ("done", "failed") for d in deps):
                     pending.pop(tid)
-                    ctx = "\n\n".join(
-                        f"### نتيجة {d['id']} ({d['title']})"
-                        + (" — تحذير: لم تجتز التحقق، استخدمها بحذر وصرّح بأي تقدير" if d["status"] == "failed" else "")
-                        + f"\n{d['output']}" for d in deps)
+                    ctx = "\n\n".join(f"### نتيجة {d['id']} ({d['title']})\n{d['output']}" for d in deps)
                     running[asyncio.create_task(self.run_task(t, ctx))] = tid
             if not running:
                 for t in pending.values():  # unreachable (should not happen after sanitize)

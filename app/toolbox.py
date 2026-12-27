@@ -65,9 +65,16 @@ def input_schema(name: str, spec) -> dict:
     return spec.schema
 
 
+def _owner_accepted(name: str) -> bool:
+    from . import tool_loader  # noqa: PLC0415
+    e = (tool_loader.load_manifest().get("tools") or {}).get(name) or {}
+    return e.get("accepted_by") not in (None, "", "discovery")
+
+
 def eligible(spec, eff) -> bool:
-    """Builtins and discovered tools (app/tool_loader.py) that run without a request: auto, read/compute only."""
-    return ((spec.source == "builtin" or spec.is_discovered) and eff.tier == "auto"
+    """Builtins, and discovered tools (app/tool_loader.py) the owner accepted, that run without a request: auto,
+    read/compute only (audit 2026-12-27 M-2: a tool discovery admitted by itself is not run from here)."""
+    return ((spec.source == "builtin" or (spec.is_discovered and _owner_accepted(spec.name))) and eff.tier == "auto"
             and eff.side_effect in ("read", "compute")
             and spec.name not in tool_registry.OWNER_ACTION_TOOLS and spec.name not in RUN_ONLY)
 
@@ -150,8 +157,12 @@ RETRIEVAL = frozenset({"web_search", "fetch_url", "research_sources", "agos_sear
 
 
 def _retrieves(name: str) -> bool:
-    """A tool that brings back content from the web (the H-3 guard applies to it)."""
-    return name in RETRIEVAL or bool(re.search(r"search|fetch|browse|crawl|news|wiki", name))
+    """A tool that brings back content from the web (the H-3 guard applies to it): the retrieval tools, every tool of
+    the web group (audit 2026-12-27 L-2: world_bank is in WEB but was exempt), every network tool, and every
+    imported or discovered tool (a namespaced name: what it returns is not known in advance)."""
+    from . import tools  # noqa: PLC0415
+    return (name in RETRIEVAL or name in WEB or name in tools.NET_TOOLS or ":" in name
+            or bool(re.search(r"search|fetch|browse|crawl|news|wiki|bank|data", name)))
 
 
 def _arg_text(args) -> str:

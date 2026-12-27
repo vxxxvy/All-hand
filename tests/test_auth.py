@@ -27,7 +27,8 @@ def env(tmp_path, monkeypatch):
     vault.put("TELEGRAM_BOT_TOKEN", "123456:" + "A" * 35, "t")
     vault.put("OWNER_TELEGRAM_ID", "555000111", "t")
     vault.put("TELEGRAM_BOT_USERNAME", "agos_a_bot", "t")
-    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._CACHE.update(at=0.0, sessions=None)
+    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._SENT.clear()
+    auth._CACHE.update(at=0.0, sessions=None)
     return TestClient(main.app, base_url="https://testserver"), sent
 
 
@@ -57,16 +58,24 @@ def test_wrong_id_gets_no_code(env):
     assert sent == []
 
 
+def _wrong(code):
+    return "0" * len(code) if code != "0" * len(code) else "1" * len(code)
+
+
 def test_sign_in_flow_and_shared_profile(env):
     c, sent = env
     old_key = "cli_" + "b" * 32
-    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["sent"] is True
+    rq = c.post("/api/auth/request", json={"telegram_id": "555000111"}).json()
+    assert rq["sent"] is True and rq["digits"] == 8 and len(rq["challenge"]) >= 32
+    ch = rq["challenge"]
     assert sent[-1]["chat_id"] == 555000111
     code = _code(sent)
-    assert len(code) == 6
-    bad = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": "000000" if code != "000000" else "111111"})
+    assert len(code) == 8
+    bad = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _wrong(code), "challenge": ch})
     assert bad.status_code == 400 and "بقي 4" in bad.json()["detail"]
-    r = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": code, "client_key": old_key,
+    # the right code without this browser's challenge is refused
+    assert c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": code}).status_code == 400
+    r = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": code, "challenge": ch, "client_key": old_key,
                                          "memory_space": "mem_" + "c" * 32})
     assert r.status_code == 200 and r.json()["client_key"] == old_key  # first sign-in adopts this browser's history
     assert "httponly" in r.headers["set-cookie"].lower() and "samesite=strict" in r.headers["set-cookie"].lower()
@@ -78,8 +87,9 @@ def test_sign_in_flow_and_shared_profile(env):
     # a second device gets the same keys
     c2 = TestClient(main.app, base_url="https://testserver")
     auth._CODE.clear()
-    c2.post("/api/auth/request", json={"telegram_id": "555000111"})
-    r2 = c2.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _code(sent), "client_key": "cli_" + "d" * 32})
+    ch2 = c2.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["challenge"]
+    r2 = c2.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _code(sent), "challenge": ch2,
+                                          "client_key": "cli_" + "d" * 32})
     assert r2.json()["client_key"] == old_key
     assert auth.aliases(auth._sha(old_key)) == [auth._sha("cli_" + "d" * 32)]
     assert c.post("/api/auth/logout").json()["ok"] is True
@@ -88,13 +98,12 @@ def test_sign_in_flow_and_shared_profile(env):
 
 def test_code_expires_after_five_wrong_tries(env):
     c, sent = env
-    c.post("/api/auth/request", json={"telegram_id": "555000111"})
+    ch = c.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["challenge"]
     code = _code(sent)
-    wrong = "123456" if code != "123456" else "654321"
     for _ in range(5):
-        r = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": wrong})
+        r = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _wrong(code), "challenge": ch})
     assert "انتهت المحاولات" in r.json()["detail"]
-    assert c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": code}).status_code == 400
+    assert c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": code, "challenge": ch}).status_code == 400
 
 
 def test_bot_not_started_tells_how(env, monkeypatch):
@@ -110,10 +119,75 @@ def test_resend_waits(env):
     assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429
 
 
-def test_disabled_without_owner_id(tmp_path, monkeypatch):
+def test_closed_without_owner_id(tmp_path, monkeypatch):
+    """Audit 2026-12-27 H-4: without sign-in configured the API is closed, not open to whoever reaches the port."""
     monkeypatch.setenv("AGOS_VAULT_PATH", str(tmp_path / "v.json"))
     monkeypatch.setenv("AGOS_BYOK_KEK", "k" * 40)
     monkeypatch.delenv("AGOS_OWNER_TELEGRAM_ID", raising=False)
+    monkeypatch.delenv("AGOS_OPEN_MODE", raising=False)
     c = TestClient(main.app)
-    assert c.get("/api/auth/state").json()["enabled"] is False
+    st = c.get("/api/auth/state").json()
+    assert st["enabled"] is False and st["signed_in"] is False and st["unconfigured"] is True
+    for path in ("/api/runs", "/api/search/history", "/api/tools"):
+        r = c.get(path, headers={"X-Client-Key": "cli_" + "a" * 32})
+        assert r.status_code == 503 and r.json()["auth"] == "unconfigured", path
+    assert c.post("/api/search", json={"query": "x"}).status_code == 503
+    assert c.get("/health").status_code == 200
+
+
+def test_open_mode_is_a_dev_opt_in_refused_in_production(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGOS_VAULT_PATH", str(tmp_path / "v.json"))
+    monkeypatch.setenv("AGOS_BYOK_KEK", "k" * 40)
+    monkeypatch.delenv("AGOS_OWNER_TELEGRAM_ID", raising=False)
+    monkeypatch.setenv("AGOS_OPEN_MODE", "1")
+    c = TestClient(main.app)
     assert c.get("/api/runs", headers={"X-Client-Key": "cli_" + "a" * 32}).status_code == 200
+    monkeypatch.setenv("AGOS_ENV", "production")
+    assert auth.open_mode() is False
+
+
+def test_a_request_never_replaces_or_burns_the_owners_code(env):
+    """Audit 2026-12-27 M-4: anyone knowing the (public) Telegram ID could replace the owner's code every 45 s and
+    burn it with five wrong tries."""
+    c, sent = env
+    owner = c.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["challenge"]
+    code = _code(sent)
+    attacker = TestClient(main.app, base_url="https://testserver")
+    for k in list(auth._CODE):  # past the resend gap
+        auth._CODE[k]["at"] -= 60
+    ach = attacker.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["challenge"]
+    for _ in range(5):  # the attacker burns its own challenge, not the owner's
+        attacker.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _wrong(code), "challenge": ach})
+    r = c.post("/api/auth/verify", json={"telegram_id": "555000111", "code": code, "challenge": owner})
+    assert r.status_code == 200
+
+
+def test_live_codes_and_daily_sends_are_bounded(env, monkeypatch):
+    c, sent = env
+    monkeypatch.setattr(auth, "RESEND_GAP", 0)
+    monkeypatch.setattr(auth, "IP_MAX", 100)
+    for _ in range(auth.MAX_LIVE):
+        assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 200
+    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429
+    auth._CODE.clear()
+    auth._SENT[:] = [__import__("time").time()] * auth.DAY_MAX
+    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429
+
+
+def test_address_tables_are_bounded(monkeypatch):
+    monkeypatch.setattr(auth, "TABLE_MAX", 50)
+    t: dict = {}
+    for i in range(500):
+        auth._window(t, f"10.0.{i // 250}.{i % 250}", 1000.0 + i).append(1000.0 + i)
+    assert len(t) <= 50
+
+
+def test_secure_cookie_ignores_a_client_forwarded_proto(monkeypatch):
+    class R:  # a plain-http request from a non-proxy peer claiming https
+        url = type("U", (), {"scheme": "http"})()
+        headers = {"x-forwarded-proto": "https"}
+        client = type("C", (), {"host": "203.0.113.9"})()
+    monkeypatch.delenv("AGOS_ENV", raising=False)
+    assert auth._secure(R()) is False
+    R.client = type("C", (), {"host": "127.0.0.1"})()  # the cloudflared tunnel
+    assert auth._secure(R()) is True

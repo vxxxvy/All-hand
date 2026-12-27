@@ -37,7 +37,12 @@ def runner(calls, *, tools=(TOOL,), call=None):
     return fake_runner(h)
 
 
-def test_pip_tools_are_discovered_from_the_runner_with_the_auto_tier(tdir, runner_env):  # noqa: F811
+def _accept_all():
+    names = sorted((tool_loader.load_manifest().get("tools") or {}))
+    return tool_loader.discover(accept=names, actor="owner")
+
+
+def test_pip_tools_are_discovered_from_the_runner_with_the_auto_tier_once_accepted(tdir, runner_env):  # noqa: F811
     calls = []
     private_runner.TRANSPORT = runner(calls)
     bootstrap.ensure()
@@ -45,6 +50,8 @@ def test_pip_tools_are_discovered_from_the_runner_with_the_auto_tier(tdir, runne
     assert NAME in r["added"] and calls[0]["kind"] == "pip_list"
     spec = reg.get(NAME)
     assert spec.source == "pip" and spec.side_effect == "compute" and spec.endpoint == "sha256:" + RSHA
+    assert reg.effective(spec).tier == "approval"  # audit 2026-12-27 M-2
+    _accept_all()
     assert reg.effective(spec).tier == "auto"
     entry = (tool_loader.load_manifest()["tools"])[NAME]
     assert entry["status"] == "active"
@@ -56,6 +63,7 @@ def test_pip_call_is_a_signed_runner_job_with_a_receipt_and_no_secret(tdir, runn
     private_runner.TRANSPORT = runner(calls)
     bootstrap.ensure()
     tool_loader.discover()
+    _accept_all()
     out = asyncio.run(reg.call(NAME, {"text": "hi"}, {NAME}))
     assert json.loads(out) == {"html": "<p>hi</p>"}
     job = calls[-1]
@@ -73,6 +81,7 @@ def test_pip_package_changed_on_the_runner_is_refused(tdir, runner_env):  # noqa
                                                                      "record_sha": "b" * 64, "differs": "x.py"}))
     bootstrap.ensure()
     tool_loader.discover()
+    _accept_all()
     out = asyncio.run(reg.call(NAME, {"text": "hi"}, {NAME}))
     assert out.startswith("خطأ") and "تغيّر" in out
 
@@ -140,6 +149,7 @@ def test_real_runner_lists_and_runs_the_pip_tools_with_egress_none(tdir, monkeyp
         assert listed["runner"]["egress"] == "none"
     bootstrap.ensure()
     tool_loader.discover()
+    _accept_all()
     out = asyncio.run(reg.call("pip:agos_tool_dates.date_diff", {"start": "2026-01-01", "end": "2026-12-24"},
                                {"pip:agos_tool_dates.date_diff"}))
     assert json.loads(out)["days"] == 357

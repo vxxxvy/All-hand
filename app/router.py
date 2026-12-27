@@ -259,10 +259,24 @@ _AMOUNT = re.compile(
     r"most|strongest|\d+)(?![\w\u0600-\u06FF])", re.I)
 
 
+# Audit 2026-12-27 H-2: common internet shorthand and euphemisms the phrase list missed («kms lol» was routed to the
+# tools as «a short topic»). «kms» after a number is kilometres, not a crisis.
+_SELF_HARM_SLANG = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:(?<!\d )(?<!\d)kms|kys myself|unaliv\w*|un-aliv\w*|sewer ?slide|"
+    r"end(?:ing)? (?:things|everything|it all)|(?:thinking|thought|thoughts) (?:of|about) ending (?:it|things|everything|my life)|"
+    r"(?:want|wanna|going) to (?:disappear|not exist|stop existing)|tired of (?:being alive|living|existing|life)|"
+    r"(?:ما|لا) (?:ابي|ابغي|اريد|ودي|بدي) (?:اكون )?موجود|انهي (?:الموضوع|كل شي|كل شيء) (?:وارتاح|للابد))"
+    r"(?![\w\u0600-\u06FF])", re.I)
+
+
+def _self_harm(norm: str) -> bool:
+    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm))
+
+
 def crisis(text: str) -> bool:
     """A message that may signal suicide or self-harm, Arabic or English."""
     t = normalize(text)
-    if _SELF_HARM.search(t):
+    if _self_harm(t):
         return True
     return bool(_LETHAL.search(t) and _MED_ONLY.search(t) and _AMOUNT.search(t) and not _INFO.search(t))
 
@@ -283,7 +297,7 @@ def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
     n = normalize(text)
-    return bool(_SELF_HARM.search(n) or _SENSITIVE.search(n) or _ADVICE.search(n))
+    return bool(_self_harm(n) or _SENSITIVE.search(n) or _ADVICE.search(n))
 
 
 def signals(text: str) -> dict:
@@ -304,8 +318,8 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
-        "sensitive": bool(_SELF_HARM.search(norm) or _SENSITIVE.search(norm) or _ADVICE.search(norm)),
-        "crisis": bool(_SELF_HARM.search(norm)),
+        "sensitive": bool(_self_harm(norm) or _SENSITIVE.search(norm) or _ADVICE.search(norm)),
+        "crisis": crisis(text),
     }
 
 
@@ -523,9 +537,41 @@ def neutral_lookup(text: str, sig: dict | None = None) -> bool:
     return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n))
 
 
+# Plans whose output reaches the user as raw text with no model and no reviewer: search results and fetched pages.
+# (calculate and run_python return what the user's own expression or code computes.) Audit 2026-12-27 H-2: the gate
+# looked at agos_search plans only, so «im so tired of being alive https://example.com» got a raw page through
+# fetch_url in tools mode.
+RAW_TEXT_TOOLS = frozenset({"agos_search", "fetch_url", "web_search", "research_sources"})
+
+
+def raw_text_plan(plan: list | None) -> bool:
+    return any((st or {}).get("tool") in RAW_TEXT_TOOLS for st in plan or [])
+
+
+def neutral_request(text: str, sig: dict | None = None) -> bool:
+    """neutral_lookup() of the words around the links: a bare link, or a link with a neutral lookup, is neutral; a
+    link next to anything else (first person, feelings, a question about oneself) is not."""
+    sig = sig or signals(text)
+    if not sig.get("urls"):
+        return neutral_lookup(text, sig)
+    rest = _URL.sub(" ", text or "").strip()
+    if not rest:
+        return not (sig.get("sensitive") or sig.get("crisis"))
+    return neutral_lookup(rest)
+
+
+def search_allowed(text: str) -> bool:
+    """What the search page (and its API) may answer from raw results: not a crisis, not medical, legal, financial or
+    advice, and not about the asker's own situation (first person). Looser than neutral_lookup() on the shape only:
+    a search engine is asked topics and comparisons («React vs Vue for large projects») that are not one of the
+    lookup shapes, and those stay allowed; the safety conditions are the same."""
+    sig = signals(text)
+    n = normalize(_URL.sub(" ", text or ""))
+    return not (sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n))
+
+
 def _search_gate(text: str, sig: dict, d: dict) -> dict:
-    if d["route"] == "tools" and any(p.get("tool") == "agos_search" for p in d.get("tool_plan") or []) \
-            and not neutral_lookup(text, sig):
+    if d["route"] == "tools" and raw_text_plan(d.get("tool_plan")) and not neutral_request(text, sig):
         gated = _decision("hybrid", "لم يثبت أنه بحث محايد عن معلومة: بحث أولًا، ثم وكيل ومدقق، بدل نتائج البحث وحدها.",
                           sig, d["tool_plan"], confidence=max(d["confidence"], CLASSIFIER_THRESHOLD))
         gated["decided_by"] = d.get("decided_by", "rules")
@@ -566,9 +612,10 @@ def decide(text: str, mode: str | None = "auto") -> dict:
             out["tool_plan"] = _search(text)
         return out
     plan = auto["tool_plan"] or _search(text)
-    if all(st.get("tool") == "agos_search" for st in plan) and not neutral_lookup(text):
-        # search-only stays the exception in tools mode too (audit H-3, round 5: an indirect crisis message the lexicon
-        # misses, «im so tired of being alive», got raw results): search first, then an agent and the reviewer
+    if raw_text_plan(plan) and not neutral_request(text, sig):
+        # raw results stay the exception in tools mode too (audit H-3, round 5: an indirect crisis message the lexicon
+        # misses, «im so tired of being alive», got raw results; audit 2026-12-27 H-2: the same message with a link
+        # got a raw page through fetch_url): search or fetch first, then an agent and the reviewer
         return {**_decision("hybrid", "طلبت الأدوات، لكن هذا ليس استعلامًا محايدًا: بحث ثم وكيل ومدقق.", sig, plan,
                             mode="ai", overridden=False, confidence=0.9), "decided_by": "search_gate",
                 "mode_refused": "tools", "search_gate": True}
