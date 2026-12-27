@@ -131,7 +131,7 @@ def _login(page, server):
     page.get_by_test_id("btn-request").click()
     expect(page.get_by_test_id("login-code")).to_be_visible()
     code = _code(server["sent"])
-    assert len(code) == 6
+    assert len(code) == 8  # audit 2026-12-27 M-4: 8-digit codes
     page.get_by_test_id("login-code").locator("input").first.fill(code)
     expect(page.get_by_test_id("input-goal")).to_be_visible()
 
@@ -146,7 +146,7 @@ def test_login_wrong_code_then_right_code_and_refresh_keeps_session(page, server
     page.get_by_test_id("btn-request").click()
     expect(page.get_by_test_id("login-code")).to_be_visible()
     good = _code(server["sent"])
-    page.get_by_test_id("login-code").locator("input").first.fill("000000" if good != "000000" else "111111")
+    page.get_by_test_id("login-code").locator("input").first.fill("00000000" if good != "00000000" else "11111111")
     expect(page.get_by_test_id("login-error")).to_be_visible()
     page.get_by_test_id("login-code").locator("input").first.fill(good)
     expect(page.get_by_test_id("input-goal")).to_be_visible()
@@ -336,6 +336,9 @@ def test_discovered_tool_in_owner_page_and_tools_world_and_classifier_badge(page
     page.get_by_test_id("discover-btn").click()
     expect(page.get_by_test_id("discovered-list")).to_contain_text("local:word_count")
     expect(page.get_by_test_id("runner-status")).to_be_visible()
+    # audit 2026-12-27 M-2: what discovery found by itself waits for the owner before it runs from the Tools world
+    page.get_by_test_id("accept-local:word_count").click()
+    expect(page.get_by_test_id("accept-local:word_count")).to_have_count(0)
     page.goto(server["url"] + "/#/tools")
     page.get_by_test_id("cat-discovered").click()
     expect(page.get_by_test_id("tool-source-local:word_count")).to_be_visible()

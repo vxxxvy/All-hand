@@ -532,6 +532,7 @@ function Discovered() {
               <p className="text-[11px] text-muted-foreground line-clamp-1" dir="auto">{t.description}</p>
             </div>
             {t.status === "changed" && <Button size="sm" variant="outline" disabled={!!busy} onClick={() => run(t.name, () => api("/api/tools/discover", { method: "POST", json: { accept: [t.name] } }), "قُبلت النسخة الجديدة")}><Check /> اقبل</Button>}
+            {t.status === "active" && t.accepted_by === "discovery" && <Button size="sm" variant="outline" disabled={!!busy} data-testid={`accept-${t.name}`} title="وجدها الاكتشاف وحده: كل تشغيل ينتظر موافقتك حتى تقبلها" onClick={() => run(t.name, () => api("/api/tools/discover", { method: "POST", json: { accept: [t.name] } }), "قُبلت الأداة")}><Check /> اقبل الأداة</Button>}
           </li>))}</ul>
       )}
       {d && !d.git_import && <p className="mt-3 text-xs text-muted-foreground" dir="rtl" data-testid="git-import-hint">{d.git_import_hint}</p>}
