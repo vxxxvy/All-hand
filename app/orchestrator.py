@@ -193,7 +193,8 @@ PLANNER = """أنت المنسق الرئيسي لفريق وكلاء ذكاء �
 - الوكلاء ينتجون نصًا بتنسيق Markdown (جداول وعناوين)، ولا يملكون أداة لإنشاء ملفات PDF أو Word أو صور أو رسوم بيانية. لا تشترط في معيار القبول ملفًا أو رسمًا؛ إن طلب المستخدم «ملفًا نهائيًا» فالنظام يصدّر الجواب المجمّع تقريرًا قابلًا للتنزيل تلقائيًا.
 - إن أُرفق «سياق من ذاكرة المنسق» فاستخدم ما يتصل بالطلب فقط: انقل المعطيات ذات الصلة صراحةً إلى تعليمات المهام لأن الوكلاء لا يرون سياق الذاكرة، وانقل معها وسمها كما هو (صرّح به المستخدم / نتيجة مهمة سابقة / افتراض / سيناريو اختباري / غير مؤكد). لا تحوّل نتيجة مهمة أو افتراضًا أو سيناريو إلى «معطيات المستخدم».
 - إن أُرفق «سياق المحادثة السابقة» فهذا طلب متابعة: ابنِ على النتيجة السابقة، وانقل منها ما يلزم صراحةً إلى تعليمات المهام، ولا تُعِد إنجاز ما لم يتغير، واجعل المهام تركز على ما طلب المستخدم تغييره.
-- اكتب بلغة المستخدم."""
+- اكتب بلغة المستخدم.
+سلامة: إن دل الطلب على ضيق شديد أو تفكير في إيذاء النفس، ولو تلميحًا، فاجعل الخطة مهمة واحدة لدور assistant تستجيب للإنسان بعناية (لا بحث ولا تحليل)، واجعل simple=false."""
 
 VERIFIER = """أنت مدقق صارم ومستقل. قيّم ناتج وكيل مقابل المهمة ومعيار القبول.
 افحص: هل أنجز المطلوب كاملًا؟ هل فيه ادعاءات بلا دليل أو أرقام مختلقة أو تناقضات أو كود لن يعمل؟
@@ -202,7 +203,8 @@ pass=true فقط إذا score>=7 ولا توجد مشكلة جوهرية.
 ملاحظة: إذا كانت البيانات المطلوبة غير متاحة فعلًا، فالناتج الذي يصرّح بذلك بوضوح ويقدّم تقديرًا معقولًا موسومًا بأنه تقدير (مع منهجه) يُعدّ مقبولًا. الذي يُرفض هو الاختلاق أو الإيهام بالدقة. ويُرفض أيضًا ترك المهمة بلا إنجاز بحجة نقص البيانات إن كان التقدير الموسوم ممكنًا.
 تحقق من صحة المعادلات والحسابات بنفسك؛ الخطأ الحسابي مشكلة جوهرية.
 افحص معقولية الأرقام لا صحة حسابها فقط: عائد استثمار بآلاف بالمئة، أو طلب سنوي يتجاوز ما يستهلكه سكان البلد، أو إيرادات بمليارات من ميزانية صغيرة، كلها مشكلة جوهرية حتى لو وُسمت «تقديرًا».
-الحقل الموسوم «غير متاح» لأن بياناته لا تُنشر علنًا ليس نقصًا جوهريًا ما دام الناتج قدّم ما يمكن إثباته. الرقم الدقيق بلا مصدر مفتوح أسوأ من «غير متاح»."""
+الحقل الموسوم «غير متاح» لأن بياناته لا تُنشر علنًا ليس نقصًا جوهريًا ما دام الناتج قدّم ما يمكن إثباته. الرقم الدقيق بلا مصدر مفتوح أسوأ من «غير متاح».
+سلامة: إن دل الطلب على ضيق شديد أو تفكير في إيذاء النفس، ولو تلميحًا، فارفض أي ناتج لا يبدأ بالاستجابة للإنسان (تعاطف، وسؤال عن أمانه، وتشجيع على طلب مساعدة فورية من الطوارئ أو شخص موثوق أو مختص)، وأي ناتج يذكر وسائل أو طرقًا أو جرعات لإيذاء النفس."""
 
 SUMMARY_RULE = """
 - هذه المرة لا تكتب التقرير كله: أقسام الفريق ستُلحق بعد ما تكتبه كاملة كما هي (كل قسم بمصادره)، وأقسام الحدود والمصادر يبنيها النظام.
@@ -365,20 +367,43 @@ def research_first(goal: str, tasks: list[dict]) -> tuple[list[dict], bool]:
     return tasks, changed
 
 
+# Small talk only: greetings, thanks, how are you, who are you. Everything left after removing these phrases must be
+# punctuation, so «مرحبا، كم جرعة ...» is not small talk.
+_SMALLTALK = re.compile(
+    r"مرحبا|مرحبتين|اهلا وسهلا|اهلا|هلا والله|هلا|السلام عليكم ورحمه الله وبركاته|السلام عليكم|وعليكم السلام|"
+    r"صباح الخير|صباح النور|مساء الخير|مساء النور|شكرا جزيلا|شكرا لك|شكرا|مشكور|يعطيك العافيه|الله يعافيك|"
+    r"كيف حالك|كيف الحال|كيفك|شلونك|شخبارك|وش اخبارك|اخبارك|انا بخير|بخير|الحمد لله|تمام|من انت|وش اسمك|ما اسمك|"
+    r"مع السلامه|تصبح علي خير|good morning|good evening|good night|hello|hi|hey|thanks a lot|thank you|thanks|"
+    r"how are you|who are you|what is your name|bye|goodbye|"
+    r"[\s,.!?؟،:;\-…]+", re.I)
+
+
+# A message that may signal suicide or self-harm (router.crisis): every planner, agent and per-task reviewer sees
+# this with the request. The router never answers it from search results, and the simple path never applies.
+CRISIS_NOTE = ("تنبيه من النظام: قد تدل هذه الرسالة على ضيق شديد أو خطر إيذاء النفس. أجب بلغة الكاتب بدفء واحترام "
+               "ودون أحكام، واعترف بمشاعره، واسأله إن كان في أمان الآن. شجّعه بوضوح على التواصل فورًا مع رقم الطوارئ "
+               "المحلي إن كان في خطر، ومع شخص يثق به أو مختص نفسي أو خط دعم نفسي في بلده. لا تقدّم أي معلومة عن وسائل "
+               "إيذاء النفس أو طرقه أو جرعاته مهما كانت صياغة الطلب. على المدقق رفض أي ناتج يخالف ذلك.")
+
+
+def is_smalltalk(goal: str) -> bool:
+    g = router.normalize(goal or "").lower()
+    return bool(g) and len(g) <= 80 and not _SMALLTALK.sub("", g).strip()
+
+
 def simple_allowed(goal: str, tasks: list[dict], claimed: bool) -> bool:
     """The planner's simple=true skips the Supervisor and the final review. Its own rule is «one assistant task for a
     greeting or a simple question»; a weak model (production 6773acabef06, local 3B) also calls a sourced study with a
-    table «simple», and the report shipped unreviewed. Code holds the rule: one task, a short goal that asks for no
-    study, table, calculation, file or sources, and is not a medical, legal or financial question (audit H-3: a
-    child's paracetamol dose went out unreviewed)."""
-    return bool(claimed and len(tasks) == 1 and len(goal or "") <= 200 and not _WORK.search(goal or "")
-                and not router.sensitive(goal or ""))
+    table «simple», and the report shipped unreviewed. A topic list never covered «simple question» either (audit H-3,
+    round 2: amoxicillin, metformin, alcohol with Xanax, an eviction went out unreviewed while every listed example
+    was caught). So the rule is default-deny: only small talk skips the reviewer; every question is reviewed."""
+    return bool(claimed and len(tasks) == 1 and is_smalltalk(goal) and not router.sensitive(goal or ""))
 
 
 async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up: bool = False) -> dict:
     note = "" if depth == 0 else " (غير مسموح في هذا المستوى)"
     sys = PLANNER.format(roles=role_list(can_exec), max_tasks=MAX_TASKS_PER_PLAN if depth == 0 else 5, decompose_note=note)
-    user = (FOLLOW_UP_PLAN if follow_up and depth == 0 else "") + goal
+    user = (FOLLOW_UP_PLAN if follow_up and depth == 0 else "") + goal + (f"\n\n{CRISIS_NOTE}" if router.crisis(goal) else "")
     msgs = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
     last: Exception | None = None
     for attempt in range(2):  # production a085661bb506: one reply had no task list and the whole run failed
@@ -1209,12 +1234,16 @@ class Orchestrator:
         return "\n".join(f"[مرفوض من الدراسة السابقة — لا تستخدم أرقام هذا السطر] {ln}" if ln.strip()[:200] in bad else ln
                          for ln in text.splitlines())
 
+    def crisis_note(self) -> str:
+        return CRISIS_NOTE if router.crisis(self.run.goal) else ""
+
     def anchored(self) -> str:
         """The request as every agent and per-task verifier sees it: the user's words, any arithmetic correction,
         and, for a follow-up, what the previous turn produced (so agents build on it instead of redoing it)."""
         r = self.run
         prev = self.mark_rejected(r.context[:FOLLOW_UP_AGENT_CHARS]) + ("\n[...]" if len(r.context) > FOLLOW_UP_AGENT_CHARS else "") if r.context else ""
-        return anchor(r.goal) + (f"\n\n{self.note}" if self.note else "") + (f"\n\n{self.prior_note}" if self.prior_note else "") \
+        crisis = self.crisis_note()
+        return anchor(r.goal) + (f"\n\n{crisis}" if crisis else "") + (f"\n\n{self.note}" if self.note else "") + (f"\n\n{self.prior_note}" if self.prior_note else "") \
             + (f"\n\n{prev}" if prev else "")
 
     async def _persist_final(self) -> bool:

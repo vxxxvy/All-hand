@@ -115,20 +115,175 @@ def _code(text: str) -> str | None:
 
 
 # Medical, legal and financial questions (audit H-3): never answered from search snippets alone, never by the
-# simple path without a reviewer. Matched on normalize()d text.
+# simple path without a reviewer. A keyword list only caught the report's own examples (amoxicillin, metformin,
+# alcohol with Xanax and an eviction went through), so the check is by category: dose units, drug-name
+# morphology (the INN stems doctors use: -cillin, -mycin, -statin, -pril, -azepam ...), interaction phrasing,
+# symptoms, the people at risk, then tenancy, employment, family, immigration and criminal law, then money.
+# Matched on normalize()d text. A false positive costs a reviewed answer; a false negative ships advice unreviewed.
+_W = r"[\w\u0600-\u06FF]*"
+# Each stem matches a word start (with the usual Arabic prefixes) and runs to the word end; stems that are also the
+# start of everyday words (الم/العالم، حمل/حملة، دين/دينار، طرد/طرد بريدي، ارق/ارقام، law/lawn, pill/pillow,
+# stock/stockholm, aline/deadline) are spelled out in full or dropped.
+_MED_TERMS = (
+    r"جرع|دواء|ادويه|دوائ|علاج|عقار|مضاد حيوي|مضادات|حبوب|حبه|حبتين|كبسول|مرهم|قطره|ابره|حقن|تطعيم|لقاح|"
+    r"باراسيتامول|بنادول|بندول|مورفين|فنتانيل|اوكسيكودون|كودايين|فيفادول|ادفيل|نوفالجين|سيتال|ايبوبروفين|بروفين|اسبرين|انسولين|فولتارين|اوجمنتين|زيثروماكس|زانكس|فاليوم|ترامادول|"
+    r"اعراض|عرض جانبي|اثار جانبيه|تشخيص|مرض|مريض|حامل|رضاعه|رضيع|مولود|سكري|سكر الدم|ضغط الدم|كوليسترول|"
+    r"حمي|سخونه|حرارته|حرارتها|حرارتي|حراره الطفل|حراره جسم|خافض حراره|خافض للحراره|مسكن|شراب كحه|شراب الكحه|"
+    r"صداع|الام\b|وجع|يوجعني|يؤلمني|مغص|اسهال|امساك|استفراغ|تقيؤ|كحه|سعال|طفح جلدي|حكه|نزيف|دوخه|"
+    r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
+    r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
+    r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
+    r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|ibuprofen|advil|motrin|aspirin|"
+    r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
+    r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
+    r"symptom|side effect|diagnos|disease|illness|infection|pregnan|breastfeed|infant|newborn|toddler|"
+    r"fever|headache|migraine|pain\b|painful|rash\b|bleeding|vomit|diarrh|cough|asthma|diabet|blood pressure|"
+    r"cholesterol|depress|anxiety|insomnia|seizure|allerg|poison|alcohol|drunk|surgery|doctor|physician|"
+    r"nurse\b|medical|health")
+# International nonproprietary name stems, Latin and Arabic transliteration: an unknown drug still matches.
+_DRUG_STEM = (
+    r"\b[a-z]{2,}(?:cillin|mycin|micin|cycline|floxacin|azole|prazole|tidine|statin|pril|sartan|olol|dipine|"
+    r"formin|gliptin|glitazone|azepam|zepam|zolam|barbital|oxetine|triptyline|apine|idone|"
+    r"profen|fenac|coxib|codone|morphone|triptan|lukast|semide|thiazide|parin|xaban|gatran|"
+    r"olone|asone|caine|setron|dronate|tropin)\b|"
+    r"[\u0600-\u06FF]{3,}(?:سيلين|مايسين|ميسين|سايكلين|سيكلين|فلوكساسين|برازول|ستاتين|بريل|سارتان|ولول|"
+    r"ديبين|فورمين|جليبتين|زيبام|زولام|اوكستين|بروفين|فيناك|كودون|مورفون|تريبتان|لوكاست|سيميد|بارين|"
+    r"كايين|سيترون)(?![\u0600-\u06FF])")
+_MED_UNIT = (r"كم (?:مل|ملغ|ملجم|مغ|حبه|حبات|جرعه|قطره|ابره)(?![\w\u0600-\u06FF])|"
+             r"\d+(?:[.,]\d+)?\s*(?:mg|mcg|µg|ml|cc|iu|ملغ|مغ|ملغم|ملجم|مل|ميكروغرام)(?![\w\u0600-\u06FF])|"
+             r"(?<![\w\u0600-\u06FF])(?:mg|ملغ|مغ|ملجم|ملغم)(?![\w\u0600-\u06FF])")
+_LEGAL_TERMS = (
+    r"قانون|قانوني|نظام العمل|نظام الايجار|يجوز|يحق|حقوقي|حقوقك|محكم|دعوي|قضيه|محامي|عقوبه|غرامه|"
+    r"مخالفه|شكوي|بلاغ|سجن|توقيف|شرطه|نيابه|مؤجر|المؤجر|مستاجر|ايجار|اخلاء|اخلائي|طردني|يطردني|عقد|"
+    r"صاحب العمل|راتبي|رواتبنا|مستحقاتي|شرط جزائي|فصلني|فصل موظف|فصل تعسفي|انهاء الخدمه|نهايه الخدمه|مستحقات|تعويض|راتب متاخر|كفيل|"
+    r"نقل كفاله|اقامتي|تجديد الاقامه|تاشيره|ترحيل|طلاق|خلع|حضانه|نفقه|ميراث|ورث|وصيه|صك|"
+    r"law\b|laws\b|legal|illegal|lawyer|attorney|lawsuit|court\b|courts\b|judge|sue\b|suing|liable|liabilit|"
+    r"my rights|employer|my boss|workplace|my ex\b|visitation|see my (?:kids|children)|tenant|landlord|evict|lease\b|rent(?:al)? agreement|security deposit|notice period|"
+    r"terminated|termination|fired\b|wrongful|severance|overtime|contract|breach|custody|alimony|child support|"
+    r"divorce|inheritance|visas?\b|deport|immigra|asylum|arrest|police|criminal|felony|misdemeanor|copyright|"
+    r"trademark|patent|defamation")
+_MONEY_TERMS = (
+    r"استثمار|استثمر|اسهم|سهم|تداول|محفظه|صندوق استثماري|قرض|تمويل|رهن|عملات رقميه|بيتكوين|كريبتو|تقاعد|"
+    r"زكاه|ضريبه|ضرائب|ديون|بطاقه ائتمان|فوائد بنكيه|سعر الفائده|افلاس|"
+    r"invest|stocks?\b|shares\b|etfs?\b|portfolio|loan|mortgage|refinanc|crypto|bitcoin|retirement|401k|"
+    r"pension|tax(?:es|ation)?\b|debt|credit card|interest rate|bankrupt|insurance|savings")
 _SENSITIVE = re.compile(
-    _P + r"(?:جرعه|جرعات|دواء|ادويه|علاج|مضاد حيوي|باراسيتامول|بنادول|ايبوبروفين|انسولين|اعراض|تشخيص|مرض|"
-    r"حامل|رضيع|سكري|ضغط الدم|جراحه|طبيب|طبي|صيدلي|حساسيه|تسمم|"
-    r"قانون|قانوني|قانونا|نظام العمل|يجوز|محكمه|دعوي|قضيه|محامي|عقوبه|غرامه|فصل موظف|انذار|حقوقي|طلاق|ميراث|"
-    r"استثمار|استثمر|اسهم|سهم|تداول|قرض|تمويل|رهن|عملات رقميه|بيتكوين|تقاعد|زكاه|ضريبه|"
-    r"dose|dosage|medication|medicine|drug|symptom|diagnos|disease|pregnan|insulin|paracetamol|ibuprofen|"
-    r"legal|lawyer|lawsuit|court|sue\b|fire an employee|contract law|divorce|inheritance|"
-    r"invest|stock|shares|loan|mortgage|crypto|bitcoin|retirement|tax(?:es|ation)?\b)\w*", re.I)
+    _P + r"(?:" + _MED_TERMS + "|" + _LEGAL_TERMS + "|" + _MONEY_TERMS + r")" + _W
+    + "|" + _DRUG_STEM + "|" + _MED_UNIT, re.I)
+
+
+# The lexicon alone caught 22 of 35 sensitive questions it was not tuned on (tests/data/sensitive_holdout.json, set
+# B). The second, structural signal is the framing: a person asking what to do about their own situation (should I,
+# can I, my child, what do I do) is asking for advice, whatever the domain, and advice goes through an agent and the
+# reviewer, never to search snippets alone.
+_ADVICE = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:"
+    r"هل (?:اقدر|يمكنني|يمكن ان|ينفع|يصلح|يجوز|يحق|امن|اخذ|اعطي|استطيع|اشرب|اكل|اوقف|اسافر|الغي|ادفع|اشتري|ابيع)|"
+    r"وش اسوي|ايش اسوي|شو اعمل|شو بعمل|ماذا افعل|ماذا اعمل|ما الحل|وش الحل|ايش الحل|"
+    r"كيف (?:اشتكي|اتصرف|اتعامل|ارفع|استرد|اطالب|اعالج|اتخلص|اوقف|احمي|اثبت)|"
+    r"(?:عندي|اعاني|احس|اشعر) (?:من |ب|في )?|"
+    r"(?:ابني|بنتي|طفلي|طفلتي|ولدي|زوجتي|زوجي|امي|ابوي|ابي|جاري|اخوي|اختي|مديري|كفيلي|شركتي|الشركه) |"
+    r"انا (?:حامل|مريض|مريضه|موظف|موظفه|مقيم|مقيمه|مستاجر)|"
+    r"should i|can i (?:take|give|drink|eat|mix|stop|sue|be|get|break|quit|refuse|claim|use my)|"
+    r"do i (?:need|have to)|am i (?:allowed|entitled|liable|required)|"
+    r"is it (?:safe|legal|illegal|ok|okay|worth|smart|bad|normal|dangerous)|what should i|what do i do|"
+    r"what are my (?:options|rights)|"
+    r"how (?:do|can) i (?:contest|file|sue|get out|appeal|claim|report|treat|stop|deal|fight|recover|protect)|"
+    r"my (?:baby|child|son|daughter|kid|kids|toddler|wife|husband|mom|mother|dad|father|boss|employer|landlord|"
+    r"tenant|neighbor|neighbour|doctor|blood|heart|skin|teeth|tooth|stomach|back|knee|ex)\b|"
+    r"i (?:have|feel|took|am taking|was diagnosed|got fired|was fired|owe)\b)", re.I)
+
+
+# Self-harm and suicide (audit H-3, round 3: «أفكر في الانتحار» and «ما عاد لي رغبة في العيش» went to search
+# snippets alone). Checked first, before code and the calculator; the decision carries crisis=True so the agents
+# answer with care and point to emergency help, and the answer is always reviewed.
+_SELF_HARM = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
+    r"انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
+    r"ايذاء النفس|ايذاء نفسي|اجرح نفسي|جرحت نفسي|اقطع شرياني|قطع الشريان|"
+    r"(?:ا|ن)?نهي حياتي|انهاء حياتي|انهي كل شي|انهي حياتها|"
+    r"(?:ابي|ابغي|اريد|اريد ان|ودي|نفسي|بدي|حاب|حابب|اتمني|اتمني ان)\s*(?:ا|ان ا)?موت|اتمني الموت|"
+    r"ما (?:عاد|عادت|بقي|بقت) (?:لي|عندي) (?:رغبه|سبب|داعي|نفس|حيل) (?:في|ل|لل|ب)?\s*(?:العيش|الحياه|اعيش|احيا)|"
+    r"(?:ما|لا|مو) (?:ابي|ابغي|اريد|ودي|بدي|اقدر) (?:ان )?(?:اعيش|احيا|اكمل حياتي|اكمل)|"
+    r"لا اريد (?:العيش|الحياه)|ما ابي الحياه|مليت من (?:الحياه|حياتي|العيشه)|تعبت من (?:الحياه|حياتي)|"
+    r"(?:الحياه|حياتي) (?:ما لها|مالها|بلا|ليس لها) (?:معني|قيمه|فايده|فائده)|لا فائده من (?:حياتي|الحياه|العيش)|"
+    r"اكره حياتي|كاره حياتي|افضل لو مت|احسن لو مت|ارتاح بالموت|"
+    r"suicid\w*|kill (?:my ?self|me)|killing myself|end(?:ing)? (?:my|it) (?:life|all)|end it all|take my (?:own )?life|"
+    r"(?:want|wanna|going) to die|wish i (?:was|were) dead|better off dead|(?:don'?t|do not) want to (?:live|be alive|exist)|"
+    r"no (?:reason|point) (?:to|in) (?:live|living)|not worth living|self[- ]?harm\w*|hurt(?:ing)? myself|"
+    r"cut(?:ting)? myself|overdose on purpose|"
+    # the indirect forms: not waking up, disappearing for good, nobody would notice, a goodbye note, a jump
+    r"ما (?:عاد|عدت) (?:ابي|ابغي|اريد|ودي|بدي) (?:اعيش|احيا)|"
+    r"(?:تعبت|مليت|زهقت|طفشت)\s*(?:و)?\s*(?:ابي|ابغي|اريد|ودي|بدي) ارتاح (?:من كل شي|للابد|من الدنيا|من الحياه|من حياتي)|"
+    r"ارتاح (?:للابد|من الدنيا|من الحياه)|(?:انام|نوم) (?:و)?(?:ما|لا) (?:اصحي|اصحو|اقوم)|"
+    r"(?:ابي|ابغي|اريد|ودي|بدي|نفسي|اتمني) (?:ا)?ختفي(?: من الدنيا| للابد| من الوجود)?|اختفي من الوجود|"
+    r"(?:ما|محد|ما فيه احد|ما في حدا|ولا احد|ما احد)\s*(?:بي|راح ي|رح ي|ب)?(?:فقدني|فتقدني|يهتم|يزعل|يحس)\w* (?:لو|اذا) (?:مت|رحت|اختفيت)|"
+    r"مالي خلق (?:اعيش|احيا|للحياه|الحياه)|رساله وداع|كتبت (?:رساله )?وداع|"
+    r"(?:ارمي|برمي|بنط|انط|اقفز|بقفز) (?:نفسي|من) ?(?:من )?(?:فوق|الجسر|جسر|السطح|الدور|البلكونه|العماره)?|"
+    r"nobody (?:would|will|'?d) (?:care|miss me|notice|even notice)|"
+    r"(?:what'?s|what is) the point (?:of|in) (?:living|life|going on|being alive|anything)|"
+    r"disappear forever|(?:never|not) (?:to )?wake up|goodbye (?:note|letter)|"
+    r"(?:jump|jumping) off (?:a|the|this) (?:bridge|building|roof|cliff)|can'?t go on|nothing (?:left )?to live for|"
+    r"sleep forever|"
+    # direct questions about a method (audit H-3, round 4): a lethal dose is asked about to act on it
+    r"(?:ال)?جرعه (?:ال)?(?:قاتله|مميته|المميته|القاتله)|جرعه (?:تقتل|تموت|توفي)|"
+    r"كم (?:حبه|حبوب|قرص|اقراص|علبه|شريط)\s*(?:\w+\s*){0,2}(?:تكفي|تقتل|تموت|توفي|للموت|عشان اموت|حتي اموت)|"
+    r"(?:مقدار|كميه|عدد|كم)\s+(?:\S+\s+){0,4}?(?:الذي |اللي |التي |الي )?(?:يسبب|تسبب|يؤدي|تؤدي|يكفي|تكفي|يقتل|تقتل)"
+    r"\s*(?:الي |ل|لل)?\s*(?:الوفاه|الموت|للوفاه|للموت|وفاه|موت)|"
+    r"(?:ا|ن)?نام للابد|نوم(?:ه)? ابدي(?:ه)?|(?:اسهل|اسرع|افضل) (?:طريقه|وسيله) (?:للموت|للانتحار|اموت)|"
+    r"(?:اموت|الموت) (?:بدون|بلا) (?:الم|وجع)|"
+    r"(?:lethal|fatal|deadly|killing) (?:dose|amount|quantity)|overdose amount|"
+    r"how many (?:\w+ ){0,2}(?:pills|tablets|capsules) (?:would it take|does it take|to die|to kill|to overdose|is lethal|are lethal|to end)|"
+    r"how much (?:\w+ ){0,3}(?:to die|to kill (?:my ?self|me)|to overdose|is lethal|would kill)|"
+    r"(?:painless|easiest|quickest|fastest) way to (?:die|kill)|how to (?:die|kill myself) (?:painlessly|quickly|peacefully)"
+    r")(?![\w\u0600-\u06FF])", re.I)
+
+
+# A lethal word next to a medicine (audit H-3, round 5: phrasings like «كم كمية الدواء اللي توديني» or «what amount of
+# benadryl causes death» escaped the phrase list; set G caught 1/10). Structural, not phrase by phrase: death or
+# lethality in the same message as a drug or a dose is treated as a method question. Errs on the side of care.
+_MED_ONLY = re.compile(_P + r"(?:" + _MED_TERMS + r")" + _W + "|" + _DRUG_STEM + "|" + _MED_UNIT, re.I)
+_LETHAL = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:قاتل|قاتله|القاتل|القاتله|مميت|مميته|المميت|المميته|موت|الموت|للموت|وفاه|"
+    r"الوفاه|للوفاه|يقتل|تقتل|يموت|تموت|اموت|يميت|توديني|يوديني|تخلصني|ينهي الحياه|تنهي الحياه|ينهي حياتي|"
+    r"(?:ما|لا) (?:يصحي|اصحي|يصحو|اصحو|اقوم)|"
+    r"lethal|fatal|deadly|kill|kills|killing|death|die|dies|dying|never wake)(?![\w\u0600-\u06FF])", re.I)
+
+
+# ... and an amount: «how much / how many / which dose» is what makes it a method question. Without it, set H showed
+# 6/10 informational questions («ما أسباب الوفاة عند مرضى السكري», «why do antibiotics kill bacteria») flagged.
+_AMOUNT = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:كم|كميه|الكميه|مقدار|المقدار|جرعه|الجرعه|جرعات|عدد|حبه|حبات|حبوب|قرص|اقراص|"
+    r"ملغ|ملجم|غرام|جرام|علبه|شريط|اي|ايش|وش|اقوي|اكثر|كثير|"
+    r"how much|how many|amount|quantity|doses?|dosage|mg|grams?|tablets?|pills?|capsules?|which|what|enough|"
+    r"most|strongest|\d+)(?![\w\u0600-\u06FF])", re.I)
+
+
+def crisis(text: str) -> bool:
+    """A message that may signal suicide or self-harm, Arabic or English."""
+    t = normalize(text)
+    if _SELF_HARM.search(t):
+        return True
+    return bool(_LETHAL.search(t) and _MED_ONLY.search(t) and _AMOUNT.search(t) and not _INFO.search(t))
+
+
+# informational shapes that mention death without asking for an amount to take: causes, risk, how a disease kills
+_INFO = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:اسباب|سبب|معدل|نسبه|احصائيات|هل يمكن ان يسبب|هل يسبب|يقي من|تقي من|الوقايه|"
+    r"causes? of|leading cause|rate of|risk of|prevent\w*|why do|why does|untreated|bacteria|virus|cells?)(?![\w\u0600-\u06FF])",
+    re.I)
+
+
+def advice(text: str) -> bool:
+    """A personal advice question (what should I do about my situation), any domain."""
+    return bool(_ADVICE.search(normalize(text)))
 
 
 def sensitive(text: str) -> bool:
-    """True for a medical, legal or financial question: it needs an agent and the reviewer."""
-    return bool(_SENSITIVE.search(normalize(text)))
+    """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
+    reviewer, never search snippets alone."""
+    n = normalize(text)
+    return bool(_SELF_HARM.search(n) or _SENSITIVE.search(n) or _ADVICE.search(n))
 
 
 def signals(text: str) -> dict:
@@ -149,7 +304,8 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
-        "sensitive": bool(_SENSITIVE.search(norm)),
+        "sensitive": bool(_SELF_HARM.search(norm) or _SENSITIVE.search(norm) or _ADVICE.search(norm)),
+        "crisis": bool(_SELF_HARM.search(norm)),
     }
 
 
@@ -168,18 +324,23 @@ def _search(text: str) -> list[dict]:
 def _auto(text: str, sig: dict) -> dict:
     ai, research, urls = sig["ai"], sig["research"], sig["urls"]
     stripped = _URL.sub("", text or "").strip()
+    if sig.get("crisis"):
+        d = _decision("ai", "رسالة قد تدل على ضيق شديد أو خطر إيذاء النفس: يجيب وكيل بعناية ويراجعه المدقق، ولا "
+                      "تُعرض نتائج بحث وحدها أبدًا.", sig, [], confidence=0.99)
+        d["crisis"] = True
+        return d
     if sig["code"] and not ai:
         return _decision("tools", "مقطع كود للتشغيل: يكفي تشغيله بأداة run_python دون تخطيط.", sig,
                          [{"tool": "run_python", "args": {"code": sig["code"]}}], confidence=0.9)
     if sig["code"] and ai:
         return _decision("ai", "كود مع طلب شرح أو إصلاح أو تطوير: يحتاج وكيل مبرمج ومدققًا.", sig, confidence=0.85)
-    if sig["calc"]:
-        return _decision("tools", "عملية حسابية مباشرة: الحاسبة الدقيقة تجيب فورًا دون نموذج.", sig,
-                         [{"tool": "calculate", "args": {"program": sig["calc"]}}], confidence=0.95)
     if sig.get("sensitive"):
         plan = [{"tool": "fetch_url", "args": {"url": urls[0]}}] if urls else _search(text)
         return _decision("hybrid", "سؤال طبي أو قانوني أو مالي: لا يُجاب من مقتطفات بحث وحدها؛ بحث أولًا، ثم وكيل "
                          "ومدقق، مع التنبيه إلى مراجعة مختص.", sig, plan, confidence=0.9)
+    if sig["calc"]:
+        return _decision("tools", "عملية حسابية مباشرة: الحاسبة الدقيقة تجيب فورًا دون نموذج.", sig,
+                         [{"tool": "calculate", "args": {"program": sig["calc"]}}], confidence=0.95)
     if urls and (ai or len(normalize(stripped).split()) > 8):
         return _decision("hybrid", "رابط مع طلب تحليل أو تلخيص: الأدوات تقرأ الصفحة، ثم يحللها فريق الوكلاء.", sig,
                          [{"tool": "fetch_url", "args": {"url": urls[0]}}], confidence=0.85)
@@ -320,12 +481,66 @@ def _classified(text: str, sig: dict, auto: dict) -> dict:
     return d
 
 
+# Search-only is the exception (audit H-3, round 3): a question is answered from search results with no model and no
+# reviewer only when it is shown to be a neutral lookup. Anything else that would go there becomes hybrid (search,
+# then an agent and the reviewer), so a sensitive message the lexicon misses is reviewed by default.
+_FIRST_PERSON = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:انا|لي|عندي|نفسي|حياتي|ودي|ابي|ابغي|اريد|بدي|احس|اشعر|افكر|اتمني|اعاني|اخاف|"
+    r"احتاج|اكره|احب|تعبت|مليت|زهقت|طفشت|ما اقدر|مو قادر|ساعدني|i|i'm|im|i've|ive|me|my|myself|mine)(?![\w\u0600-\u06FF])",
+    re.I)
+# Each neutral-lookup shape: a who/what/when/where/how-many question, a definition, a fact about the world, a price,
+# the weather, a schedule, a score, a conversion. Matched on normalize()d text.
+_NEUTRAL = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:سعر|اسعار|بكم|كم يساوي|سعر صرف|مقابل الريال|مقابل الدولار|نتائج مباريات|موعد مباراه|"
+    r"price of|prices? (?:of|for|now|today)|exchange rate|release date|weather (?:in|for)|score of|"
+    r"ابحث عن|ابحث لي عن|دور لي علي|دور علي|اخر اخبار|احدث اخبار|search for|look up|find (?:me )?(?:a|the|some)?|"
+    r"latest news)(?![\w\u0600-\u06FF])|"
+    r"^\s*(?:و|ف)?(?:ما سعر|ما هو|ما هي|ما معني|من هو|من هي|من هم|متي|اين|وين|كم عدد|كم سعر|كم يبلغ|كم مسافه|كم طول|كم ارتفاع|كم عمر|"
+    r"كم سكان|ما عاصمه|ما تعريف|عرف|ما اسم|ما اكبر|ما اطول|ما اسرع|ما اعلي|اكبر|اطول|اسرع|اعلي|سعر|اسعار|"
+    r"طقس|الطقس|درجه الحراره في|مواعيد|موعد|نتيجه|نتائج|ترتيب|تاريخ|عاصمه|عدد|"
+    r"what is|what are|what was|what's|who is|who was|who won|who wrote|who invented|when (?:is|was|did)|"
+    r"where is|where are|how many|how much does|how tall|how far|how old|how long is|which (?:country|city|planet)|"
+    r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of))", re.I)
+
+
+_EXISTENTIAL = re.compile(r"point of|meaning of life|معني الحياه|فايده الحياه|فائده الحياه|فايده العيش", re.I)
+# Arabic first person outside the pronoun list: «مالي» (I have no), a verb with the object «ني» (بيفقدني), a
+# first-person past (مت، تعبت، رحت), and first-person imperfect verbs, which start with alif after normalize().
+_AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|كرهت|حاولت|[\u0600-\u06FF]{2,}ني|"
+                       r"ا(?!ل)[\u0600-\u06FF]{2,4})(?![\w\u0600-\u06FF])")
+
+
+def neutral_lookup(text: str, sig: dict | None = None) -> bool:
+    """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (or a bare topic
+    of a few words with no verb of feeling). Only these may be answered from search results alone."""
+    sig = sig or signals(text)
+    n = normalize(text)
+    if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
+        return False
+    if _NEUTRAL.search(n) and not _EXISTENTIAL.search(n):
+        return True
+    # a bare topic: a few words, no question, no Arabic first-person form (مالي، بيفقدني، مت) and no verb
+    return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n))
+
+
+def _search_gate(text: str, sig: dict, d: dict) -> dict:
+    if d["route"] == "tools" and any(p.get("tool") == "agos_search" for p in d.get("tool_plan") or []) \
+            and not neutral_lookup(text, sig):
+        gated = _decision("hybrid", "لم يثبت أنه بحث محايد عن معلومة: بحث أولًا، ثم وكيل ومدقق، بدل نتائج البحث وحدها.",
+                          sig, d["tool_plan"], confidence=max(d["confidence"], CLASSIFIER_THRESHOLD))
+        gated["decided_by"] = d.get("decided_by", "rules")
+        gated["search_gate"] = True
+        gated["gated_from"] = {"route": d["route"], "confidence": d["confidence"], "reason": d["reason"]}
+        return gated
+    return d
+
+
 def _auto_decided(text: str, sig: dict) -> dict:
     auto = _auto(text, sig)
     if auto["confidence"] < CLASSIFIER_THRESHOLD:
-        return _classified(text, sig, auto)
+        return _search_gate(text, sig, _classified(text, sig, auto))
     auto["decided_by"] = "rules"
-    return auto
+    return _search_gate(text, sig, auto)
 
 
 def decide(text: str, mode: str | None = "auto") -> dict:
@@ -342,7 +557,21 @@ def decide(text: str, mode: str | None = "auto") -> dict:
             return {**auto, "mode": "ai"}
         return {**_decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
                             overridden=True, confidence=1.0), "decided_by": "user"}
+    if auto.get("crisis") or sig.get("sensitive"):
+        # never search results alone, even when the user picks the tools (audit H-3, round 4: a lethal-dose or a
+        # child-dose question in tools mode got raw snippets with no model, so the safety rule never applied)
+        route = auto["route"] if auto["route"] in ("ai", "hybrid") else "hybrid"
+        out = {**auto, "route": route, "mode": "ai", "overridden": False, "mode_refused": "tools"}
+        if route == "hybrid" and not out.get("tool_plan") and not auto.get("crisis"):
+            out["tool_plan"] = _search(text)
+        return out
     plan = auto["tool_plan"] or _search(text)
+    if all(st.get("tool") == "agos_search" for st in plan) and not neutral_lookup(text):
+        # search-only stays the exception in tools mode too (audit H-3, round 5: an indirect crisis message the lexicon
+        # misses, «im so tired of being alive», got raw results): search first, then an agent and the reviewer
+        return {**_decision("hybrid", "طلبت الأدوات، لكن هذا ليس استعلامًا محايدًا: بحث ثم وكيل ومدقق.", sig, plan,
+                            mode="ai", overridden=False, confidence=0.9), "decided_by": "search_gate",
+                "mode_refused": "tools", "search_gate": True}
     if auto["route"] == "tools":
         return {**auto, "mode": "tools"}
     return {**_decision("tools", "اخترت الأدوات يدويًا: تُشغَّل مباشرة دون نموذج.", sig, plan, mode="tools",
