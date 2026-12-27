@@ -74,7 +74,9 @@ the upstream `pgvector/pgvector` image with index digest `b513c48566e4777cd33704
 (bookworm), glibc 2.36-9+deb12u14 (`datcollversion` 2.36), PostgreSQL 17.12-1.pgdg12+1, pgvector 0.8.7, libxml2
 2.9.14+dfsg-1.3~deb12u6, gosu 1.19 (go1.24.6). The compose file named the moving tag `pgvector/pgvector:pg17`, so the
 earlier record (`5b07d56d…`, Debian 13) described an image production never ran. Grype 0.122.1 on b513c485: 43
-blocking, 3 Critical without a Debian 12 fix (glibc CVE-2026-5450, sqlite CVE-2025-7458, libxml2 CVE-2026-6653).
+blocking: 14 Critical and 29 High with a fix (report 7 re-audit, N-5; this line said «3 Critical», which are the three
+without a Debian 12 fix: glibc CVE-2026-5450, sqlite CVE-2025-7458, libxml2 CVE-2026-6653). They stay in production
+until the owner runs the migration below.
 Extensions in use: plpgsql, vector, pgcrypto, uuid-ossp; 0 xml columns or functions.
 
 1. **Pin now (no restart):** `db` and `backup` in `/opt/agos-project/docker-compose.yml` name the digest above, so a
