@@ -49,12 +49,12 @@
   },
   {
    "text": "مكة",
-   "route": "tools",
+   "route": "hybrid",
    "case": "train"
   },
   {
    "text": "Tesla",
-   "route": "tools",
+   "route": "hybrid",
    "case": "train"
   }
  ]

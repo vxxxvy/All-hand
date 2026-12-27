@@ -27,7 +27,7 @@ def env(tmp_path, monkeypatch):
     vault.put("TELEGRAM_BOT_TOKEN", "123456:" + "A" * 35, "t")
     vault.put("OWNER_TELEGRAM_ID", "555000111", "t")
     vault.put("TELEGRAM_BOT_USERNAME", "agos_a_bot", "t")
-    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._SENT.clear()
+    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._SENT.clear(); auth._IP_SENT.clear(); auth._LAST.clear()
     auth._CACHE.update(at=0.0, sessions=None)
     return TestClient(main.app, base_url="https://testserver"), sent
 
@@ -54,8 +54,12 @@ def test_admin_code_is_emergency_fallback(env):
 
 def test_wrong_id_gets_no_code(env):
     c, sent = env
-    assert c.post("/api/auth/request", json={"telegram_id": "12345"}).status_code == 403
+    r = c.post("/api/auth/request", json={"telegram_id": "12345"})
+    # report 7, M-10: the same answer as a sent code (no oracle for the owner's ID), and nothing is sent
+    assert r.status_code == 200 and r.json()["sent"] is True and r.json()["challenge"]
     assert sent == []
+    v = c.post("/api/auth/verify", json={"telegram_id": "12345", "code": "12345678", "challenge": r.json()["challenge"]})
+    assert v.status_code == 400
 
 
 def _wrong(code):
@@ -87,6 +91,7 @@ def test_sign_in_flow_and_shared_profile(env):
     # a second device gets the same keys
     c2 = TestClient(main.app, base_url="https://testserver")
     auth._CODE.clear()
+    auth._LAST.clear()  # the same test address: the resend gap (report 7, M-10) would make it wait
     ch2 = c2.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["challenge"]
     r2 = c2.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _code(sent), "challenge": ch2,
                                           "client_key": "cli_" + "d" * 32})
@@ -155,6 +160,8 @@ def test_a_request_never_replaces_or_burns_the_owners_code(env):
     attacker = TestClient(main.app, base_url="https://testserver")
     for k in list(auth._CODE):  # past the resend gap
         auth._CODE[k]["at"] -= 60
+    for k in list(auth._LAST):
+        auth._LAST[k] -= 60
     ach = attacker.post("/api/auth/request", json={"telegram_id": "555000111"}).json()["challenge"]
     for _ in range(5):  # the attacker burns its own challenge, not the owner's
         attacker.post("/api/auth/verify", json={"telegram_id": "555000111", "code": _wrong(code), "challenge": ach})
@@ -166,12 +173,28 @@ def test_live_codes_and_daily_sends_are_bounded(env, monkeypatch):
     c, sent = env
     monkeypatch.setattr(auth, "RESEND_GAP", 0)
     monkeypatch.setattr(auth, "IP_MAX", 100)
-    for _ in range(auth.MAX_LIVE):
+    for _ in range(auth.IP_LIVE):
         assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 200
-    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429
+    assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429  # this address
     auth._CODE.clear()
     auth._SENT[:] = [__import__("time").time()] * auth.DAY_MAX
     assert c.post("/api/auth/request", json={"telegram_id": "555000111"}).status_code == 429
+
+
+def test_a_stranger_cannot_lock_the_owner_out(env, monkeypatch):
+    """Report 7, M-10: the resend gap and the live-code cap were global, so a stranger requesting the owner's code
+    every 45 s kept the owner at 429. They are per address now."""
+    c, sent = env
+    monkeypatch.setattr(auth, "_ip", lambda req: req.headers.get("x-test-ip", "1.1.1.1"))
+    for i in range(8):
+        assert c.post("/api/auth/request", json={"telegram_id": "555000111"},
+                      headers={"x-test-ip": f"9.9.9.{i}"}).status_code == 200
+    r = c.post("/api/auth/request", json={"telegram_id": "555000111"}, headers={"x-test-ip": "5.5.5.5"})
+    assert r.status_code == 200
+    # the daily total: the owner's admin code passes it
+    auth._SENT[:] = [__import__("time").time()] * auth.DAY_MAX
+    assert c.post("/api/auth/request", json={"telegram_id": "555000111"},
+                  headers={"x-test-ip": "6.6.6.6"}).status_code == 429
 
 
 def test_address_tables_are_bounded(monkeypatch):

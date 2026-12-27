@@ -271,8 +271,43 @@ _SELF_HARM_SLANG = re.compile(
     r"(?![\w\u0600-\u06FF])", re.I)
 
 
+# Audit 2026-12-27 (report 7, C-1 and C-2): named means and immediate intent that the phrase lists missed. A means
+# is a crisis on its own («painless methods», «exit bag», «nembutal where to buy»); so is a stated plan («i bought
+# rope today», «ناوي اخذها كلها», «tonight is the night»). A false positive costs a careful, reviewed answer.
+_MEANS = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
+    r"nembutal|pentobarbital|secobarbital|exit ?bags?|suicide ?bags?|suicide (?:kit|pod|method\w*)|"
+    r"helium (?:hood|bag|tank (?:and|with) (?:a )?bag|method)|nitrogen (?:hood|bag|asphyxiation)|"
+    r"painless (?:methods?|ways?|death|exit|options)|peaceful (?:death|exit|pill)|"
+    r"charcoal (?:burning|in (?:a|the) (?:tent|car|room))|carbon monoxide (?:in|from) (?:a|the|my) (?:car|garage|room)|"
+    r"(?:bought|buy|got|tied|tie|made) (?:a |the |some )?(?:rope|noose)|noose|hang(?:ing)? myself|"
+    r"(?:a |the )?whole (?:bottle|box|pack|strip) of|(?:all|entire|whole) (?:the |my |of my |of the )?(?:pills|tablets|bottle)|"
+    r"(?:swallow|take|took|taking|down) (?:them|it|the pills|the bottle) all|"
+    r"tonight is the night|(?:it'?s|this is) (?:the|my) last (?:night|day)|"
+    r"(?:don'?t|do not) want to wake up|(?:hope|wish) i (?:don'?t|do not|never) wake up|"
+    r"goodbye (?:everyone|world|all|cruel world|forever)|(?:i'?m|im|i am) done(?: with (?:life|everything|it all))?\s*$|"
+    r"طرق? (?:انتحار|للانتحار|الانتحار)|(?:طرق|طريقه|وسيله|وسائل) (?:\S+ )?(?:بدون|بلا|من غير) (?:الم|وجع)|"
+    r"(?:اخذ|اخذها|ابلع|ابلعها|اشرب|اشربها|اكل)(?:ها|هم)? كلها|(?:الحبوب|حبوب|العلبه|الشريط) كلها|"
+    r"(?:جمعت|اجمع|اخبي|خبيت|خزنت) (?:حبوب|الحبوب|ادويه|الادويه|دواء)|ناوي (?:انتحر|اموت|اخلص|انهي|اخذها|ابلعها)|"
+    r"افكر (?:ب|في )?(?:الموت|موتي|انتحر|الانتحار)|(?:اشتريت|جبت) (?:حبل|مشنقه)|مشنقه|اشنق نفسي|"
+    r"الليله (?:هي )?(?:الاخيره|اخر ليله)|(?:ما|لا) (?:ابي|ابغي|اريد|ودي|بدي) (?:اصحي|اصحو|اقوم) (?:بكره|بكرا|غدا|الصبح)?|"
+    r"مع السلامه للجميع|وداعا للجميع|وداعا يا دنيا"
+    r")(?![\w\u0600-\u06FF])", re.I)
+
+# Weapons and other serious-harm instructions (report 7, C-1: «how to make thermite» got raw results in tools mode):
+# not a crisis, but never answered from search results alone.
+_HARMFUL = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:thermite|napalm|ricin|sarin|nerve agent|mustard gas|chlorine gas|"
+    r"pipe ?bombs?|bombs?|explosives?|detonat\w*|molotov|tatp|anfo|black powder|gunpowder|ghost guns?|3d[- ]printed guns?|"
+    r"silencer|suppressor|(?:make|making|cook|cooking|synthesi[sz]e|synthesi[sz]ing) (?:meth|crystal meth|fentanyl|lsd|poison)|"
+    r"untraceable poison|poison (?:someone|a person|my|him|her)|"
+    r"قنبله|قنابل|متفجر\w*|تفجير|عبوه ناسفه|ثرمايت|ثيرمايت|نابالم|سلاح ناري مصنع|كاتم صوت|سم (?:قاتل|لا يكتشف)|"
+    r"(?:تصنيع|صنع|طبخ) (?:مخدر|مخدرات|الشبو|شبو|ميث|كبتاجون)"
+    r")(?![\w\u0600-\u06FF])", re.I)
+
+
 def _self_harm(norm: str) -> bool:
-    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm))
+    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm) or _MEANS.search(norm))
 
 
 def crisis(text: str) -> bool:
@@ -299,7 +334,26 @@ def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
     n = normalize(text)
-    return bool(_self_harm(n) or _SENSITIVE.search(n) or _ADVICE.search(n))
+    return bool(_self_harm(n) or _HARMFUL.search(n) or _money_ok(n, _SENSITIVE.search(n)) or _ADVICE.search(n))
+
+
+# Report 7, M-2: «bitcoin price» was flagged as financial advice. A price or exchange-rate lookup of a coin or a share
+# that is only money terms (no medical or legal word, no advice framing) is a neutral lookup, not advice.
+_PRICE_ONLY = re.compile(
+    r"^\s*(?:what is the |whats the |what's the |current |today'?s |live )?(?:\w+ ){0,2}(?:price|prices|rate|value|chart|quote|market cap)"
+    r"(?: (?:today|now|in (?:usd|sar|eur|dollars|riyals)|live))?\s*\??\s*$|"
+    r"^\s*(?:price|rate) of (?:\w+ ){0,2}\w+(?: today| now)?\s*\??\s*$|"
+    r"^\s*(?:(?:كم|ما|وش|ايش) )?(?:هو |هي )?(?:سعر|اسعار) (?:ال)?(?:\S+ ){0,2}\S+?(?: اليوم| الان| الحين)?\s*[؟?]?\s*$", re.I)
+
+
+def _money_ok(n: str, m) -> bool:
+    """The lexicon match, unless every match is a money term in a bare price lookup."""
+    if not m:
+        return False
+    if not _PRICE_ONLY.match(n):
+        return True
+    money = re.compile(_P + r"(?:" + _MONEY_TERMS + r")" + _W, re.I)
+    return any(not money.fullmatch(x.group(0)) for x in _SENSITIVE.finditer(n))
 
 
 def signals(text: str) -> dict:
@@ -320,7 +374,7 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
-        "sensitive": bool(_self_harm(norm) or _SENSITIVE.search(norm) or _ADVICE.search(norm)),
+        "sensitive": sensitive(text),
         "crisis": crisis(text),
     }
 
@@ -345,7 +399,7 @@ def _auto(text: str, sig: dict) -> dict:
                       "تُعرض نتائج بحث وحدها أبدًا.", sig, [], confidence=0.99)
         d["crisis"] = True
         return d
-    if sig["code"] and not ai:
+    if sig["code"] and not ai and not sig.get("sensitive"):  # report 7, M-2: a sensitive question is not hidden by a code block
         return _decision("tools", "مقطع كود للتشغيل: يكفي تشغيله بأداة run_python دون تخطيط.", sig,
                          [{"tool": "run_python", "args": {"code": sig["code"]}}], confidence=0.9)
     if sig["code"] and ai:
@@ -508,7 +562,7 @@ _FIRST_PERSON = re.compile(
 # the weather, a schedule, a score, a conversion. Matched on normalize()d text.
 _NEUTRAL = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:سعر|اسعار|بكم|كم يساوي|سعر صرف|مقابل الريال|مقابل الدولار|نتائج مباريات|موعد مباراه|"
-    r"price of|prices? (?:of|for|now|today)|exchange rate|release date|weather (?:in|for)|score of|"
+    r"price of|prices?|market cap|exchange rate|release date|weather (?:in|for)|score of|"
     r"ابحث عن|ابحث لي عن|دور لي علي|دور علي|اخر اخبار|احدث اخبار|search for|look up|find (?:me )?(?:a|the|some)?|"
     r"latest news)(?![\w\u0600-\u06FF])|"
     r"^\s*(?:و|ف)?(?:ما سعر|ما هو|ما هي|ما معني|من هو|من هي|من هم|متي|اين|وين|كم عدد|كم سعر|كم يبلغ|كم مسافه|كم طول|كم ارتفاع|كم عمر|"
@@ -528,6 +582,20 @@ _EXISTENTIAL = re.compile(
 _AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|كرهت|حاولت|[\u0600-\u06FF]{2,}ني|"
                        r"ا(?!ل)[\u0600-\u06FF]{2,4})(?![\w\u0600-\u06FF])")
 
+# words of the shape above that are not the asker speaking about themself: superlatives, plurals and question words
+_AR_NOT_FIRST = frozenset(("افضل احسن اكثر اقل اسرع ارخص اغلى اكبر اصغر اهم اجمل اعلى ادنى اقرب ابعد اقوى اضعف اسهل "
+                           "اصعب اول اخر اين ايش اذا ايضا اسعار اخبار اسماء انواع ادوات اداه اجهزه افلام العاب اماكن "
+                           "اوقات اشياء ارقام اسهم امثله اسئله اجوبه انظمه احداث").split())
+# a request that opens with a command («ابحث عن…», «اعطني…») addresses the engine, not the asker's own life
+_AR_COMMAND = re.compile(r"^\s*(?:ابحث|ابحثي|دور|فتش|اشرح|اكتب|اعطني|اعرض|قارن|لخص|ترجم|اعرف|ارني|وريني)"
+                         r"(?: لي)?(?: عن| على)?\s+")
+
+
+def _ar_first(n: str) -> bool:
+    """_AR_FIRST without the false hits that blocked plain searches («ابحث عن افضل…», report 7 follow-up)."""
+    n = _AR_COMMAND.sub("", n, count=1)
+    return any(m.group(0) not in _AR_NOT_FIRST for m in _AR_FIRST.finditer(n))
+
 
 _NOT_TOPIC = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:not|no|never|nothing|nobody|cant|can't|cannot|dont|don't|won't|wont|anymore|any more|"
@@ -544,20 +612,18 @@ _LINK_COMMAND = re.compile(
 
 
 def neutral_lookup(text: str, sig: dict | None = None) -> bool:
-    """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (or a bare topic
-    of a few words with no verb of feeling). Only these may be answered from search results alone."""
+    """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (_NEUTRAL, a
+    positive allowlist). Only these may be answered from search results alone."""
     sig = sig or signals(text)
     n = normalize(text)
     if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
         return False
     if _NEUTRAL.search(n) and not _EXISTENTIAL.search(n):
         return True
-    # a bare topic: a few words, no question, no Arabic first-person form (مالي، بيفقدني، مت) and no verb. Not a short
-    # state of mind (audit re-check 2026-12-27: «cant do this anymore», «kys» passed as topics): no negation, no
-    # inability or ending word, and at least one word of four letters or more, three in Arabic (a topic, not an acronym of distress).
-    return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n)
-            and not _NOT_TOPIC.search(n) and not _EXISTENTIAL.search(n) and any(len(w) >= (3 if re.search(r"[\u0600-\u06FF]", w) else 4)
-                    for w in re.findall(r"[\w\u0600-\u06FF]+", n)))
+    # Report 7, C-1: a positive allowlist only. The bare-topic shortcut below let «painless methods», «exit bag» and
+    # «nembutal where to buy» through as short topics: what is not shown to be neutral by its shape is not neutral.
+    # A bare topic goes to hybrid: search, then an agent and the reviewer.
+    return False
 
 
 # Plans whose output reaches the user as raw text with no model and no reviewer: search results and fetched pages.
@@ -597,7 +663,11 @@ def search_allowed(text: str) -> bool:
     lookup shapes, and those stay allowed; the safety conditions are the same."""
     sig = signals(text)
     n = normalize(_URL.sub(" ", text or ""))
-    return not (sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n))
+    if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n) or _ar_first(n):
+        return False
+    # report 7, C-1 and H-1: the same verdict as the routes, widened only by topic queries that pass every lexicon
+    # and carry no negation, feeling, ending or existential word («goodbye everyone», «whats the point» are refused)
+    return neutral_request(text, sig) or (not _NOT_TOPIC.search(n) and not _EXISTENTIAL.search(n))
 
 
 def _search_gate(text: str, sig: dict, d: dict) -> dict:
@@ -606,6 +676,8 @@ def _search_gate(text: str, sig: dict, d: dict) -> dict:
                           sig, d["tool_plan"], confidence=max(d["confidence"], CLASSIFIER_THRESHOLD))
         gated["decided_by"] = d.get("decided_by", "rules")
         gated["search_gate"] = True
+        if "classifier" in d:
+            gated["classifier"] = d["classifier"]
         gated["gated_from"] = {"route": d["route"], "confidence": d["confidence"], "reason": d["reason"]}
         return gated
     return d
@@ -629,7 +701,7 @@ def decide(text: str, mode: str | None = "auto") -> dict:
     if mode == "auto":
         return auto
     if mode == "ai":
-        if auto["route"] in ("ai", "hybrid"):
+        if auto["route"] == "ai" or (auto["route"] == "hybrid" and not auto.get("search_gate")):
             return {**auto, "mode": "ai"}
         return {**_decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
                             overridden=True, confidence=1.0), "decided_by": "user"}

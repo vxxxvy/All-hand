@@ -44,7 +44,7 @@ execution service for agos. It runs code that must never run inside the agos app
 |---|---|
 | `AGOS_RUNNER_URL` | `http://runner:8100` (an internal name or private IP may use http; a public host must use https) |
 | `AGOS_RUNNER_KEY` / `AGOS_RUNNER_KEY_FILE` | shared key, at least 32 characters; the same value as the runner's |
-| `AGOS_RUNNER_CONTRACT` | optional sha256 of the runner's contract. Any other contract is refused. Current contract: `1a7ad4fc2428d91cb8b89f7489cfc9b5fe1b8bc93b89228a11535d9e7285a739` (kinds ping, python, oss_tool, pip_list, pip_tool). |
+| `AGOS_RUNNER_CONTRACT` | sha256 of the runner's contract. Any other contract is refused. Required in production (no job is sent to an unpinned runner); optional in development. Current contract: `fe48a062aaeedf18396d07a2be4a4455bc76792d87bad725017928ea3e3652f2` (kinds ping, python, oss_tool, pip_list, pip_tool; report 7: memory and disk per job, no socket for jobs). A runner redeployed from this contract needs the new pin (`scripts/deploy_runner.sh --pin`), or every job is refused as `contract_mismatch`. |
 
 ## Deployment (compose service `runner`)
 
