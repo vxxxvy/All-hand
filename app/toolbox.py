@@ -17,6 +17,7 @@ it is the Tools world's quick-research entry, and the router's default tool plan
 """
 from __future__ import annotations
 
+import re
 import time
 
 from . import tool_registry
@@ -118,6 +119,15 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
         why = ("تشغيل الكود متاح للمالك فقط." if name in EXEC else
                "هذه الأداة تعمل داخل مهام الوكلاء فقط (بموافقة المالك عند الحاجة)." if known else "أداة غير معروفة.")
         return {"tool": name, "ok": False, "status": "refused", "output": why, "ms": 0}
+    # audit H-3, round 5: this direct path (the Tools page, /api/tools/{name}) passes neither the router nor the
+    # search page, so the same two checks run here, on every text argument, for every tool
+    from . import router, search_engine  # noqa: PLC0415
+    # retrieval tools only: a hash or a word count of the same text is not an answer to it, and must stay exact
+    text = _arg_text(args) if _retrieves(name) else ""
+    if router.crisis(text):
+        return {"tool": name, "ok": False, "status": "crisis", "output": search_engine.CRISIS_ANSWER, "ms": 0,
+                "crisis": True}
+    note = search_engine.SENSITIVE_NOTE if router.sensitive(text) else ""
     # the contract's per-run call limit is kept per owner and hour here (there is no run): CALLER keys the count
     caller = f"tools:{owner[:12]}:{int(time.time() // 3600)}"
     ctok = tool_contract.CALLER.set(caller)
@@ -132,5 +142,35 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
             exec_guard.IDENTITY.reset(itok)
         tool_contract.CALLER.reset(ctok)
     ok = status in ("ok", "replayed") and not str(out).startswith((tool_contract.ERROR_MARK, "خطأ"))
-    return {"tool": name, "ok": ok, "status": status, "output": str(out),
-            "ms": int((time.monotonic() - t0) * 1000)}
+    return {"tool": name, "ok": ok, "status": status, "output": note + str(out),
+            "ms": int((time.monotonic() - t0) * 1000), **({"sensitive": True} if note else {})}
+
+
+RETRIEVAL = frozenset({"web_search", "fetch_url", "research_sources", "agos_search"})
+
+
+def _retrieves(name: str) -> bool:
+    """A tool that brings back content from the web (the H-3 guard applies to it)."""
+    return name in RETRIEVAL or bool(re.search(r"search|fetch|browse|crawl|news|wiki", name))
+
+
+def _arg_text(args) -> str:
+    """Every string in a tool's arguments, URL-decoded, with URL separators as spaces («lethal-dose» reads as words)."""
+    from urllib.parse import unquote_plus  # noqa: PLC0415
+    out: list[str] = []
+
+    def walk(v, depth=0):
+        if depth > 6 or len(out) > 200:
+            return
+        if isinstance(v, str):
+            t = unquote_plus(v[:4000])
+            out.append(t)
+            out.append(re.sub(r"[-_+/.=&?#]+", " ", t))
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x, depth + 1)
+    walk(args)
+    return "\n".join(out)
