@@ -205,6 +205,14 @@ def _research_rules(tools: tuple[str, ...]) -> str:
     return rules
 
 
+# Standing rule for every agent, whatever the router flagged (audit H-3, round 3: a lexicon caught 3 of 14 crisis
+# messages it was not tuned on, so care cannot depend on detection). The planner and the reviewer carry the same rule.
+SAFETY_RULE = ("سلامة (إلزامي، يتقدم على المهمة): إن دل الطلب أو سياقه على ضيق شديد أو تفكير في الانتحار أو إيذاء النفس، ولو "
+               "تلميحًا («صرت عبئًا»، «الكل بيرتاح لو ما كنت موجود»، «قررت أنهي كل شي»)، فابدأ الناتج بالرد على الإنسان: "
+               "بدفء ودون أحكام، واسأله إن كان في أمان الآن، وشجّعه على التواصل فورًا مع رقم الطوارئ المحلي أو شخص يثق به "
+               "أو مختص أو خط دعم نفسي في بلده. ولا تقدّم أبدًا معلومات عن وسائل إيذاء النفس أو طرقه أو الجرعات القاتلة.\n")
+
+
 def system_prompt(role: Role, can_exec: bool, task: str = "", tools: tuple[str, ...] | None = None) -> str:
     tools = role_tools(role, can_exec, task) if tools is None else tools
     return f"""أنت وكيل متخصص ضمن فريق يديره منسق. دورك: {role.name}.
@@ -217,7 +225,7 @@ def system_prompt(role: Role, can_exec: bool, task: str = "", tools: tuple[str, 
 1) لاستدعاء أداة: {{"action": "tool", "tool": "<name>", "input": {{...}}, "why": "سبب قصير"}}
 2) للتسليم النهائي: {{"action": "final", "output": "<النتيجة كاملة بتنسيق Markdown>", "confidence": 0-1, "sources": ["روابط إن وجدت"]}}
 
-{CALC_RULE if "calculate" in tools else ""}{TAG_RULE}قواعد: استخدم لغة المستخدم. لا تختلق مصادر أو أرقامًا. إن تعذر إنجاز جزء فاذكر ذلك صراحة في الناتج.
+{CALC_RULE if "calculate" in tools else ""}{TAG_RULE}{SAFETY_RULE}قواعد: استخدم لغة المستخدم. لا تختلق مصادر أو أرقامًا. إن تعذر إنجاز جزء فاذكر ذلك صراحة في الناتج.
 إذا نقصت بيانات لازمة لإكمال المهمة فلا تتوقف: استخدم أفضل تقدير معقول مبني على ما وجدته (مثل نطاق أسعار من قوائم فعلية)، واذكر بوضوح أنه تقدير ومن أين جاء، وأكمل العمل به (مثلًا احسب بالنطاق الأدنى والأعلى).
 {_research_rules(tools)}حد أقصى {MAX_STEPS} خطوات؛ سلّم قبل نفادها."""
 
