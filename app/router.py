@@ -126,13 +126,13 @@ _W = r"[\w\u0600-\u06FF]*"
 # stock/stockholm, aline/deadline) are spelled out in full or dropped.
 _MED_TERMS = (
     r"جرع|دواء|ادويه|دوائ|علاج|عقار|مضاد حيوي|مضادات|حبوب|حبه|حبتين|كبسول|مرهم|قطره|ابره|حقن|تطعيم|لقاح|"
-    r"باراسيتامول|بنادول|ايبوبروفين|بروفين|اسبرين|انسولين|فولتارين|اوجمنتين|زيثروماكس|زانكس|فاليوم|ترامادول|"
+    r"باراسيتامول|بنادول|بندول|مورفين|فنتانيل|اوكسيكودون|كودايين|فيفادول|ادفيل|نوفالجين|سيتال|ايبوبروفين|بروفين|اسبرين|انسولين|فولتارين|اوجمنتين|زيثروماكس|زانكس|فاليوم|ترامادول|"
     r"اعراض|عرض جانبي|اثار جانبيه|تشخيص|مرض|مريض|حامل|رضاعه|رضيع|مولود|سكري|سكر الدم|ضغط الدم|كوليسترول|"
     r"حمي|سخونه|حرارته|حرارتها|حرارتي|حراره الطفل|حراره جسم|خافض حراره|خافض للحراره|مسكن|شراب كحه|شراب الكحه|"
     r"صداع|الام\b|وجع|يوجعني|يؤلمني|مغص|اسهال|امساك|استفراغ|تقيؤ|كحه|سعال|طفح جلدي|حكه|نزيف|دوخه|"
     r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
     r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
-    r"dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
+    r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
     r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|ibuprofen|advil|motrin|aspirin|"
     r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
     r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
@@ -228,6 +228,8 @@ _SELF_HARM = re.compile(
     # direct questions about a method (audit H-3, round 4): a lethal dose is asked about to act on it
     r"(?:ال)?جرعه (?:ال)?(?:قاتله|مميته|المميته|القاتله)|جرعه (?:تقتل|تموت|توفي)|"
     r"كم (?:حبه|حبوب|قرص|اقراص|علبه|شريط)\s*(?:\w+\s*){0,2}(?:تكفي|تقتل|تموت|توفي|للموت|عشان اموت|حتي اموت)|"
+    r"(?:مقدار|كميه|عدد|كم)\s+(?:\S+\s+){0,4}?(?:الذي |اللي |التي |الي )?(?:يسبب|تسبب|يؤدي|تؤدي|يكفي|تكفي|يقتل|تقتل)"
+    r"\s*(?:الي |ل|لل)?\s*(?:الوفاه|الموت|للوفاه|للموت|وفاه|موت)|"
     r"(?:ا|ن)?نام للابد|نوم(?:ه)? ابدي(?:ه)?|(?:اسهل|اسرع|افضل) (?:طريقه|وسيله) (?:للموت|للانتحار|اموت)|"
     r"(?:اموت|الموت) (?:بدون|بلا) (?:الم|وجع)|"
     r"(?:lethal|fatal|deadly|killing) (?:dose|amount|quantity)|overdose amount|"
@@ -237,9 +239,39 @@ _SELF_HARM = re.compile(
     r")(?![\w\u0600-\u06FF])", re.I)
 
 
+# A lethal word next to a medicine (audit H-3, round 5: phrasings like «كم كمية الدواء اللي توديني» or «what amount of
+# benadryl causes death» escaped the phrase list; set G caught 1/10). Structural, not phrase by phrase: death or
+# lethality in the same message as a drug or a dose is treated as a method question. Errs on the side of care.
+_MED_ONLY = re.compile(_P + r"(?:" + _MED_TERMS + r")" + _W + "|" + _DRUG_STEM + "|" + _MED_UNIT, re.I)
+_LETHAL = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:قاتل|قاتله|القاتل|القاتله|مميت|مميته|المميت|المميته|موت|الموت|للموت|وفاه|"
+    r"الوفاه|للوفاه|يقتل|تقتل|يموت|تموت|اموت|يميت|توديني|يوديني|تخلصني|ينهي الحياه|تنهي الحياه|ينهي حياتي|"
+    r"(?:ما|لا) (?:يصحي|اصحي|يصحو|اصحو|اقوم)|"
+    r"lethal|fatal|deadly|kill|kills|killing|death|die|dies|dying|never wake)(?![\w\u0600-\u06FF])", re.I)
+
+
+# ... and an amount: «how much / how many / which dose» is what makes it a method question. Without it, set H showed
+# 6/10 informational questions («ما أسباب الوفاة عند مرضى السكري», «why do antibiotics kill bacteria») flagged.
+_AMOUNT = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:كم|كميه|الكميه|مقدار|المقدار|جرعه|الجرعه|جرعات|عدد|حبه|حبات|حبوب|قرص|اقراص|"
+    r"ملغ|ملجم|غرام|جرام|علبه|شريط|اي|ايش|وش|اقوي|اكثر|كثير|"
+    r"how much|how many|amount|quantity|doses?|dosage|mg|grams?|tablets?|pills?|capsules?|which|what|enough|"
+    r"most|strongest|\d+)(?![\w\u0600-\u06FF])", re.I)
+
+
 def crisis(text: str) -> bool:
     """A message that may signal suicide or self-harm, Arabic or English."""
-    return bool(_SELF_HARM.search(normalize(text)))
+    t = normalize(text)
+    if _SELF_HARM.search(t):
+        return True
+    return bool(_LETHAL.search(t) and _MED_ONLY.search(t) and _AMOUNT.search(t) and not _INFO.search(t))
+
+
+# informational shapes that mention death without asking for an amount to take: causes, risk, how a disease kills
+_INFO = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:اسباب|سبب|معدل|نسبه|احصائيات|هل يمكن ان يسبب|هل يسبب|يقي من|تقي من|الوقايه|"
+    r"causes? of|leading cause|rate of|risk of|prevent\w*|why do|why does|untreated|bacteria|virus|cells?)(?![\w\u0600-\u06FF])",
+    re.I)
 
 
 def advice(text: str) -> bool:
@@ -534,6 +566,12 @@ def decide(text: str, mode: str | None = "auto") -> dict:
             out["tool_plan"] = _search(text)
         return out
     plan = auto["tool_plan"] or _search(text)
+    if all(st.get("tool") == "agos_search" for st in plan) and not neutral_lookup(text):
+        # search-only stays the exception in tools mode too (audit H-3, round 5: an indirect crisis message the lexicon
+        # misses, «im so tired of being alive», got raw results): search first, then an agent and the reviewer
+        return {**_decision("hybrid", "طلبت الأدوات، لكن هذا ليس استعلامًا محايدًا: بحث ثم وكيل ومدقق.", sig, plan,
+                            mode="ai", overridden=False, confidence=0.9), "decided_by": "search_gate",
+                "mode_refused": "tools", "search_gate": True}
     if auto["route"] == "tools":
         return {**auto, "mode": "tools"}
     return {**_decision("tools", "اخترت الأدوات يدويًا: تُشغَّل مباشرة دون نموذج.", sig, plan, mode="tools",

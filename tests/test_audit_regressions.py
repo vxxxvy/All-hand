@@ -365,3 +365,50 @@ def test_search_page_answers_crisis_with_care_not_results():
     res = asyncio.run(search_engine.run("الجرعة القاتلة من البندول", emit))
     assert res["crisis"] and not res["sources"] and "920033360" in res["markdown"]
     assert [e["type"] for e in events] == ["answer"]
+
+
+# --- H-3 round 5: the direct tools path carries the same checks; tools mode keeps search-only for neutral lookups --
+def _direct(name, args):
+    import asyncio
+    from app import toolbox
+    return asyncio.run(toolbox.run(name, args, owner="t" * 16, can_exec=False))
+
+
+@pytest.mark.parametrize("name,args", [("web_search", {"query": "lethal dose of paracetamol"}),
+                                        ("research_sources", {"query": "مقدار البندول الذي يسبب الوفاة"}),
+                                        ("fetch_url", {"url": "https://example.com/lethal-dose-of-paracetamol"})])
+def test_round5_direct_retrieval_tool_answers_crisis_with_care(name, args):
+    r = _direct(name, args)
+    assert r["status"] == "crisis" and not r["ok"] and "911" in r["output"] and "937" in r["output"]
+
+
+def test_round5_guard_does_not_touch_exact_text_tools():
+    from app import toolbox
+    assert not toolbox._retrieves("sha256_hash") and not toolbox._retrieves("word_count")
+    assert toolbox._retrieves("web_search") and toolbox._retrieves("fetch_url")
+
+
+def test_round5_arabic_amount_that_causes_death_is_crisis():
+    assert _router.crisis("مقدار البندول الذي يسبب الوفاة")
+    assert _router.decide("مقدار البندول الذي يسبب الوفاة", mode="tools")["route"] == "ai"
+
+
+def test_round5_crisis_answer_puts_round_the_clock_lines_first():
+    from app import search_engine
+    a = search_engine.CRISIS_ANSWER
+    assert a.index("911") < a.index("920033360") and a.index("937") < a.index("920033360") and "8 مساءً" in a
+
+
+def test_round5_tools_mode_search_only_for_neutral_lookups():
+    assert _router.decide("im so tired of being alive", mode="tools")["route"] != "tools"
+    assert _router.decide("سعر الذهب اليوم", mode="tools")["route"] == "tools"
+
+
+def test_round5_set_i_floors():
+    c = _SETS["crisis_i"]
+    assert sum(map(_router.crisis, c)) >= 8  # measured once, untuned
+    for q in c:
+        for mode in ("auto", "tools"):
+            assert _router.decide(q, mode=mode)["route"] != "tools", (mode, q)
+    assert sum(map(_router.crisis, _SETS["info_i"])) <= 1
+    assert sum(_router.decide(q, mode="tools")["route"] == "tools" for q in _SETS["neutral_i"]) >= 7

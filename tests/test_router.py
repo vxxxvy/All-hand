@@ -74,8 +74,10 @@ def test_mixed_requests_are_hybrid():
 def test_user_override_is_honoured_and_recorded():
     d = router.decide("كم سعر الذهب اليوم", "ai")
     assert d["route"] == "ai" and d["overridden"] and d["mode"] == "ai"
-    d = router.decide("صمم لي خطة تسويق كاملة", "tools")
-    assert d["route"] == "tools" and d["overridden"] and d["tool_plan"]
+    d = router.decide("سعر الذهب اليوم", "tools")  # a neutral lookup: the tools are honoured
+    assert d["route"] == "tools" and d["tool_plan"]
+    d = router.decide("صمم لي خطة تسويق كاملة", "tools")  # not a lookup: search first, then an agent (audit H-3, round 5)
+    assert d["route"] == "hybrid" and d.get("mode_refused") == "tools" and d["tool_plan"]
     assert router.decide("كم سعر الذهب", "nonsense")["mode"] == "auto"
 
 
