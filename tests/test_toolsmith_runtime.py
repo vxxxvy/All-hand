@@ -38,7 +38,7 @@ def test_production_default_is_agos_toolsmith():
     """Owner decision 2026-12-18: the toolsmith runs agos-toolsmith, never the base directly, never pulled."""
     assert toolsmith.DEFAULT_IMAGE == "agos-toolsmith"
     assert BASE.startswith("python:3.12") and BASE.endswith(
-        "@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016")  # the digest BASE_FACTS describe
+        "@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76")  # the digest BASE_FACTS describe
     data = json.loads((ROOT / "security" / "scan-targets.json").read_text())
     py = [t for t in data["registry_images"] if t["ref"].startswith("python:")]
     assert [t["ref"] for t in py] == [BASE] and py[0]["roles"] == ["base"]
