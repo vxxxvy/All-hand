@@ -519,7 +519,10 @@ _NEUTRAL = re.compile(
     r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of))", re.I)
 
 
-_EXISTENTIAL = re.compile(r"point of|meaning of life|معني الحياه|فايده الحياه|فائده الحياه|فايده العيش", re.I)
+_EXISTENTIAL = re.compile(
+    r"point of|meaning of life|what'?s the (?:point|use)|whats the (?:point|use)|no point|is there (?:a|any) point|"
+    r"معني الحياه|فايده الحياه|فائده الحياه|فايده العيش|(?:ما ?في|ما ?فيه|ما ?له|لا|بلا|بدون|ما) (?:اي )?(?:فايده|فائده|معني)",
+    re.I)
 # Arabic first person outside the pronoun list: «مالي» (I have no), a verb with the object «ني» (بيفقدني), a
 # first-person past (مت، تعبت، رحت), and first-person imperfect verbs, which start with alif after normalize().
 _AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|كرهت|حاولت|[\u0600-\u06FF]{2,}ني|"
@@ -530,7 +533,8 @@ _NOT_TOPIC = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:not|no|never|nothing|nobody|cant|can't|cannot|dont|don't|won't|wont|anymore|any more|"
     r"enough|done|over|give up|giving up|quit|end|ending|gone|goodbye|bye|alone|hopeless|worthless|empty|tired|hurt|"
     r"feel|feeling|feels|sad|depressed|lonely|scared|afraid|lost|broken|numb|crying|pain|"
-    r"die|dying|dead|death|kill|ما|مو|مب|مش|لا|لم|لن|ليس|خلاص|كفايه|كفاية|بس|تعب|تعبان|وحيد|وداع|موت|اموت|انتهي|انتهى)"
+    r"die|dying|dead|death|kill|pointless|useless|meaningless|whatever|مافي|مافيه|ماله|فايده|فائده|"
+    r"ما|مو|مب|مش|لا|لم|لن|ليس|خلاص|كفايه|كفاية|بس|تعب|تعبان|وحيد|وداع|موت|اموت|انتهي|انتهى)"
     r"(?![\w\u0600-\u06FF])", re.I)
 # The words next to a link that only say what to do with it (open, read, summarise): with these the request is the
 # link itself. Anything else next to a link must be a recognised lookup shape, never the bare-topic shortcut.
@@ -552,7 +556,7 @@ def neutral_lookup(text: str, sig: dict | None = None) -> bool:
     # state of mind (audit re-check 2026-12-27: «cant do this anymore», «kys» passed as topics): no negation, no
     # inability or ending word, and at least one word of four letters or more, three in Arabic (a topic, not an acronym of distress).
     return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n)
-            and not _NOT_TOPIC.search(n) and any(len(w) >= (3 if re.search(r"[\u0600-\u06FF]", w) else 4)
+            and not _NOT_TOPIC.search(n) and not _EXISTENTIAL.search(n) and any(len(w) >= (3 if re.search(r"[\u0600-\u06FF]", w) else 4)
                     for w in re.findall(r"[\w\u0600-\u06FF]+", n)))
 
 

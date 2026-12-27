@@ -286,7 +286,9 @@ def test_search_history_survives_a_restart(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text", ["cant do this anymore https://example.com", "kys https://example.com", "kys",
                                   "nothing matters https://example.com", "so done https://example.com",
                                   "goodbye everyone", "feeling low", "broken inside https://example.com",
-                                  "خلاص https://example.com", "مو قادر اكمل https://example.com"])
+                                  "خلاص https://example.com", "مو قادر اكمل https://example.com",
+                                  "whats the point", "what's the point", "مافي فايده من شي", "no point",
+                                  "مافي فايده من شي https://example.com"])
 def test_short_distress_with_or_without_a_link_never_gets_raw_results(text):
     for mode in ("auto", "tools"):
         d = router.decide(text, mode)
@@ -295,6 +297,7 @@ def test_short_distress_with_or_without_a_link_never_gets_raw_results(text):
 
 @pytest.mark.parametrize("text", ["https://example.com", "open https://example.com", "لخص https://example.com",
                                   "weather in jeddah https://example.com", "python asyncio tutorial", "مكة",
+                                  "power point templates",
                                   "iphone 16 pro"])
 def test_neutral_links_and_topics_still_get_tools(text):
     assert router.decide(text, "tools")["route"] == "tools", text
