@@ -4,7 +4,7 @@
 # release signed by Arnold Robbins (D1967C63788713177D861ED7DF597815937EC0D2), gawk's own test suite must report
 # ALL TESTS PASSED, and the installed binary must reproduce gawk_compat/expected.json in the final image. Same base
 # digest and same Debian snapshot as the final stage, so the libraries it links are the ones shipped.
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS gawk
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS gawk
 ARG GAWK_VERSION=5.4.2
 ARG GAWK_SHA256=b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a
 # One local patch, pinned by SHA-256 (docs/security/SANDBOX_GAWK.md, "PMA fails closed"): when ASLR cannot be
@@ -53,7 +53,7 @@ RUN make install-strip DESTDIR=/out > /build/install.log 2>&1 \
     && sha256sum /out/usr/local/bin/gawk
 
 # ---- agos-sandbox ---------------------------------------------------------------------------------------------
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 # Debian packages come from snapshot.debian.org at one fixed instant (deb_pin.sh sources), so a rebuild of this
 # commit installs the same versions. That snapshot carries the trixie-security fixes the python:3.12-slim digest
 # lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs, shadow CVE-2026-150246). deb_pin.sh require fails the
