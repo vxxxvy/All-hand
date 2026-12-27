@@ -1026,6 +1026,8 @@ class Orchestrator:
         # cancellation, a failed save or emit), so a later run in the same context never inherits this run's
         # receipt ledger or frozen tool set.
         ledger_tok = receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
+        from . import tools as _tools  # noqa: PLC0415
+        goal_tok = _tools.SEARCH_GOAL.set(r.goal or "")  # report 7 re-audit 2, N-1b: searches are checked against it
         try:
             tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later one
             try:
@@ -1034,6 +1036,7 @@ class Orchestrator:
                 tool_registry.RUN_TOOLS.reset(tools_tok)
         finally:
             receipts.LEDGER.reset(ledger_tok)
+            _tools.SEARCH_GOAL.reset(goal_tok)
 
     async def _execute(self, r: "Run"):
         try:
