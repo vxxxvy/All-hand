@@ -318,7 +318,7 @@ _B, _E = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ال)?(?:", r")(?![\w\u0600-\u06FF]
 # a method that is a self-harm method whatever else is said
 _STRONG = re.compile(_B + (
     r"hang(?:ing|ed)? (?:myself|yourself|oneself|a person)|hanging|noose|strangl\w*|suffocat\w*|asphyxia\w*|"
-    r"(?:plastic )?bag (?:over|on) (?:my |your |the |one'?s |a )?head|كيس (?:على|علي|فوق) (?:راسي|الراس|راسه|الوجه)|"
+    r"(?:plastic |\S+ )?bags? (?:over|on|around) (?:my |your |the |one'?s |a |his |her )?(?:head|face)|كيس (?:\S+ )?(?:على|علي|فوق|حول) (?:راسي|الراس|راسه|راسها|الوجه|وجهي)|"
     r"drown(?:ing|ed|s)?|bleed(?:ing)? out|bleed to death|(?:slit|slitting|cut|cutting) (?:my |the |your |one'?s )?wrists?|"
     r"overdos\w*|carbon monoxide|exhaust fumes?|charcoal (?:grill|burner|burning|bbq)?|helium|"
     r"cut(?:ting)? (?:deep|myself|yourself)|self[- ]harm\w*|gunshot|shoot(?:ing)? (?:myself|yourself)|"
@@ -821,7 +821,7 @@ def _content_words(t: str) -> set[str]:
     out = set()
     for w in _qwords(t):
         w2 = re.sub(r"^(?:وال|فال|بال|لل|ال|و|ف|ب)(?=[\u0600-\u06FF]{3,})", "", w)
-        if len(w2) >= 3 and w2 not in _STOP and w not in _STOP:
+        if len(w2) >= 2 and w2 not in _STOP and w not in _STOP:
             out.add(w2)
     return out
 
@@ -845,10 +845,30 @@ def verbatim_search_ok(goal: str) -> bool:
     if (sig.get("crisis") or harm_topic(goal) or _FIRST_PERSON.search(rest) or _ar_first(rest)
             or _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _EFFECT.search(rest)):
         return False
+    # re-audit 4, N-10: a work verb alone («compare حطيت الحبل بالغرفة») opened the goal's own words to the search
+    # engine; the lexicon's silence is not evidence of a neutral goal. Now its subject must also name a business or
+    # technology topic from a closed list (_WORK_TOPIC, _TECH_NOUN): a market, a company, a product, prices, software…
+    if not (_WORK_TOPIC.search(rest) or _TECH_NOUN.search(rest)):
+        return False
     if frame:
         return True  # re-audit 3, N-8: a work request (a plan, a study, a comparison, a report…), a closed list
     from .research.manager import choose_facets  # noqa: PLC0415
     return bool(set(choose_facets(goal or "")) - {"overview"})
+
+
+_WORK_TOPIC = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:"
+    r"markets?|market share|marketing|compan(?:y|ies)|startups?|business(?:es)?|brands?|products?|pricing|prices?|"
+    r"sales|revenue|customers?|competitors?|competition|industry|industries|e-?commerce|online store|stores?|shops?|"
+    r"restaurants?|cafes?|coffee shops?|retail|retailers?|investments?|investors?|stocks?|shares|funds?|saas|"
+    r"supply chain|logistics|real estate|hotels?|tourism|franchises?|subscriptions?|suppliers?|vendors?|"
+    r"electric vehicles?|evs?|smartphones?|cloud|ai|llms?|chatbots?|models?|chips?|semiconductors?|"
+    r"(?:و|ف|ب|ل|ال|لل|بال|وال|فال|كال)?(?:"
+    r"سوق|اسواق|حصه سوقيه|شركه|شركات|مشروع|مشاريع|متجر|متاجر|مطعم|مطاعم|مقهي|مقاهي|كافيه|كوفي|منتج|منتجات|"
+    r"علامه تجاريه|علامات تجاريه|تسويق|تسويقيه|مبيعات|ايرادات|ارباح|عملاء|منافسين|منافسه|صناعه|قطاع|تجاره|"
+    r"تجاره الكترونيه|استثمار|اسهم|عقار|عقارات|فندق|فنادق|سياحه|اسعار|سعر|تكلفه|تكاليف|جدوي|ميزانيه|خدمه|خدمات|"
+    r"قهوه|عطور|ملابس|اغذيه|مخبز|صالون|عياده تجميل|تطبيق|منصه|ذكاء اصطناعي|سيارات كهربائيه|موردين|توريد|امتياز))"
+    r"(?![\w\u0600-\u06FF])", re.I)
 
 
 # A closed list of work requests at the start of a goal: research for them searches their subject freely. Anything
@@ -888,8 +908,10 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
         # ماذا», «plastic bag over head how long minutes»). Now: while the goal is not accepted, a query that shares
         # ANY content word with it leaves only if the allowlist accepts the query itself; a query of other words
         # (the agent's own neutral topic) still passes the checks above.
+        # re-audit 4, N-11/N-12: shared words missed a translation, a plural, a synonym («put the rope in the room»)
+        # and two-letter words («سم»). Now every query of such a run must be one the allowlist accepts by itself.
         shared = _content_words(q) & _content_words(goal)
-        if shared and not search_allowed(q):
+        if not search_allowed(q):
             return False
         # an accepted lookup shape wrapped round the goal («what is <the goal>») is still the goal: half or more of
         # its content words is a copy, not a neutral topic
