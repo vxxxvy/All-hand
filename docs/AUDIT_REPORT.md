@@ -39,7 +39,7 @@
         ├── tools ──► /api/search ──► app/search_engine.py ─┐
         │         └─► /api/tools/{name} ──► app/toolbox.py ─┤
         │                                                   ▼
-        │                                     app/tool_registry.py  ◄── البوابة الوحيدة لكل أداة
+        │                                     app/tool_registry.py  ◄── بوابة أدوات السجل (agos_search خارجها)
         │                                       │ (الطبقة، العقد، الإيصال، السجل)
         │                                       ├── app/tool_contract.py
         │                                       ├── app/receipts.py

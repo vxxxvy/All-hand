@@ -87,10 +87,10 @@ def test_runner_deploy_guide_lists_the_options_and_the_owner_steps():
 
 def test_runner_contract_pin_is_the_current_contract_everywhere():
     """The contract after the adversarial audit (key file, seccomp, status signature): every pin is the same sha."""
-    new = "baabe07f2c8c74c59ad66c794f1314f8a5324460017f6fadb23022e8e11d6d9d"  # report 11
+    new = "71a37bbf96f986d436ed0fb6dc07ebf44cc683b5675b1fe02304ec0311c8f941"  # report 12
     old = "1a7ad4fc2428"
     guide = (ROOT / "docs" / "PRIVATE_RUNNER.md").read_text(encoding="utf-8")
-    assert "fe48a062aaee" not in guide and "aec860a7a662" not in guide and "02c4542dd4f1" not in guide  # reports 7, 9, 10
+    assert "fe48a062aaee" not in guide and "aec860a7a662" not in guide and "02c4542dd4f1" not in guide and "baabe07f2c8c" not in guide  # reports 7, 9, 10, 11
     hits = [str(p.relative_to(ROOT)) for d in ("app", "docs", "deploy", "scripts", "tests") for p in (ROOT / d).rglob("*")
             if p.is_file() and p.suffix in (".py", ".md", ".json", ".sh", ".yml") and p.name != "test_deploy_guide.py"
             and old in p.read_text(encoding="utf-8", errors="replace")]
@@ -101,3 +101,11 @@ def test_runner_contract_pin_is_the_current_contract_everywhere():
 def test_deploy_script_runs_from_a_copy_because_git_pull_rewrites_it():
     s = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
     assert s.index("AGOS_DEPLOY_COPY") < s.index("pull --ff-only") and 'exec bash "$copy"' in s
+
+
+def test_readme_never_calls_the_registry_the_only_gate():
+    """Report 12, D-1: README.md:95 said «the only gate for every tool», against :48 (agos_search is outside the
+    registry) and :50 (the gate is a convention inside the process, not a security boundary)."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "البوابة الوحيدة لكل أداة" not in readme
+    assert "ليس أداة في السجل بل مسار" in readme and "اصطلاح داخل العملية" in readme
