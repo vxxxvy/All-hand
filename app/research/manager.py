@@ -408,7 +408,8 @@ class ResearchManager:
                 if t and t not in st["queries"][k] and len(st["queries"][k]) < 4:
                     st["queries"][k].append(t)
             st["queries"][k] = [q for q in st["queries"][k] if _router.outbound_query_ok(q, self.goal)]
-            if k in ("overview", "technology") and neutral:  # the owner's own words too, only for a neutral request
+            # the owner's own words too, only for a request the allowlist itself accepts (re-audit 4, N-10)
+            if k in ("overview", "technology") and neutral and _router.search_allowed(self.goal):
                 own = _clean_q(re.sub(r"\s+", " ", self.goal.splitlines()[0] if self.goal.strip() else ""), 90)
                 if own and own not in st["queries"][k] and len(own.split()) <= 12:
                     st["queries"][k].append(own)
