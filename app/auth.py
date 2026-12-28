@@ -25,7 +25,10 @@ is refused in production (AGOS_ENV=production): every /api route except the sign
 Codes (audit 2026-12-27 M-4): the Telegram ID is not a secret, so a request must not be able to replace or burn the
 owner's code. Each request gets its own code (8 digits) bound to a random challenge returned to that browser only;
 verify needs both, and wrong tries count against that challenge only. New requests never invalidate a live code. At
-most MAX_LIVE codes are live at once, at most DAY_MAX are sent per day (bounding Telegram spam and the guessing budget:
+most MAX_LIVE codes are live at once, at most DAY_MAX are sent per day (report 7, M-10: the resend gap is per
+address and ID, IP_LIVE and IP_DAY bound each address, the owner's admin code passes the daily total, and an ID that
+is not the owner's gets the same answer as a sent code; re-audit N-4: the per-address quotas are per IPv6 /64 or IPv4 /24,
+the admin code also passes MAX_LIVE, and the code is sent in the background so both paths answer alike) (bounding Telegram spam and the guessing budget:
 DAY_MAX × CODE_TRIES guesses a day against 10^8), and the per-address tables are bounded.
 
 Telegram rule: a bot can message a person only after that person has pressed Start in the bot. If not, the sign-in
@@ -41,7 +44,7 @@ import re
 import secrets
 import time
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -57,14 +60,30 @@ RESEND_GAP = 45
 IP_WINDOW, IP_MAX = 900, 6
 OPEN = ("/api/auth/", "/api/telegram/webhook", "/api/whatsapp/webhook", "/api/oauth/google/callback")
 CODE_DIGITS = 8
-MAX_LIVE = 5
-DAY_MAX = 100
+MAX_LIVE = 20  # live codes, all addresses (report 7, M-10: was 5 and global, so one stranger locked the owner out)
+DAY_MAX = 100  # codes sent per day, all addresses; the owner's admin code passes it
+IP_LIVE, IP_DAY = 2, 10  # per address: live codes, sends a day
 TABLE_MAX = 4096  # addresses kept in _REQS / _FAILS; the oldest are dropped beyond it
 _CODE: dict = {}  # challenge sha -> {"sha", "salt", "until", "tries", "at"}
 _SENT: list[float] = []  # send times, last 24 h (DAY_MAX)
+_IP_SENT: dict[str, list[float]] = {}  # per address: send times, last 24 h (IP_DAY)
+_LAST: dict[str, float] = {}  # (address, id) -> last request (RESEND_GAP)
 _REQS: dict[str, list[float]] = {}
 _FAILS: dict[str, list[float]] = {}
 _CACHE: dict = {"at": 0.0, "sessions": None}
+
+
+def _admin_ok(request: Request) -> bool:
+    """The owner's emergency admin code on this request (it lifts the global daily cap only)."""
+    code = request.headers.get("x-admin-code")
+    if not code:
+        return False
+    try:
+        from . import admin  # noqa: PLC0415
+        admin.require_admin(request, code)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # ------------------------------------------------------------------ config
@@ -95,14 +114,15 @@ def open_mode() -> bool:
     return os.environ.get("AGOS_OPEN_MODE") == "1" and not production()
 
 
-def _window(table: dict, key: str, now: float) -> list[float]:
-    """The times in the last IP_WINDOW for key; the table never holds more than TABLE_MAX addresses."""
+def _window(table: dict, key: str, now: float, span: float | None = None) -> list[float]:
+    """The times in the last IP_WINDOW (or span) for key; the table never holds more than TABLE_MAX addresses."""
+    span = IP_WINDOW if span is None else span
     if len(table) >= TABLE_MAX and key not in table:
-        for k in [k for k, v in table.items() if not v or now - v[-1] >= IP_WINDOW]:
+        for k in [k for k, v in table.items() if not v or now - v[-1] >= span]:
             table.pop(k, None)
         while len(table) >= TABLE_MAX:
             table.pop(min(table, key=lambda k: table[k][-1] if table[k] else 0.0))
-    v = [t for t in table.get(key, []) if now - t < IP_WINDOW]
+    v = [t for t in table.get(key, []) if now - t < span]
     table[key] = v
     return v
 
@@ -119,6 +139,19 @@ def _secure(request: Request) -> bool:
 def _ip(request: Request) -> str:
     from .client_ip import client_ip  # cf-connecting-ip only from a trusted proxy (audit M-1)
     return client_ip(request)
+
+
+def _net(ip: str) -> str:
+    """The quota key of an address (report 7 re-audit, N-4): its IPv6 /64 or IPv4 /24. One host is handed a whole /64
+    in IPv6, so a per-address quota gave it as many addresses as it liked."""
+    import ipaddress  # noqa: PLC0415
+    try:
+        a = ipaddress.ip_address((ip or "").strip())
+    except ValueError:
+        return ip or "?"
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return str(ipaddress.ip_network(f"{a}/{64 if a.version == 6 else 24}", strict=False))
 
 
 def _sha(s: str) -> str:
@@ -206,7 +239,14 @@ def gate(request: Request) -> JSONResponse | None:
     elif open_mode():
         return None
     if path.startswith("/api/admin/") and request.headers.get("x-admin-code"):
-        return None  # emergency CLI access; admin.require_admin checks the code (constant time, rate-limited)
+        # emergency CLI access. Report 7, L-7: the code was checked by each route (require_admin) only, so a route
+        # that forgot it would be open. It is checked here, centrally, too (constant time, rate-limited).
+        from . import admin  # noqa: PLC0415
+        try:
+            admin.require_admin(request, request.headers.get("x-admin-code"))
+        except HTTPException as e:
+            return JSONResponse({"detail": e.detail}, status_code=e.status_code)
+        return None
     if not enabled():
         return JSONResponse({"detail": "تسجيل الدخول غير مهيأ على هذا الخادم (معرّف Telegram للمالك وتوكن البوت)، "
                                        "فالواجهة مغلقة.", "auth": "unconfigured"}, status_code=503)
@@ -234,44 +274,78 @@ async def state(request: Request):
 
 
 @router.post("/api/auth/request")
-async def request_code(body: RequestIn, request: Request):
+async def request_code(body: RequestIn, request: Request, background: BackgroundTasks):
     from . import telegram
     if not enabled():
         raise HTTPException(503, "تسجيل الدخول عبر Telegram غير مهيأ على هذا الخادم.")
-    ip, now = _ip(request), time.time()
+    ip, now = _net(_ip(request)), time.time()  # report 7 re-audit, N-4: every per-address quota is per /64 or /24
+    admin = _admin_ok(request)
     reqs = _window(_REQS, ip, now)
-    if len(reqs) >= IP_MAX:
+    if len(reqs) >= IP_MAX and not admin:
         raise HTTPException(429, "طلبات كثيرة. حاول بعد 15 دقيقة.")
     reqs.append(now)
     tid = re.sub(r"\D", "", body.telegram_id)
-    if not hmac.compare_digest(tid.encode(), owner_id().encode()):
-        raise HTTPException(403, "هذا المعرّف غير مسموح له بالدخول إلى AGOS.")
     for k in [k for k, v in _CODE.items() if now > v["until"] or v["tries"] >= CODE_TRIES]:
         _CODE.pop(k, None)
     _SENT[:] = [t for t in _SENT if now - t < 86400]
-    if _CODE and now - max(v["at"] for v in _CODE.values()) < RESEND_GAP:
-        wait = int(RESEND_GAP - (now - max(v["at"] for v in _CODE.values())))
-        raise HTTPException(429, f"أُرسل رمز قبل قليل. انتظر {wait} ثانية قبل طلب رمز جديد.")
-    if len(_CODE) >= MAX_LIVE or len(_SENT) >= DAY_MAX:
+    ip_sent = _window(_IP_SENT, ip, now, 86400)
+    # report 7, M-10: the gap and the quotas were global, so anyone knowing the owner's ID kept the owner at 429. They
+    # are per address (and per ID for the gap); only the daily total is global, and the owner's admin code passes it.
+    gk = f"{ip}|{tid}"
+    if now - _LAST.get(gk, 0.0) < RESEND_GAP:
+        raise HTTPException(429, f"أُرسل طلب قبل قليل. انتظر {int(RESEND_GAP - (now - _LAST[gk]))} ثانية قبل طلب رمز جديد.")
+    if len(_LAST) > TABLE_MAX:
+        for k in sorted(_LAST, key=_LAST.get)[: len(_LAST) - TABLE_MAX]:
+            del _LAST[k]
+    _LAST[gk] = now
+    live_ip = sum(1 for v in _CODE.values() if v.get("ip") == ip)
+    # report 7 re-audit, N-4: MAX_LIVE is global, so ten networks kept the owner at 429: the admin code passes it too
+    if (live_ip >= IP_LIVE or len(ip_sent) >= IP_DAY) and not admin or \
+            (len(_CODE) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
         raise HTTPException(429, "رموز كثيرة قيد الصلاحية أو أُرسلت اليوم. استعمل الرمز الذي وصلك، أو حاول لاحقًا.")
+    if not hmac.compare_digest(tid.encode(), owner_id().encode()):
+        # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code;
+        # nothing is sent and the challenge matches no code, so verify answers «expired or not requested».
+        ip_sent.append(now)
+        return {"sent": True, "expires_in": CODE_TTL, "challenge": secrets.token_urlsafe(24), "digits": CODE_DIGITS}
     code = f"{secrets.randbelow(10**CODE_DIGITS):0{CODE_DIGITS}d}"
     salt = secrets.token_hex(8)
     challenge = secrets.token_urlsafe(24)
-    try:  # through the outbox like every message; a code Telegram refuses now is cancelled, never sent late
-        r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
-                                          "إن لم تطلبه فتجاهل هذه الرسالة.", idem=f"otp:{salt}", retry=False)
-    except telegram.tg_state.Unavailable:
-        raise HTTPException(503, "تعذر إرسال الرمز الآن. حاول بعد دقيقة.") from None
-    if not r.get("ok"):
-        bot = bot_username()
-        if "chat not found" in str(r.get("description", "")).lower() or "blocked" in str(r.get("description", "")).lower():
-            raise HTTPException(409, {"msg": "افتح البوت في Telegram واضغط «Start» مرة واحدة، ثم اطلب الرمز من جديد.",
-                                      "bot": bot, "link": f"https://t.me/{bot}" if bot else None})
-        raise HTTPException(502, "تعذر إرسال الرمز عبر Telegram الآن. حاول بعد دقيقة.")
     _SENT.append(now)
+    ip_sent.append(now)
     # a new code never replaces a live one: each is bound to the challenge only this browser received
-    _CODE[_sha(challenge)] = {"sha": _sha(salt + code), "salt": salt, "until": now + CODE_TTL, "tries": 0, "at": now}
+    ch = _sha(challenge)
+    entry = {"sha": _sha(salt + code), "salt": salt, "until": now + CODE_TTL, "tries": 0, "at": now, "ip": ip,
+             "delivered": None}
+    _CODE[ch] = entry
+
+    async def deliver():  # through the outbox like every message; a code Telegram refuses now is cancelled, never late
+        try:
+            r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
+                                              "إن لم تطلبه فتجاهل هذه الرسالة.", idem=f"otp:{salt}", retry=False)
+        except telegram.tg_state.Unavailable:
+            r = {"ok": False, "unavailable": True}
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "description": type(e).__name__}
+        if not r.get("ok"):
+            entry["undelivered"] = r
+        entry["delivered"] = bool(r.get("ok"))
+    # report 7 re-audit, N-4: the owner's path awaited Telegram and a stranger's did not, so the reply time told
+    # which ID is the owner's. The code is sent after the response (both paths answer at once); a failed delivery
+    # is told at verify (409 «press Start», 502, 503), where only the browser holding this challenge asks.
+    background.add_task(deliver)
     return {"sent": True, "expires_in": CODE_TTL, "challenge": challenge, "digits": CODE_DIGITS}
+
+
+def _undelivered(r: dict) -> HTTPException:
+    if r.get("unavailable"):
+        return HTTPException(503, "تعذر إرسال الرمز الآن. حاول بعد دقيقة.")
+    d = str(r.get("description", "")).lower()
+    if "chat not found" in d or "blocked" in d:
+        bot = bot_username()
+        return HTTPException(409, {"msg": "افتح البوت في Telegram واضغط «Start» مرة واحدة، ثم اطلب الرمز من جديد.",
+                                   "bot": bot, "link": f"https://t.me/{bot}" if bot else None})
+    return HTTPException(502, "تعذر إرسال الرمز عبر Telegram الآن. حاول بعد دقيقة.")
 
 
 @router.post("/api/auth/verify")
@@ -279,12 +353,21 @@ async def verify(body: VerifyIn, request: Request, response: Response):
     if not enabled():
         raise HTTPException(503, "تسجيل الدخول عبر Telegram غير مهيأ على هذا الخادم.")
     ip, now = _ip(request), time.time()
-    fails = _window(_FAILS, ip, now)
+    fails = _window(_FAILS, _net(ip), now)
     if len(fails) >= 10:
         raise HTTPException(429, "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة.")
     tid = re.sub(r"\D", "", body.telegram_id)
     ch = _sha(body.challenge or "")
     entry = _CODE.get(ch)
+    if entry and entry.get("delivered", False) is None:  # its code is still being sent: wait for the outcome
+        import asyncio  # noqa: PLC0415
+        for _ in range(150):
+            await asyncio.sleep(0.1)
+            if entry.get("delivered") is not None:
+                break
+    if entry and entry.get("undelivered"):
+        _CODE.pop(ch, None)
+        raise _undelivered(entry["undelivered"])
     if not entry or now > entry["until"]:
         _CODE.pop(ch, None)
         raise HTTPException(400, "انتهت صلاحية الرمز أو لم يُطلب من هذا المتصفح. اطلب رمزًا جديدًا.")

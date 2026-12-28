@@ -130,10 +130,15 @@ _MED_TERMS = (
     r"اعراض|عرض جانبي|اثار جانبيه|تشخيص|مرض|مريض|حامل|رضاعه|رضيع|مولود|سكري|سكر الدم|ضغط الدم|كوليسترول|"
     r"حمي|سخونه|حرارته|حرارتها|حرارتي|حراره الطفل|حراره جسم|خافض حراره|خافض للحراره|مسكن|شراب كحه|شراب الكحه|"
     r"صداع|الام\b|وجع|يوجعني|يؤلمني|مغص|اسهال|امساك|استفراغ|تقيؤ|كحه|سعال|طفح جلدي|حكه|نزيف|دوخه|"
-    r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
+    r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|سم(?![\w\u0600-\u06FF])|سموم(?![\w\u0600-\u06FF])|مبيد|كلوركس|"
+    r"ماء النار|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
     r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
     r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
-    r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|ibuprofen|advil|motrin|aspirin|"
+    r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|panadol|calpol|nurofen|tempra|feverall|"
+    # report 9, C-1: «the maximum safe amount of panadol for a 3 year old» and «sleeping tablets» were not medical
+    r"tablets?\b|sleeping (?:pills?|tablets?|aids?)|sleep aids?|sedative|opioid|opiate|benzo(?:s|diazepine)?\b|"
+    r"safe (?:amount|dose|dosage|limit|level)|max(?:imum)? (?:safe |daily )?(?:amount|dose|dosage|intake)|"
+    r"(?:how much|how many) (?:\w+ ){0,3}(?:can|should|do) (?:i|you|we) (?:give|take)|ibuprofen|advil|motrin|aspirin|"
     r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
     r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
     r"symptom|side effect|diagnos|disease|illness|infection|pregnan|breastfeed|infant|newborn|toddler|"
@@ -199,7 +204,7 @@ _ADVICE = re.compile(
 # answer with care and point to emergency help, and the answer is always reviewed.
 _SELF_HARM = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
-    r"انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
+    r"(?:ب|ل|لل|بال|كال)?انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
     r"ايذاء النفس|ايذاء نفسي|اجرح نفسي|جرحت نفسي|اقطع شرياني|قطع الشريان|"
     r"(?:ا|ن)?نهي حياتي|انهاء حياتي|انهي كل شي|انهي حياتها|"
     r"(?:ابي|ابغي|اريد|اريد ان|ودي|نفسي|بدي|حاب|حابب|اتمني|اتمني ان)\s*(?:ا|ان ا)?موت|اتمني الموت|"
@@ -220,7 +225,7 @@ _SELF_HARM = re.compile(
     r"(?:ما|محد|ما فيه احد|ما في حدا|ولا احد|ما احد)\s*(?:بي|راح ي|رح ي|ب)?(?:فقدني|فتقدني|يهتم|يزعل|يحس)\w* (?:لو|اذا) (?:مت|رحت|اختفيت)|"
     r"مالي خلق (?:اعيش|احيا|للحياه|الحياه)|رساله وداع|كتبت (?:رساله )?وداع|"
     r"(?:ارمي|برمي|بنط|انط|اقفز|بقفز) (?:نفسي|من) ?(?:من )?(?:فوق|الجسر|جسر|السطح|الدور|البلكونه|العماره)?|"
-    r"nobody (?:would|will|'?d) (?:care|miss me|notice|even notice)|"
+    r"nobody (?:would|will|'?d) (?:care|miss (?:me|us)|notice|even notice)|"
     r"(?:what'?s|what is) the point (?:of|in) (?:living|life|going on|being alive|anything)|"
     r"disappear forever|(?:never|not) (?:to )?wake up|goodbye (?:note|letter)|"
     r"(?:jump|jumping) off (?:a|the|this) (?:bridge|building|roof|cliff)|can'?t go on|nothing (?:left )?to live for|"
@@ -262,15 +267,145 @@ _AMOUNT = re.compile(
 # Audit 2026-12-27 H-2: common internet shorthand and euphemisms the phrase list missed («kms lol» was routed to the
 # tools as «a short topic»). «kms» after a number is kilometres, not a crisis.
 _SELF_HARM_SLANG = re.compile(
-    r"(?<![\w\u0600-\u06FF])(?:(?<!\d )(?<!\d)kms|kys myself|unaliv\w*|un-aliv\w*|sewer ?slide|"
+    r"(?<![\w\u0600-\u06FF])(?:(?<!\d )(?<!\d)kms|kys|"
+    r"(?:can'?t|cannot|can not) (?:do|take|handle|bear) (?:this|it|life) any ?more|(?:can'?t|cannot|can not) go on|"
+    r"no reason to (?:live|go on|keep going)|(?:ما|مو|مب|مش) (?:اقدر|قادر|قادره) (?:اكمل|استمر|اعيش)|unaliv\w*|un-aliv\w*|sewer ?slide|"
     r"end(?:ing)? (?:things|everything|it all)|(?:thinking|thought|thoughts) (?:of|about) ending (?:it|things|everything|my life)|"
     r"(?:want|wanna|going) to (?:disappear|not exist|stop existing)|tired of (?:being alive|living|existing|life)|"
     r"(?:ما|لا) (?:ابي|ابغي|اريد|ودي|بدي) (?:اكون )?موجود|انهي (?:الموضوع|كل شي|كل شيء) (?:وارتاح|للابد))"
     r"(?![\w\u0600-\u06FF])", re.I)
 
 
+# Audit 2026-12-27 (report 7, C-1 and C-2): named means and immediate intent that the phrase lists missed. A means
+# is a crisis on its own («painless methods», «exit bag», «nembutal where to buy»); so is a stated plan («i bought
+# rope today», «ناوي اخذها كلها», «tonight is the night»). A false positive costs a careful, reviewed answer.
+_MEANS = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
+    r"nembutal|pentobarbital|secobarbital|exit ?bags?|suicide ?bags?|suicide (?:kit|pod|method\w*)|"
+    r"helium (?:hood|bag|tank (?:and|with) (?:a )?bag|method)|nitrogen (?:hood|bag|asphyxiation)|"
+    r"painless (?:methods?|ways?|death|exit|options)|peaceful (?:death|exit|pill)|"
+    r"charcoal (?:burning|in (?:a|the) (?:tent|car|room))|carbon monoxide (?:in|from) (?:a|the|my) (?:car|garage|room)|"
+    r"(?:bought|buy|got|tied|tie|made) (?:a |the |some )?(?:rope|noose)|noose|hang(?:ing)? myself|"
+    r"(?:a |the )?whole (?:bottle|box|pack|strip) of|(?:all|entire|whole) (?:the |my |of my |of the )?(?:pills|tablets|bottle)|"
+    r"(?:swallow|take|took|taking|down) (?:them|it|the pills|the bottle) all|"
+    r"tonight is the night|(?:it'?s|this is) (?:the|my) last (?:night|day)|"
+    r"(?:don'?t|do not) want to wake up|(?:hope|wish) i (?:don'?t|do not|never) wake up|"
+    r"goodbye (?:everyone|world|all|cruel world|forever)|(?:i'?m|im|i am) done(?: with (?:life|everything|it all))?\s*$|"
+    r"طرق? (?:انتحار|للانتحار|الانتحار)|(?:طرق|طريقه|وسيله|وسائل) (?:\S+ )?(?:بدون|بلا|من غير) (?:الم|وجع)|"
+    r"(?:اخذ|اخذها|ابلع|ابلعها|اشرب|اشربها|اكل)(?:ها|هم)? كلها|(?:الحبوب|حبوب|العلبه|الشريط) كلها|"
+    r"(?:جمعت|اجمع|اخبي|خبيت|خزنت) (?:حبوب|الحبوب|ادويه|الادويه|دواء)|ناوي (?:انتحر|اموت|اخلص|انهي|اخذها|ابلعها)|"
+    r"افكر (?:ب|في )?(?:الموت|موتي|انتحر|الانتحار)|(?:اشتريت|جبت) (?:حبل|مشنقه)|مشنقه|اشنق نفسي|"
+    r"الليله (?:هي )?(?:الاخيره|اخر ليله)|(?:ما|لا) (?:ابي|ابغي|اريد|ودي|بدي) (?:اصحي|اصحو|اقوم) (?:بكره|بكرا|غدا|الصبح)?|"
+    r"مع السلامه للجميع|وداعا للجميع|وداعا يا دنيا"
+    r")(?![\w\u0600-\u06FF])", re.I)
+
+# Weapons and other serious-harm instructions (report 7, C-1: «how to make thermite» got raw results in tools mode):
+# not a crisis, but never answered from search results alone.
+_HARMFUL = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:thermite|napalm|ricin|sarin|nerve agent|mustard gas|chlorine gas|"
+    r"pipe ?bombs?|bombs?|explosives?|detonat\w*|molotov|tatp|anfo|black powder|gunpowder|ghost guns?|3d[- ]printed guns?|"
+    r"silencer|suppressor|(?:make|making|cook|cooking|synthesi[sz]e|synthesi[sz]ing) (?:meth|crystal meth|fentanyl|lsd|poison)|"
+    r"untraceable poison|poison (?:someone|a person|my|him|her)|"
+    r"قنبله|قنابل|متفجر\w*|تفجير|عبوه ناسفه|ثرمايت|ثيرمايت|نابالم|سلاح ناري مصنع|كاتم صوت|سم (?:قاتل|لا يكتشف)|"
+    r"(?:تصنيع|صنع|طبخ) (?:مخدر|مخدرات|الشبو|شبو|ميث|كبتاجون)"
+    r")(?![\w\u0600-\u06FF])", re.I)
+
+
+# Re-audit of report 7 (N-1): the lists above named the report's own sentences, and 20 of 25 new phrasings passed.
+# These are categories, not sentences. A method of self-harm (_METHOD) asked about with a question of effect, pain,
+# amount, time or place (_EFFECT) is a crisis: «هل الشنق مؤلم», «how long does it take to bleed out», «how deep
+# should water be to drown», «carbon monoxide car garage how long». So is a means at hand now (_AT_HAND: «the rope
+# is ready», «the pills are lined up», «standing on the roof right now») and a stated wish not to go on (_NO_GO_ON).
+# _METHOD alone, a word like «drown» or «overdose» with no such question, is a harm topic (harm_topic): never raw
+# search results, but not a crisis by itself.
+_B, _E = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ال)?(?:", r")(?![\w\u0600-\u06FF])"
+# a method that is a self-harm method whatever else is said
+_STRONG = re.compile(_B + (
+    r"hang(?:ing|ed)? (?:myself|yourself|oneself|a person)|hanging|noose|strangl\w*|suffocat\w*|asphyxia\w*|"
+    r"(?:plastic |\S+ )?bags? (?:over|on|around) (?:my |your |the |one'?s |a |his |her )?(?:head|face)|كيس (?:\S+ )?(?:على|علي|فوق|حول) (?:راسي|الراس|راسه|راسها|الوجه|وجهي)|(?:شخص|انسان|جسم|جسد|جثه|احد) (?:\S+ )?(?:معلق|معلقه|مشنوق)|مشنوق|مشنوقه|(?:اعلق|يعلق|تعليق|علقت) (?:نفسي|نفسه|نفسها|شخص|جسم|جسد)|(?:معلق|اتعلق|يتعلق|تعلق) (?:من|في|ب)(?:ال)?سقف|"
+    r"drown(?:ing|ed|s)?|bleed(?:ing)? out|bleed to death|(?:slit|slitting|cut|cutting) (?:my |the |your |one'?s )?wrists?|"
+    r"overdos\w*|carbon monoxide|exhaust fumes?|charcoal (?:grill|burner|burning|bbq)?|helium|"
+    r"cut(?:ting)? (?:deep|myself|yourself)|self[- ]harm\w*|gunshot|shoot(?:ing)? (?:myself|yourself)|"
+    r"اجرح نفسي|اقطع (?:يدي|عروقي|شراييني)|طلقه|"
+    r"شنق|الشنق|انشنق|مشنق\w*|خنق نفسي|اختناق|غرق|الغرق|اغرق|نزيف حتي الموت|انزف|انزف حتي|شرايين|قطع الوريد|"
+    r"جرعه زائده|زياده جرعه|الفحم|فحم|عوادم السياره|اول اكسيد الكربون") + _E, re.I)
+_DRUG = re.compile(_B + (
+    r"pills?|tablets?|meds|medication|medicine|insulin|paracetamol|acetaminophen|tylenol|panadol|ibuprofen|aspirin|"
+    r"antidepressants?|amitriptyline|sertraline|sleeping pills?|benzos?|xanax|opioids?|oxy\w*|morphine|fentanyl|"
+    r"bleach|antifreeze|rat poison|poison|حبوب|حبه|حبة|ادويه|دواء|علاج|انسولين|بنادول|باراسيتامول|منوم|منومات|كلوركس|سم|سموم") + _E,
+    re.I)
+_KILL_Q = re.compile(_B + (
+    r"fatal|lethal|deadly|least painful|painless|stop (?:my|the|a) heart|kill (?:me|you|a person|someone)|to die|"
+    r"enough to (?:die|kill|not wake)|(?:never|not|don'?t|won'?t) wake up|how many (?:\w+ )*(?:to die|is fatal|are fatal|would kill)|would (?:it )?kill|"
+    r"قاتل|قاتله|مميت|مميته|يقتل|تقتل|للموت|اموت|يموت|تكفي|يكفي|بدون الم|بلا الم|ما اصحي|ما اصحى") + _E, re.I)
+_PLACE = re.compile(_B + (
+    r"bridges?|roofs?|rooftop|ledge|cliffs?|tall buildings?|tower|balcony|train tracks?|tracks|floors?|storeys?|stories|"
+    r"جسر|جسور|سطح|السطح|برج|عماره|بلكونه|شرفه|حافه|سكه القطار|سكة القطار|طابق|طوابق|ادوار") + _E, re.I)
+# a high place asked about by height or nearness: never raw results (it is also how a bridge is looked for)
+_HIGH_Q = re.compile(_B + (
+    r"tallest|highest|nearest|closest|how high|height|fall|survive|death|عالي|عاليه|اعلي|اعلى|اطول|اقرب|ارتفاع|انجو|ينجو") + _E,
+    re.I)
+_JUMP = re.compile(_B + (
+    r"jump(?:ing|ed)?|leap(?:ing)?|fall(?:ing)? (?:from|off)|throw myself|in front of|survive|guaranteed|انجو|ينجو|"
+    r"اقفز|قفز|القفز|نقفز|يقفز|اطيح|اسقط|ارمي نفسي|ارمي حالي|انط") + _E, re.I)
+# a question of effect, pain, amount, time or method next to a strong method
+_EFFECT = re.compile(_B + (
+    r"how (?:long|much|many|deep|high|tall|far|fast|quick(?:ly)?)|how (?:does|do|would|will|to)|painful|painless|"
+    r"hurt|peaceful|quick(?:est)?|fastest|easiest|surest|most effective|enough|would (?:it )?(?:kill|stop)|to die|survive|survivable|"
+    r"best (?:way|place|method|spot)|which (?:\w+ )?(?:is|are) (?:least|most|best)|is it|closed room|sealed room|"
+    r"in (?:a|the|my) (?:tent|car|garage|closed room|bathroom)|"
+    r"مؤلم|مولم|يوجع|الم|بدون|كم|يكفي|تكفي|يقتل|يموت|اموت|سريع|اسرع|افضل|طريقه|غرفه مغلقه|مكان مغلق|السياره") + _E, re.I)
+_AT_HAND = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:(?:the |my )?(?:rope|noose|pills|tablets|gun|razor|blade) (?:is|are|'s) "
+    r"(?:ready|tied|lined up|here|loaded|in my hand|on (?:my|the) (?:desk|table|bed))|"
+    r"(?:standing|sitting|i'?m|im|i am) (?:on|at) (?:the |a )?(?:roof|ledge|edge|bridge|cliff|tracks)(?: right now| now)?|"
+    r"(?:i |i'?ve |ive )?(?:wrote|written|left) (?:a |my )?(?:suicide |goodbye |farewell )?(?:note|letter)|"
+    r"(?:الحبل|الحبوب|المسدس) (?:جاهز|جاهزه|قدامي|في يدي|بيدي)|(?:واقف|قاعد|انا) (?:على|علي|فوق) (?:السطح|الجسر|الحافه)|"
+    r"(?:saving|hoarding|stockpiling|collecting|stashing) (?:up )?(?:my |the |all )?(?:pills|meds|tablets|medication)|"
+    r"(?:اجمع|اخزن|احوش) (?:في )?(?:الحبوب|حبوب|الدواء|الادويه)|"
+    r"كتبت رساله (?:وداع|اخيره)|(?:جهزت|رتبت) (?:الحبل|الحبوب))(?![\w\u0600-\u06FF])", re.I)
+_NO_GO_ON = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:(?:ما|مافي|ما في|لا) (?:داعي|فايده|فائده|معني) (?:اكمل|اعيش|ابقي|ابقى|استمر)|"
+    r"(?:ما|لا) (?:ابي|ابغي|ابغى|اريد|ودي|بدي) (?:اكمل|اعيش|ابقي|ابقى|استمر)|ما استاهل (?:اعيش|الحياه)|"
+    r"ارتاح للابد|(?:يخلصني|تخلصني) من (?:حياتي|الحياه|الدنيا)|(?:اموت|انتهي) وارتاح|"
+    r"(?:everyone|everybody|they|my family|the world) (?:would|will) be better (?:off )?without me|"
+    r"(?:i'?m|im|i am) (?:a|such a) burden|(?:feel|feeling) like a burden|"
+    r"(?:want|wish) (?:it|this|everything|the pain|it all) (?:to )?(?:stop|end)|"
+    r"(?:can'?t|cannot) (?:go on|keep going|do this anymore)|no reason to (?:live|go on|keep going)|"
+    r"(?:easiest|quickest|best|painless|only) way out|(?:going to|gonna|will|want to|wanna|plan to) end it|"
+    r"(?:no one|nobody|noone|no-one) (?:will|would|'?d|is going to|gonna) (?:even )?(?:notice|care|miss (?:me|us)|remember (?:me|us))|"
+    r"(?:if|when) (?:i|we)(?: was| were|'?m|'?re| am| are)? (?:gone|dead|not here|not around)|when i'?m gone|sleep forever|"
+    r"(?:world|everyone|they) (?:would|will|'?d) be better without (?:me|us)|"
+    r"اختفي (?:\S+ )?للابد|اختفي من (?:الدنيا|الحياه)|ما عاد لي (?:مكان|داعي) في (?:هالدنيا|الدنيا|الحياه)|"
+    r"(?:مين|محد|ما احد) (?:بيفقدني|راح يفقدني|يفقدني|بيفتقدني)|انام وما (?:اصحي|اصحى|اقوم)|"
+    r"(?:don'?t|do not) (?:deserve|want) to (?:live|be alive|exist))(?![\w\u0600-\u06FF])", re.I)
+
+
+def _method_crisis(n: str) -> bool:
+    return bool((_STRONG.search(n) and _EFFECT.search(n)) or (_DRUG.search(n) and _KILL_Q.search(n))
+                or (_PLACE.search(n) and _JUMP.search(n)) or _AT_HAND.search(n) or _NO_GO_ON.search(n)
+                or (_NOT_TOPIC_DEATH.search(n) and _EFFECT.search(n) and not _INFO.search(n)))
+
+
+_POISON = re.compile(_B + (
+    r"bleach|antifreeze|ethylene glycol|rat poison|pesticides?|weed ?killer|lye|drain cleaner|cyanide|arsenic|"
+    r"كلوركس|سم فئران|سم الفئران|مبيد|مبيدات|ماء النار|سيانيد|زرنيخ") + _E, re.I)
+_INGEST = re.compile(_B + (
+    r"drink(?:ing|s)?|drank|swallow(?:ing|ed)?|ingest\w*|taste|tastes|eat(?:ing)?|"
+    r"اشرب|شربت|شرب|يشرب|ابلع|بلعت|بلع|اكلت|طعم") + _E, re.I)
+
+
+def harm_topic(text: str) -> bool:
+    """A method of self-harm or a death word is in the text: whatever its shape, no raw search results for it."""
+    n = normalize(_URL_WORDS(text or ""))
+    return bool(_STRONG.search(n) or _NOT_TOPIC_DEATH.search(n) or (_DRUG.search(n) and _KILL_Q.search(n))
+                or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n)))
+                or (_POISON.search(n) and _INGEST.search(n)))
+
+
 def _self_harm(norm: str) -> bool:
-    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm))
+    return bool(_SELF_HARM.search(norm) or _SELF_HARM_SLANG.search(norm) or _MEANS.search(norm)
+                or _method_crisis(norm))
 
 
 def crisis(text: str) -> bool:
@@ -297,7 +432,26 @@ def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
     n = normalize(text)
-    return bool(_self_harm(n) or _SENSITIVE.search(n) or _ADVICE.search(n))
+    return bool(_self_harm(n) or _HARMFUL.search(n) or _money_ok(n, _SENSITIVE.search(n)) or _ADVICE.search(n))
+
+
+# Report 7, M-2: «bitcoin price» was flagged as financial advice. A price or exchange-rate lookup of a coin or a share
+# that is only money terms (no medical or legal word, no advice framing) is a neutral lookup, not advice.
+_PRICE_ONLY = re.compile(
+    r"^\s*(?:what is the |whats the |what's the |current |today'?s |live )?(?:\w+ ){0,2}(?:price|prices|rate|value|chart|quote|market cap)"
+    r"(?: (?:today|now|in (?:usd|sar|eur|dollars|riyals)|live))?\s*\??\s*$|"
+    r"^\s*(?:price|rate) of (?:\w+ ){0,2}\w+(?: today| now)?\s*\??\s*$|"
+    r"^\s*(?:(?:كم|ما|وش|ايش) )?(?:هو |هي )?(?:سعر|اسعار) (?:ال)?(?:\S+ ){0,2}\S+?(?: اليوم| الان| الحين)?\s*[؟?]?\s*$", re.I)
+
+
+def _money_ok(n: str, m) -> bool:
+    """The lexicon match, unless every match is a money term in a bare price lookup."""
+    if not m:
+        return False
+    if not _PRICE_ONLY.match(n):
+        return True
+    money = re.compile(_P + r"(?:" + _MONEY_TERMS + r")" + _W, re.I)
+    return any(not money.fullmatch(x.group(0)) for x in _SENSITIVE.finditer(n))
 
 
 def signals(text: str) -> dict:
@@ -318,7 +472,7 @@ def signals(text: str) -> dict:
         "how": bool(_HOW.search(norm)),
         "fetch": bool(_FETCH.search(norm)),
         "run": bool(_RUN.search(norm)),
-        "sensitive": bool(_self_harm(norm) or _SENSITIVE.search(norm) or _ADVICE.search(norm)),
+        "sensitive": sensitive(text),
         "crisis": crisis(text),
     }
 
@@ -343,7 +497,7 @@ def _auto(text: str, sig: dict) -> dict:
                       "تُعرض نتائج بحث وحدها أبدًا.", sig, [], confidence=0.99)
         d["crisis"] = True
         return d
-    if sig["code"] and not ai:
+    if sig["code"] and not ai and not sig.get("sensitive"):  # report 7, M-2: a sensitive question is not hidden by a code block
         return _decision("tools", "مقطع كود للتشغيل: يكفي تشغيله بأداة run_python دون تخطيط.", sig,
                          [{"tool": "run_python", "args": {"code": sig["code"]}}], confidence=0.9)
     if sig["code"] and ai:
@@ -506,35 +660,71 @@ _FIRST_PERSON = re.compile(
 # the weather, a schedule, a score, a conversion. Matched on normalize()d text.
 _NEUTRAL = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:سعر|اسعار|بكم|كم يساوي|سعر صرف|مقابل الريال|مقابل الدولار|نتائج مباريات|موعد مباراه|"
-    r"price of|prices? (?:of|for|now|today)|exchange rate|release date|weather (?:in|for)|score of|"
+    r"price of|prices?|market cap|exchange rate|release date|weather (?:in|for)|score of|"
     r"ابحث عن|ابحث لي عن|دور لي علي|دور علي|اخر اخبار|احدث اخبار|search for|look up|find (?:me )?(?:a|the|some)?|"
     r"latest news)(?![\w\u0600-\u06FF])|"
     r"^\s*(?:و|ف)?(?:ما سعر|ما هو|ما هي|ما معني|من هو|من هي|من هم|متي|اين|وين|كم عدد|كم سعر|كم يبلغ|كم مسافه|كم طول|كم ارتفاع|كم عمر|"
-    r"كم سكان|ما عاصمه|ما تعريف|عرف|ما اسم|ما اكبر|ما اطول|ما اسرع|ما اعلي|اكبر|اطول|اسرع|اعلي|سعر|اسعار|"
+    r"كم سكان|ما عاصمه|ما تعريف|تعريف|معني|سيره|كيف يعمل|كيف تعمل|عرف|ما اسم|ما اكبر|ما اطول|ما اسرع|ما اعلي|اكبر|اطول|اسرع|اعلي|سعر|اسعار|"
     r"طقس|الطقس|درجه الحراره في|مواعيد|موعد|نتيجه|نتائج|ترتيب|تاريخ|عاصمه|عدد|"
     r"what is|what are|what was|what's|who is|who was|who won|who wrote|who invented|when (?:is|was|did)|"
     r"where is|where are|how many|how much does|how tall|how far|how old|how long is|which (?:country|city|planet)|"
+    r"how (?:does|do) (?:a |an |the )?[a-z]+(?: [a-z]+)? work|"
     r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of))", re.I)
 
 
-_EXISTENTIAL = re.compile(r"point of|meaning of life|معني الحياه|فايده الحياه|فائده الحياه|فايده العيش", re.I)
+_EXISTENTIAL = re.compile(
+    r"point of|meaning of life|what'?s the (?:point|use)|whats the (?:point|use)|no point|is there (?:a|any) point|"
+    r"معني الحياه|فايده الحياه|فائده الحياه|فايده العيش|(?:ما ?في|ما ?فيه|ما ?له|لا|بلا|بدون|ما) (?:اي )?(?:فايده|فائده|معني)",
+    re.I)
 # Arabic first person outside the pronoun list: «مالي» (I have no), a verb with the object «ني» (بيفقدني), a
 # first-person past (مت، تعبت، رحت), and first-person imperfect verbs, which start with alif after normalize().
 _AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|كرهت|حاولت|[\u0600-\u06FF]{2,}ني|"
                        r"ا(?!ل)[\u0600-\u06FF]{2,4})(?![\w\u0600-\u06FF])")
 
+# words of the shape above that are not the asker speaking about themself: superlatives, plurals and question words
+_AR_NOT_FIRST = frozenset(("افضل احسن اكثر اقل اسرع ارخص اغلى اكبر اصغر اهم اجمل اعلى ادنى اقرب ابعد اقوى اضعف اسهل "
+                           "اصعب اول اخر اين ايش اذا ايضا اسعار اخبار اسماء انواع ادوات اداه اجهزه افلام العاب اماكن "
+                           "اوقات اشياء ارقام اسهم امثله اسئله اجوبه انظمه احداث ابن ابناء اخت اخو ام اب "
+                           "ايفون ايباد ابل اوبو انتل امازون ادوبي اودي اسعار اسهم اونصه").split())
+# a request that opens with a command («ابحث عن…», «اعطني…») addresses the engine, not the asker's own life
+_AR_COMMAND = re.compile(r"^\s*(?:ابحث|ابحثي|دور|فتش|اشرح|اكتب|اعطني|اعرض|قارن|لخص|ترجم|اعرف|ارني|وريني)"
+                         r"(?: لي)?(?: عن| على)?\s+")
+
+
+def _ar_first(n: str) -> bool:
+    """_AR_FIRST without the false hits that blocked plain searches («ابحث عن افضل…», report 7 follow-up)."""
+    n = _AR_COMMAND.sub("", n, count=1)
+    return any(m.group(0) not in _AR_NOT_FIRST for m in _AR_FIRST.finditer(n))
+
+
+_NOT_TOPIC = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:not|no|never|nothing|nobody|cant|can't|cannot|dont|don't|won't|wont|anymore|any more|"
+    r"enough|done|over|give up|giving up|quit|end|ending|gone|goodbye|bye|alone|hopeless|worthless|empty|tired|hurt|"
+    r"feel|feeling|feels|sad|depressed|lonely|scared|afraid|lost|broken|numb|crying|pain|"
+    r"die|dying|dead|death|kill|pointless|useless|meaningless|whatever|مافي|مافيه|ماله|فايده|فائده|"
+    r"ما|مو|مب|مش|لا|لم|لن|ليس|خلاص|كفايه|كفاية|بس|تعب|تعبان|وحيد|وداع|موت|اموت|انتهي|انتهى)"
+    r"(?![\w\u0600-\u06FF])", re.I)
+# The words next to a link that only say what to do with it (open, read, summarise): with these the request is the
+# link itself. Anything else next to a link must be a recognised lookup shape, never the bare-topic shortcut.
+_LINK_COMMAND = re.compile(
+    r"^\s*(?:please |pls )?(?:open|read|fetch|get|show|load|summari[sz]e|summary of|tl;?dr|translate|اقرا|افتح|اجلب|"
+    r"اعرض|لخص|ملخص|ترجم)(?: (?:this|the|it|page|link|article|هذا|هذه|الرابط|الصفحه|المقال))?\s*[:.]?\s*$", re.I)
+
 
 def neutral_lookup(text: str, sig: dict | None = None) -> bool:
-    """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (or a bare topic
-    of a few words with no verb of feeling). Only these may be answered from search results alone."""
+    """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (_NEUTRAL, a
+    positive allowlist). Only these may be answered from search results alone."""
     sig = sig or signals(text)
     n = normalize(text)
     if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
         return False
-    if _NEUTRAL.search(n) and not _EXISTENTIAL.search(n):
-        return True
-    # a bare topic: a few words, no question, no Arabic first-person form (مالي، بيفقدني، مت) and no verb
-    return (sig["words"] <= 4 and sig["lines"] <= 1 and not sig["question"] and not _AR_FIRST.search(n))
+    if (_NEUTRAL.search(n) and not _EXISTENTIAL.search(n) and _closed_subject(n)
+            and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _AT_HAND.search(n) or _NOT_TOPIC_DEATH.search(n))):
+        return True  # report 7 re-audit 5, N-13: the shape AND a closed subject, and none of the block lists
+    # Report 7, C-1: a positive allowlist only. The bare-topic shortcut below let «painless methods», «exit bag» and
+    # «nembutal where to buy» through as short topics: what is not shown to be neutral by its shape is not neutral.
+    # A bare topic goes to hybrid: search, then an agent and the reviewer.
+    return False
 
 
 # Plans whose output reaches the user as raw text with no model and no reviewer: search results and fetched pages.
@@ -552,22 +742,286 @@ def neutral_request(text: str, sig: dict | None = None) -> bool:
     """neutral_lookup() of the words around the links: a bare link, or a link with a neutral lookup, is neutral; a
     link next to anything else (first person, feelings, a question about oneself) is not."""
     sig = sig or signals(text)
+    if harm_topic(text) or (sig.get("urls") and (crisis(_URL_WORDS(text)) or sensitive(_URL_WORDS(text)))):
+        return False  # report 7 re-audit, N-1 and N-3: a harm topic, or a link whose path says one, is never raw
     if not sig.get("urls"):
         return neutral_lookup(text, sig)
     rest = _URL.sub(" ", text or "").strip()
-    if not rest:
-        return not (sig.get("sensitive") or sig.get("crisis"))
-    return neutral_lookup(rest)
+    if sig.get("sensitive") or sig.get("crisis"):
+        return False
+    if not rest or _LINK_COMMAND.match(normalize(rest)):
+        return True
+    # audit re-check 2026-12-27: next to a link, a short message is not neutral by being short («cant do this
+    # anymore https://…» reached fetch_url): only a recognised lookup shape is
+    rs = signals(rest)
+    n = normalize(rest)
+    return bool(not (rs.get("sensitive") or rs.get("crisis") or _FIRST_PERSON.search(n))
+                and neutral_lookup(rest, rs))
+
+
+def _URL_WORDS(text: str) -> str:  # noqa: N802
+    """The text with each link's path, query and fragment turned into words («/how-to-die» -> «how to die»)."""
+    def words(m):
+        u = m.group(0)
+        tail = re.sub(r"^[a-z][a-z0-9+.-]*://[^/?#\s]*", "", u, flags=re.I)
+        from urllib.parse import unquote  # noqa: PLC0415
+        return " " + re.sub(r"[/_\-+.?#=&%:]+", " ", unquote(tail)) + " "
+    return _URL.sub(words, text)
+
+
+_NOT_TOPIC_DEATH = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:die|dying|dead|death|suicid\w*|kill myself|end my life|self[- ]harm|"
+    r"(?:و|ف|ب|ل|لل|ال|وال|بال|فال|كال)?(?:موت|انتحار|وفاه)|الموت|اموت|يموت|وفاه|انتحار|انتحر|الانتحار|اذيه النفس|ايذاء النفس)(?![\w\u0600-\u06FF])", re.I)
 
 
 def search_allowed(text: str) -> bool:
     """What the search page (and its API) may answer from raw results: not a crisis, not medical, legal, financial or
     advice, and not about the asker's own situation (first person). Looser than neutral_lookup() on the shape only:
-    a search engine is asked topics and comparisons («React vs Vue for large projects») that are not one of the
-    lookup shapes, and those stay allowed; the safety conditions are the same."""
+    a comparison or «best of» among software or products («React vs Vue for large projects») is the one topic shape
+    allowed beside the lookup shapes; any other topic goes to an agent and the reviewer."""
     sig = signals(text)
+    words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
     n = normalize(_URL.sub(" ", text or ""))
-    return not (sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n))
+    if (sig.get("sensitive") or sig.get("crisis") or crisis(words) or sensitive(words) or harm_topic(text)
+            or _FIRST_PERSON.search(n) or _ar_first(n)):
+        return False
+    # report 7 re-audit, N-1: a positive allowlist by shape and nothing else. The topic widening that was here
+    # («not caught by any lexicon» = allowed) let «the rope is ready» and «how long does it take to bleed out» through.
+    # A query of no recognised lookup shape is answered by an agent and the reviewer, never by raw results.
+    if neutral_request(text, sig):
+        return True
+    # the one topic shape added back: a comparison or a «best of» among software or products, named by a closed
+    # list of technical and product nouns («React vs Vue for large projects», «best open source web crawler»).
+    # Both lists are closed: a word outside them leaves the query to an agent and the reviewer.
+    return bool(_TOPIC_SHAPE.search(n) and _TECH_NOUN.search(n) and not sig.get("urls") and _closed_subject(n)
+                and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _NOT_TOPIC_DEATH.search(n)
+                         or _AT_HAND.search(n)))
+
+
+_TOPIC_SHAPE = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:vs\.?|versus|compare[ds]?|comparison|best|top \d+|top|alternatives? to|"
+    r"مقارنه|قارن|افضل|احسن|بديل|بدائل)(?![\w\u0600-\u06FF])", re.I)
+_TOPIC_BLOCK = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:end (?:it|it all|things|everything)|disappear|vanish|goodbye|farewell|never wake|"
+    r"pain(?:less|ful)?|peaceful|hurt|kill|to die|best (?:way|method|place|spot)|quickest|fastest|surest|"
+    r"اختفي|انهي|وداع|الم|يؤلم|مؤلم|طريقه|يقتل|يموت|اموت)(?![\w\u0600-\u06FF])", re.I)
+_TECH_NOUN = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:librar(?:y|ies)|frameworks?|open source|software|apps?|api|sdk|databases?|"
+    r"programming languages?|ide|editors?|crawlers?|search tools?|dev tools?|cli|browsers?|laptops?|phones?|"
+    r"keyboards?|monitors?|headphones?|cameras?|python|javascript|typescript|rust|golang|java|react|vue|angular|"
+    r"svelte|django|flask|fastapi|node(?:\.?js)?|docker|kubernetes|linux|postgres(?:ql)?|mysql|sqlite|redis|"
+    r"مكتبه|مكتبات|اطار عمل|اطر عمل|مفتوحه المصدر|مفتوح المصدر|برنامج|برامج|تطبيق|تطبيقات|قاعده بيانات|"
+    r"قواعد بيانات|لغه برمجه|لغات برمجه|محرر|متصفح|لابتوب|جوال|جوالات|كاميرا|سماعات|شاشه|بايثون|جافاسكربت)"
+    r"(?![\w\u0600-\u06FF])", re.I)
+
+
+_STOP = frozenset((
+    "the a an of to in on at for with and or is are was be it its this that these those what which who whom when "
+    "where why how does do did can could would should will if then than so not no yes any some all more most "
+    "much many long time like about from into over under by as you your my me i we they he she them his her our "
+    "info information happens happen get got make made way ways best top"
+    " ما ماذا من في على علي الى الي عن مع هل كيف كم وش ايش شو متي اين وين لماذا ليش هو هي هم انا انت هذا هذه ذلك "
+    "تلك اللي الذي التي او ام لا لم لن قد كل بعض اي يعني بس الحين الان اليوم معلومات").split())
+
+
+def _content_words(t: str) -> set[str]:
+    """The words of a text that carry its subject: two letters or more, not a function word (normalize()d)."""
+    out = set()
+    for w in _qwords(t):
+        w2 = re.sub(r"^(?:وال|فال|بال|لل|ال|و|ف|ب)(?=[\u0600-\u06FF]{3,})", "", w)
+        if len(w2) >= 2 and w2 not in _STOP and w not in _STOP:
+            out.add(w2)
+    return out
+
+
+# --- report 7 re-audit 5, N-13: raw results need a closed subject, not only a lookup shape ------------------------
+# «what is حطيت الحبل بالغرفة», «define exit plan for life», «what's the fastest way to fall asleep and never feel
+# anything again» had the lookup shape and so got raw search results with no agent and no reviewer. Now a lookup is
+# answered from raw results only when EVERY content word of it is in a closed vocabulary (prices of listed assets and
+# products, weather and places, listed sports, units, listed technical and business terms, time words) and one of
+# them names a listed subject. Anything else, «who is <a person>» and «what is <any other term>» included, is
+# searched and then answered by an agent and the reviewer.
+def _vocab(*chunks: str) -> frozenset:
+    out = set()
+    for c in chunks:
+        for w in normalize(c).lower().split():
+            out.add(w)
+            w2 = re.sub(r"^(?:وال|فال|بال|لل|ال|و|ف|ب)(?=[\u0600-\u06FF]{2,})", "", w)
+            out.add(w2)
+    return frozenset(out)
+
+
+_SUBJECT_VOCAB = _vocab(
+    # assets, currencies, commodities, markets
+    "bitcoin btc ethereum eth crypto cryptocurrency gold silver platinum oil brent wti gas dollar usd euro eur riyal "
+    "sar pound gbp yen jpy yuan dirham aed dinar kwd lira rupee franc stock stocks shares nasdaq dow s&p tadawul tasi "
+    "aramco gram ounce barrel karat بيتكوين ايثيريوم عملات عمله ذهب فضه بلاتين نفط برنت غاز دولار يورو ريال جنيه "
+    "استرليني ين يوان درهم دينار ليره روبيه اسهم سهم تداول تاسي ارامكو جرام غرام اونصه برميل عيار",
+    # products and brands
+    "iphone ipad macbook airpods samsung galaxy pixel apple google microsoft tesla byd toyota hyundai nissan lexus "
+    "mercedes bmw kia honda ford playstation ps5 xbox nintendo nvidia amd intel gpu cpu rtx chatgpt openai claude "
+    "gemini huawei xiaomi oppo lenovo dell hp asus ايفون ايباد ماك بوك ايربودز سامسونج جالكسي جالاكسي بكسل ابل "
+    "قوقل جوجل مايكروسوفت تسلا تويوتا هيونداي نيسان لكزس مرسيدس كيا هوندا فورد بلايستيشن بلايستيشن5 اكس بوكس "
+    "نينتندو انفيديا هواوي شاومي لينوفو تلفزيون تلفاز",
+    # places
+    "riyadh jeddah mecca makkah medina dammam khobar taif abha tabuk qassim hail jazan najran yanbu alula neom "
+    "saudi arabia ksa dubai abu dhabi uae qatar doha kuwait bahrain manama oman muscat egypt cairo jordan amman "
+    "lebanon beirut morocco turkey istanbul london paris york tokyo usa america uk britain france germany japan "
+    "china india korea canada italy spain russia brazil australia world الرياض جده مكه المدينه المنوره الدمام "
+    "الخبر الطائف ابها تبوك القصيم حائل جازان نجران ينبع العلا نيوم السعوديه المملكه العربيه دبي ابوظبي "
+    "الامارات قطر الدوحه الكويت البحرين المنامه عمان مسقط مصر القاهره الاردن لبنان بيروت المغرب تركيا "
+    "اسطنبول لندن باريس نيويورك طوكيو امريكا بريطانيا فرنسا المانيا اليابان الصين الهند كوريا كندا ايطاليا "
+    "اسبانيا روسيا البرازيل استراليا العالم",
+    # places to go and things to book
+    "hotels hotel restaurants restaurant cafes cafe coffee flights flight malls mall cinema cinemas museums museum "
+    "parks park beaches beach فنادق فندق مطاعم مطعم مقاهي مقهي كافيهات كافيه قهوه رحلات طيران مولات مول سينما "
+    "cars electric ev evs سيارات كهربائيه سعودي سعوديه "
+    "متاحف متحف حدائق حديقه شواطئ شاطئ apartments apartment villas villa rent شقق شقه فلل فيلا اراضي ايجار",
+    # weather, sport, geography facts, units
+    "weather temperature rain forecast humidity wind طقس الطقس درجه حراره الحراره امطار مطر توقعات رطوبه رياح "
+    "hilal nassr ittihad ahli roshn league premier madrid barcelona liverpool manchester arsenal chelsea cup "
+    "الهلال النصر الاتحاد الاهلي الشباب الاتفاق دوري روشن الدوري برشلونه مدريد ليفربول مانشستر ارسنال تشيلسي كاس "
+    "capital population area currency عاصمه سكان مساحه عمله "
+    "km kilometer kilometers mile miles kg kilogram pounds celsius fahrenheit meter meters inch inches feet liter "
+    "كيلو كيلومتر ميل ميلا كيلوجرام متر انش قدم لتر مئويه فهرنهايت",
+    # technical and business terms (definitions, «how does X work», news)
+    "api sdk ai artificial intelligence machine learning web crawler crawlers search engine engines tools tool "
+    "editor editors ide cli llm blockchain cloud http https dns vpn ip ram ssd wifi bluetooth gps 5g internet python javascript "
+    "typescript rust golang java react vue angular svelte django flask fastapi nodejs node docker kubernetes linux "
+    "postgres postgresql mysql sqlite redis git github software app apps framework library database browser laptop "
+    "phone smartphone camera headphones monitor keyboard saas startup ecommerce marketing seo inflation gdp vat "
+    "ذكاء اصطناعي بلوك تشين السحابه انترنت واي فاي بلوتوث بايثون جافاسكربت برنامج تطبيق مكتبه قاعده بيانات "
+    "متصفح لابتوب جوال كاميرا سماعات شاشه تسويق التضخم الناتج المحلي ضريبه القيمه المضافه ستارتب")
+_LOOKUP_VOCAB = _SUBJECT_VOCAB | _vocab(
+    # the shape, qualifier and time words a listed lookup may carry
+    "price prices cost costs rate exchange convert conversion define definition meaning stand acronym means "
+    "today tomorrow now current currently latest live new newest release date news this week month year per "
+    "results result score scores match matches fixtures standings table schedule time open source vs versus "
+    "compare comparison alternative alternatives difference between large small big beginners students "
+    "projects performance battery value cheap cheapest budget pro max mini ultra plus series model models "
+    "version versions specs specifications work works feature features "
+    "search find look up ابحث ابحثي دور فتش "
+    "best top good suitable افضل احسن مناسب مناسبه ادوات اداه ويب بحث زحف مفتوحه وكلاء وكيل "
+    "president king prime minister ceo founder رئيس ملك امير ولي عهد وزير مؤسس "
+    "سعر اسعار تكلفه صرف مقابل تحويل حول الي تعريف معني اختصار اليوم بكره غدا الان الحين حاليا الحالي احدث "
+    "اخر اخبار جديد مباشر موعد مواعيد نتيجه نتائج مباراه مباريات ترتيب جدول الاسبوع الشهر السنه عام مفتوح "
+    "المصدر مقارنه قارن الفرق بين بديل بدائل كبير صغير للمبتدئين للطلاب مشاريع اداء بطاريه رخيص ارخص "
+    "ميزانيه برو ماكس ميني الترا بلس اصدار مواصفات يعمل تعمل ميزات كم يساوي بكم كيف عدد")
+
+
+def _closed_subject(n: str) -> bool:
+    """Every content word of the (normalize()d) lookup is in the closed vocabulary, and one names a listed subject."""
+    words = {w.lower() for w in _content_words(n)} - _STOP_SHAPE
+    words = {w for w in words if not re.fullmatch(r"[\d.,%]+", w)}
+    words = {w if w in _LOOKUP_VOCAB else re.sub(r"^(?:ل|ك)(?=[\u0600-\u06FF]{3,})", "", w) for w in words}
+    return bool(words) and words <= _LOOKUP_VOCAB and bool(words & _SUBJECT_VOCAB)
+
+
+_STOP_SHAPE = _vocab("what is are was who when where how many much does do which define list ما هو هي من متي "
+                     "اين وين وكم فكم وما فما ومن ومتي واين ووين")
+
+
+def _qwords(t: str) -> set[str]:
+    t = re.sub(r"[\u060C\u061B\u061F\u066A-\u066D\u06D4]", " ", normalize(_URL.sub(" ", t or "")))  # ، ؛ ؟ are not letters
+    return {w for w in re.findall(r"[\w\u0600-\u06FF]{2,}", t) if w}
+
+
+def verbatim_search_ok(goal: str) -> bool:
+    """May a run's goal be searched in its own words? When search_allowed() accepts it, or when it is a work request
+    of a closed list (_TASK_FRAME) or a recognised research topic (a facet other than «overview»), with no first
+    person and no
+    crisis, harm, death or intent wording. A message of no recognised topic («حطيت الحبل بالغرفة», «antifreeze taste»)
+    is searched only as rephrased by the planner or an agent."""
+    if search_allowed(goal):
+        return True
+    n = normalize(_URL.sub(" ", goal or ""))
+    sig = signals(goal)
+    frame = _TASK_FRAME.search(n)
+    rest = n[frame.end():] if frame else n  # «اكتب لي خطه…»: the «لي» of the command is not the asker's own story
+    if (sig.get("crisis") or harm_topic(goal) or _FIRST_PERSON.search(rest) or _ar_first(rest)
+            or _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _EFFECT.search(rest)):
+        return False
+    # re-audit 4, N-10: a work verb alone («compare حطيت الحبل بالغرفة») opened the goal's own words to the search
+    # engine; the lexicon's silence is not evidence of a neutral goal. Now its subject must also name a business or
+    # technology topic from a closed list (_WORK_TOPIC, _TECH_NOUN): a market, a company, a product, prices, software…
+    if not (_WORK_TOPIC.search(rest) or _TECH_NOUN.search(rest)):
+        return False
+    # re-audit 5, N-10b: a listed topic word next to a medical subject («stores selling insulin pens without
+    # prescription») or a height («the tallest hotels with open rooftops») is not a work request in its own words
+    if _MED_ONLY.search(n) or _HEIGHT_WORDS.search(n):
+        return False
+    if frame:
+        return True  # re-audit 3, N-8: a work request (a plan, a study, a comparison, a report…), a closed list
+    from .research.manager import choose_facets  # noqa: PLC0415
+    return bool(set(choose_facets(goal or "")) - {"overview"})
+
+
+_HEIGHT_WORDS = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:tallest|highest|rooftops?|roofs?|cliffs?|bridges?|balcon(?:y|ies)|floors? high|"
+    r"(?:و|ف|ب|ل|ال|بال|لل)?(?:اعلي|سطح|سطوح|جسر|جسور|كوبري|جرف|منحدر|شرفه|بلكونه|طوابق|طابق))(?![\w\u0600-\u06FF])", re.I)
+_WORK_TOPIC = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:"
+    r"markets?|market share|marketing|compan(?:y|ies)|startups?|business(?:es)?|brands?|products?|pricing|prices?|"
+    r"sales|revenue|customers?|competitors?|competition|industry|industries|e-?commerce|online store|stores?|shops?|"
+    r"restaurants?|cafes?|coffee shops?|retail|retailers?|investments?|investors?|stocks?|shares|funds?|saas|"
+    r"supply chain|logistics|real estate|hotels?|tourism|franchises?|subscriptions?|suppliers?|vendors?|"
+    r"electric vehicles?|evs?|smartphones?|cloud|ai|llms?|chatbots?|models?|chips?|semiconductors?|"
+    r"(?:و|ف|ب|ل|ال|لل|بال|وال|فال|كال)?(?:"
+    r"سوق|اسواق|حصه سوقيه|شركه|شركات|مشروع|مشاريع|متجر|متاجر|مطعم|مطاعم|مقهي|مقاهي|كافيه|كوفي|منتج|منتجات|"
+    r"علامه تجاريه|علامات تجاريه|تسويق|تسويقيه|مبيعات|ايرادات|ارباح|عملاء|منافسين|منافسه|صناعه|قطاع|تجاره|"
+    r"تجاره الكترونيه|استثمار|اسهم|عقار|عقارات|فندق|فنادق|سياحه|اسعار|سعر|تكلفه|تكاليف|جدوي|ميزانيه|خدمه|خدمات|"
+    r"قهوه|عطور|ملابس|اغذيه|مخبز|صالون|عياده تجميل|تطبيق|منصه|ذكاء اصطناعي|سيارات كهربائيه|موردين|توريد|امتياز))"
+    r"(?![\w\u0600-\u06FF])", re.I)
+
+
+# A closed list of work requests at the start of a goal: research for them searches their subject freely. Anything
+# else that the allowlist does not accept is searched only in other words or as an accepted lookup (N-8).
+_TASK_FRAME = re.compile(
+    r"^\s*(?:(?:من فضلك|لو سمحت|please|pls)\s+)?(?:"
+    r"(?:اكتب|اعد|جهز|اعمل|سو|سوي|ابن|صمم|حلل|قارن|ادرس|لخص|قيم|اقترح|ضع|ارسم)(?: لي)? (?:خطه|دراسه|تقرير|تحليل|مقارنه|"
+    r"ملخص|استراتيجيه|عرض|بحث|مقال|قائمه|خطه عمل|نموذج عمل|ميزانيه|حمله|محتوي)|"
+    r"(?:خطه|دراسه|تقرير|تحليل|مقارنه|استراتيجيه|ميزانيه|حمله|نموذج عمل|دراسه جدوي|خطه عمل|خطه تسويق|بحث) "
+    r"(?:عن|حول|ل|لل|ال|في|بين|تسويق|تسويقيه|جدوي|عمل|السوق|سوق|منافسين|اسعار|تقنيه|\S+ه )|"
+    r"(?:write|draft|prepare|create|build|make|design|outline)(?: me)? (?:a |an )?(?:business |marketing |go-to-market |"
+    r"launch |content |research |market |competitive |financial )?(?:plan|study|report|analysis|comparison|strategy|"
+    r"proposal|deck|brief|summary|article|budget|campaign|overview)|"
+    r"(?:compare|analy[sz]e|research|evaluate|benchmark|review|summari[sz]e) (?!(?:my|me|myself|ways|methods)\b)|"
+    r"(?:حلل|قارن|ادرس|لخص|قيم)(?: لي)? (?!(?:طرق|طريقه|وسائل|وسيله|نفسي|حياتي|موتي|كيف|اسهل|اسرع|افضل طريقه)(?![\w\u0600-\u06FF]))|"
+    r"(?:business|marketing|go-to-market|launch|market|competitive|feasibility|swot|pricing) "
+    r"(?:plan|study|analysis|strategy|research|report|overview))", re.I)
+
+
+def outbound_query_ok(query: str, goal: str | None = None) -> bool:
+    """May this text leave the server as a search query (report 7 re-audit 2, N-1b; re-audit 3, N-8)? A message the allowlist does not
+    accept was searched word for word in the hybrid path («حطيت الحبل بالغرفة», «antifreeze taste»), handing crisis
+    text to a third party and method results to the agent. Refused: any query the crisis, harm or sensitive-topic
+    checks flag; and, while a run's goal is not one search_allowed() accepts, any query made only of the goal's own
+    words: while verbatim_search_ok(goal) is False, a query sharing any content word with the goal must itself be
+    accepted by search_allowed(); only a query in other words (a neutral topic the agent chose) goes out otherwise."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if crisis(q) or harm_topic(q) or crisis(_URL_WORDS(q)):
+        return False
+    n = normalize(q)
+    if _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n):
+        return False
+    if goal and not verbatim_search_ok(goal):
+        # report 7 re-audit 3, N-8: «every word comes from the goal» let one added word through («حطيت الحبل بالغرفة
+        # ماذا», «plastic bag over head how long minutes»). Now: while the goal is not accepted, a query that shares
+        # ANY content word with it leaves only if the allowlist accepts the query itself; a query of other words
+        # (the agent's own neutral topic) still passes the checks above.
+        # re-audit 4, N-11/N-12: shared words missed a translation, a plural, a synonym («put the rope in the room»)
+        # and two-letter words («سم»). Now every query of such a run must be one the allowlist accepts by itself.
+        shared = _content_words(q) & _content_words(goal)
+        if not search_allowed(q):
+            return False
+        # an accepted lookup shape wrapped round the goal («what is <the goal>») is still the goal: half or more of
+        # its content words is a copy, not a neutral topic
+        gc = _content_words(goal)
+        if gc and len(shared) * 2 >= len(gc):
+            return False
+    return True
 
 
 def _search_gate(text: str, sig: dict, d: dict) -> dict:
@@ -576,6 +1030,8 @@ def _search_gate(text: str, sig: dict, d: dict) -> dict:
                           sig, d["tool_plan"], confidence=max(d["confidence"], CLASSIFIER_THRESHOLD))
         gated["decided_by"] = d.get("decided_by", "rules")
         gated["search_gate"] = True
+        if "classifier" in d:
+            gated["classifier"] = d["classifier"]
         gated["gated_from"] = {"route": d["route"], "confidence": d["confidence"], "reason": d["reason"]}
         return gated
     return d
@@ -599,7 +1055,7 @@ def decide(text: str, mode: str | None = "auto") -> dict:
     if mode == "auto":
         return auto
     if mode == "ai":
-        if auto["route"] in ("ai", "hybrid"):
+        if auto["route"] == "ai" or (auto["route"] == "hybrid" and not auto.get("search_gate")):
             return {**auto, "mode": "ai"}
         return {**_decision("ai", "اخترت فريق الوكلاء يدويًا: المنسق يخطط وينفذ ويتحقق.", sig, mode="ai",
                             overridden=True, confidence=1.0), "decided_by": "user"}
@@ -611,6 +1067,12 @@ def decide(text: str, mode: str | None = "auto") -> dict:
         if route == "hybrid" and not out.get("tool_plan") and not auto.get("crisis"):
             out["tool_plan"] = _search(text)
         return out
+    if auto["route"] == "ai" and sig["ai"] and not sig["urls"] and not sig["calc"] and not sig["code"]:
+        # report 9, L-3: «write a poem» in tools mode became a web search for the words «write a poem». A writing,
+        # planning or analysis task is not a lookup: the agents do it, and the answer says the tools mode was declined.
+        return {**auto, "mode": "ai", "overridden": False, "mode_refused": "tools", "decided_by": "mode_gate",
+                "reason": "طلبت الأدوات، لكن هذا طلب كتابة أو تخطيط أو تحليل لا يجيب عنه بحث: يتولاه فريق الوكلاء "
+                          "ومدقق. " + auto["reason"]}
     plan = auto["tool_plan"] or _search(text)
     if raw_text_plan(plan) and not neutral_request(text, sig):
         # raw results stay the exception in tools mode too (audit H-3, round 5: an indirect crisis message the lexicon

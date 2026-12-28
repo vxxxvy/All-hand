@@ -87,8 +87,9 @@ def test_runner_deploy_guide_lists_the_options_and_the_owner_steps():
 
 def test_runner_contract_pin_is_the_current_contract_everywhere():
     """The contract after the adversarial audit (key file, seccomp, status signature): every pin is the same sha."""
-    new = "1a7ad4fc2428d91cb8b89f7489cfc9b5fe1b8bc93b89228a11535d9e7285a739"
-    old = "0276358e668a"
+    new = "aec860a7a662c9f8fe6ec04ff41cdc0ff1ca9ccf6af9e81893fd42e1f71d7934"  # report 9
+    old = "1a7ad4fc2428"
+    assert "fe48a062aaee" not in (ROOT / "docs" / "PRIVATE_RUNNER.md").read_text(encoding="utf-8")  # report 7's pin
     hits = [str(p.relative_to(ROOT)) for d in ("app", "docs", "deploy", "scripts", "tests") for p in (ROOT / d).rglob("*")
             if p.is_file() and p.suffix in (".py", ".md", ".json", ".sh", ".yml") and p.name != "test_deploy_guide.py"
             and old in p.read_text(encoding="utf-8", errors="replace")]

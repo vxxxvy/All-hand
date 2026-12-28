@@ -173,6 +173,7 @@ def test_builtin_and_generated_tools_get_central_receipts(env, monkeypatch):
     asyncio.run(go())
     builtins = reg.builtins
     monkeypatch.setattr(reg, "get", lambda n: GEN if n == GEN.name else builtins().get(n))
+    monkeypatch.delenv("AGOS_LOCAL_EXEC", raising=False)  # report 7, H-4: with same-uid exec the dev key only tightens
     reg.set_override(GEN.name, "owner", tier="auto")  # the owner's grant (bound to the spec hash under #573)
 
     async def go2():

@@ -6,7 +6,8 @@ Configuration (environment only; nothing is stored in the repository):
                         accepted only for a single-label host (a compose service), localhost or a private address;
                         anything else must be https.
   AGOS_RUNNER_KEY       the shared HMAC key (>= 32 characters), or AGOS_RUNNER_KEY_FILE pointing to a file with it.
-  AGOS_RUNNER_CONTRACT  optional sha256 of the runner's contract.json: a runner reporting another contract is refused.
+  AGOS_RUNNER_CONTRACT  sha256 of the runner's contract.json: a runner reporting another contract is refused. Required
+                        in production (report 7, L-5): without it no job is sent there; optional in development.
 
 Every request is signed: X-Runner-Timestamp, X-Runner-Nonce (random, single use) and
 X-Runner-Signature = hex HMAC-SHA256(key, "agos-runner-v1\\n<ts>\\n<nonce>\\n<sha256(body)>"). The runner refuses an
@@ -123,6 +124,10 @@ def _verify(k: bytes, nonce: str, r: httpx.Response) -> dict:
     except ValueError:
         raise RunnerError("bad_response") from None
     want = (os.environ.get("AGOS_RUNNER_CONTRACT") or "").strip().lower()
+    if not want:
+        from .bootstrap import production  # noqa: PLC0415
+        if production():
+            raise RunnerError("contract_not_pinned")
     got = str((d.get("runner") or {}).get("contract_sha", ""))
     if want and got != want:
         raise RunnerError("contract_mismatch")

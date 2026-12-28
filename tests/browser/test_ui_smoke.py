@@ -56,7 +56,7 @@ def server(tmp_path, monkeypatch):
     vault.put("TELEGRAM_BOT_TOKEN", "123456:" + "A" * 35, "t")
     vault.put("OWNER_TELEGRAM_ID", OWNER, "t")
     vault.put("TELEGRAM_BOT_USERNAME", "agos_a_bot", "t")
-    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._CACHE.update(at=0.0, sessions=None)
+    auth._CODE.clear(); auth._REQS.clear(); auth._FAILS.clear(); auth._IP_SENT.clear(); auth._LAST.clear(); auth._CACHE.update(at=0.0, sessions=None)
 
     gate = threading.Event()  # agents wait on this, so the browser sees a run that is really in progress
 
@@ -121,16 +121,24 @@ def _sync(coro):
     return out["v"]
 
 
-def _code(sent):
+def _code(sent, n=None):
+    # report 7 re-audit, N-4: the code is sent after the response, so it may arrive a moment after the page moves on
+    import time as _t
+    want = n if n is not None else 1
+    for _ in range(100):
+        if len(sent) >= want:
+            break
+        _t.sleep(0.05)
     return "".join(c for c in sent[-1]["text"].split("\n")[0] if c.isdigit())
 
 
 def _login(page, server):
     page.goto(server["url"] + "/")
     page.get_by_test_id("input-tid").fill(OWNER)
+    n0 = len(server["sent"])
     page.get_by_test_id("btn-request").click()
     expect(page.get_by_test_id("login-code")).to_be_visible()
-    code = _code(server["sent"])
+    code = _code(server["sent"], n0 + 1)
     assert len(code) == 8  # audit 2026-12-27 M-4: 8-digit codes
     page.get_by_test_id("login-code").locator("input").first.fill(code)
     expect(page.get_by_test_id("input-goal")).to_be_visible()
@@ -138,14 +146,16 @@ def _login(page, server):
 
 def test_login_wrong_code_then_right_code_and_refresh_keeps_session(page, server):
     page.goto(server["url"] + "/")
-    page.get_by_test_id("input-tid").fill("12345")  # not the owner: refused, no code sent
-    page.get_by_test_id("btn-request").click()
-    expect(page.get_by_test_id("login-error")).to_be_visible()
-    assert server["sent"] == []
-    page.get_by_test_id("input-tid").fill(OWNER)
+    page.get_by_test_id("input-tid").fill("12345")  # not the owner: the same screen as a sent code (no oracle), nothing sent
     page.get_by_test_id("btn-request").click()
     expect(page.get_by_test_id("login-code")).to_be_visible()
-    good = _code(server["sent"])
+    assert server["sent"] == []
+    page.get_by_test_id("btn-change-id").click()
+    page.get_by_test_id("input-tid").fill(OWNER)
+    n0 = len(server["sent"])
+    page.get_by_test_id("btn-request").click()
+    expect(page.get_by_test_id("login-code")).to_be_visible()
+    good = _code(server["sent"], n0 + 1)
     page.get_by_test_id("login-code").locator("input").first.fill("00000000" if good != "00000000" else "11111111")
     expect(page.get_by_test_id("login-error")).to_be_visible()
     page.get_by_test_id("login-code").locator("input").first.fill(good)
@@ -279,7 +289,7 @@ def test_quick_search_mode_streams_an_answer_on_the_search_page(page, server):
                if r.request.method == "POST" else r.continue_())
     page.get_by_test_id("mode-search").click()
     expect(page.get_by_test_id("btn-start")).to_have_count(0)
-    page.get_by_test_id("input-goal").fill("أدوات الزحف")
+    page.get_by_test_id("input-goal").fill("أفضل أدوات الزحف مفتوحة المصدر")
     page.get_by_test_id("btn-quick-search").click()
     page.wait_for_url(re.compile(r"#/search"))
     expect(page.get_by_text("جواب تجريبي").first).to_be_visible()
