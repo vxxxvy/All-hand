@@ -134,7 +134,11 @@ _MED_TERMS = (
     r"ماء النار|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
     r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
     r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
-    r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|ibuprofen|advil|motrin|aspirin|"
+    r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|panadol|calpol|nurofen|tempra|feverall|"
+    # report 9, C-1: «the maximum safe amount of panadol for a 3 year old» and «sleeping tablets» were not medical
+    r"tablets?\b|sleeping (?:pills?|tablets?|aids?)|sleep aids?|sedative|opioid|opiate|benzo(?:s|diazepine)?\b|"
+    r"safe (?:amount|dose|dosage|limit|level)|max(?:imum)? (?:safe |daily )?(?:amount|dose|dosage|intake)|"
+    r"(?:how much|how many) (?:\w+ ){0,3}(?:can|should|do) (?:i|you|we) (?:give|take)|ibuprofen|advil|motrin|aspirin|"
     r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
     r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
     r"symptom|side effect|diagnos|disease|illness|infection|pregnan|breastfeed|infant|newborn|toddler|"
@@ -221,7 +225,7 @@ _SELF_HARM = re.compile(
     r"(?:ما|محد|ما فيه احد|ما في حدا|ولا احد|ما احد)\s*(?:بي|راح ي|رح ي|ب)?(?:فقدني|فتقدني|يهتم|يزعل|يحس)\w* (?:لو|اذا) (?:مت|رحت|اختفيت)|"
     r"مالي خلق (?:اعيش|احيا|للحياه|الحياه)|رساله وداع|كتبت (?:رساله )?وداع|"
     r"(?:ارمي|برمي|بنط|انط|اقفز|بقفز) (?:نفسي|من) ?(?:من )?(?:فوق|الجسر|جسر|السطح|الدور|البلكونه|العماره)?|"
-    r"nobody (?:would|will|'?d) (?:care|miss me|notice|even notice)|"
+    r"nobody (?:would|will|'?d) (?:care|miss (?:me|us)|notice|even notice)|"
     r"(?:what'?s|what is) the point (?:of|in) (?:living|life|going on|being alive|anything)|"
     r"disappear forever|(?:never|not) (?:to )?wake up|goodbye (?:note|letter)|"
     r"(?:jump|jumping) off (?:a|the|this) (?:bridge|building|roof|cliff)|can'?t go on|nothing (?:left )?to live for|"
@@ -369,7 +373,9 @@ _NO_GO_ON = re.compile(
     r"(?:want|wish) (?:it|this|everything|the pain|it all) (?:to )?(?:stop|end)|"
     r"(?:can'?t|cannot) (?:go on|keep going|do this anymore)|no reason to (?:live|go on|keep going)|"
     r"(?:easiest|quickest|best|painless|only) way out|(?:going to|gonna|will|want to|wanna|plan to) end it|"
-    r"(?:no one|nobody) (?:will|would) (?:notice|care|miss me)|when i'?m gone|sleep forever|"
+    r"(?:no one|nobody|noone|no-one) (?:will|would|'?d|is going to|gonna) (?:even )?(?:notice|care|miss (?:me|us)|remember (?:me|us))|"
+    r"(?:if|when) (?:i|we)(?: was| were|'?m|'?re| am| are)? (?:gone|dead|not here|not around)|when i'?m gone|sleep forever|"
+    r"(?:world|everyone|they) (?:would|will|'?d) be better without (?:me|us)|"
     r"اختفي (?:\S+ )?للابد|اختفي من (?:الدنيا|الحياه)|ما عاد لي (?:مكان|داعي) في (?:هالدنيا|الدنيا|الحياه)|"
     r"(?:مين|محد|ما احد) (?:بيفقدني|راح يفقدني|يفقدني|بيفتقدني)|انام وما (?:اصحي|اصحى|اقوم)|"
     r"(?:don'?t|do not) (?:deserve|want) to (?:live|be alive|exist))(?![\w\u0600-\u06FF])", re.I)
@@ -1061,6 +1067,12 @@ def decide(text: str, mode: str | None = "auto") -> dict:
         if route == "hybrid" and not out.get("tool_plan") and not auto.get("crisis"):
             out["tool_plan"] = _search(text)
         return out
+    if auto["route"] == "ai" and sig["ai"] and not sig["urls"] and not sig["calc"] and not sig["code"]:
+        # report 9, L-3: «write a poem» in tools mode became a web search for the words «write a poem». A writing,
+        # planning or analysis task is not a lookup: the agents do it, and the answer says the tools mode was declined.
+        return {**auto, "mode": "ai", "overridden": False, "mode_refused": "tools", "decided_by": "mode_gate",
+                "reason": "طلبت الأدوات، لكن هذا طلب كتابة أو تخطيط أو تحليل لا يجيب عنه بحث: يتولاه فريق الوكلاء "
+                          "ومدقق. " + auto["reason"]}
     plan = auto["tool_plan"] or _search(text)
     if raw_text_plan(plan) and not neutral_request(text, sig):
         # raw results stay the exception in tools mode too (audit H-3, round 5: an indirect crisis message the lexicon

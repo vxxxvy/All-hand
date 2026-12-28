@@ -551,13 +551,21 @@ def verifier_llm() -> LLM | None:
 
 
 def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
-    """The reviewer is another model (or another endpoint), not the agents' own."""
+    """The reviewer is a model from another vendor, not the agents' own model under another name or endpoint."""
     a, b = getattr(llm, "cfg", None), getattr(vllm, "cfg", None)
     if vllm is llm or a is None or b is None:
         return False
     # report 7, M-3: a text comparison counted «GPT-4o» against «gpt-4o», a dated alias, a vendor prefix or the same
-    # model behind another gateway as independent. Independence is a different model, whatever the endpoint.
-    return model_family(a.model) != model_family(b.model)
+    # model behind another gateway as independent. Report 9, H-3: «gpt-4o-mini» reviewing «gpt-4o» is the same
+    # vendor's training and the same blind spots. Independence is another vendor; an unknown vendor falls back to
+    # another model family, and an empty model name is never independent.
+    fa, fb = model_family(a.model), model_family(b.model)
+    if not fa or not fb or fa == fb:
+        return False
+    va, vb = model_vendor(a.model), model_vendor(b.model)
+    if va and vb:
+        return va != vb
+    return True
 
 
 _MODEL_SUFFIX = re.compile(r"(?:[-_@:](?:\d{4}-?\d{2}-?\d{2}|\d{6,8}|latest|preview|v\d+(?:\.\d+)*|\d{3,4}))+$")
@@ -568,21 +576,57 @@ def model_family(model: str) -> str:
     suffix and a quantisation tag do not make another model."""
     m = (model or "").strip().lower().rstrip("/")
     m = m.rsplit("/", 1)[-1]
-    m = re.sub(r"[:@](?:free|beta|nitro|extended|q\d\w*|fp\d+|int\d+)$", "", m)
+    m = re.sub(r"[:@](?:free|beta|nitro|extended|thinking|floor|online|q\d\w*|fp\d+|int\d+)$", "", m)
     prev = None
     while prev != m:
         prev, m = m, _MODEL_SUFFIX.sub("", m)
     return m
 
 
+# The vendor that trained a model, from its name (a router prefix such as «openai/» is only a hint: the same model is
+# sold under many gateways). Report 9, H-3.
+_VENDORS = (
+    ("openai", r"gpt|o[1-9](?:\b|-)|chatgpt|davinci|text-embedding|whisper|dall-e|codex"),
+    ("anthropic", r"claude"),
+    ("google", r"gemini|gemma|palm|bison"),
+    ("meta", r"llama|meta-llama"),
+    ("mistral", r"mistral|mixtral|codestral|ministral|pixtral|magistral|devstral"),
+    ("alibaba", r"qwen|qwq"),
+    ("deepseek", r"deepseek"),
+    ("xai", r"grok"),
+    ("cohere", r"command|aya"),
+    ("microsoft", r"phi-"),
+    ("amazon", r"nova-|titan"),
+    ("moonshot", r"kimi|moonshot"),
+    ("zhipu", r"glm"),
+    ("nvidia", r"nemotron"),
+)
+_VENDOR_PREFIX = {"openai", "anthropic", "google", "meta-llama", "mistralai", "qwen", "deepseek", "x-ai", "cohere",
+                  "microsoft", "amazon", "moonshotai", "z-ai", "nvidia"}
+
+
+def model_vendor(model: str) -> str:
+    """«openai», «anthropic», ... or "" when the name does not tell."""
+    fam = model_family(model)
+    for vendor, pat in _VENDORS:
+        if re.match(r"(?:" + pat + r")", fam):
+            return vendor
+    m = (model or "").strip().lower()
+    if "/" in m and m.split("/", 1)[0] in _VENDOR_PREFIX:
+        return {"meta-llama": "meta", "mistralai": "mistral", "qwen": "alibaba", "x-ai": "xai",
+                "moonshotai": "moonshot", "z-ai": "zhipu"}.get(m.split("/", 1)[0], m.split("/", 1)[0])
+    return ""
+
+
 def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
-    """Audit 2026-12-27 M-1: in production a run starts only with an independent reviewer (AGOS_VERIFIER_*), unless the
-    owner explicitly accepts a same-model review (AGOS_VERIFIER_SAME_MODEL=1), which every answer then states."""
+    """In production a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's model).
+    Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. Outside production a
+    same-model review is allowed and every run says so (the «reviewer» event carries independent=False)."""
     from .bootstrap import production  # noqa: PLC0415
-    if not production() or reviewer_independent(llm, vllm) or os.environ.get("AGOS_VERIFIER_SAME_MODEL") == "1":
+    if not production() or reviewer_independent(llm, vllm):
         return ""
     return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
-            "لنموذج غير نموذج الوكلاء، أو اقبل صراحة مراجعة بالنموذج نفسه بـ AGOS_VERIFIER_SAME_MODEL=1.")
+            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج.")
 
 
 def verdict_pass(x) -> bool:

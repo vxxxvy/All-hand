@@ -1118,6 +1118,8 @@ def _num(x):
 
 
 def _too_big(x):
+    if isinstance(x, complex):  # report 9, M-3: (-8)**(1/3) returned a complex number from a numbers-only calculator
+        raise ValueError("النتيجة ليست عددًا حقيقيًا (أس كسري لعدد سالب): اكتب -(8**(1/3)) للجذر الحقيقي")
     if _bits(x) > CALC_MAX_BITS:
         raise ValueError("عدد كبير جدًا")
     if isinstance(x, float) and (x != x or x in (float("inf"), float("-inf"))):  # 1e308*1e308 printed «inf»
@@ -1165,6 +1167,17 @@ def _calc_eval(node, env: dict):
     raise ValueError("تعبير غير مسموح (أرقام وعمليات حسابية وround/min/max/abs/sum فقط)")
 
 
+def _calc_show(v) -> str:
+    if isinstance(v, list):
+        return "[" + ", ".join(_calc_show(x) for x in v) + "]"
+    if isinstance(v, float):
+        if v == 0:
+            return "0.0"
+        t = format(v, ",.15g")
+        return t if any(c in t for c in ".e") else t + ".0"
+    return f"{v:,}"
+
+
 async def calculate(program: str) -> str:
     """Exact arithmetic without running code: lines of `name = expression` or bare expressions.
     Safe on any server (no code execution), so the free provider can calculate too."""
@@ -1188,11 +1201,12 @@ async def calculate(program: str) -> str:
             if len(expr) > 400:
                 raise ValueError("تعبير طويل جدًا")
             v = _calc_eval(ast.parse(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", expr.replace("×", "*").replace("÷", "/")), mode="eval").body, env)
-            if isinstance(v, float):
-                v = round(v, 6)
+            # report 9, H-2: every float used to be rounded to 6 places *and stored*, so 0.00000045 * 1,000,000 gave 0.
+            # The full value is kept for the next lines; only the display is shortened, to 15 significant digits
+            # (what a double holds), so 0.1 + 0.2 shows 0.3 and 2**-100 shows 7.88860905221012e-31.
             if name:
                 env[name] = v
-            out.append(f"{name or expr} = {v:,}" if not isinstance(v, list) else f"{name or expr} = {v}")
+            out.append(f"{name or expr} = {_calc_show(v)}")
         except ZeroDivisionError:
             out.append(f"{ln} → خطأ: قسمة على صفر")
         except (ValueError, SyntaxError, TypeError, OverflowError) as e:

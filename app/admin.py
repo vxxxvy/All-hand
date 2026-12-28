@@ -48,6 +48,8 @@ _STATES: dict[str, dict] = {}
 _FAILS: dict[str, list[float]] = {}
 _TOKEN: dict = {}
 FAIL_WINDOW, FAIL_MAX = 900, 5
+FAIL_MAX_ALL = 20  # report 9, H-4: wrong codes from every address together, so spreading guesses over IPs does not help
+_FAILS_ALL: list[float] = []
 
 
 # ------------------------------------------------------------------ admin gate
@@ -63,13 +65,24 @@ def require_admin(request: Request, code: str | None) -> str:
     want = os.environ.get("AGOS_ADMIN_CODE", "")
     if len(want) < 16:
         raise HTTPException(503, "إدارة AGOS غير مفعّلة على هذا الخادم (AGOS_ADMIN_CODE).")
+    from .bootstrap import production  # noqa: PLC0415
+    from .client_ip import local_cli  # noqa: PLC0415
+    if production() and not local_cli(request):
+        # report 9, H-4: a static code alone (no Telegram session) opened the vault from anywhere. In production the
+        # code without a session is the emergency path of the server's own shell only; from the internet the owner
+        # signs in with Telegram.
+        raise HTTPException(401, "سجّل الدخول أولًا. رمز الإدارة وحده يُقبل من الخادم نفسه فقط.")
     ip, now = _ip(request), time.time()
     fails = [t for t in _FAILS.get(ip, []) if now - t < FAIL_WINDOW]
     _FAILS[ip] = fails
-    if len(fails) >= FAIL_MAX:
+    _FAILS_ALL[:] = [t for t in _FAILS_ALL if now - t < FAIL_WINDOW]
+    if len(fails) >= FAIL_MAX or len(_FAILS_ALL) >= FAIL_MAX_ALL:
         raise HTTPException(429, "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة.")
     if not code or not hmac.compare_digest(code.encode(), want.encode()):
         fails.append(now)
+        _FAILS_ALL.append(now)
+        if len(_FAILS) > 10000:
+            _FAILS.clear()
         raise HTTPException(401, "رمز الإدارة غير صحيح.")
     return "admin:" + hashlib.sha256(ip.encode()).hexdigest()[:8]
 
