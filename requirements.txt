@@ -12,7 +12,10 @@ cryptography==51.0.1  # 44.0.0 had 7 High advisories (CVE-2024-12797, CVE-2026-6
 publicsuffixlist==1.1.2.20261129
 # Report files (app/formats.py): Word/Excel come from python-docx/openpyxl above
 python-pptx==1.0.2
-fpdf2==2.8.5
+fpdf2==2.8.9  # 2.8.5 had CVE-2026-114609 and CVE-2026-114610 (report 9, L-1), fixed in 2.8.8
+# Pillow comes in through fpdf2 and python-pptx. Pinned here so every build gets the same one (report 9, M-5);
+# CVE-2026-137940 has no fixed release yet: docs/security/VULN_POLICY.md records why it is not reachable here.
+pillow==13.0.0
 uharfbuzz==0.57.0
 # Vector memory (app/memory_hybrid.py): a multilingual sentence model on ONNX Runtime, CPU only. The Docker image
 # bakes the model in; without it the app falls back to a deterministic hash embedder and /health says so.

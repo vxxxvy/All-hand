@@ -43,6 +43,13 @@ Reason for the High-without-fix difference: in an upstream distribution image a 
 be remediated by this project except by changing the base image; it is counted in every summary and reviewed at each
 base-image bump. In our own dependency list we choose every version, so any High blocks.
 
+What PASS means (report 7, H-7): no Critical (unless waived by a dated exception) and no High that has a published fix.
+It does not mean «no High»: an image can pass with dozens of High findings that have no fix (all-hand had 62 at
+57000fc0). The gate summary therefore states this next to the verdict and counts the High and Critical findings with
+no fix as «reported, not blocking»; that number is the one to watch at each base-image bump. Blocking every High in
+images is the stricter option; it is an owner decision, left as is, and would keep the gate red until the upstream
+distributions publish fixes.
+
 The verdict is a pure function of (reports, `security/vuln-exceptions.json`, `security/vuln-approvers.json`, date).
 No language model participates in the decision; an LLM review may add commentary but can never turn FAIL into PASS.
 Malformed input (bad report, bad exceptions file, unknown target kind) exits 2: **fail closed**.
@@ -172,3 +179,13 @@ the distribution's security updates, or approve time-bound exceptions entry by e
 2026-12-22: the playwright base moves to `v1.66.1-noble` (digest `1d5f6a90…`, pinned in browser_worker/Dockerfile)
 (Chromium 161.0.8219.4, revision 1260). Reason: the node 26.15.0 runtime bundled in the playwright 1.66.0 wheel carries
 Critical CVE-2026-143945 (fixed in 26.15.1, bundled by 1.66.1). Grype on the 1.66.1 wheel: 0 Critical, 0 High.
+
+## 8. Python dependencies without a fixed release (report 9, M-5 and L-1)
+
+Every Python package of the image, direct or transitive, is pinned with its hashes in `requirements.lock` and installed
+with `--require-hashes --no-deps` (Dockerfile). Two builds on different days get the same packages.
+
+| Package | Advisory | Status | Why it is accepted until a fix ships |
+|---|---|---|---|
+| fpdf2 2.8.5 | CVE-2026-114609, CVE-2026-114610 | **fixed**: pinned to 2.8.9 (2026-12-28) | — |
+| pillow 13.0.0 | CVE-2026-137940 (`INT32_MIN / -1` in ImageMath through a crafted TIFF) | **no fixed release** | Pillow comes in through fpdf2, python-pptx, pdfplumber and fastembed. The app never imports `PIL` itself and never calls `ImageMath` (`grep -rn "PIL\|ImageMath" app/` is empty, guarded by `tests/test_audit9.py`). Uploaded documents are opened only in the isolated child of `app/research/documents.py` (CPU, memory and time limits), so a crash there ends that child, not the app. Re-checked by `pip-audit -r requirements.lock` in the private evidence scan; upgrade the pin the day a fixed release exists. |

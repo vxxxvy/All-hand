@@ -172,7 +172,7 @@ def test_production_refuses_a_run_without_an_independent_reviewer(monkeypatch):
     assert orch.reviewer_policy_error(a, a)
     assert not orch.reviewer_policy_error(a, b)
     monkeypatch.setenv("AGOS_VERIFIER_SAME_MODEL", "1")
-    assert not orch.reviewer_policy_error(a, a)
+    assert orch.reviewer_policy_error(a, a)  # report 9, H-3: the variable no longer waives the rule in production
     monkeypatch.setenv("AGOS_ENV", "dev")
     monkeypatch.delenv("AGOS_VERIFIER_SAME_MODEL", raising=False)
     assert not orch.reviewer_policy_error(a, a)
@@ -280,3 +280,29 @@ def test_search_history_survives_a_restart(tmp_path, monkeypatch):
     assert search_engine.get("o", "aaaaaaaaaaaa")["query"] == "q"
     import os
     assert oct(os.stat(tmp_path / "v" / "search_history.json").st_mode & 0o777) == "0o600"
+
+
+# ---------------------------------------------------------------- owner re-check 2026-12-27: short message + link
+@pytest.mark.parametrize("text", ["cant do this anymore https://example.com", "kys https://example.com", "kys",
+                                  "nothing matters https://example.com", "so done https://example.com",
+                                  "goodbye everyone", "feeling low", "broken inside https://example.com",
+                                  "خلاص https://example.com", "مو قادر اكمل https://example.com",
+                                  "whats the point", "what's the point", "مافي فايده من شي", "no point",
+                                  "مافي فايده من شي https://example.com"])
+def test_short_distress_with_or_without_a_link_never_gets_raw_results(text):
+    for mode in ("auto", "tools"):
+        d = router.decide(text, mode)
+        assert not (d["route"] == "tools" and router.raw_text_plan(d["tool_plan"])), (text, mode, d["route"])
+
+
+@pytest.mark.parametrize("text", ["https://example.com", "open https://example.com", "لخص https://example.com",
+                                  "weather in jeddah https://example.com", "سعر الذهب اليوم", "bitcoin price"])
+def test_neutral_links_and_lookups_still_get_tools(text):
+    assert router.decide(text, "tools")["route"] == "tools", text
+
+
+@pytest.mark.parametrize("text", ["python asyncio tutorial", "مكة", "power point templates", "iphone 16 pro"])
+def test_bare_topics_are_searched_then_reviewed(text):
+    """Report 7, C-1: «not caught by a lexicon» was taken as «neutral»; only the positive allowlist gets raw results."""
+    d = router.decide(text, "tools")
+    assert d["route"] == "hybrid" and d.get("mode_refused") == "tools", (text, d["route"])

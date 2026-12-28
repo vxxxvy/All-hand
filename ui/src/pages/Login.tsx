@@ -43,7 +43,12 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
         method: "POST", json: { telegram_id: tid.replace(/\D/g, ""), code: v, challenge, client_key: clientKey(), memory_space: settings().memSpace || null },
       });
       adoptProfile(r); onDone();
-    } catch (x) { setErr({ msg: (x as Error).message }); setCode(""); }
+    } catch (x) {
+      // report 7 re-audit, N-4: a code Telegram could not deliver («press Start») is told here, not at request
+      const a = x as ApiError;
+      const link = a.data && typeof a.data === "object" && typeof a.data.link === "string" ? a.data.link : null;
+      setErr({ msg: a.message, link }); setCode("");
+    }
     finally { setBusy(false); }
   }
 
@@ -79,7 +84,7 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
             <div className="space-y-5 rise" data-testid="login-code">
               <div>
                 <h1 className="text-xl font-semibold">أدخل الرمز</h1>
-                <p className="text-sm text-muted-foreground mt-1.5">أرسلنا رمزًا من {digits} أرقام إلى Telegram <span dir="ltr" className="num">{tid}</span>.</p>
+                <p className="text-sm text-muted-foreground mt-1.5">إن كان هذا معرّف المالك فقد أرسلنا رمزًا من {digits} أرقام إلى Telegram <span dir="ltr" className="num">{tid}</span>.</p>
               </div>
               <div dir="ltr" className="flex justify-center">
                 <InputOTP maxLength={digits} value={code} onChange={(v) => { setCode(v); if (v.length === digits) verify(v); }} autoFocus inputMode="numeric" data-testid="input-otp">
@@ -91,7 +96,7 @@ export default function Login({ bot, onDone }: { bot: string | null; onDone: () 
                 {busy ? <Loader2 className="animate-spin" /> : <ShieldCheck />} دخول
               </Button>
               <div className="flex items-center justify-between text-xs">
-                <button className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1" onClick={() => { setStep("id"); setErr(null); }}>
+                <button className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1" onClick={() => { setStep("id"); setErr(null); setCode(""); }} data-testid="btn-change-id">
                   <ArrowLeft className="size-3.5 rotate-180" /> تغيير المعرّف
                 </button>
                 <button className="text-primary disabled:text-muted-foreground inline-flex items-center gap-1" disabled={left > 0 || busy} onClick={() => requestCode()} data-testid="btn-resend">

@@ -80,6 +80,7 @@
 /browser_worker/                @xuuux-voox @reeveero-tech
 /Dockerfile                     @xuuux-voox @reeveero-tech
 /requirements.txt               @xuuux-voox @reeveero-tech
+/requirements.lock              @xuuux-voox @reeveero-tech
 /requirements-dev.txt           @xuuux-voox @reeveero-tech
 /deploy/                        @xuuux-voox @reeveero-tech
 /migrations/                    @xuuux-voox @reeveero-tech

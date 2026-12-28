@@ -87,7 +87,9 @@ def test_offline_open_source_goal_searches_code_in_english():
     assert r.state["subject"]["en"] == "AI agent"
     qs = r._round_queries("technology", 1)
     assert ("AI agent open source", ("web", "code")) in qs
-    assert any(q == "وكيل ذكاء اصطناعي مفتوح المصدر" for q, _ in qs)
+    # re-audit 4, N-10: the goal's own words are added as a query only when search_allowed() accepts the goal
+    from app import router
+    assert any(q == "وكيل ذكاء اصطناعي مفتوح المصدر" for q, _ in qs) == router.search_allowed("وكيل ذكاء اصطناعي مفتوح المصدر")
 
 
 def test_english_subject_glossary():
