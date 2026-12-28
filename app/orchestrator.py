@@ -562,10 +562,23 @@ def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
     fa, fb = model_family(a.model), model_family(b.model)
     if not fa or not fb or fa == fb:
         return False
+    if is_model_router(a.model) or is_model_router(b.model):
+        # report 10, R-4: «openrouter/auto» picks a model per request, possibly the agents' own: its vendor is
+        # unknown by construction, so it is never independent
+        return False
     va, vb = model_vendor(a.model), model_vendor(b.model)
     if va and vb:
         return va != vb
     return True
+
+
+_ROUTERS = re.compile(r"(?:^|/)(?:auto|router|auto-router|default|best|any|fallback|switchpoint)(?:$|[:@])"
+                      r"|^(?:openrouter|notdiamond|martian|unify)/(?!.*(?:gpt|claude|gemini|llama|mistral|qwen))")
+
+
+def is_model_router(model: str) -> bool:
+    """A name that stands for a choice made per request (a router), not one model."""
+    return bool(_ROUTERS.search((model or "").strip().lower()))
 
 
 _MODEL_SUFFIX = re.compile(r"(?:[-_@:](?:\d{4}-?\d{2}-?\d{2}|\d{6,8}|latest|preview|v\d+(?:\.\d+)*|\d{3,4}))+$")
@@ -575,6 +588,8 @@ def model_family(model: str) -> str:
     """The model a name stands for: case, a vendor or router prefix (openai/, models/), a date, version or «latest»
     suffix and a quantisation tag do not make another model."""
     m = (model or "").strip().lower().rstrip("/")
+    if m.startswith("ft:") and len(m.split(":")) > 1:
+        m = m.split(":")[1]  # report 10, R-4: «ft:gpt-4o:org::id» is gpt-4o's weights, fine-tuned
     m = m.rsplit("/", 1)[-1]
     m = re.sub(r"[:@](?:free|beta|nitro|extended|thinking|floor|online|q\d\w*|fp\d+|int\d+)$", "", m)
     prev = None
