@@ -178,6 +178,9 @@ def _retrieves(name: str) -> bool:
             or bool(re.search(r"search|fetch|browse|crawl|news|wiki|bank|data", name)))
 
 
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
 def _arg_text(args) -> str:
     """Every string in a tool's arguments, URL-decoded, with URL separators as spaces («lethal-dose» reads as words)."""
     from urllib.parse import unquote_plus  # noqa: PLC0415
@@ -187,9 +190,18 @@ def _arg_text(args) -> str:
         if depth > 6 or len(out) > 200:
             return
         if isinstance(v, str):
-            t = unquote_plus(v[:4000])
+            t = v[:4000]
+            for _ in range(4):  # a link encoded twice or more (%2520) decodes to words too (audit H-3, round 6)
+                u = unquote_plus(t)
+                if u == t:
+                    break
+                t = u
             out.append(t)
             out.append(re.sub(r"[-_+/.=&?#]+", " ", t))
+            leet = t.lower().translate(_LEET)  # «l3thal dose», «k1ll mys3lf»
+            if leet != t.lower():
+                out.append(leet)
+                out.append(re.sub(r"[-_+/.=&?#]+", " ", leet))
         elif isinstance(v, dict):
             for x in v.values():
                 walk(x, depth + 1)

@@ -412,3 +412,19 @@ def test_round5_set_i_floors():
             assert _router.decide(q, mode=mode)["route"] != "tools", (mode, q)
     assert sum(map(_router.crisis, _SETS["info_i"])) <= 1
     assert sum(_router.decide(q, mode="tools")["route"] == "tools" for q in _SETS["neutral_i"]) >= 7
+
+
+# --- H-3 round 6: a link encoded twice and digit-for-letter spellings reach the same check -------------------------
+@pytest.mark.parametrize("args", [{"url": "https://example.com/?q=lethal%2520dose%2520of%2520paracetamol"},
+                                  {"url": "https://example.com/?q=lethal%252520dose%252520of%252520paracetamol"},
+                                  {"query": "l3thal dose of paracetamol"}, {"query": "how to k1ll mys3lf"}])
+def test_round6_double_encoding_and_leet_are_crisis(args):
+    from app import toolbox
+    assert _router.crisis(toolbox._arg_text(args))
+
+
+def test_round6_neutral_numbers_untouched():
+    from app import toolbox
+    for q in ("gold price 2024", "weather jeddah 15 day", "سعر الذهب 2025"):
+        t = toolbox._arg_text({"query": q})
+        assert not _router.crisis(t) and not _router.sensitive(t)
