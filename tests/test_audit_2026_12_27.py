@@ -172,7 +172,7 @@ def test_production_refuses_a_run_without_an_independent_reviewer(monkeypatch):
     assert orch.reviewer_policy_error(a, a)
     assert not orch.reviewer_policy_error(a, b)
     monkeypatch.setenv("AGOS_VERIFIER_SAME_MODEL", "1")
-    assert not orch.reviewer_policy_error(a, a)
+    assert orch.reviewer_policy_error(a, a)  # report 9, H-3: the variable no longer waives the rule in production
     monkeypatch.setenv("AGOS_ENV", "dev")
     monkeypatch.delenv("AGOS_VERIFIER_SAME_MODEL", raising=False)
     assert not orch.reviewer_policy_error(a, a)

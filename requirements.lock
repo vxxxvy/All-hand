@@ -481,9 +481,9 @@ fonttools==4.69.1 \
     --hash=sha256:fc373eed76df520e33cdc37709f0e86c2b519a54faa0e84e7d9f772ce88d063a \
     --hash=sha256:fd54bec546f8aefa27433ede1fa351aa1d659010afba77a4051636ea3ffdb384
     # via fpdf2
-fpdf2==2.8.5 \
-    --hash=sha256:2356b94e2a5fcbd1fe53ac5cbb83494e9003308860ab180050255ba50961d913 \
-    --hash=sha256:af4491ef2e0a5fe476f9d61362925658949c995f7e804438c0e81008f1550247
+fpdf2==2.8.9 \
+    --hash=sha256:5b0b3786f5236a2b3cc83c1fee567df17ddd314f8c4e13d820d8f09b617ab4f0 \
+    --hash=sha256:6e1d94af6d6311950a23dec7fb5fc84b000203eb59aee8e76c1e701b12a14976
     # via -r requirements.txt
 fsspec==2026.9.0 \
     --hash=sha256:0f08147951c8cb31d844c3547d631053b127863b60be04cf06e121333ee0e2fe \
@@ -1200,6 +1200,7 @@ pillow==13.0.0 \
     --hash=sha256:ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b \
     --hash=sha256:ffea6b2986a797c84b6d1d27d4f43e0b83c73fc16281a930891cd237cf0d08fe
     # via
+    #   -r requirements.txt
     #   fastembed
     #   fpdf2
     #   pdfplumber

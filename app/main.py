@@ -347,6 +347,24 @@ def _running(owner: str | None = None) -> int:
     return sum(1 for r in RUNS.values() if r.status == "running" and (owner is None or r.owner == owner))
 
 
+_QUOTA: dict[str, str] = {}  # run id -> the caller the per-owner cap counts it against (report 9, L-2)
+
+
+def _quota_key(request: Request) -> str:
+    """Report 9, L-2: the per-owner cap was keyed on X-Client-Key, which the caller chooses, so rotating the header
+    lifted it. The cap now also counts the caller the server can tell apart: the signed-in owner (one key for every
+    device) or, without a session, the client's network (IPv6 /64, IPv4 /24)."""
+    if auth_api.enabled() and auth_api.session_ok(request):
+        return "session"
+    return "net:" + auth_api._net(admin_api._ip(request))
+
+
+def _running_quota(key: str) -> int:
+    for rid in [k for k in _QUOTA if k not in RUNS]:
+        _QUOTA.pop(rid, None)
+    return sum(1 for rid, k in _QUOTA.items() if k == key and RUNS[rid].status == "running")
+
+
 async def _memory_status() -> dict:
     try:
         await memory.hybrid.HYBRID.ready()
@@ -472,7 +490,9 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
                                   "احفظ السر من «عمليات AGOS» ثم اكتب المهمة دونه، وسيستخدم AGOS الحساب المحفوظ."})
     if _running() >= MAX_CONCURRENT_RUNS:
         raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
-    if _running(owner) >= MAX_RUNS_PER_OWNER:  # audit 2026-12-27 M-5: one caller cannot hold every slot
+    quota = _quota_key(request)
+    if _running(owner) >= MAX_RUNS_PER_OWNER or _running_quota(quota) >= MAX_RUNS_PER_OWNER:
+        # audit 2026-12-27 M-5: one caller cannot hold every slot; report 9, L-2: nor by rotating X-Client-Key
         raise HTTPException(429, f"لديك {MAX_RUNS_PER_OWNER} مهام قيد العمل؛ انتظر حتى تنتهي إحداها.")
     gated = (req.provider or "").lower() in ("platform", "auto")
     ip, now = admin_api._ip(request), time.time()
@@ -501,6 +521,7 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
     ident = exec_guard.identify(request, "platform" if getattr(cfg, "owner", False) else cfg.provider, x_exec_token, x_admin_code) if exec_guard.active() else None
     try:
         run = await launch(req, owner, cfg, ident=ident, prior=prior, prev=prev, source="web")
+        _QUOTA[run.id] = quota
     except ContinuationTaken:
         latest = await store.load(req.resume_from) or {}
         raise HTTPException(409, f"هذه المهمة تُستكمل بالفعل في {latest.get('resumed_by') or 'مهمة أخرى'}.") from None

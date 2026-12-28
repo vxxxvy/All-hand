@@ -42,3 +42,20 @@ def client_ip(request) -> str:
             except ValueError:
                 pass
     return peer or "?"
+
+
+_PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "cf-ipcountry", "x-forwarded-for", "x-real-ip", "forwarded",
+                  "true-client-ip", "cdn-loop")
+
+
+def local_cli(request) -> bool:
+    """A request made on the server itself (docker compose exec ... python -c, scripts/deploy.sh): the TCP peer is the
+    loopback address and no proxy header is present. Report 9, H-4: traffic through the Cloudflare tunnel also comes
+    from 127.0.0.1, but Cloudflare always adds cf-connecting-ip and cf-ray, which the caller cannot remove."""
+    peer = request.client.host if getattr(request, "client", None) else None
+    try:
+        if not ipaddress.ip_address((peer or "").strip()).is_loopback:
+            return False
+    except ValueError:
+        return False
+    return not any(request.headers.get(h) for h in _PROXY_HEADERS)
