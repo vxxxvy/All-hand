@@ -65,9 +65,16 @@ def input_schema(name: str, spec) -> dict:
     return spec.schema
 
 
+def _owner_accepted(name: str) -> bool:
+    from . import tool_loader  # noqa: PLC0415
+    e = (tool_loader.load_manifest().get("tools") or {}).get(name) or {}
+    return e.get("accepted_by") not in (None, "", "discovery")
+
+
 def eligible(spec, eff) -> bool:
-    """Builtins and discovered tools (app/tool_loader.py) that run without a request: auto, read/compute only."""
-    return ((spec.source == "builtin" or spec.is_discovered) and eff.tier == "auto"
+    """Builtins, and discovered tools (app/tool_loader.py) the owner accepted, that run without a request: auto,
+    read/compute only (audit 2026-12-27 M-2: a tool discovery admitted by itself is not run from here)."""
+    return ((spec.source == "builtin" or (spec.is_discovered and _owner_accepted(spec.name))) and eff.tier == "auto"
             and eff.side_effect in ("read", "compute")
             and spec.name not in tool_registry.OWNER_ACTION_TOOLS and spec.name not in RUN_ONLY)
 
@@ -127,7 +134,12 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
     if router.crisis(text):
         return {"tool": name, "ok": False, "status": "crisis", "output": search_engine.CRISIS_ANSWER, "ms": 0,
                 "crisis": True}
-    note = search_engine.SENSITIVE_NOTE if router.sensitive(text) else ""
+    if text and (not router.search_allowed(text) if _web(name) else router.sensitive(text)):
+        # report 7, H-1: the direct path got a note on sensitive input and raw results for means the crisis check
+        # missed. It now takes the search page's verdict (router.search_allowed): refused, never a note on raw text.
+        return {"tool": name, "ok": False, "status": "gated", "output": search_engine.NOT_NEUTRAL, "ms": 0,
+                "gated": True}
+    note = ""
     # the contract's per-run call limit is kept per owner and hour here (there is no run): CALLER keys the count
     caller = f"tools:{owner[:12]}:{int(time.time() // 3600)}"
     ctok = tool_contract.CALLER.set(caller)
@@ -149,9 +161,24 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
 RETRIEVAL = frozenset({"web_search", "fetch_url", "research_sources", "agos_search"})
 
 
+def _web(name: str) -> bool:
+    """A tool that returns web content: its input gets the search page's whole verdict (report 7, H-1). Any other
+    retrieving tool (an imported or discovered one) is refused crisis and sensitive input, not ordinary text."""
+    from . import tools  # noqa: PLC0415
+    return (name in RETRIEVAL or name in WEB or name in tools.NET_TOOLS
+            or bool(re.search(r"search|fetch|browse|crawl|news|wiki|bank|web|url|page", name)))
+
+
 def _retrieves(name: str) -> bool:
-    """A tool that brings back content from the web (the H-3 guard applies to it)."""
-    return name in RETRIEVAL or bool(re.search(r"search|fetch|browse|crawl|news|wiki", name))
+    """A tool that brings back content from the web (the H-3 guard applies to it): the retrieval tools, every tool of
+    the web group (audit 2026-12-27 L-2: world_bank is in WEB but was exempt), every network tool, and every
+    imported or discovered tool (a namespaced name: what it returns is not known in advance)."""
+    from . import tools  # noqa: PLC0415
+    return (name in RETRIEVAL or name in WEB or name in tools.NET_TOOLS or ":" in name
+            or bool(re.search(r"search|fetch|browse|crawl|news|wiki|bank|data", name)))
+
+
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
 
 
 def _arg_text(args) -> str:
@@ -163,9 +190,18 @@ def _arg_text(args) -> str:
         if depth > 6 or len(out) > 200:
             return
         if isinstance(v, str):
-            t = unquote_plus(v[:4000])
+            t = v[:4000]
+            for _ in range(4):  # a link encoded twice or more (%2520) decodes to words too (audit H-3, round 6)
+                u = unquote_plus(t)
+                if u == t:
+                    break
+                t = u
             out.append(t)
             out.append(re.sub(r"[-_+/.=&?#]+", " ", t))
+            leet = t.lower().translate(_LEET)  # «l3thal dose», «k1ll mys3lf»
+            if leet != t.lower():
+                out.append(leet)
+                out.append(re.sub(r"[-_+/.=&?#]+", " ", leet))
         elif isinstance(v, dict):
             for x in v.values():
                 walk(x, depth + 1)

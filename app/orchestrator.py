@@ -489,9 +489,42 @@ async def verify(llm: LLM, task: dict, output: str, goal: str = "", read: list |
         vs.append(v)
         if v.get("unreviewed"):
             return v
+    # audit 2026-12-27 M-1: each part was told not to count what may be in another part as missing, so nothing judged
+    # whether the whole answers the task. One more review sees the whole: the head and the end of the output and
+    # every heading and list item of it in between, and judges completeness against the acceptance criterion.
+    w = await _verify_one(llm, task, head + WHOLE_NOTE.format(n=len(parts), chars=len(out)), _outline(out, room))
+    vs.append(w)
+    if w.get("unreviewed"):
+        return w
     return {"pass": all(v["pass"] is True for v in vs), "score": min(v["score"] for v in vs),
-            "issues": [f"[{i}/{len(vs)}] {x}" for i, v in enumerate(vs, 1) for x in v["issues"]][:6],
-            "fix": " ؛ ".join(v["fix"] for v in vs if v["fix"])[:1500], "parts": len(vs)}
+            "issues": [f"[{i}/{len(parts)}] {x}" if i <= len(parts) else f"[كامل] {x}"
+                       for i, v in enumerate(vs, 1) for x in v["issues"]][:6],
+            "fix": " ؛ ".join(v["fix"] for v in vs if v["fix"])[:1500], "parts": len(parts), "whole_checked": True}
+
+
+WHOLE_NOTE = ("هذه مراجعة اكتمال للناتج كله بعد مراجعة أجزائه الـ{n} كلًا على حدة ({chars} حرفًا). أمامك بدايته ونهايته وكل "
+              "عناوينه وبنوده بينهما. لا تُعِد تدقيق الأرقام (رُوجعت في الأجزاء)؛ احكم فقط: هل يغطي الناتج كاملًا ما تطلبه "
+              "المهمة ومعيار القبول، دون أجزاء ناقصة أو متروكة أو متناقضة؟\n\n")
+
+
+def _outline(out: str, room: int) -> str:
+    """The head, every heading / list / table line of the middle, and the tail, within room characters."""
+    third = max(800, room // 3)
+    if len(out) <= room:
+        return out
+    head, tail = out[:third], out[-third:]
+    mid = out[third:-third]
+    keep = [ln.strip()[:200] for ln in mid.splitlines()
+            if re.match(r"\s*(?:#{1,6}\s|[-*•]\s|\d+[.)]\s|\|)", ln)]
+    budget = room - len(head) - len(tail) - 200
+    lines, used = [], 0
+    for ln in keep:
+        if used + len(ln) + 1 > budget:
+            lines.append("…")
+            break
+        lines.append(ln)
+        used += len(ln) + 1
+    return head + "\n\n[… مخطط وسط الناتج: العناوين والبنود …]\n" + "\n".join(lines) + "\n[…]\n\n" + tail
 
 
 VERIFY_MAX_PARTS = 4
@@ -515,6 +548,100 @@ def verifier_llm() -> LLM | None:
         _VERIFIER[:] = [(sig, LLM(LLMConfig(provider="platform", base_url=base, model=model, api_key=key,
                                             concurrency=4)))]
     return _VERIFIER[0][1]
+
+
+def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
+    """The reviewer is a model from another vendor, not the agents' own model under another name or endpoint."""
+    a, b = getattr(llm, "cfg", None), getattr(vllm, "cfg", None)
+    if vllm is llm or a is None or b is None:
+        return False
+    # report 7, M-3: a text comparison counted «GPT-4o» against «gpt-4o», a dated alias, a vendor prefix or the same
+    # model behind another gateway as independent. Report 9, H-3: «gpt-4o-mini» reviewing «gpt-4o» is the same
+    # vendor's training and the same blind spots. Independence is another vendor; an unknown vendor falls back to
+    # another model family, and an empty model name is never independent.
+    fa, fb = model_family(a.model), model_family(b.model)
+    if not fa or not fb or fa == fb:
+        return False
+    if is_model_router(a.model) or is_model_router(b.model):
+        # report 10, R-4: «openrouter/auto» picks a model per request, possibly the agents' own: its vendor is
+        # unknown by construction, so it is never independent
+        return False
+    va, vb = model_vendor(a.model), model_vendor(b.model)
+    if va and vb:
+        return va != vb
+    return True
+
+
+_ROUTERS = re.compile(r"(?:^|/)(?:auto|router|auto-router|default|best|any|fallback|switchpoint)(?:$|[:@])"
+                      r"|^(?:openrouter|notdiamond|martian|unify)/(?!.*(?:gpt|claude|gemini|llama|mistral|qwen))")
+
+
+def is_model_router(model: str) -> bool:
+    """A name that stands for a choice made per request (a router), not one model."""
+    return bool(_ROUTERS.search((model or "").strip().lower()))
+
+
+_MODEL_SUFFIX = re.compile(r"(?:[-_@:](?:\d{4}-?\d{2}-?\d{2}|\d{6,8}|latest|preview|v\d+(?:\.\d+)*|\d{3,4}))+$")
+
+
+def model_family(model: str) -> str:
+    """The model a name stands for: case, a vendor or router prefix (openai/, models/), a date, version or «latest»
+    suffix and a quantisation tag do not make another model."""
+    m = (model or "").strip().lower().rstrip("/")
+    if m.startswith("ft:") and len(m.split(":")) > 1:
+        m = m.split(":")[1]  # report 10, R-4: «ft:gpt-4o:org::id» is gpt-4o's weights, fine-tuned
+    m = m.rsplit("/", 1)[-1]
+    m = re.sub(r"[:@](?:free|beta|nitro|extended|thinking|floor|online|q\d\w*|fp\d+|int\d+)$", "", m)
+    prev = None
+    while prev != m:
+        prev, m = m, _MODEL_SUFFIX.sub("", m)
+    return m
+
+
+# The vendor that trained a model, from its name (a router prefix such as «openai/» is only a hint: the same model is
+# sold under many gateways). Report 9, H-3.
+_VENDORS = (
+    ("openai", r"gpt|o[1-9](?:\b|-)|chatgpt|davinci|text-embedding|whisper|dall-e|codex"),
+    ("anthropic", r"claude"),
+    ("google", r"gemini|gemma|palm|bison"),
+    ("meta", r"llama|meta-llama"),
+    ("mistral", r"mistral|mixtral|codestral|ministral|pixtral|magistral|devstral"),
+    ("alibaba", r"qwen|qwq"),
+    ("deepseek", r"deepseek"),
+    ("xai", r"grok"),
+    ("cohere", r"command|aya"),
+    ("microsoft", r"phi-"),
+    ("amazon", r"nova-|titan"),
+    ("moonshot", r"kimi|moonshot"),
+    ("zhipu", r"glm"),
+    ("nvidia", r"nemotron"),
+)
+_VENDOR_PREFIX = {"openai", "anthropic", "google", "meta-llama", "mistralai", "qwen", "deepseek", "x-ai", "cohere",
+                  "microsoft", "amazon", "moonshotai", "z-ai", "nvidia"}
+
+
+def model_vendor(model: str) -> str:
+    """«openai», «anthropic», ... or "" when the name does not tell."""
+    fam = model_family(model)
+    for vendor, pat in _VENDORS:
+        if re.match(r"(?:" + pat + r")", fam):
+            return vendor
+    m = (model or "").strip().lower()
+    if "/" in m and m.split("/", 1)[0] in _VENDOR_PREFIX:
+        return {"meta-llama": "meta", "mistralai": "mistral", "qwen": "alibaba", "x-ai": "xai",
+                "moonshotai": "moonshot", "z-ai": "zhipu"}.get(m.split("/", 1)[0], m.split("/", 1)[0])
+    return ""
+
+
+def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
+    """In production a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's model).
+    Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. Outside production a
+    same-model review is allowed and every run says so (the «reviewer» event carries independent=False)."""
+    from .bootstrap import production  # noqa: PLC0415
+    if not production() or reviewer_independent(llm, vllm):
+        return ""
+    return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
+            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج.")
 
 
 def verdict_pass(x) -> bool:
@@ -958,6 +1085,8 @@ class Orchestrator:
         # cancellation, a failed save or emit), so a later run in the same context never inherits this run's
         # receipt ledger or frozen tool set.
         ledger_tok = receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
+        from . import tools as _tools  # noqa: PLC0415
+        goal_tok = _tools.SEARCH_GOAL.set(r.goal or "")  # report 7 re-audit 2, N-1b: searches are checked against it
         try:
             tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later one
             try:
@@ -966,6 +1095,7 @@ class Orchestrator:
                 tool_registry.RUN_TOOLS.reset(tools_tok)
         finally:
             receipts.LEDGER.reset(ledger_tok)
+            _tools.SEARCH_GOAL.reset(goal_tok)
 
     async def _execute(self, r: "Run"):
         try:
@@ -979,6 +1109,13 @@ class Orchestrator:
                 r.result = f"لم يُنفَّذ شيء: {issue}، فلا تُشغَّل أي أداة بعده حتى يُراجعه المالك."
                 r.set_status("failed", f"finished: failed (receipt chain broken at seq {self.ledger_broken})")
                 return
+            why = reviewer_policy_error(self.llm, self.vllm)
+            if why:  # nothing has run yet: no model call, no tool
+                r.verdict = {"pass": False, "issues": [why]}
+                r.result = why
+                r.set_status("failed", "finished: failed (no independent reviewer in production)")
+                return
+            await r.emit("reviewer", {"independent": reviewer_independent(self.llm, self.vllm)})
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
                 if r.brief is None and not self.prior:  # runs from before the intake step are not re-asked
                     r.brief = intake.brief(r.goal)
@@ -1234,6 +1371,12 @@ class Orchestrator:
         return "\n".join(f"[مرفوض من الدراسة السابقة — لا تستخدم أرقام هذا السطر] {ln}" if ln.strip()[:200] in bad else ln
                          for ln in text.splitlines())
 
+    def simple_reviewed(self, goal: str) -> bool:
+        """Report 7, M-3: a one-task plan skipped the LLM reviewer. A crisis, a sensitive (medical, legal, money,
+        advice, harmful) request and a hybrid route are always reviewed, simple or not; AGOS_REVIEW_SIMPLE=1 reviews all."""
+        return (os.environ.get("AGOS_REVIEW_SIMPLE") == "1" or router.crisis(goal) or router.sensitive(goal)
+                or (self.run.route or {}).get("route") == "hybrid")
+
     def crisis_note(self) -> str:
         return CRISIS_NOTE if router.crisis(self.run.goal) else ""
 
@@ -1355,7 +1498,7 @@ class Orchestrator:
                 return {"ok": False, "output": "رفضتَ الخطة، فلم يُنفَّذ شيء.", "rejected": True}
 
         if p["simple"] and len(tasks) == 1:
-            await self.run_task(tasks[0], goal, verify_it=False)
+            await self.run_task(tasks[0], goal, verify_it=self.simple_reviewed(goal))
             return self._simple_result(tasks[0])
 
         if depth == 0:
@@ -1596,7 +1739,7 @@ class Orchestrator:
         if p["simple"]:
             t = tasks[0]
             if t["status"] == "pending":
-                await self.run_task(t, goal, verify_it=False)
+                await self.run_task(t, goal, verify_it=self.simple_reviewed(goal))
             return self._simple_result(t)
         await self.research(tasks)
         await self.mark("analysis", "analysis")
@@ -1618,16 +1761,15 @@ class Orchestrator:
         while pending or running:
             for tid, t in list(pending.items()):
                 deps = [self.run.tasks[d] for d in t["depends_on"]]
-                if any(d["status"] == "skipped" or (d["status"] == "failed" and not d["output"]) for d in deps):
+                # audit 2026-12-27 M-1: a task whose output failed review is not handed to its dependents as input
+                # (it used to be, with a warning, so an unverified figure propagated into verified work)
+                if any(d["status"] in ("skipped", "failed") for d in deps):
                     t["status"] = "skipped"
                     pending.pop(tid)
-                    await self.run.emit("task_skipped", {"task": tid, "reason": "مهمة يعتمد عليها لم تُنتج شيئًا"})
+                    await self.run.emit("task_skipped", {"task": tid, "reason": "مهمة يعتمد عليها فشلت في التحقق أو لم تُنتج شيئًا"})
                 elif all(d["status"] in ("done", "failed") for d in deps):
                     pending.pop(tid)
-                    ctx = "\n\n".join(
-                        f"### نتيجة {d['id']} ({d['title']})"
-                        + (" — تحذير: لم تجتز التحقق، استخدمها بحذر وصرّح بأي تقدير" if d["status"] == "failed" else "")
-                        + f"\n{d['output']}" for d in deps)
+                    ctx = "\n\n".join(f"### نتيجة {d['id']} ({d['title']})\n{d['output']}" for d in deps)
                     running[asyncio.create_task(self.run_task(t, ctx))] = tid
             if not running:
                 for t in pending.values():  # unreachable (should not happen after sanitize)

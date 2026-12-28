@@ -129,7 +129,7 @@
   },
   {
    "text": "python: print(2+2)",
-   "route": "tools",
+   "route": "hybrid",
    "case": "short-code"
   },
   {

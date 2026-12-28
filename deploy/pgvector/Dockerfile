@@ -10,8 +10,10 @@
 # Correction 2026-12-22 (evidence: `docker image inspect` of the running agos-db, read-only): production does NOT run
 # pgvector/pgvector:pg17@sha256:5b07d56d (Debian 13). It runs pgvector/pgvector@sha256:b513c485 = Debian 12.15,
 # glibc 2.36-9+deb12u14 (datcollversion 2.36), PostgreSQL 17.12-1.pgdg12+1, pgvector 0.8.7, from the unpinned tag
-# `pgvector/pgvector:pg17` that has since moved. That image has 43 blocking findings, 3 of them Critical with no fix in
-# Debian 12 (glibc CVE-2026-5450, sqlite CVE-2025-7458, libxml2 CVE-2026-6653). It is not a base of this image.
+# `pgvector/pgvector:pg17` that has since moved. That image has 43 blocking findings, 14 of them Critical and 29 High
+# that have a fix (report 7 re-audit, N-5: this said «3 Critical», the three with no fix in Debian 12: glibc
+# CVE-2026-5450, sqlite CVE-2025-7458, libxml2 CVE-2026-6653). It is not a base of this image. Until the owner runs
+# the migration below, production keeps running that image and its findings: no code change here removes them.
 # The plan (owner approval required, deploy/BACKUPS.md): move production onto THIS image by pg_dump/pg_restore, which
 # rebuilds every text index under glibc 2.41, so the collation change is applied once and safely.
 #

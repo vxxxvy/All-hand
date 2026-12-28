@@ -30,6 +30,26 @@ def _fresh_search_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_admin_failures():
+    """The global wrong-admin-code window (report 9, H-4) is process-wide; tests must not see each other's."""
+    from app import admin
+    admin._FAILS_ALL.clear()
+
+
+@pytest.fixture(autouse=True)
+def _open_mode_opt_in(monkeypatch):
+    """Without sign-in configured the API is closed (audit 2026-12-27 H-4). Most tests exercise the API without the
+    Telegram sign-in and opt in to the development open mode here; tests/test_auth.py checks the closed default."""
+    monkeypatch.setenv("AGOS_OPEN_MODE", "1")
+    # one test key starts many runs; tests/test_audit_2026_12_27.py checks the per-owner cap itself
+    from app import main
+    monkeypatch.setattr(main, "MAX_RUNS_PER_OWNER", 10**6)
+    monkeypatch.setattr(main, "SEARCH_PER_MIN", 10**6)
+    main._SEARCH_RATE.clear()
+    main._SEARCH_ACTIVE.clear()
+
+
+@pytest.fixture(autouse=True)
 def _local_exec_opt_in(monkeypatch):
     """The local run_python fallback is off by default (audit C-6/H-5). Tests that run code without a sandbox opt
     in here; tests/test_audit_regressions.py checks the default."""

@@ -113,17 +113,28 @@ def test_bootstrap_does_not_run_inside_pytest_unless_asked(monkeypatch):
 
 
 # ------------------------------------------------------------------ 2. discovery
-def _boot_with_local(tdir, src=LOCAL_TOOL, name="word_count.py"):
+def _boot_with_local(tdir, src=LOCAL_TOOL, name="word_count.py", accept=True):
     bootstrap.ensure()
     (tdir / "local" / name).write_text(src)
-    return tool_loader.discover()
+    r = tool_loader.discover()
+    if accept:
+        _accept_all()
+    return r
 
 
-def test_local_tool_discovered_registered_and_auto(tdir):
-    r = _boot_with_local(tdir)
+def _accept_all():
+    """Audit 2026-12-27 M-2: what discovery found waits for the owner's approval until the owner accepts it."""
+    names = sorted((tool_loader.load_manifest().get("tools") or {}))
+    return tool_loader.discover(accept=names, actor="owner")
+
+
+def test_local_tool_discovered_registered_and_auto_once_the_owner_accepts_it(tdir):
+    r = _boot_with_local(tdir, accept=False)
     assert r["added"] == ["local:word_count"] and not r["errors"]
     spec = reg.get("local:word_count")
     assert spec and spec.is_discovered and spec.is_external and spec.side_effect == "compute"
+    assert reg.effective(spec).tier == "approval"  # found by discovery alone: never auto
+    assert _accept_all()["accepted"] == ["local:word_count"]
     assert reg.effective(spec).tier == "auto"
     ov = reg.overrides()["local:word_count"]
     assert ov["by"] == "discovery" and ov["spec_sha"] == reg.spec_sha(spec)
@@ -214,6 +225,8 @@ def test_oss_tool_discovered_and_write_tools_need_approval(tdir):
                                                                 "side_effect": "write_external"}]}))
     r = tool_loader.discover()
     assert sorted(r["added"]) == ["oss:poster.post", "oss:statkit.mean"]
+    assert reg.effective(reg.get("oss:statkit.mean")).tier == "approval"
+    _accept_all()
     assert reg.effective(reg.get("oss:statkit.mean")).tier == "auto"
     assert reg.effective(reg.get("oss:poster.post")).tier == "approval"
 
@@ -222,6 +235,7 @@ def test_oss_tool_runs_only_on_the_private_runner(tdir, monkeypatch):
     bootstrap.ensure()
     _oss(tdir)
     tool_loader.discover()
+    _accept_all()
     monkeypatch.delenv("AGOS_RUNNER_URL", raising=False)
     out = asyncio.run(reg.call("oss:statkit.mean", {"values": [1, 2]}, {"oss:statkit.mean"}))
     assert out.startswith("خطأ") and "المشغّل الخاص" in out
@@ -395,6 +409,7 @@ def test_oss_tool_through_the_runner(tdir, runner_env):
     bootstrap.ensure()
     _oss(tdir)
     tool_loader.discover()
+    _accept_all()
     calls = []
 
     def h(job):

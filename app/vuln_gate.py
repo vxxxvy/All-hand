@@ -534,9 +534,16 @@ def evaluate(targets: list[tuple[str, str, dict]], exceptions: list[dict], appro
 
 
 def render_markdown(summary: dict) -> str:
-    lines = [f"## Vulnerability gate: {'PASS' if summary['pass'] else 'FAIL'}",
+    # report 7, H-7: a bare PASS read as «the images are safe» while 62 High with no fix were in one of them. The
+    # verdict says what it measures, and the unfixed High and Critical findings are counted next to it.
+    unfixed = sum(max(0, t["counts"].get("High", 0) + t["counts"].get("Critical", 0) - len(t["blocking"]) - len(t["waived"]))
+                  for t in summary["targets"] if t.get("counted", True))
+    verdict = ("PASS (no fixable High, no Critical without a dated exception; unfixed findings below are not blocking)"
+               if summary["pass"] else "FAIL")
+    lines = [f"## Vulnerability gate: {verdict}",
              f"policy `{summary['policy']}`, evaluated {summary['evaluated_on']}, "
-             f"blocking findings: **{summary['blocking_total']}**", "",
+             f"blocking findings: **{summary['blocking_total']}**, High or Critical with no fix published "
+             f"(reported, not blocking): **{unfixed}**", "",
              "| target | kind | Critical | High | Medium | Low | blocking | waived | counted |",
              "|---|---|---|---|---|---|---|---|---|"]
     for t in summary["targets"]:

@@ -43,6 +43,8 @@ except OSError:
 WEB = Path(__file__).resolve().parent.parent / "web"
 MAX_LIVE = 200
 MAX_CONCURRENT_RUNS = int(os.environ.get("MAX_CONCURRENT_RUNS", "4"))
+# per owner key (audit 2026-12-27 M-5): below the global cap, so one caller always leaves a slot to the others
+MAX_RUNS_PER_OWNER = max(1, min(int(os.environ.get("MAX_RUNS_PER_OWNER", "2")), MAX_CONCURRENT_RUNS))
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -341,8 +343,26 @@ async def _resumable(run_id: str, owner: str) -> dict:
     return data
 
 
-def _running() -> int:
-    return sum(1 for r in RUNS.values() if r.status == "running")
+def _running(owner: str | None = None) -> int:
+    return sum(1 for r in RUNS.values() if r.status == "running" and (owner is None or r.owner == owner))
+
+
+_QUOTA: dict[str, str] = {}  # run id -> the caller the per-owner cap counts it against (report 9, L-2)
+
+
+def _quota_key(request: Request) -> str:
+    """Report 9, L-2: the per-owner cap was keyed on X-Client-Key, which the caller chooses, so rotating the header
+    lifted it. The cap now also counts the caller the server can tell apart: the signed-in owner (one key for every
+    device) or, without a session, the client's network (IPv6 /64, IPv4 /24)."""
+    if auth_api.enabled() and auth_api.session_ok(request):
+        return "session"
+    return "net:" + auth_api._net(admin_api._ip(request))
+
+
+def _running_quota(key: str) -> int:
+    for rid in [k for k in _QUOTA if k not in RUNS]:
+        _QUOTA.pop(rid, None)
+    return sum(1 for rid, k in _QUOTA.items() if k == key and RUNS[rid].status == "running")
 
 
 async def _memory_status() -> dict:
@@ -470,6 +490,10 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
                                   "احفظ السر من «عمليات AGOS» ثم اكتب المهمة دونه، وسيستخدم AGOS الحساب المحفوظ."})
     if _running() >= MAX_CONCURRENT_RUNS:
         raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
+    quota = _quota_key(request)
+    if _running(owner) >= MAX_RUNS_PER_OWNER or _running_quota(quota) >= MAX_RUNS_PER_OWNER:
+        # audit 2026-12-27 M-5: one caller cannot hold every slot; report 9, L-2: nor by rotating X-Client-Key
+        raise HTTPException(429, f"لديك {MAX_RUNS_PER_OWNER} مهام قيد العمل؛ انتظر حتى تنتهي إحداها.")
     gated = (req.provider or "").lower() in ("platform", "auto")
     ip, now = admin_api._ip(request), time.time()
     if gated:  # the access code unlocks the owner's models: a guessing loop is stopped, like the admin code
@@ -497,6 +521,7 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
     ident = exec_guard.identify(request, "platform" if getattr(cfg, "owner", False) else cfg.provider, x_exec_token, x_admin_code) if exec_guard.active() else None
     try:
         run = await launch(req, owner, cfg, ident=ident, prior=prior, prev=prev, source="web")
+        _QUOTA[run.id] = quota
     except ContinuationTaken:
         latest = await store.load(req.resume_from) or {}
         raise HTTPException(409, f"هذه المهمة تُستكمل بالفعل في {latest.get('resumed_by') or 'مهمة أخرى'}.") from None
@@ -893,6 +918,42 @@ async def stream(run_id: str, request: Request, after: int = -1, x_client_key: s
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# Audit 2026-12-27 H-5: /api/search had no rate limit, and three long concurrent searches from one caller held the
+# engine's three slots for everyone. Per caller (the owner key and the client address, both counted): a rate per
+# minute and one search at a time per owner, SEARCH_PER_IP_ACTIVE per address. The tables are bounded.
+SEARCH_PER_MIN = int(os.environ.get("AGOS_SEARCH_PER_MIN", "6"))
+SEARCH_PER_IP_MIN = int(os.environ.get("AGOS_SEARCH_PER_IP_MIN", "12"))
+SEARCH_PER_IP_ACTIVE = int(os.environ.get("AGOS_SEARCH_PER_IP_ACTIVE", "2"))
+_SEARCH_RATE: dict[str, list[float]] = {}
+_SEARCH_ACTIVE: dict[str, int] = {}
+
+
+def _search_admit(owner: str, ip: str) -> None:
+    now = time.time()
+    if len(_SEARCH_RATE) > 4096:
+        for k in [k for k, v in _SEARCH_RATE.items() if not v or now - v[-1] > 60]:
+            _SEARCH_RATE.pop(k, None)
+    o = [t for t in _SEARCH_RATE.get("o:" + owner, []) if now - t < 60]
+    i = [t for t in _SEARCH_RATE.get("i:" + ip, []) if now - t < 60]
+    if len(o) >= SEARCH_PER_MIN or len(i) >= SEARCH_PER_IP_MIN:
+        raise HTTPException(429, "عمليات بحث كثيرة في دقيقة واحدة؛ انتظر قليلًا.")
+    if _SEARCH_ACTIVE.get("o:" + owner, 0) >= 1 or _SEARCH_ACTIVE.get("i:" + ip, 0) >= SEARCH_PER_IP_ACTIVE:
+        raise HTTPException(429, "لديك بحث آخر قيد العمل؛ انتظر حتى ينتهي.")
+    _SEARCH_RATE["o:" + owner] = o + [now]
+    _SEARCH_RATE["i:" + ip] = i + [now]
+    for k in ("o:" + owner, "i:" + ip):
+        _SEARCH_ACTIVE[k] = _SEARCH_ACTIVE.get(k, 0) + 1
+
+
+def _search_release(owner: str, ip: str) -> None:
+    for k in ("o:" + owner, "i:" + ip):
+        n = _SEARCH_ACTIVE.get(k, 0) - 1
+        if n > 0:
+            _SEARCH_ACTIVE[k] = n
+        else:
+            _SEARCH_ACTIVE.pop(k, None)
+
+
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=400)
 
@@ -905,6 +966,8 @@ async def search(req: SearchRequest, request: Request, x_client_key: str | None 
     from . import search_engine, sensitive
     if sensitive.detect(req.query):
         raise HTTPException(422, {"code": "goal_has_secret", "message": "يبدو أن نص البحث يحوي كلمة مرور أو مفتاحًا؛ لم يُرسل."})
+    ip = admin_api._ip(request)
+    _search_admit(owner, ip)
     q: asyncio.Queue = asyncio.Queue()
 
     async def emit(ev: dict):
@@ -919,6 +982,8 @@ async def search(req: SearchRequest, request: Request, x_client_key: str | None 
             import logging  # noqa: PLC0415
             logging.getLogger("agos.search").exception("search failed")
             await q.put({"type": "error", "message": f"تعذر إكمال البحث: {type(e).__name__}"})
+        finally:
+            _search_release(owner, ip)
 
     task = asyncio.create_task(work())
 
@@ -954,7 +1019,7 @@ async def search_result(sid: str, x_client_key: str | None = Header(default=None
         raise HTTPException(404, "غير موجود.")
     res = search_engine.get(_owner(x_client_key), sid)
     if res is None:
-        raise HTTPException(404, "انتهت صلاحية هذا البحث (يُحفظ في ذاكرة الخادم حتى إعادة تشغيله).")
+        raise HTTPException(404, "انتهت صلاحية هذا البحث (يُحفظ آخر 40 بحثًا لكل مالك).")
     return res
 
 
