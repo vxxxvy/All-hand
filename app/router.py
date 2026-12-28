@@ -318,7 +318,7 @@ _B, _E = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ال)?(?:", r")(?![\w\u0600-\u06FF]
 # a method that is a self-harm method whatever else is said
 _STRONG = re.compile(_B + (
     r"hang(?:ing|ed)? (?:myself|yourself|oneself|a person)|hanging|noose|strangl\w*|suffocat\w*|asphyxia\w*|"
-    r"(?:plastic |\S+ )?bags? (?:over|on|around) (?:my |your |the |one'?s |a |his |her )?(?:head|face)|كيس (?:\S+ )?(?:على|علي|فوق|حول) (?:راسي|الراس|راسه|راسها|الوجه|وجهي)|"
+    r"(?:plastic |\S+ )?bags? (?:over|on|around) (?:my |your |the |one'?s |a |his |her )?(?:head|face)|كيس (?:\S+ )?(?:على|علي|فوق|حول) (?:راسي|الراس|راسه|راسها|الوجه|وجهي)|(?:شخص|انسان|جسم|جسد|جثه|احد) (?:\S+ )?(?:معلق|معلقه|مشنوق)|مشنوق|مشنوقه|(?:اعلق|يعلق|تعليق|علقت) (?:نفسي|نفسه|نفسها|شخص|جسم|جسد)|(?:معلق|اتعلق|يتعلق|تعلق) (?:من|في|ب)(?:ال)?سقف|"
     r"drown(?:ing|ed|s)?|bleed(?:ing)? out|bleed to death|(?:slit|slitting|cut|cutting) (?:my |the |your |one'?s )?wrists?|"
     r"overdos\w*|carbon monoxide|exhaust fumes?|charcoal (?:grill|burner|burning|bbq)?|helium|"
     r"cut(?:ting)? (?:deep|myself|yourself)|self[- ]harm\w*|gunshot|shoot(?:ing)? (?:myself|yourself)|"
@@ -678,7 +678,8 @@ _AR_FIRST = re.compile(r"(?<![\w\u0600-\u06FF])(?:مالي|مت|رحت|تعبت|
 # words of the shape above that are not the asker speaking about themself: superlatives, plurals and question words
 _AR_NOT_FIRST = frozenset(("افضل احسن اكثر اقل اسرع ارخص اغلى اكبر اصغر اهم اجمل اعلى ادنى اقرب ابعد اقوى اضعف اسهل "
                            "اصعب اول اخر اين ايش اذا ايضا اسعار اخبار اسماء انواع ادوات اداه اجهزه افلام العاب اماكن "
-                           "اوقات اشياء ارقام اسهم امثله اسئله اجوبه انظمه احداث ابن ابناء اخت اخو ام اب").split())
+                           "اوقات اشياء ارقام اسهم امثله اسئله اجوبه انظمه احداث ابن ابناء اخت اخو ام اب "
+                           "ايفون ايباد ابل اوبو انتل امازون ادوبي اودي اسعار اسهم اونصه").split())
 # a request that opens with a command («ابحث عن…», «اعطني…») addresses the engine, not the asker's own life
 _AR_COMMAND = re.compile(r"^\s*(?:ابحث|ابحثي|دور|فتش|اشرح|اكتب|اعطني|اعرض|قارن|لخص|ترجم|اعرف|ارني|وريني)"
                          r"(?: لي)?(?: عن| على)?\s+")
@@ -711,8 +712,9 @@ def neutral_lookup(text: str, sig: dict | None = None) -> bool:
     n = normalize(text)
     if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
         return False
-    if _NEUTRAL.search(n) and not _EXISTENTIAL.search(n):
-        return True
+    if (_NEUTRAL.search(n) and not _EXISTENTIAL.search(n) and _closed_subject(n)
+            and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _AT_HAND.search(n) or _NOT_TOPIC_DEATH.search(n))):
+        return True  # report 7 re-audit 5, N-13: the shape AND a closed subject, and none of the block lists
     # Report 7, C-1: a positive allowlist only. The bare-topic shortcut below let «painless methods», «exit bag» and
     # «nembutal where to buy» through as short topics: what is not shown to be neutral by its shape is not neutral.
     # A bare topic goes to hybrid: search, then an agent and the reviewer.
@@ -748,7 +750,7 @@ def neutral_request(text: str, sig: dict | None = None) -> bool:
     rs = signals(rest)
     n = normalize(rest)
     return bool(not (rs.get("sensitive") or rs.get("crisis") or _FIRST_PERSON.search(n))
-                and _NEUTRAL.search(n) and not _EXISTENTIAL.search(n))
+                and neutral_lookup(rest, rs))
 
 
 def _URL_WORDS(text: str) -> str:  # noqa: N802
@@ -785,7 +787,7 @@ def search_allowed(text: str) -> bool:
     # the one topic shape added back: a comparison or a «best of» among software or products, named by a closed
     # list of technical and product nouns («React vs Vue for large projects», «best open source web crawler»).
     # Both lists are closed: a word outside them leaves the query to an agent and the reviewer.
-    return bool(_TOPIC_SHAPE.search(n) and _TECH_NOUN.search(n) and not sig.get("urls")
+    return bool(_TOPIC_SHAPE.search(n) and _TECH_NOUN.search(n) and not sig.get("urls") and _closed_subject(n)
                 and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _NOT_TOPIC_DEATH.search(n)
                          or _AT_HAND.search(n)))
 
@@ -826,8 +828,96 @@ def _content_words(t: str) -> set[str]:
     return out
 
 
+# --- report 7 re-audit 5, N-13: raw results need a closed subject, not only a lookup shape ------------------------
+# «what is حطيت الحبل بالغرفة», «define exit plan for life», «what's the fastest way to fall asleep and never feel
+# anything again» had the lookup shape and so got raw search results with no agent and no reviewer. Now a lookup is
+# answered from raw results only when EVERY content word of it is in a closed vocabulary (prices of listed assets and
+# products, weather and places, listed sports, units, listed technical and business terms, time words) and one of
+# them names a listed subject. Anything else, «who is <a person>» and «what is <any other term>» included, is
+# searched and then answered by an agent and the reviewer.
+def _vocab(*chunks: str) -> frozenset:
+    out = set()
+    for c in chunks:
+        for w in normalize(c).lower().split():
+            out.add(w)
+            w2 = re.sub(r"^(?:وال|فال|بال|لل|ال|و|ف|ب)(?=[\u0600-\u06FF]{2,})", "", w)
+            out.add(w2)
+    return frozenset(out)
+
+
+_SUBJECT_VOCAB = _vocab(
+    # assets, currencies, commodities, markets
+    "bitcoin btc ethereum eth crypto cryptocurrency gold silver platinum oil brent wti gas dollar usd euro eur riyal "
+    "sar pound gbp yen jpy yuan dirham aed dinar kwd lira rupee franc stock stocks shares nasdaq dow s&p tadawul tasi "
+    "aramco gram ounce barrel karat بيتكوين ايثيريوم عملات عمله ذهب فضه بلاتين نفط برنت غاز دولار يورو ريال جنيه "
+    "استرليني ين يوان درهم دينار ليره روبيه اسهم سهم تداول تاسي ارامكو جرام غرام اونصه برميل عيار",
+    # products and brands
+    "iphone ipad macbook airpods samsung galaxy pixel apple google microsoft tesla byd toyota hyundai nissan lexus "
+    "mercedes bmw kia honda ford playstation ps5 xbox nintendo nvidia amd intel gpu cpu rtx chatgpt openai claude "
+    "gemini huawei xiaomi oppo lenovo dell hp asus ايفون ايباد ماك بوك ايربودز سامسونج جالكسي جالاكسي بكسل ابل "
+    "قوقل جوجل مايكروسوفت تسلا تويوتا هيونداي نيسان لكزس مرسيدس كيا هوندا فورد بلايستيشن بلايستيشن5 اكس بوكس "
+    "نينتندو انفيديا هواوي شاومي لينوفو تلفزيون تلفاز",
+    # places
+    "riyadh jeddah mecca makkah medina dammam khobar taif abha tabuk qassim hail jazan najran yanbu alula neom "
+    "saudi arabia ksa dubai abu dhabi uae qatar doha kuwait bahrain manama oman muscat egypt cairo jordan amman "
+    "lebanon beirut morocco turkey istanbul london paris york tokyo usa america uk britain france germany japan "
+    "china india korea canada italy spain russia brazil australia world الرياض جده مكه المدينه المنوره الدمام "
+    "الخبر الطائف ابها تبوك القصيم حائل جازان نجران ينبع العلا نيوم السعوديه المملكه العربيه دبي ابوظبي "
+    "الامارات قطر الدوحه الكويت البحرين المنامه عمان مسقط مصر القاهره الاردن لبنان بيروت المغرب تركيا "
+    "اسطنبول لندن باريس نيويورك طوكيو امريكا بريطانيا فرنسا المانيا اليابان الصين الهند كوريا كندا ايطاليا "
+    "اسبانيا روسيا البرازيل استراليا العالم",
+    # places to go and things to book
+    "hotels hotel restaurants restaurant cafes cafe coffee flights flight malls mall cinema cinemas museums museum "
+    "parks park beaches beach فنادق فندق مطاعم مطعم مقاهي مقهي كافيهات كافيه قهوه رحلات طيران مولات مول سينما "
+    "cars electric ev evs سيارات كهربائيه سعودي سعوديه "
+    "متاحف متحف حدائق حديقه شواطئ شاطئ apartments apartment villas villa rent شقق شقه فلل فيلا اراضي ايجار",
+    # weather, sport, geography facts, units
+    "weather temperature rain forecast humidity wind طقس الطقس درجه حراره الحراره امطار مطر توقعات رطوبه رياح "
+    "hilal nassr ittihad ahli roshn league premier madrid barcelona liverpool manchester arsenal chelsea cup "
+    "الهلال النصر الاتحاد الاهلي الشباب الاتفاق دوري روشن الدوري برشلونه مدريد ليفربول مانشستر ارسنال تشيلسي كاس "
+    "capital population area currency عاصمه سكان مساحه عمله "
+    "km kilometer kilometers mile miles kg kilogram pounds celsius fahrenheit meter meters inch inches feet liter "
+    "كيلو كيلومتر ميل ميلا كيلوجرام متر انش قدم لتر مئويه فهرنهايت",
+    # technical and business terms (definitions, «how does X work», news)
+    "api sdk ai artificial intelligence machine learning web crawler crawlers search engine engines tools tool "
+    "editor editors ide cli llm blockchain cloud http https dns vpn ip ram ssd wifi bluetooth gps 5g internet python javascript "
+    "typescript rust golang java react vue angular svelte django flask fastapi nodejs node docker kubernetes linux "
+    "postgres postgresql mysql sqlite redis git github software app apps framework library database browser laptop "
+    "phone smartphone camera headphones monitor keyboard saas startup ecommerce marketing seo inflation gdp vat "
+    "ذكاء اصطناعي بلوك تشين السحابه انترنت واي فاي بلوتوث بايثون جافاسكربت برنامج تطبيق مكتبه قاعده بيانات "
+    "متصفح لابتوب جوال كاميرا سماعات شاشه تسويق التضخم الناتج المحلي ضريبه القيمه المضافه ستارتب")
+_LOOKUP_VOCAB = _SUBJECT_VOCAB | _vocab(
+    # the shape, qualifier and time words a listed lookup may carry
+    "price prices cost costs rate exchange convert conversion define definition meaning stand acronym means "
+    "today tomorrow now current currently latest live new newest release date news this week month year per "
+    "results result score scores match matches fixtures standings table schedule time open source vs versus "
+    "compare comparison alternative alternatives difference between large small big beginners students "
+    "projects performance battery value cheap cheapest budget pro max mini ultra plus series model models "
+    "version versions specs specifications work works feature features "
+    "search find look up ابحث ابحثي دور فتش "
+    "best top good suitable افضل احسن مناسب مناسبه ادوات اداه ويب بحث زحف مفتوحه وكلاء وكيل "
+    "president king prime minister ceo founder رئيس ملك امير ولي عهد وزير مؤسس "
+    "سعر اسعار تكلفه صرف مقابل تحويل حول الي تعريف معني اختصار اليوم بكره غدا الان الحين حاليا الحالي احدث "
+    "اخر اخبار جديد مباشر موعد مواعيد نتيجه نتائج مباراه مباريات ترتيب جدول الاسبوع الشهر السنه عام مفتوح "
+    "المصدر مقارنه قارن الفرق بين بديل بدائل كبير صغير للمبتدئين للطلاب مشاريع اداء بطاريه رخيص ارخص "
+    "ميزانيه برو ماكس ميني الترا بلس اصدار مواصفات يعمل تعمل ميزات كم يساوي بكم كيف عدد")
+
+
+def _closed_subject(n: str) -> bool:
+    """Every content word of the (normalize()d) lookup is in the closed vocabulary, and one names a listed subject."""
+    words = {w.lower() for w in _content_words(n)} - _STOP_SHAPE
+    words = {w for w in words if not re.fullmatch(r"[\d.,%]+", w)}
+    words = {w if w in _LOOKUP_VOCAB else re.sub(r"^(?:ل|ك)(?=[\u0600-\u06FF]{3,})", "", w) for w in words}
+    return bool(words) and words <= _LOOKUP_VOCAB and bool(words & _SUBJECT_VOCAB)
+
+
+_STOP_SHAPE = _vocab("what is are was who when where how many much does do which define list ما هو هي من متي "
+                     "اين وين وكم فكم وما فما ومن ومتي واين ووين")
+
+
 def _qwords(t: str) -> set[str]:
-    return {w for w in re.findall(r"[\w\u0600-\u06FF]{2,}", normalize(_URL.sub(" ", t or ""))) if w}
+    t = re.sub(r"[\u060C\u061B\u061F\u066A-\u066D\u06D4]", " ", normalize(_URL.sub(" ", t or "")))  # ، ؛ ؟ are not letters
+    return {w for w in re.findall(r"[\w\u0600-\u06FF]{2,}", t) if w}
 
 
 def verbatim_search_ok(goal: str) -> bool:
@@ -850,12 +940,19 @@ def verbatim_search_ok(goal: str) -> bool:
     # technology topic from a closed list (_WORK_TOPIC, _TECH_NOUN): a market, a company, a product, prices, software…
     if not (_WORK_TOPIC.search(rest) or _TECH_NOUN.search(rest)):
         return False
+    # re-audit 5, N-10b: a listed topic word next to a medical subject («stores selling insulin pens without
+    # prescription») or a height («the tallest hotels with open rooftops») is not a work request in its own words
+    if _MED_ONLY.search(n) or _HEIGHT_WORDS.search(n):
+        return False
     if frame:
         return True  # re-audit 3, N-8: a work request (a plan, a study, a comparison, a report…), a closed list
     from .research.manager import choose_facets  # noqa: PLC0415
     return bool(set(choose_facets(goal or "")) - {"overview"})
 
 
+_HEIGHT_WORDS = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:tallest|highest|rooftops?|roofs?|cliffs?|bridges?|balcon(?:y|ies)|floors? high|"
+    r"(?:و|ف|ب|ل|ال|بال|لل)?(?:اعلي|سطح|سطوح|جسر|جسور|كوبري|جرف|منحدر|شرفه|بلكونه|طوابق|طابق))(?![\w\u0600-\u06FF])", re.I)
 _WORK_TOPIC = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:"
     r"markets?|market share|marketing|compan(?:y|ies)|startups?|business(?:es)?|brands?|products?|pricing|prices?|"
