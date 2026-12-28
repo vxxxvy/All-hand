@@ -9,7 +9,8 @@ LABELLED = [  # text, expected route: every one of these falls below the rules' 
     ("مرحبا", "ai"), ("شكرا لك", "ai"), ("hello there", "ai"),
     ("how do I learn piano", "ai"), ("ما الفرق بين القهوة والشاي", "ai"),
     ("ما أفضل هاتف 2026", "hybrid"), ("أرخص رحلة إلى دبي", "hybrid"), ("best laptop for students", "hybrid"),
-    ("مكة", "tools"), ("Tesla", "tools"),
+    # report 7, C-1: a bare topic is not a proven neutral lookup: search first, then an agent and the reviewer
+    ("مكة", "hybrid"), ("Tesla", "hybrid"),
     # added in directive 3 (dialect, opinion, a contextless question, a recommendation with a time window)
     ("شلون", "ai"), ("وش رأيك", "ai"), ("هل هذا صحيح؟", "ai"), ("كم؟", "ai"),
     ("ما أرخص فندق في دبي هذا الأسبوع؟", "hybrid"),
@@ -27,7 +28,7 @@ def test_low_confidence_requests_go_to_the_classifier(text, route):
     c = d["classifier"]
     assert c["kind"] == router.CLASSIFIER_KIND and c["threshold"] == 0.7
     assert c["rules"]["route"] == rules["route"] and set(c["scores"]) == set(router.ROUTES)
-    assert d["reason"].startswith("المصنّف الخفيف")
+    assert d["reason"].startswith("المصنّف الخفيف") or (d.get("search_gate") and d["gated_from"]["reason"].startswith("المصنّف الخفيف"))
 
 
 def test_labelled_accuracy():
@@ -45,8 +46,8 @@ def test_clear_cases_stay_with_the_rules(text):
 
 
 def test_user_override_beats_the_classifier():
-    d = router.decide("مرحبا", "tools")
-    assert d["route"] == "tools" and d["decided_by"] == "user" and d["overridden"]
+    d = router.decide("مرحبا", "tools")  # report 7, C-1: tools mode gives raw results only to a neutral lookup
+    assert d["route"] == "hybrid" and d.get("mode_refused") == "tools"
     d = router.decide("Tesla", "ai")
     assert d["route"] == "ai" and d["decided_by"] == "user"
 

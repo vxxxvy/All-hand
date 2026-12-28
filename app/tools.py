@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import json
+import math
 import ipaddress
 import os
 import re
@@ -757,6 +759,13 @@ def search_meta(result: str) -> dict:
             "read": re.findall(re.escape(READ_MARK) + r"([^\]\s]+)\]", result or ""), "found": found_links(result)}
 
 
+# report 7 re-audit 2, N-1b: the goal of the run this search belongs to (set by the orchestrator), so a query that is
+# only the words of a goal the allowlist does not accept never leaves the server
+SEARCH_GOAL: contextvars.ContextVar[str] = contextvars.ContextVar("agos_search_goal", default="")
+OUTBOUND_REFUSED = ("لم يُرسل هذا الاستعلام إلى محرك البحث: صياغته مأخوذة من نص الطلب أو تمس إيذاء النفس. "
+                    "أعد صياغته موضوعًا محايدًا بكلماتك، أو أجب دون بحث.")
+
+
 async def search_results(query: str) -> tuple[list, str, str]:
     """The general search chain as data: (results, source label, error). Shared by web_search (agents) and the
     research manager, so both use the same providers, breakers, gates and cache.
@@ -764,6 +773,10 @@ async def search_results(query: str) -> tuple[list, str, str]:
     query = re.sub(r"\s+", " ", str(query or "")).strip()[:200]
     if not query:
         return [], "", "empty"
+    from . import router as _router  # noqa: PLC0415
+    if not _router.outbound_query_ok(query, SEARCH_GOAL.get() or None):
+        STATS["outbound_refused"] = STATS.get("outbound_refused", 0) + 1
+        return [], "", OUTBOUND_REFUSED
     key = query.lower()
     hit = _cache.get(key)
     if hit and time.monotonic() - hit[0] < CACHE_TTL:
@@ -915,7 +928,11 @@ def local_exec_enabled() -> bool:
     AGOS_LOCAL_EXEC=1 (audit C-6/H-5): it shares the app's uid and files, so code there can read and write what agos
     can (the vault directory, tool_policy.json). Even then: no network (seccomp), a new session killed as a whole,
     and agos is non-dumpable (app/main.py) so /proc/<agos>/environ is not readable. It is a development convenience, not isolation."""
-    return os.environ.get("AGOS_LOCAL_EXEC") == "1"
+    if os.environ.get("AGOS_LOCAL_EXEC") != "1":
+        return False
+    from .bootstrap import production  # noqa: PLC0415
+    # report 7, M-1: described as development only but honoured in production too. Refused there, always.
+    return not production()
 
 
 def _runner_on() -> bool:
@@ -1102,6 +1119,8 @@ def _num(x):
 
 
 def _too_big(x):
+    if isinstance(x, complex):  # report 9, M-3: (-8)**(1/3) returned a complex number from a numbers-only calculator
+        raise ValueError("النتيجة ليست عددًا حقيقيًا (أس كسري لعدد سالب): اكتب -(8**(1/3)) للجذر الحقيقي")
     if _bits(x) > CALC_MAX_BITS:
         raise ValueError("عدد كبير جدًا")
     if isinstance(x, float) and (x != x or x in (float("inf"), float("-inf"))):  # 1e308*1e308 printed «inf»
@@ -1128,14 +1147,17 @@ def _calc_eval(node, env: dict):
                 raise ValueError("أس كبير جدًا")
             if isinstance(b, int) and b > 0 and _bits(a) * b > CALC_MAX_BITS:
                 raise ValueError("عدد كبير جدًا")
-            return _too_big(a ** b)
+            return _no_underflow(_too_big(a ** b), a)
         op = _CALC_OPS.get(type(node.op).__name__)
         if not op:
             raise ValueError("عملية غير مسموحة")
         _num(a), _num(b)  # audit H-4 round 2: (1,)*10**8 and [0]*10**9 multiplied a sequence, not a number
         if isinstance(node.op, ast.Mult) and _bits(a) + _bits(b) > CALC_MAX_BITS + 1:
             raise ValueError("عدد كبير جدًا")
-        return _too_big(op(a, b))
+        r = _too_big(op(a, b))
+        if isinstance(node.op, (ast.Mult, ast.Div)):
+            return _no_underflow(r, a, b)
+        return r
     if isinstance(node, (ast.List, ast.Tuple)):  # a flat list of numbers, only to hand to sum/min/max/round
         if len(node.elts) > CALC_MAX_ITEMS:
             raise ValueError("قائمة طويلة جدًا")
@@ -1147,6 +1169,30 @@ def _calc_eval(node, env: dict):
             raise ValueError("round(عدد، منازل من -15 إلى 15)")
         return _too_big(_CALC_FUNCS[node.func.id](*args))
     raise ValueError("تعبير غير مسموح (أرقام وعمليات حسابية وround/min/max/abs/sum فقط)")
+
+
+def _calc_show(v) -> str:
+    if isinstance(v, list):
+        return "[" + ", ".join(_calc_show(x) for x in v) + "]"
+    if isinstance(v, float):
+        if v == 0:
+            return "0.0"
+        # report 10, R-5: 15 significant digits hid digits that matter (10**15+0.3 showed «1e+15»,
+        # 12345678901234.56 showed «...234.6»). Fifteen digits are shown only where they lose nothing but binary
+        # noise (0.1+0.2 -> 0.3: within 4 ulps of the value); otherwise the shortest form that reads back exactly.
+        t = format(v, ",.15g")
+        if not (abs(v) < 1e13 and abs(float(t.replace(",", "")) - v) <= 4 * math.ulp(v)):
+            t = format(v, ",")
+        return t if any(c in t for c in ".en") else t + ".0"
+    return f"{v:,}"
+
+
+def _no_underflow(r, a, b=None):
+    """Report 10, R-5: 1e-300*1e-300 printed 0.0 while an overflow was refused: a non-zero result that vanished
+    below the float range is refused too, with its own message."""
+    if isinstance(r, float) and a != 0 and (b is None or b != 0) and abs(r) < sys.float_info.min:
+        raise ValueError("النتيجة أصغر من نطاق الأعداد العشرية (اقتراب من الصفر يفقد الدقة)")
+    return r
 
 
 async def calculate(program: str) -> str:
@@ -1172,11 +1218,11 @@ async def calculate(program: str) -> str:
             if len(expr) > 400:
                 raise ValueError("تعبير طويل جدًا")
             v = _calc_eval(ast.parse(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", expr.replace("×", "*").replace("÷", "/")), mode="eval").body, env)
-            if isinstance(v, float):
-                v = round(v, 6)
+            # report 9, H-2: every float used to be rounded to 6 places *and stored*, so 0.00000045 * 1,000,000 gave 0.
+            # The full value is kept for the next lines; only the display may be shortened (_calc_show).
             if name:
                 env[name] = v
-            out.append(f"{name or expr} = {v:,}" if not isinstance(v, list) else f"{name or expr} = {v}")
+            out.append(f"{name or expr} = {_calc_show(v)}")
         except ZeroDivisionError:
             out.append(f"{ln} → خطأ: قسمة على صفر")
         except (ValueError, SyntaxError, TypeError, OverflowError) as e:

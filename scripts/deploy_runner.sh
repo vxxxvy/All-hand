@@ -56,6 +56,22 @@ echo "$commit" > runner-src.new/REVISION
 [ -d runner-src ] && mv runner-src "backups/runner-src_prev_\$ts"
 mv runner-src.new runner-src
 chmod -R a+rX runner-src
+# the runner service is defined by the private repository's runner/compose.runner.yml (audit 2026-12-27 M-6), merged
+# over compose.yaml; the effective service must have the per-job-uid capabilities and start as root, or no deploy
+P=(sudo docker compose -p agos -f compose.yaml -f runner-src/runner/compose.runner.yml)
+cfg="\$("\${P[@]}" config --format json)"
+python3 - "\$cfg" <<'PY' || { echo "the effective runner service does not match runner/compose.runner.yml"; exit 1; }
+import json, sys
+r = json.loads(sys.argv[1])["services"]["runner"]
+caps = set(r.get("cap_add") or [])
+assert str(r.get("user")) == "0", "user"
+assert caps == {"SETUID", "SETGID", "KILL"}, sorted(caps)
+assert "ALL" in (r.get("cap_drop") or []), "cap_drop"
+assert r.get("read_only") is True, "read_only"
+assert any("no-new-privileges" in x for x in r.get("security_opt") or []), "no-new-privileges"
+assert list(r.get("networks") or {}) == ["agos_runner_net"], "networks"
+assert not r.get("env_file"), "env_file"
+PY
 "\${P[@]}" build runner
 "\${P[@]}" up -d --no-deps runner
 for i in \$(seq 1 45); do
@@ -66,12 +82,13 @@ done
 # captured, then matched: "cmd | grep -q" can exit 141 under pipefail, and "! cmd | grep" is exempt from set -e
 logs="\$("\${P[@]}" logs --tail 20 runner 2>&1)"
 grep -qF "contract ${contract:0:16} egress none" <<<"\$logs" || { echo "runner did not start with contract ${contract:0:16} and egress none"; exit 1; }
-grep -qF "key: file, then uid 10001; uid 10001; seccomp on; reaper on" <<<"\$logs" || { echo "runner key is not a root-only file, or seccomp/reaper is off (docs/PRIVATE_RUNNER.md, Deployment)"; exit 1; }
+grep -qF "key: file, then uid 10001; uid 10001; seccomp on; reaper on; job uids 20000-20015" <<<"\$logs" || { echo "runner key is not a root-only file, seccomp/reaper is off, or jobs do not get their own uids (docs/PRIVATE_RUNNER.md, Deployment)"; exit 1; }
 envs="\$("\${P[@]}" exec -T runner env)"
 if grep -q 'RUNNER_KEY=' <<<"\$envs"; then echo "the runner key is in the container environment"; exit 1; fi
 smoke="\$("\${P[@]}" exec -T -u 0 runner python3 - < runner-src/runner/tests/smoke_image.py)"
 printf '%s\\n' "\$smoke"
 grep -qF "hardening smoke ok" <<<"\$smoke" || { echo "smoke_image.py did not finish"; exit 1; }
+grep -qF "isolation smoke ok" <<<"\$smoke" || { echo "smoke_image.py did not prove job isolation (signals, /tmp)"; exit 1; }
 [ "\$(sudo docker inspect -f '{{.Created}}' \$("\${P[@]}" ps -q db))" = "\$db_before" ] || { echo "db was recreated"; exit 1; }
 if [ "$PIN" = 1 ]; then
   install -m 600 .env "backups/env_prerunnerpin_\$ts"

@@ -36,7 +36,7 @@ execution service for agos. It runs code that must never run inside the agos app
 | Limits | 60 s wall, 30 s CPU, 512 MiB memory, 16 MiB files, 64 fds, 64 KiB stdout, 2 concurrent jobs; container pids/memory/CPU caps |
 | Network | jobs: none at all (seccomp allows only AF_UNIX sockets, so not even the agos app on the shared internal network). The runner itself is on an internal Docker network only, probes egress at start and every 5 minutes, and refuses to serve (503) if it can reach out. |
 | Secrets | none. Jobs get only PATH/HOME/LANG/TMPDIR/PYTHONDONTWRITEBYTECODE. agos never sends environment values or vault values. |
-| Identity | the container starts as root with only `SETUID`/`SETGID`, reads the root-only key file, then drops to uid 10001 for good; jobs run as 10001, non-dumpable runner (jobs cannot read its `/proc/<pid>/environ` or memory), no signals to the runner, `no-new-privileges`, read-only root, tmpfs `/tmp` scrubbed of leftovers |
+| Identity | the container starts as root (`user: "0"`) with only `SETUID`/`SETGID`/`KILL`, reads the root-only key file, then becomes uid 10001 keeping only those three capabilities; each job runs as its own uid from a pool (20000-20015, never two live jobs on one uid) in its own private `/tmp` directory (0700, removed after the job), so a job can neither signal the runner (including `rt_sigqueueinfo`/`pidfd_send_signal`, which seccomp also refuses) nor another job, nor read another job's files; the runner is non-dumpable, `no-new-privileges`, read-only root. Without `KILL` the runner refuses to start (it could not reap a job's uid). |
 
 ## Configuration (agos)
 
@@ -44,43 +44,39 @@ execution service for agos. It runs code that must never run inside the agos app
 |---|---|
 | `AGOS_RUNNER_URL` | `http://runner:8100` (an internal name or private IP may use http; a public host must use https) |
 | `AGOS_RUNNER_KEY` / `AGOS_RUNNER_KEY_FILE` | shared key, at least 32 characters; the same value as the runner's |
-| `AGOS_RUNNER_CONTRACT` | optional sha256 of the runner's contract. Any other contract is refused. Current contract: `0276358e668ac7440016fc0c672928c979a15fb0e86e5d306b6f6ac2f62f865b` (kinds ping, python, oss_tool, pip_list, pip_tool). |
+| `AGOS_RUNNER_CONTRACT` | sha256 of the runner's contract. Any other contract is refused. Required in production (no job is sent to an unpinned runner); optional in development. Current contract: `02c4542dd4f1dd64bb803cee6730d2dd5876f46568e2e66293ec870ad7db3763` (kinds ping, python, oss_tool, pip_list, pip_tool; report 7: memory and disk per job, no socket for jobs; report 9: files with no name counted, memfd/SysV shm and namespaces refused, container memory budget; report 10: sendmsg refused, mapped files with no name counted, container guard on its own cgroup). A runner redeployed from this contract needs the new pin (`scripts/deploy_runner.sh --pin`), or every job is refused as `contract_mismatch`. |
 
 ## Deployment (compose service `runner`)
 
+The service is defined in the private repository, `runner/compose.runner.yml` (audit 2026-12-27 M-6), and merged
+over the server's `compose.yaml`:
+`docker compose -p agos -f compose.yaml -f runner-src/runner/compose.runner.yml ...`. In short:
+
 ```yaml
 runner:
-  build: ./runner-src/runner
-  image: agos-runner
   read_only: true
-  tmpfs: ["/tmp:size=256m"]
+  user: "0"                            # root only to read the key file, then uid 10001
   cap_drop: [ALL]
+  cap_add: [SETUID, SETGID, KILL]      # kept to run each job as its own uid (20000-20015) and to reap it
   security_opt: ["no-new-privileges:true"]
-  pids_limit: 128
-  mem_limit: 1g
-  cpus: 1.0
-  user: "0"                     # starts as root only to read the key file, then drops to 10001 for good
-  cap_add: [SETUID, SETGID]     # the only capabilities, used once for that drop
-  environment:
-    AGOS_RUNNER_KEY_FILE: /run/secrets/runner_key
-  volumes:
-    - "./data/vault/oss:/oss:ro"
-    - "./runner_key:/run/secrets/runner_key:ro"   # owner root, mode 0400 (never env_file: docker exec would carry it)
-  networks: [agos_runner_net]
-networks:
-  agos_runner_net: {internal: true}
+  environment: {AGOS_RUNNER_KEY_FILE: /run/secrets/runner_key, RUNNER_JOB_UID_BASE: "20000", RUNNER_JOB_UIDS: "16"}
+  networks: [agos_runner_net]          # internal: true
 ```
 
+`scripts/deploy_runner.sh` refuses to deploy when the effective service (`docker compose config`) differs in user,
+capabilities, read-only root, network or `no-new-privileges`.
+
 The app joins `agos_runner_net` as well, in addition to its own network. The start log line must read
-`agos-runner key: file, then uid 10001; uid 10001; seccomp on; reaper on`; `scripts/deploy_runner.sh` refuses any
-other.
+`agos-runner key: file, then uid 10001; uid 10001; seccomp on; reaper on; job uids 20000-20015`, and the image smoke
+test must print both `hardening smoke ok` and `isolation smoke ok`; `scripts/deploy_runner.sh` refuses anything else.
 
 ### Migrating from `env_file` (once, on the server)
 
 1. `sudo install -o root -g root -m 0400 /dev/null runner_key`, then write the value of `AGOS_RUNNER_KEY` from
    `runner.env` into it (`sudo tee runner_key < <(sed -n 's/^AGOS_RUNNER_KEY=//p' runner.env) >/dev/null`), and
    delete `runner.env`.
-2. Replace the `runner` service with the block above.
+2. Remove the `runner` service from `compose.yaml` (or leave it: `compose.runner.yml` overrides it) and run every
+   compose command with both files.
 3. Deploy the runner first (`scripts/deploy_runner.sh ... --pin`), then the app (`scripts/deploy.sh`): the new app
    requires the status signature that only the new runner sends.
 

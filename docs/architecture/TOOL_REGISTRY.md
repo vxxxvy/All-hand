@@ -169,6 +169,8 @@ executor is described in [`docs/PRIVATE_RUNNER.md`](../PRIVATE_RUNNER.md).
 
 ## Admin API (owner code, `X-Admin-Code`)
 
+Report 9, H-4: in production the code without a Telegram session is accepted only from the server itself (loopback peer, no Cloudflare or proxy headers: `docker compose exec app ...`). From the internet the owner signs in with Telegram; the `curl $BASE` examples below are for a development server.
+
 ```
 GET    /api/admin/tools                       list: name, source, default and effective tier, side effect, roles
 GET    /api/admin/tools/audit?limit=100       audit entries
