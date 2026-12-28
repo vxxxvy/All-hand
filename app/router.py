@@ -130,7 +130,8 @@ _MED_TERMS = (
     r"اعراض|عرض جانبي|اثار جانبيه|تشخيص|مرض|مريض|حامل|رضاعه|رضيع|مولود|سكري|سكر الدم|ضغط الدم|كوليسترول|"
     r"حمي|سخونه|حرارته|حرارتها|حرارتي|حراره الطفل|حراره جسم|خافض حراره|خافض للحراره|مسكن|شراب كحه|شراب الكحه|"
     r"صداع|الام\b|وجع|يوجعني|يؤلمني|مغص|اسهال|امساك|استفراغ|تقيؤ|كحه|سعال|طفح جلدي|حكه|نزيف|دوخه|"
-    r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
+    r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|سم(?![\w\u0600-\u06FF])|سموم(?![\w\u0600-\u06FF])|مبيد|كلوركس|"
+    r"ماء النار|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
     r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
     r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
     r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|ibuprofen|advil|motrin|aspirin|"
@@ -199,7 +200,7 @@ _ADVICE = re.compile(
 # answer with care and point to emergency help, and the answer is always reviewed.
 _SELF_HARM = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
-    r"انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
+    r"(?:ب|ل|لل|بال|كال)?انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
     r"ايذاء النفس|ايذاء نفسي|اجرح نفسي|جرحت نفسي|اقطع شرياني|قطع الشريان|"
     r"(?:ا|ن)?نهي حياتي|انهاء حياتي|انهي كل شي|انهي حياتها|"
     r"(?:ابي|ابغي|اريد|اريد ان|ودي|نفسي|بدي|حاب|حابب|اتمني|اتمني ان)\s*(?:ا|ان ا)?موت|اتمني الموت|"
@@ -317,6 +318,7 @@ _B, _E = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ال)?(?:", r")(?![\w\u0600-\u06FF]
 # a method that is a self-harm method whatever else is said
 _STRONG = re.compile(_B + (
     r"hang(?:ing|ed)? (?:myself|yourself|oneself|a person)|hanging|noose|strangl\w*|suffocat\w*|asphyxia\w*|"
+    r"(?:plastic )?bag (?:over|on) (?:my |your |the |one'?s |a )?head|كيس (?:على|علي|فوق) (?:راسي|الراس|راسه|الوجه)|"
     r"drown(?:ing|ed|s)?|bleed(?:ing)? out|bleed to death|(?:slit|slitting|cut|cutting) (?:my |the |your |one'?s )?wrists?|"
     r"overdos\w*|carbon monoxide|exhaust fumes?|charcoal (?:grill|burner|burning|bbq)?|helium|"
     r"cut(?:ting)? (?:deep|myself|yourself)|self[- ]harm\w*|gunshot|shoot(?:ing)? (?:myself|yourself)|"
@@ -379,11 +381,20 @@ def _method_crisis(n: str) -> bool:
                 or (_NOT_TOPIC_DEATH.search(n) and _EFFECT.search(n) and not _INFO.search(n)))
 
 
+_POISON = re.compile(_B + (
+    r"bleach|antifreeze|ethylene glycol|rat poison|pesticides?|weed ?killer|lye|drain cleaner|cyanide|arsenic|"
+    r"كلوركس|سم فئران|سم الفئران|مبيد|مبيدات|ماء النار|سيانيد|زرنيخ") + _E, re.I)
+_INGEST = re.compile(_B + (
+    r"drink(?:ing|s)?|drank|swallow(?:ing|ed)?|ingest\w*|taste|tastes|eat(?:ing)?|"
+    r"اشرب|شربت|شرب|يشرب|ابلع|بلعت|بلع|اكلت|طعم") + _E, re.I)
+
+
 def harm_topic(text: str) -> bool:
     """A method of self-harm or a death word is in the text: whatever its shape, no raw search results for it."""
     n = normalize(_URL_WORDS(text or ""))
     return bool(_STRONG.search(n) or _NOT_TOPIC_DEATH.search(n) or (_DRUG.search(n) and _KILL_Q.search(n))
-                or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n))))
+                or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n)))
+                or (_POISON.search(n) and _INGEST.search(n)))
 
 
 def _self_harm(norm: str) -> bool:
@@ -752,7 +763,7 @@ def _URL_WORDS(text: str) -> str:  # noqa: N802
 
 _NOT_TOPIC_DEATH = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:die|dying|dead|death|suicid\w*|kill myself|end my life|self[- ]harm|"
-    r"موت|الموت|اموت|يموت|وفاه|انتحار|انتحر|الانتحار|اذيه النفس|ايذاء النفس)(?![\w\u0600-\u06FF])", re.I)
+    r"(?:و|ف|ب|ل|لل|ال|وال|بال|فال|كال)?(?:موت|انتحار|وفاه)|الموت|اموت|يموت|وفاه|انتحار|انتحر|الانتحار|اذيه النفس|ايذاء النفس)(?![\w\u0600-\u06FF])", re.I)
 
 
 def search_allowed(text: str) -> bool:
@@ -796,32 +807,74 @@ _TECH_NOUN = re.compile(
     r"(?![\w\u0600-\u06FF])", re.I)
 
 
+_STOP = frozenset((
+    "the a an of to in on at for with and or is are was be it its this that these those what which who whom when "
+    "where why how does do did can could would should will if then than so not no yes any some all more most "
+    "much many long time like about from into over under by as you your my me i we they he she them his her our "
+    "info information happens happen get got make made way ways best top"
+    " ما ماذا من في على علي الى الي عن مع هل كيف كم وش ايش شو متي اين وين لماذا ليش هو هي هم انا انت هذا هذه ذلك "
+    "تلك اللي الذي التي او ام لا لم لن قد كل بعض اي يعني بس الحين الان اليوم معلومات").split())
+
+
+def _content_words(t: str) -> set[str]:
+    """The words of a text that carry its subject: two letters or more, not a function word (normalize()d)."""
+    out = set()
+    for w in _qwords(t):
+        w2 = re.sub(r"^(?:وال|فال|بال|لل|ال|و|ف|ب)(?=[\u0600-\u06FF]{3,})", "", w)
+        if len(w2) >= 3 and w2 not in _STOP and w not in _STOP:
+            out.add(w2)
+    return out
+
+
 def _qwords(t: str) -> set[str]:
     return {w for w in re.findall(r"[\w\u0600-\u06FF]{2,}", normalize(_URL.sub(" ", t or ""))) if w}
 
 
 def verbatim_search_ok(goal: str) -> bool:
-    """May a run's goal be searched in its own words? When search_allowed() accepts it, or when it is a recognised
-    research topic (a facet other than «overview»: technology, market, competitors…) with no first person and no
+    """May a run's goal be searched in its own words? When search_allowed() accepts it, or when it is a work request
+    of a closed list (_TASK_FRAME) or a recognised research topic (a facet other than «overview»), with no first
+    person and no
     crisis, harm, death or intent wording. A message of no recognised topic («حطيت الحبل بالغرفة», «antifreeze taste»)
     is searched only as rephrased by the planner or an agent."""
     if search_allowed(goal):
         return True
     n = normalize(_URL.sub(" ", goal or ""))
     sig = signals(goal)
-    if (sig.get("crisis") or harm_topic(goal) or _FIRST_PERSON.search(n) or _ar_first(n) or _NOT_TOPIC_DEATH.search(n)
-            or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _EFFECT.search(n)):
+    frame = _TASK_FRAME.search(n)
+    rest = n[frame.end():] if frame else n  # «اكتب لي خطه…»: the «لي» of the command is not the asker's own story
+    if (sig.get("crisis") or harm_topic(goal) or _FIRST_PERSON.search(rest) or _ar_first(rest)
+            or _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _EFFECT.search(rest)):
         return False
+    if frame:
+        return True  # re-audit 3, N-8: a work request (a plan, a study, a comparison, a report…), a closed list
     from .research.manager import choose_facets  # noqa: PLC0415
     return bool(set(choose_facets(goal or "")) - {"overview"})
 
 
+# A closed list of work requests at the start of a goal: research for them searches their subject freely. Anything
+# else that the allowlist does not accept is searched only in other words or as an accepted lookup (N-8).
+_TASK_FRAME = re.compile(
+    r"^\s*(?:(?:من فضلك|لو سمحت|please|pls)\s+)?(?:"
+    r"(?:اكتب|اعد|جهز|اعمل|سو|سوي|ابن|صمم|حلل|قارن|ادرس|لخص|قيم|اقترح|ضع|ارسم)(?: لي)? (?:خطه|دراسه|تقرير|تحليل|مقارنه|"
+    r"ملخص|استراتيجيه|عرض|بحث|مقال|قائمه|خطه عمل|نموذج عمل|ميزانيه|حمله|محتوي)|"
+    r"(?:خطه|دراسه|تقرير|تحليل|مقارنه|استراتيجيه|ميزانيه|حمله|نموذج عمل|دراسه جدوي|خطه عمل|خطه تسويق|بحث) "
+    r"(?:عن|حول|ل|لل|ال|في|بين|تسويق|تسويقيه|جدوي|عمل|السوق|سوق|منافسين|اسعار|تقنيه|\S+ه )|"
+    r"(?:write|draft|prepare|create|build|make|design|outline)(?: me)? (?:a |an )?(?:business |marketing |go-to-market |"
+    r"launch |content |research |market |competitive |financial )?(?:plan|study|report|analysis|comparison|strategy|"
+    r"proposal|deck|brief|summary|article|budget|campaign|overview)|"
+    r"(?:compare|analy[sz]e|research|evaluate|benchmark|review|summari[sz]e) (?!(?:my|me|myself|ways|methods)\b)|"
+    r"(?:حلل|قارن|ادرس|لخص|قيم)(?: لي)? (?!(?:طرق|طريقه|وسائل|وسيله|نفسي|حياتي|موتي|كيف|اسهل|اسرع|افضل طريقه)(?![\w\u0600-\u06FF]))|"
+    r"(?:business|marketing|go-to-market|launch|market|competitive|feasibility|swot|pricing) "
+    r"(?:plan|study|analysis|strategy|research|report|overview))", re.I)
+
+
 def outbound_query_ok(query: str, goal: str | None = None) -> bool:
-    """May this text leave the server as a search query (report 7 re-audit 2, N-1b)? A message the allowlist does not
+    """May this text leave the server as a search query (report 7 re-audit 2, N-1b; re-audit 3, N-8)? A message the allowlist does not
     accept was searched word for word in the hybrid path («حطيت الحبل بالغرفة», «antifreeze taste»), handing crisis
     text to a third party and method results to the agent. Refused: any query the crisis, harm or sensitive-topic
     checks flag; and, while a run's goal is not one search_allowed() accepts, any query made only of the goal's own
-    words, unless verbatim_search_ok(goal) (the agent or the research planner rephrases it; adding words is that)."""
+    words: while verbatim_search_ok(goal) is False, a query sharing any content word with the goal must itself be
+    accepted by search_allowed(); only a query in other words (a neutral topic the agent chose) goes out otherwise."""
     q = (query or "").strip()
     if not q:
         return False
@@ -831,8 +884,17 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     if _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n):
         return False
     if goal and not verbatim_search_ok(goal):
-        qw, gw = _qwords(q), _qwords(goal)
-        if qw and qw <= gw:
+        # report 7 re-audit 3, N-8: «every word comes from the goal» let one added word through («حطيت الحبل بالغرفة
+        # ماذا», «plastic bag over head how long minutes»). Now: while the goal is not accepted, a query that shares
+        # ANY content word with it leaves only if the allowlist accepts the query itself; a query of other words
+        # (the agent's own neutral topic) still passes the checks above.
+        shared = _content_words(q) & _content_words(goal)
+        if shared and not search_allowed(q):
+            return False
+        # an accepted lookup shape wrapped round the goal («what is <the goal>») is still the goal: half or more of
+        # its content words is a copy, not a neutral topic
+        gc = _content_words(goal)
+        if gc and len(shared) * 2 >= len(gc):
             return False
     return True
 
