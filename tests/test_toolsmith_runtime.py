@@ -25,7 +25,7 @@ REQUIRED = os.environ.get("AGOS_REQUIRE_TOOLSMITH_RUNTIME") == "1"
 BASE = re.findall(r"^FROM\s+(\S+)", DOCKERFILE.read_text(), re.M)[0]
 # ABI_PROBE run on BASE itself (its linux/amd64 rootfs, digest 5b5fe805..., 2026-12-18): the facts the
 # toolsmith ran on before the switch. A base bump must re-record them in a reviewed change.
-BASE_FACTS = {"version": "3.12.16 (main, Nov 24 2026, 05:00:06) [GCC 14.2.0]", "info": [3, 12, 16],
+BASE_FACTS = {"version": "3.12.16 (main, Dec 19 2026, 03:02:40) [GCC 14.2.0]", "info": [3, 12, 16],
               "cache_tag": "cpython-312", "soabi": "cpython-312-x86_64-linux-gnu", "multiarch": "x86_64-linux-gnu",
               "libc": ["glibc", "2.41"],
               "exe_sha256": "0e6475dfda68a9b2d93501449fc47593ca169010e8f4881577b97463fd0c1263"}
