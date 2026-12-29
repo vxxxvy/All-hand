@@ -69,8 +69,13 @@ async def lifespan(_app):
                   f"(refused until accepted), {len(r['missing'])} missing, {len(r['errors'])} error(s)", flush=True)
             for e in r["errors"][:20]:
                 print(f"[tools] {e['source']} {e['where']}: {e['error']}", flush=True)
-        except Exception as e:  # noqa: BLE001  never stops the service; tools stay fail-closed and it is logged
+        except Exception as e:  # noqa: BLE001  tools stay fail-closed; the failure is visible (adversarial audit H-5)
             print(f"[bootstrap] failed: {type(e).__name__}: {e}", flush=True)
+            BOOT.update(ok=False, error=type(e).__name__)
+            if bootstrap.production():  # an unset AGOS_ENV is production too (app/bootstrap.py)
+                # A production process that could not prepare its tools directory or its integrity key does not
+                # serve: uvicorn stops on a startup error, the container exits non-zero, and the deploy sees it.
+                raise RuntimeError(f"bootstrap failed in production: {type(e).__name__}") from e
     try:  # the permanent tool manifest: store it and log what changed since the last start (app/tool_contract.py)
         from . import tool_contract
         tool_contract.snapshot()
@@ -374,13 +379,20 @@ async def _memory_status() -> dict:
 
 
 PUBLIC_HEALTH_KEYS = ("status",)
+# The start-up bootstrap (tools directory, integrity key, discovery). A failure outside production keeps the process
+# up for diagnosis, but /health and /ready answer 503 "degraded" instead of "ok" (adversarial audit 2026-12-29, H-5:
+# "[bootstrap] failed" then a healthy /health). In production the failure stops the start (lifespan).
+BOOT: dict = {"ok": True, "error": ""}
 
 
 @app.get("/health")
 async def health():
     """Public liveness (load balancers, uptime checks, deploy scripts): the minimum, nothing else. No run ids, no
     provider or search errors, no counts, no vault or ledger state, no configuration: those were public before
-    (audit B-2) and are now behind the owner's authentication at /api/admin/health."""
+    (audit B-2) and are now behind the owner's authentication at /api/admin/health. 503 "degraded" when the start-up
+    bootstrap failed (BOOT); the reason is in the log and the owner's diagnostics only."""
+    if not BOOT["ok"]:
+        return JSONResponse({"status": "degraded"}, status_code=503)
     return {"status": "ok"}
 
 
@@ -390,6 +402,8 @@ async def ready():
     (store.readiness: a configured durable store that answers a read, accepts a probe write that reads back, and
     whose run saves are not failing). 503 otherwise.
     Liveness stays /health. The minimum, like /health: the reasons are owner diagnostics (/api/admin/health)."""
+    if not BOOT["ok"]:
+        return JSONResponse({"status": "not_ready"}, status_code=503)
     r = await store.readiness()
     return JSONResponse({"status": "ready" if r["ready"] else "not_ready"}, status_code=200 if r["ready"] else 503)
 
@@ -428,7 +442,7 @@ async def fleet_last(request: Request, x_admin_code: str | None = Header(default
 
 async def _health_details() -> dict:
     from . import bootstrap as _bs
-    return {"status": "ok", "build": build_info(),
+    return {"status": "ok" if BOOT["ok"] else "degraded", "bootstrap": dict(BOOT), "build": build_info(),
             # review 2026-12-29: an unset AGOS_ENV is production; "explicit": false means the deploy file forgot it
             "environment": {"production": _bs.production(), "explicit": _bs.env_explicit()},
             "uptime_s": round(time.time() - STARTED), "runs_live": _running(),

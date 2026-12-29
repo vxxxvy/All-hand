@@ -499,11 +499,14 @@ async def webhook_receive(request: Request, x_hub_signature_256: str | None = He
             return JSONResponse({"error": "too_large"}, status_code=413)
     except ValueError:
         return JSONResponse({"error": "bad_length"}, status_code=400)
-    raw = b""
+    # adversarial audit 2026-12-29, L-5: «raw += chunk» on bytes copied the body at each chunk (quadratic in the
+    # chunk count, up to MAX_BODY). One buffer, grown in place.
+    buf = bytearray()
     async for chunk in request.stream():
-        raw += chunk
-        if len(raw) > MAX_BODY:
+        buf += chunk
+        if len(buf) > MAX_BODY:
             return JSONResponse({"error": "too_large"}, status_code=413)
+    raw = bytes(buf)
     if not signature_ok(raw, x_hub_signature_256, _secret("WHATSAPP_APP_SECRET")):
         return JSONResponse({"error": "bad_signature"}, status_code=401)
     if not _rate_ok(time.time()):

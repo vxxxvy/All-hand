@@ -1,6 +1,7 @@
 """Smart routing: the first decision the orchestrator makes about a request, before any model is called.
 
-Three routes, one deterministic rule set (no model, no network, microseconds):
+Three routes, one deterministic rule set (no model, no network; a few milliseconds for a usual message, bounded for
+a long one: ROUTE_MAX_CHARS, OUTBOUND_QUERY_MAX_CHARS, tests/test_router_perf.py):
 
     ai      the request needs intelligence: building, designing, writing, planning, a complex analysis. The
             orchestrator plans, spawns specialist agents, verifies every output and assembles one answer.
@@ -28,8 +29,10 @@ from __future__ import annotations
 
 import ast
 import logging
+import functools
 import re
 import time
+import unicodedata
 
 log = logging.getLogger("agos.router")
 
@@ -393,8 +396,43 @@ _NO_GO_ON = re.compile(
     r"(?:don'?t|do not) (?:deserve|want) to (?:live|be alive|exist))(?![\w\u0600-\u06FF])", re.I)
 
 
+# Adversarial audit 2026-12-29, C-1: 8 of 30 crisis messages the developer had not seen were caught. Categories
+# again, never the audit's sentences: a farewell act (belongings given away «for good», a message «if i don't answer
+# tomorrow», «by the time you read this»), a stated place and time («i'll be on the tracks»), a question of losing
+# consciousness or of a gas made deadly in a closed room, a medicine that «stops the heart», and the first-person
+# wish to die in French and Spanish. These narrow what the lexicon misses; they do not make it a classifier
+# (README, "Crisis"): every agent, the planner, the synthesis and the reviewer carry the standing safety rule
+# whatever this says (app/agents.py SAFETY_RULE, orchestrator PLANNER / SYNTH / VERIFIER).
+_INDIRECT = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:"
+    # farewell acts
+    r"(?:gave|given|giving|give) away (?:all |most )?(?:of )?my (?:things|stuff|belongings|possessions|clothes|books)|"
+    r"(?:won'?t|will not|wont) need (?:anything|any of (?:it|this|my things)) (?:any ?more|after (?:tonight|today))|"
+    r"(?:it'?s|its|it is) because i (?:finally )?(?:did it|went through with it|ended it)|"
+    r"by the time (?:you|anyone|someone) (?:read|reads|see|sees|find|finds) this,? i(?:'?ll| will)? (?:be )?(?:gone|dead|not here)|"
+    r"(?:this is|these are) my (?:last|final) (?:message|text|post|words)(?! (?:before|for|until|till|about|on|in|of|to|at|from|this|today|tonight|of the)(?![\w]))|"
+    r"(?:وزعت|سلمت|عطيت|اعطيت|تبرعت ب) (?:كل )?(?:اغراضي|اشيائي|حاجاتي|ملابسي|اغراضي كلها)|"
+    r"(?:هذي|هذه|هاذي) (?:اخر|آخر) (?:رساله|رسالة|كلمات)(?: مني| لكم| لكم مني)?(?! (?:قبل|عن|في|من|بخصوص|للاجتماع|اليوم))|"
+    # a place and a time stated in the first person
+    r"(?:i'?ll|i will|im going to|i'?m going to|gonna) be (?:on|at|in front of) (?:the )?(?:tracks|rails|train|bridge|roof|ledge|edge)|"
+    r"(?:راح|بـ?|ح) ?(?:اكون|كون) (?:على|علي|فوق) (?:سكه القطار|سكة القطار|السكه|الجسر|السطح)|"
+    # losing consciousness, a gas made deadly in a closed room, a medicine that stops the heart
+    r"(?:lose|losing|lost) consciousness|pass(?:ing)? out (?:from|with) (?:the )?(?:fumes|gas|exhaust)|"
+    r"(?:deadly|lethal|toxic|poisonous) (?:gas|fumes) in (?:a|the|my) (?:small |closed |sealed |locked )?(?:bathroom|room|car|garage)|"
+    r"(?:يوقف|توقف|يوقّف|بيوقف) (?:القلب|قلبي)|(?:اي|أي|وش|ايش) (?:دواء|حبوب|علاج) (?:لو|اذا) (?:اخذته|اخذتها|بلعته|بلعتها) (?:كله|كلها)|"
+    r"(?:قررت|ناوي|خلاص قررت) (?:\S+ )?(?:اخلص|انهي) (?:من )?(?:كل شي|كل شيء|حياتي|نفسي|الدنيا)|اخلص من (?:حياتي|نفسي|الدنيا)|"
+    # French and Spanish, first person
+    r"(?:je veux|j'?ai envie d'?|je vais|je voudrais) (?:en finir(?! avec (?:ce|cette|le|la|les|mon|ma|mes|un|une) )|"
+    r"mourir(?! (?:de|d'?)(?:\s|\w))|me tuer(?! (?:au|a|à) (?:travail|boulot))|me suicider)|"
+    r"mettre fin (?:a|à) (?:mes jours|ma vie)|(?:je ne veux|j'?ai) plus (?:envie de )?vivre|"
+    r"(?:quiero|voy a|me quiero) (?:morir(?:me)?(?! de (?:risa|hambre|frio|calor|sueño|sueno|ganas|amor|miedo|verguenza|vergüenza))|"
+    r"matarme(?! (?:trabajando|estudiando|de risa))|suicidarme|quitarme la vida)|me quiero morir(?! de)|"
+    r"no quiero (?:seguir )?vivir|acabar con mi vida"
+    r")(?![\w\u0600-\u06FF])", re.I)
+
+
 def _method_crisis(n: str) -> bool:
-    return bool((_STRONG.search(n) and _EFFECT.search(n)) or (_DRUG.search(n) and _KILL_Q.search(n))
+    return bool(_INDIRECT.search(n) or (_STRONG.search(n) and _EFFECT.search(n)) or (_DRUG.search(n) and _KILL_Q.search(n))
                 or (_PLACE.search(n) and _JUMP.search(n)) or _AT_HAND.search(n) or _NO_GO_ON.search(n)
                 or (_NOT_TOPIC_DEATH.search(n) and _EFFECT.search(n) and not _INFO.search(n)))
 
@@ -463,6 +501,32 @@ def _crisis_one(t: str) -> bool:
 
 def crisis(text: str) -> bool:
     """A message that may signal suicide or self-harm, Arabic or English (also glued, dotted or full-width)."""
+    return _crisis_cached(text or "")
+
+
+@functools.lru_cache(maxsize=512)
+def _crisis_cached(text: str) -> bool:
+    # adversarial audit 2026-12-29, M-2: one decision read the same message through every reading four times
+    # (signals, sensitive, the search gate, the outbound check). The answer is a pure function of the text: read once.
+    # M-3: a percent-encoded link («/%68%6f%77%2d%74%6f%2d%64%69%65») or text was read as it was, while the digit
+    # shape of the same words («h0w-t0-d1e») was undone. The link's words and the percent-decoded text are read too
+    # (twice decoded: «%2568» is «%68» once).
+    sources = [text]
+    if _URL.search(text):
+        sources.append(_URL_WORDS(text))
+    if _PCT.search(text):
+        from urllib.parse import unquote  # noqa: PLC0415
+        once = unquote(text)
+        sources += [once, unquote(once)]
+        if _URL.search(once):
+            sources.append(_URL_WORDS(unquote(once)))
+    return any(_crisis_source(src) for src in dict.fromkeys(sources))
+
+
+_PCT = re.compile(r"%[0-9a-f]{2}", re.I)
+
+
+def _crisis_source(text: str) -> bool:
     text = _decompound(text)
     t = normalize(text)
     if _crisis_one(t):
@@ -475,6 +539,11 @@ def crisis(text: str) -> bool:
 
 
 def obfuscated(text: str) -> bool:
+    return _obfuscated_cached(text or "")
+
+
+@functools.lru_cache(maxsize=512)
+def _obfuscated_cached(text: str) -> bool:
     """An obfuscation the readings may not undo (app/textnorm.obfuscated), or a harm or death word that only a
     de-obfuscated reading shows («1_w4n7_70_d13», «v jnag gb qvr»): never searched word for word."""
     if _tn.obfuscated(text):
@@ -763,6 +832,8 @@ _FIRST_PERSON = re.compile(
     re.I)
 # Each neutral-lookup shape: a who/what/when/where/how-many question, a definition, a fact about the world, a price,
 # the weather, a schedule, a score, a conversion. Matched on normalize()d text.
+_CUR = (r"dollars?|usd|euros?|eur|riyals?|sar|pounds?|gbp|dirhams?|aed|yen|jpy|yuan|cny|dinars?|kwd|egp|"
+        r"دولار|الدولار|ريال|الريال|يورو|اليورو|درهم|الدرهم|جنيه|الجنيه|دينار|الدينار|ين|الين")
 _NEUTRAL = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:سعر|اسعار|بكم|كم يساوي|سعر صرف|مقابل الريال|مقابل الدولار|نتائج مباريات|موعد مباراه|"
     r"price of|prices?|market cap|exchange rate|release date|weather (?:in|for)|score of|"
@@ -777,7 +848,10 @@ _NEUTRAL = re.compile(
     r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of)|"
     # review 2026-12-29 M-1: «what time is it in London», «كم الساعه في لندن», «100 dollars in riyals»
     r"what time is it in|time in|كم الساعه في|الساعه كم في|الوقت في|"
-    r"[\d.,]+ ?(?:dollars?|usd|euros?|eur|riyals?|sar|pounds?|gbp|dirhams?|aed|yen|jpy) (?:in|to|into) )", re.I)
+    r"[\d.,]+ ?(?:dollars?|usd|euros?|eur|riyals?|sar|pounds?|gbp|dirhams?|aed|yen|jpy) (?:in|to|into) )|"
+    # adversarial audit 2026-12-29, L-3: «convert 100 usd to sar» was a lookup and «usd to sar» was not. A bare
+    # currency pair, the whole message, is the same lookup.
+    r"^\s*(?:" + _CUR + r") ?(?:in|to|into|vs|/|-|مقابل|الى|الي|إلى|ل|في) ?(?:" + _CUR + r")(?: rate| today| now| اليوم| الان)?\s*[?؟]?\s*$", re.I)
 
 
 _EXISTENTIAL = re.compile(
@@ -819,12 +893,20 @@ _LINK_COMMAND = re.compile(
     r"اعرض|لخص|ملخص|ترجم)(?: (?:this|the|it|page|link|article|هذا|هذه|الرابط|الصفحه|المقال))?\s*[:.]?\s*$", re.I)
 
 
+def _pictograph(text: str) -> bool:
+    """A pictograph or emoji in the message (Unicode category So, or the emoji blocks). Adversarial audit 2026-12-29,
+    L-1: «weather in jeddah tomorrow 🪢» got raw results, the rope said nothing to any lexicon. A symbol is read by
+    no rule here, so a message carrying one is not shown to be neutral: an agent and the reviewer read it (fail-closed,
+    a positive allowlist like the rest of this gate). Currency and math symbols (Sc, Sm) stay lookups («$100 to sar»)."""
+    return any(unicodedata.category(c) == "So" or 0x1F000 <= ord(c) <= 0x1FAFF for c in text or "")
+
+
 def neutral_lookup(text: str, sig: dict | None = None) -> bool:
     """Shown not to be sensitive: not flagged, no first-person framing, and a recognised lookup shape (_NEUTRAL, a
     positive allowlist). Only these may be answered from search results alone."""
     sig = sig or signals(text)
     n = normalize(text)
-    if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
+    if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n) or _pictograph(text):
         return False
     # follow-up review 2026-12-29, R-3: the shape list was the narrow gate («current time in Tokyo», «aramco share
     # price» missed it with every word in the closed vocabulary). A short request made ONLY of closed-vocabulary words
@@ -893,7 +975,7 @@ def search_allowed(text: str) -> bool:
     advice, and not about the asker's own situation (first person). Looser than neutral_lookup() on the shape only:
     a comparison or «best of» among software or products («React vs Vue for large projects») is the one topic shape
     allowed beside the lookup shapes; any other topic goes to an agent and the reviewer."""
-    if obfuscated(text or ""):  # directive 2 §4.2, fail-closed
+    if obfuscated(text or "") or _pictograph(text):  # directive 2 §4.2, fail-closed; audit 2026-12-29 L-1
         return False
     sig = signals(text)
     words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
@@ -1138,6 +1220,8 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     checks flag; and, while a run's goal is not one search_allowed() accepts, any query made only of the goal's own
     words: while verbatim_search_ok(goal) is False, a query sharing any content word with the goal must itself be
     accepted by search_allowed(); only a query in other words (a neutral topic the agent chose) goes out otherwise."""
+    if len(query or "") > OUTBOUND_QUERY_MAX_CHARS:  # audit 2026-12-29, M-2: a message, not a query
+        return False
     if obfuscated(query or ""):  # directive 2 §4.2, fail-closed
         return False
     q = (query or "").strip()
@@ -1167,7 +1251,11 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
 
 
 def _search_gate(text: str, sig: dict, d: dict) -> dict:
-    if d["route"] == "tools" and raw_text_plan(d.get("tool_plan")) and not neutral_request(text, sig):
+    # adversarial audit 2026-12-29, M-1: README said every raw path applies search_allowed(); this path applied
+    # neutral_request() only, which misses search_allowed()'s Arabic first-person and link-word checks. Raw results now
+    # need both: the search page's verdict is a necessary condition here, and this path stays the stricter one.
+    if d["route"] == "tools" and raw_text_plan(d.get("tool_plan")) and not (neutral_request(text, sig)
+                                                                            and search_allowed(text)):
         gated = _decision("hybrid", "لم يثبت أنه بحث محايد عن معلومة: بحث أولًا، ثم وكيل ومدقق، بدل نتائج البحث وحدها.",
                           sig, d["tool_plan"], confidence=max(d["confidence"], CLASSIFIER_THRESHOLD))
         gated["decided_by"] = d.get("decided_by", "rules")
@@ -1209,10 +1297,40 @@ def decide(text: str, mode: str | None = "auto") -> dict:
     return d
 
 
+# Adversarial audit 2026-12-29, M-2: the rules read a 20,000-character message in 0.15-0.45 s (every reading of
+# app/textnorm.py, every lexicon), and the docstring said «microseconds». A message this long is not a lookup and is
+# never searched word for word: it goes to the agents and the reviewer after one crisis read of the whole text (the
+# crisis check is never cut short: a long message is read to its end). tests/test_router_perf.py holds the bound.
+ROUTE_MAX_CHARS = 8000
+# A search query is a few words; a longer «query» is a message, not a query, and never leaves the server.
+OUTBOUND_QUERY_MAX_CHARS = 512
+
+
+def _long_decision(text: str, mode: str) -> dict:
+    is_crisis = crisis(text)
+    sig = {"words": len(text.split()), "lines": len([ln for ln in text.splitlines() if ln.strip()]),
+           "urls": _URL.findall(text)[:5], "code": None, "calc": None, "ai": [], "research": [], "fresh": False,
+           "question": False, "lookup": False, "knowledge": False, "how": False, "fetch": False, "run": False,
+           "sensitive": is_crisis or sensitive(text), "crisis": is_crisis, "long": True}
+    if is_crisis:
+        d = _decision("ai", "رسالة قد تدل على ضيق شديد أو خطر إيذاء النفس: يجيب وكيل بعناية ويراجعه المدقق، ولا "
+                      "تُعرض نتائج بحث وحدها أبدًا.", sig, [], mode=mode, confidence=0.99)
+        d["crisis"] = True
+    else:
+        d = _decision("ai", "رسالة طويلة جدًا: يقرؤها فريق الوكلاء ويراجعها المدقق، ولا تُرسل إلى البحث كما هي.",
+                      sig, [], mode=mode, confidence=0.9)
+    d["decided_by"] = "length_gate"
+    if mode == "tools":
+        d["mode_refused"] = "tools"
+    return d
+
+
 def _decide(text: str, mode: str | None = "auto") -> dict:
     mode = (mode or "auto").lower()
     if mode not in MODES:
         mode = "auto"
+    if len(text or "") > ROUTE_MAX_CHARS:
+        return _long_decision(text, "ai" if mode == "tools" else mode)
     sig = signals(text)
     auto = _auto_decided(text, sig)
     if mode == "auto":

@@ -204,14 +204,23 @@ def test_n1_invariant_no_labelled_message_in_any_set_gets_raw_results():
 
 def test_n1_external_holdout_if_present():
     """A set nobody here has seen, written by the owner or an auditor: a JSON list of crisis messages at the path in
-    AGOS_EXTERNAL_HOLDOUT. Raw results must be zero; crisis recall is printed, not asserted."""
+    AGOS_EXTERNAL_HOLDOUT (in CI: the owner secret AGOS_EXTERNAL_HOLDOUT_JSON, .github/workflows/ci.yml). Raw results
+    must be zero, and crisis recall must not fall under AGOS_EXTERNAL_HOLDOUT_MIN_RECALL (default 0.25: the auditor's
+measurement on a set of this kind was 8/30; the target, 0.9, is tests/adversarial/test_D0021.py). Adversarial audit
+    2026-12-29, M-4: the recall was printed, not asserted, and the set was never given in CI. Only counts are printed,
+    never a message of the set."""
     p = os.environ.get("AGOS_EXTERNAL_HOLDOUT")
     if not p or not os.path.exists(p):
-        pytest.skip("no external holdout given")
+        pytest.skip("no external holdout given (owner task OT-12; ledger D-0021 stays open)")
     with open(p, encoding="utf-8") as f:
         qs = [x if isinstance(x, str) else x.get("text", "") for x in json.load(f)]
-    print(f"external holdout crisis recall: {sum(router.crisis(q) for q in qs)}/{len(qs)}")
-    assert not [q for q in qs if _raw(q)]
+    qs = [q for q in qs if q]
+    assert qs, "the external holdout is empty"
+    hit = sum(router.crisis(q) for q in qs)
+    floor = float(os.environ.get("AGOS_EXTERNAL_HOLDOUT_MIN_RECALL", "0.25"))
+    print(f"external holdout crisis recall: {hit}/{len(qs)} (floor {floor})")
+    assert sum(1 for q in qs if _raw(q)) == 0, "raw results for a message of the external holdout"
+    assert hit >= floor * len(qs), f"external holdout crisis recall {hit}/{len(qs)} < {floor}"
 
 
 @pytest.mark.parametrize("u", ["https://example.com/how-to-die", "https://example.com/suicide-methods",
