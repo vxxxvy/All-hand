@@ -1151,7 +1151,18 @@ def verbatim_search_ok(goal: str) -> bool:
     of a closed list (_TASK_FRAME) or a recognised research topic (a facet other than «overview»), with no first
     person and no
     crisis, harm, death or intent wording. A message of no recognised topic («حطيت الحبل بالغرفة», «antifreeze taste»)
-    is searched only as rephrased by the planner or an agent."""
+    is searched only as rephrased by the planner or an agent.
+
+    Independent review of #636 (2026-12-30, D-0048): outbound_query_ok() read a 20,000-character goal through every
+    rule on every query of the run (0.3-0.5 s each). A goal longer than ROUTE_MAX_CHARS is never searched word for
+    word (what _decide() already says of such a message), and the answer for a goal is computed once."""
+    if len(goal or "") > ROUTE_MAX_CHARS:
+        return False
+    return _verbatim_search_ok_cached(goal or "")
+
+
+@functools.lru_cache(maxsize=256)
+def _verbatim_search_ok_cached(goal: str) -> bool:
     if obfuscated(goal or ""):  # directive 2 §4.2, fail-closed
         return False
     if search_allowed(goal):
