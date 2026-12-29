@@ -6,6 +6,8 @@ Configuration (environment only; nothing is stored in the repository):
                         accepted only for a single-label host (a compose service), localhost or a private address;
                         anything else must be https.
   AGOS_RUNNER_KEY       the shared HMAC key (>= 32 characters), or AGOS_RUNNER_KEY_FILE pointing to a file with it.
+  AGOS_RUNNER_CODE      sha256 the runner reports for its own code and seccomp program (runner.code_sha): another
+                        value is refused. Required in production (review 2026-12-29, M-5).
   AGOS_RUNNER_CONTRACT  sha256 of the runner's contract.json: a runner reporting another contract is refused. Required
                         in production (report 7, L-5): without it no job is sent there; optional in development.
 
@@ -131,6 +133,16 @@ def _verify(k: bytes, nonce: str, r: httpx.Response) -> dict:
     got = str((d.get("runner") or {}).get("contract_sha", ""))
     if want and got != want:
         raise RunnerError("contract_mismatch")
+    # review 2026-12-29 M-5: the contract sha names a document; the code sha names the runner.py and seccomp program
+    # that enforce it (read from the deployed runner by scripts/deploy_runner.sh --pin)
+    want_code = (os.environ.get("AGOS_RUNNER_CODE") or "").strip().lower()
+    if not want_code:
+        from .bootstrap import production  # noqa: PLC0415
+        if production():
+            raise RunnerError("code_not_pinned")
+    got_code = str((d.get("runner") or {}).get("code_sha", ""))
+    if want_code and got_code != want_code:
+        raise RunnerError("code_mismatch")
     if r.status_code != 200:
         raise RunnerError(f"refused ({r.status_code}): {str(d.get('error', ''))[:200]}", r.status_code, d)
     return d
@@ -231,4 +243,5 @@ async def ping() -> dict:
 def status() -> dict:
     u = url()
     return {"configured": configured(), "url_set": bool(u), "key_set": bool(key()), "url_ok": _url_ok(u) if u else None,
-            "contract_pinned": bool(os.environ.get("AGOS_RUNNER_CONTRACT"))}
+            "contract_pinned": bool(os.environ.get("AGOS_RUNNER_CONTRACT")),
+            "code_pinned": bool(os.environ.get("AGOS_RUNNER_CODE"))}

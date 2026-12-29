@@ -30,6 +30,8 @@ Configuration (vault-transit):
   AGOS_KMS_INTEGRITY_TOKEN_FILE  file holding the integrity identity's token (a different identity and policy)
   AGOS_ENV                     environment name bound into every AAD (default "dev"): a staging ciphertext
                                cannot be opened as production
+  AGOS_KEY_AAD_ENV             optional: the AAD name on its own (keeps "dev" ciphertexts readable after a server
+                               that ran without AGOS_ENV sets AGOS_ENV=production)
 Tokens are read from their file on every call (never cached in a variable, never logged), so the agent can renew
 or replace them; the app never sees a long-lived root or admin token.
 """
@@ -80,7 +82,10 @@ def external() -> bool:
 
 
 def env_name() -> str:
-    return os.environ.get("AGOS_ENV", "dev").strip() or "dev"
+    """The environment name bound into every AAD. AGOS_KEY_AAD_ENV pins it on its own: a server that ran with AGOS_ENV
+    unset wrote AAD "dev"; when it now sets AGOS_ENV=production (review 2026-12-29: production must be explicit) it
+    keeps AGOS_KEY_AAD_ENV=dev so existing ciphertexts still open (scripts/deploy.sh says so before it changes anything)."""
+    return (os.environ.get("AGOS_KEY_AAD_ENV", "").strip() or os.environ.get("AGOS_ENV", "dev").strip() or "dev")
 
 
 def legacy_kek() -> str | None:

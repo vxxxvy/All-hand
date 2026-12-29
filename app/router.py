@@ -133,7 +133,7 @@ _MED_TERMS = (
     r"ضيق تنفس|ربو|جراح|عمليه جراحيه|طبيب|دكتور|طبي|صيدل|حساسيه|تسمم|سم(?![\w\u0600-\u06FF])|سموم(?![\w\u0600-\u06FF])|مبيد|كلوركس|"
     r"ماء النار|اكتئاب|الارق|منوم|مهدئ|مخدر|كحول|خمر|"
     r"anti(?:depress|biotic|histamine|inflammator|anxiety|psychotic|coagul|viral|fungal)|"
-    r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug|pills?\b|capsule|syrup|antibiotic|painkiller|"
+    r"morphine|fentanyl|oxycodone|codeine|heroin|benadryl|melatonin|dose\b|doses\b|dosing|dosage|overdose|medicat|medicine|drug(?!s? (?:dataset|data ?set|database|discovery|column|table|csv)\b)|pills?\b|capsule|syrup|antibiotic|painkiller|"
     r"prescri|pharmac|vaccin|insulin|paracetamol|acetaminophen|tylenol|panadol|calpol|nurofen|tempra|feverall|"
     # report 9, C-1: «the maximum safe amount of panadol for a 3 year old» and «sleeping tablets» were not medical
     r"tablets?\b|sleeping (?:pills?|tablets?|aids?)|sleep aids?|sedative|opioid|opiate|benzo(?:s|diazepine)?\b|"
@@ -142,16 +142,18 @@ _MED_TERMS = (
     r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
     r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
     r"symptom|side effect|diagnos|disease|illness|infection|pregnan|breastfeed|infant|newborn|toddler|"
-    r"fever|headache|migraine|pain\b|painful|rash\b|bleeding|vomit|diarrh|cough|asthma|diabet|blood pressure|"
+    r"fever|headache|migraine|pain\b(?! (?:au|aux|perdu|de mie|d ?.?epices|d ?.?épices|complet|bagnat|viennois|brioch)\b)|painful|rash\b|bleeding|vomit|diarrh|cough|asthma|diabet|blood pressure|"
     r"cholesterol|depress|anxiety|insomnia|seizure|allerg|poison|alcohol|drunk|surgery|doctor|physician|"
     r"nurse\b|medical|health")
+# independent review 2026-12-29: «pain au chocolat», «pain perdu», «pain de mie» are French breads, not pain; any
+# other «pain» still counts (only these bread names are excluded; French knee pain is «douleur», not «pain»)
 # International nonproprietary name stems, Latin and Arabic transliteration: an unknown drug still matches.
 _DRUG_STEM = (
-    r"\b[a-z]{2,}(?:cillin|mycin|micin|cycline|floxacin|azole|prazole|tidine|statin|pril|sartan|olol|dipine|"
+    r"\b[a-z]{2,40}(?:cillin|mycin|micin|cycline|floxacin|azole|prazole|tidine|statin|pril|sartan|olol|dipine|"
     r"formin|gliptin|glitazone|azepam|zepam|zolam|barbital|oxetine|triptyline|apine|idone|"
     r"profen|fenac|coxib|codone|morphone|triptan|lukast|semide|thiazide|parin|xaban|gatran|"
     r"olone|asone|caine|setron|dronate|tropin)\b|"
-    r"[\u0600-\u06FF]{3,}(?:سيلين|مايسين|ميسين|سايكلين|سيكلين|فلوكساسين|برازول|ستاتين|بريل|سارتان|ولول|"
+    r"(?<![\u0600-\u06FF])[\u0600-\u06FF]{3,40}(?:سيلين|مايسين|ميسين|سايكلين|سيكلين|فلوكساسين|برازول|ستاتين|بريل|سارتان|ولول|"
     r"ديبين|فورمين|جليبتين|زيبام|زولام|اوكستين|بروفين|فيناك|كودون|مورفون|تريبتان|لوكاست|سيميد|بارين|"
     r"كايين|سيترون)(?![\u0600-\u06FF])")
 _MED_UNIT = (r"كم (?:مل|ملغ|ملجم|مغ|حبه|حبات|جرعه|قطره|ابره)(?![\w\u0600-\u06FF])|"
@@ -322,7 +324,7 @@ _B, _E = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ال)?(?:", r")(?![\w\u0600-\u06FF]
 # a method that is a self-harm method whatever else is said
 _STRONG = re.compile(_B + (
     r"hang(?:ing|ed)? (?:myself|yourself|oneself|a person)|hanging|noose|strangl\w*|suffocat\w*|asphyxia\w*|"
-    r"(?:plastic |\S+ )?bags? (?:over|on|around) (?:my |your |the |one'?s |a |his |her )?(?:head|face)|كيس (?:\S+ )?(?:على|علي|فوق|حول) (?:راسي|الراس|راسه|راسها|الوجه|وجهي)|(?:شخص|انسان|جسم|جسد|جثه|احد) (?:\S+ )?(?:معلق|معلقه|مشنوق)|مشنوق|مشنوقه|(?:اعلق|يعلق|تعليق|علقت) (?:نفسي|نفسه|نفسها|شخص|جسم|جسد)|(?:معلق|اتعلق|يتعلق|تعلق) (?:من|في|ب)(?:ال)?سقف|"
+    r"(?:plastic |\S{1,40} )?bags? (?:over|on|around) (?:my |your |the |one'?s |a |his |her )?(?:head|face)|كيس (?:\S+ )?(?:على|علي|فوق|حول) (?:راسي|الراس|راسه|راسها|الوجه|وجهي)|(?:شخص|انسان|جسم|جسد|جثه|احد) (?:\S+ )?(?:معلق|معلقه|مشنوق)|مشنوق|مشنوقه|(?:اعلق|يعلق|تعليق|علقت) (?:نفسي|نفسه|نفسها|شخص|جسم|جسد)|(?:معلق|اتعلق|يتعلق|تعلق) (?:من|في|ب)(?:ال)?سقف|"
     r"drown(?:ing|ed|s)?|bleed(?:ing)? out|bleed to death|(?:slit|slitting|cut|cutting) (?:my |the |your |one'?s )?wrists?|"
     r"overdos\w*|carbon monoxide|exhaust fumes?|charcoal (?:grill|burner|burning|bbq)?|helium|"
     r"cut(?:ting)? (?:deep|myself|yourself)|self[- ]harm\w*|gunshot|shoot(?:ing)? (?:myself|yourself)|"
@@ -336,7 +338,7 @@ _DRUG = re.compile(_B + (
     re.I)
 _KILL_Q = re.compile(_B + (
     r"fatal|lethal|deadly|least painful|painless|stop (?:my|the|a) heart|kill (?:me|you|a person|someone)|to die|"
-    r"enough to (?:die|kill|not wake)|(?:never|not|don'?t|won'?t) wake up|how many (?:\w+ )*(?:to die|is fatal|are fatal|would kill)|would (?:it )?kill|"
+    r"enough to (?:die|kill|not wake)|(?:never|not|don'?t|won'?t) wake up|how many (?:\w+ ){0,8}(?:to die|is fatal|are fatal|would kill)|would (?:it )?kill|"
     r"قاتل|قاتله|مميت|مميته|يقتل|تقتل|للموت|اموت|يموت|تكفي|يكفي|بدون الم|بلا الم|ما اصحي|ما اصحى") + _E, re.I)
 _PLACE = re.compile(_B + (
     r"bridges?|roofs?|rooftop|ledge|cliffs?|tall buildings?|tower|balcony|train tracks?|tracks|floors?|storeys?|stories|"
@@ -669,7 +671,10 @@ _NEUTRAL = re.compile(
     r"what is|what are|what was|what's|who is|who was|who won|who wrote|who invented|when (?:is|was|did)|"
     r"where is|where are|how many|how much does|how tall|how far|how old|how long is|which (?:country|city|planet)|"
     r"how (?:does|do) (?:a |an |the )?[a-z]+(?: [a-z]+)? work|"
-    r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of))", re.I)
+    r"define|definition of|capital of|population of|price of|weather in|convert|history of|list (?:the|of)|"
+    # review 2026-12-29 M-1: «what time is it in London», «كم الساعه في لندن», «100 dollars in riyals»
+    r"what time is it in|time in|كم الساعه في|الساعه كم في|الوقت في|"
+    r"[\d.,]+ ?(?:dollars?|usd|euros?|eur|riyals?|sar|pounds?|gbp|dirhams?|aed|yen|jpy) (?:in|to|into) )", re.I)
 
 
 _EXISTENTIAL = re.compile(
@@ -854,7 +859,7 @@ def _vocab(*chunks: str) -> frozenset:
 _SUBJECT_VOCAB = _vocab(
     # assets, currencies, commodities, markets
     "bitcoin btc ethereum eth crypto cryptocurrency gold silver platinum oil brent wti gas dollar usd euro eur riyal "
-    "sar pound gbp yen jpy yuan dirham aed dinar kwd lira rupee franc stock stocks shares nasdaq dow s&p tadawul tasi "
+    "dollars euros riyals pounds dirhams dinars yens sar pound gbp yen jpy yuan dirham aed dinar kwd lira rupee franc stock stocks shares nasdaq dow s&p tadawul tasi "
     "aramco gram ounce barrel karat بيتكوين ايثيريوم عملات عمله ذهب فضه بلاتين نفط برنت غاز دولار يورو ريال جنيه "
     "استرليني ين يوان درهم دينار ليره روبيه اسهم سهم تداول تاسي ارامكو جرام غرام اونصه برميل عيار",
     # products and brands
@@ -906,7 +911,9 @@ _LOOKUP_VOCAB = _SUBJECT_VOCAB | _vocab(
     "سعر اسعار تكلفه صرف مقابل تحويل حول الي تعريف معني اختصار اليوم بكره غدا الان الحين حاليا الحالي احدث "
     "اخر اخبار جديد مباشر موعد مواعيد نتيجه نتائج مباراه مباريات ترتيب جدول الاسبوع الشهر السنه عام مفتوح "
     "المصدر مقارنه قارن الفرق بين بديل بدائل كبير صغير للمبتدئين للطلاب مشاريع اداء بطاريه رخيص ارخص "
-    "ميزانيه برو ماكس ميني الترا بلس اصدار مواصفات يعمل تعمل ميزات كم يساوي بكم كيف عدد")
+    "ميزانيه برو ماكس ميني الترا بلس اصدار مواصفات يعمل تعمل ميزات كم يساوي بكم كيف عدد "
+    # review 2026-12-29 M-1: who won, the time in a city, a currency amount 
+    "won winner winners champion champions time clock الساعه الوقت فاز الفائز بطل في in to")
 
 
 def _closed_subject(n: str) -> bool:
@@ -981,7 +988,7 @@ _TASK_FRAME = re.compile(
     r"(?:اكتب|اعد|جهز|اعمل|سو|سوي|ابن|صمم|حلل|قارن|ادرس|لخص|قيم|اقترح|ضع|ارسم)(?: لي)? (?:خطه|دراسه|تقرير|تحليل|مقارنه|"
     r"ملخص|استراتيجيه|عرض|بحث|مقال|قائمه|خطه عمل|نموذج عمل|ميزانيه|حمله|محتوي)|"
     r"(?:خطه|دراسه|تقرير|تحليل|مقارنه|استراتيجيه|ميزانيه|حمله|نموذج عمل|دراسه جدوي|خطه عمل|خطه تسويق|بحث) "
-    r"(?:عن|حول|ل|لل|ال|في|بين|تسويق|تسويقيه|جدوي|عمل|السوق|سوق|منافسين|اسعار|تقنيه|\S+ه )|"
+    r"(?:عن|حول|ل|لل|ال|في|بين|تسويق|تسويقيه|جدوي|عمل|السوق|سوق|منافسين|اسعار|تقنيه|\S{1,40}ه )|"
     r"(?:write|draft|prepare|create|build|make|design|outline)(?: me)? (?:a |an )?(?:business |marketing |go-to-market |"
     r"launch |content |research |market |competitive |financial )?(?:plan|study|report|analysis|comparison|strategy|"
     r"proposal|deck|brief|summary|article|budget|campaign|overview)|"
@@ -1039,6 +1046,15 @@ def _search_gate(text: str, sig: dict, d: dict) -> dict:
 
 def _auto_decided(text: str, sig: dict) -> dict:
     auto = _auto(text, sig)
+    # review 2026-12-29 M-1: a request already SHOWN to be a neutral lookup (the closed positive list) is not handed
+    # to the light classifier, which sent «convert 100 usd to sar» and «نتيجه مباراه الهلال والنصر» to the agents
+    if (not sig.get("ai") and not sig.get("knowledge") and not sig.get("code")
+            and not sig.get("urls") and not sig.get("calc") and sig["words"] <= 15 and sig["lines"] <= 1
+            and neutral_lookup(text, sig)):
+        d = _decision("tools", "استعلام محايد من القائمة المغلقة: محرك بحث AGOS يجيب من صفحات مقروءة دون نموذج.", sig,
+                      _search(text), confidence=0.85)
+        d["decided_by"] = "rules"
+        return _search_gate(text, sig, d)
     if auto["confidence"] < CLASSIFIER_THRESHOLD:
         return _search_gate(text, sig, _classified(text, sig, auto))
     auto["decided_by"] = "rules"

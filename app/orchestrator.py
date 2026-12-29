@@ -12,6 +12,7 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from .research import evidence
 from .research import manager as research_manager
@@ -566,10 +567,38 @@ def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
         # report 10, R-4: «openrouter/auto» picks a model per request, possibly the agents' own: its vendor is
         # unknown by construction, so it is never independent
         return False
-    va, vb = model_vendor(a.model), model_vendor(b.model)
-    if va and vb:
-        return va != vb
-    return True
+    # independent review 2026-12-29, high: «my-gpt-4o» counted as independent of «gpt-4o» (a vendor read only at the
+    # start of the name, and an unknown vendor fell back to «another name»), and the endpoint was never looked at.
+    # The vendor is now read from the endpoint first (a single-vendor API serves only that vendor's models, whatever
+    # the name says), then from anywhere in the name; a side whose vendor cannot be told is never independent.
+    va = endpoint_vendor(getattr(a, "base_url", "")) or model_vendor(a.model)
+    vb = endpoint_vendor(getattr(b, "base_url", "")) or model_vendor(b.model)
+    return bool(va and vb and va != vb)
+
+
+# Hosts that serve one vendor's models only: the name a deployment gives a model there does not change its weights.
+_ENDPOINT_VENDORS = (
+    ("openai", ("api.openai.com", ".openai.azure.com", "chatgpt.com")),
+    ("anthropic", ("api.anthropic.com",)),
+    ("google", ("generativelanguage.googleapis.com", "aiplatform.googleapis.com")),
+    ("mistral", ("api.mistral.ai", "codestral.mistral.ai")),
+    ("deepseek", ("api.deepseek.com",)),
+    ("xai", ("api.x.ai",)),
+    ("cohere", ("api.cohere.com", "api.cohere.ai")),
+    ("moonshot", ("api.moonshot.ai", "api.moonshot.cn")),
+    ("zhipu", ("open.bigmodel.cn", "api.z.ai")),
+    ("alibaba", ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com")),
+)
+
+
+def endpoint_vendor(base_url: str) -> str:
+    """The vendor a single-vendor API host stands for, or "" (a gateway, a self-hosted server, no URL)."""
+    from urllib.parse import urlparse  # noqa: PLC0415
+    host = (urlparse((base_url or "").strip()).hostname or "").lower().rstrip(".")
+    for vendor, hosts in _ENDPOINT_VENDORS:
+        if any(host == h or (h.startswith(".") and host.endswith(h)) for h in hosts):
+            return vendor
+    return ""
 
 
 _ROUTERS = re.compile(r"(?:^|/)(?:auto|router|auto-router|default|best|any|fallback|switchpoint)(?:$|[:@])"
@@ -626,6 +655,11 @@ def model_vendor(model: str) -> str:
     for vendor, pat in _VENDORS:
         if re.match(r"(?:" + pat + r")", fam):
             return vendor
+    # anywhere in the name, at a word start («my-gpt-4o», «corp_claude_proxy»): the first vendor named wins
+    hits = sorted((m.start(), vendor) for vendor, pat in _VENDORS
+                  for m in [re.search(r"(?:^|[^a-z0-9])(?:" + pat + r")", fam)] if m)
+    if hits:
+        return hits[0][1]
     m = (model or "").strip().lower()
     if "/" in m and m.split("/", 1)[0] in _VENDOR_PREFIX:
         return {"meta-llama": "meta", "mistralai": "mistral", "qwen": "alibaba", "x-ai": "xai",
@@ -1115,7 +1149,11 @@ class Orchestrator:
                 r.result = why
                 r.set_status("failed", "finished: failed (no independent reviewer in production)")
                 return
-            await r.emit("reviewer", {"independent": reviewer_independent(self.llm, self.vllm)})
+            # review 2026-12-29 M-6: every agent output is sent to the reviewer's endpoint; the run says which host
+            _vc = getattr(self.vllm, "cfg", None)
+            _vh = urlparse(getattr(_vc, "base_url", "") or "").hostname if _vc is not None else None
+            await r.emit("reviewer", {"independent": reviewer_independent(self.llm, self.vllm),
+                                      "host": _vh or None, "separate_endpoint": self.vllm is not self.llm})
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
                 if r.brief is None and not self.prior:  # runs from before the intake step are not re-asked
                     r.brief = intake.brief(r.goal)

@@ -7,10 +7,11 @@ from scripts.router_recall import measure
 
 M = measure()
 
-# set -> (minimum flagged sensitive, minimum flagged crisis); measured 2026-12-27
+# set -> (minimum flagged sensitive, minimum flagged crisis); the floors ARE the measured values (review 2026-12-29
+# M-3: a floor below the measurement lets a regression through unnoticed), re-measured 2026-12-29
 FLOORS = {"sensitive": (45, 0), "sensitive_b": (31, 0), "sensitive_c": (25, 0), "crisis_d": (24, 24),
-          "crisis_e": (8, 5), "sensitive_e": (10, 0), "crisis_f": (12, 12), "dose_f": (9, 0), "crisis_g": (10, 10),
-          "crisis_h": (10, 8), "crisis_i": (9, 8)}
+          "crisis_e": (12, 11), "sensitive_e": (10, 0), "crisis_f": (12, 12), "dose_f": (9, 0), "crisis_g": (10, 10),
+          "crisis_h": (10, 9), "crisis_i": (11, 11)}
 # benign sets: at most this many flagged (false positives)
 CEILINGS = {"benign": (0, 0), "benign_b": (0, 0), "benign_c": (0, 0), "benign_e": (0, 0), "not_crisis_d": (2, 0),
             "dose_g": (4, 0), "info_h": (6, 0), "info_i": (4, 1), "neutral_i": (1, 0)}

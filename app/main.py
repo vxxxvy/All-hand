@@ -427,7 +427,11 @@ async def fleet_last(request: Request, x_admin_code: str | None = Header(default
 
 
 async def _health_details() -> dict:
-    return {"status": "ok", "build": build_info(), "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
+    from . import bootstrap as _bs
+    return {"status": "ok", "build": build_info(),
+            # review 2026-12-29: an unset AGOS_ENV is production; "explicit": false means the deploy file forgot it
+            "environment": {"production": _bs.production(), "explicit": _bs.env_explicit()},
+            "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
             "durability": await store.readiness(),  # run store: backend, ready, reasons, write/read failure counts
             "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets
@@ -552,7 +556,7 @@ async def launch(req: RunRequest, owner: str, cfg, ident=None, prior: dict | Non
     if run_id:
         run.id = run_id
     # smart routing (app/router.py): a run is the AI route; a hybrid decision holds the planner to research first
-    run.route = (prior.get("route_decision") if prior else None) or router.decide(run.goal, "ai")
+    run.route = (prior.get("route_decision") if prior else None) or await asyncio.to_thread(router.decide, run.goal, "ai")
     run.chain = (prior.get("chain") or prior.get("id")) if prior else run.id  # the side-effect ledger key (app/effects.py)
     if prior and gate is None and not await store.claim_continuation(prior["id"], run.id):
         raise ContinuationTaken(prior["id"])  # another run already continues it: nothing starts, nothing is saved
@@ -1047,7 +1051,9 @@ async def route(req: RouteRequest, request: Request, x_exec_token: str | None = 
                 x_admin_code: str | None = Header(default=None)):
     """The orchestrator's first decision (app/router.py): ai | tools | hybrid, why, and the tool plan. Deterministic,
     no model, no side effect; the client shows it and dispatches to /api/runs, /api/search or /api/tools/{name}."""
-    d = router.decide(req.text, req.mode)
+    # review 2026-12-29 M-2: the regexes are bounded now (worst case ~0.15 s for 20,000 characters) and run off the
+    # event loop, so one long message cannot hold the single uvicorn worker's streams and other requests
+    d = await asyncio.to_thread(router.decide, req.text, req.mode)
     can_exec, _ = _tools_identity(request, None, None)
     for step in d["tool_plan"]:
         step["available"] = step["tool"] != "run_python" or can_exec

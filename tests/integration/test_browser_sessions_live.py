@@ -22,7 +22,12 @@ import bs_testsite  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 SECRET = "test-worker-secret-live-not-real"
-LAUNCH = ("import worker, uvicorn, sys; worker.LAUNCH_ARGS.append('--host-resolver-rules=MAP *.test 127.0.0.1'); "
+# Chromium no longer resolves names: every connection goes through browser_worker/pinproxy.py, which resolves in
+# Python (review 2026-12-29, DNS rebinding). So the test maps *.test there, in the worker process only.
+LAUNCH = ("import socket; _g = socket.getaddrinfo; "
+          "socket.getaddrinfo = lambda h, p, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', int(p or 0)))] "
+          "if str(h).endswith('.test') else _g(h, p, *a, **k); "
+          "import worker, uvicorn, sys; worker.LAUNCH_ARGS.append('--host-resolver-rules=MAP *.test 127.0.0.1'); "
           "uvicorn.run(worker.app, host='127.0.0.1', port=int(sys.argv[1]), log_level='info')")
 
 

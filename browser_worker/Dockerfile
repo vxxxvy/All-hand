@@ -27,7 +27,7 @@ COPY --from=playwright /ms-playwright/chromium-1260 /ms-playwright/chromium-1260
 # Fail the build if anything but that one Chromium build ends up under the browsers path.
 RUN test "$(ls -A /ms-playwright)" = "chromium-1260" \
  && useradd --create-home --uid 1001 --user-group pwuser
-COPY worker.py safety.py domains.py sessions.py ./
+COPY worker.py safety.py domains.py sessions.py pinproxy.py ./
 USER pwuser
 EXPOSE 8000
 CMD ["uvicorn", "worker:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
