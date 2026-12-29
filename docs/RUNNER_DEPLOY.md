@@ -6,7 +6,7 @@
 المشترك مع التطبيق. هذا المفتاح في الملف `runner_key` (مالكه root، بصلاحية 0400)، يُركَّب للقراءة فقط في
 `/run/secrets/runner_key` ويُدلّ عليه بـ`AGOS_RUNNER_KEY_FILE`. يقرؤه العداء كـroot ثم ينزل نهائيًا إلى uid 10001، فلا
 يراه أي job ولا أي عملية `docker exec`. لم يعد في `runner.env` ولا في بيئة الحاوية، وليس في المستودع ولا في
-`docker-compose.yml`. خطوات الانتقال من `runner.env` في [`PRIVATE_RUNNER.md`](PRIVATE_RUNNER.md) (Migrating from
+ملف compose. وملف compose نفسه ليس في المستودع: هو على الخادم في `/opt/agos-project/docker-compose.yml`. خطوات الانتقال من `runner.env` في [`PRIVATE_RUNNER.md`](PRIVATE_RUNNER.md) (Migrating from
 `env_file`). **الترتيب:** العداء أولًا ثم التطبيق، لأن التطبيق الجديد يشترط التوقيع الثاني الذي يرسله العداء الجديد فقط.
 
 **بديل حماية الفرع:** المستودع الخاص بلا branch protection (خطة GitHub المجانية). لذلك لا ينشر السكربت commit إلا إذا

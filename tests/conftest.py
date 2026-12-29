@@ -1,6 +1,10 @@
 import os
 import pytest
 
+# An unset AGOS_ENV now means production (app/bootstrap.py, review 2026-12-29). The suite names its environment
+# explicitly; tests of production behaviour set AGOS_ENV=production themselves.
+os.environ.setdefault("AGOS_ENV", "dev")
+
 from app import tools
 
 

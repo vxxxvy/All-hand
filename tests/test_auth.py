@@ -212,7 +212,7 @@ def test_secure_cookie_ignores_a_client_forwarded_proto(monkeypatch):
         url = type("U", (), {"scheme": "http"})()
         headers = {"x-forwarded-proto": "https"}
         client = type("C", (), {"host": "203.0.113.9"})()
-    monkeypatch.delenv("AGOS_ENV", raising=False)
+    monkeypatch.setenv("AGOS_ENV", "dev")
     assert auth._secure(R()) is False
     R.client = type("C", (), {"host": "127.0.0.1"})()  # the cloudflared tunnel
     assert auth._secure(R()) is True

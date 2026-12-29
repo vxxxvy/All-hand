@@ -165,12 +165,15 @@ def test_one_search_at_a_time_per_owner():
 def test_production_refuses_a_run_without_an_independent_reviewer(monkeypatch):
     from app import orchestrator as orch
     from app.llm import LLM, LLMConfig
-    a = LLM(LLMConfig(provider="byok", base_url="https://api.example.com/v1", model="m1"))
-    b = LLM(LLMConfig(provider="platform", base_url="https://api.example.com/v1", model="m2"))
+    a = LLM(LLMConfig(provider="byok", base_url="https://api.example.com/v1", model="gpt-4o"))
+    b = LLM(LLMConfig(provider="platform", base_url="https://api.example.com/v1", model="claude-sonnet-4"))
     monkeypatch.setenv("AGOS_ENV", "production")
     monkeypatch.delenv("AGOS_VERIFIER_SAME_MODEL", raising=False)
     assert orch.reviewer_policy_error(a, a)
     assert not orch.reviewer_policy_error(a, b)
+    # independent review 2026-12-29: two names whose vendor cannot be told («m1», «m2») are not independent
+    assert orch.reviewer_policy_error(a, LLM(LLMConfig(provider="platform", base_url="https://api.example.com/v1",
+                                                        model="m2")))
     monkeypatch.setenv("AGOS_VERIFIER_SAME_MODEL", "1")
     assert orch.reviewer_policy_error(a, a)  # report 9, H-3: the variable no longer waives the rule in production
     monkeypatch.setenv("AGOS_ENV", "dev")
@@ -232,7 +235,7 @@ def test_policy_key_is_persistent_without_a_kek(tmp_path, monkeypatch):
     (tmp_path / "v").mkdir()
     monkeypatch.setenv("AGOS_VAULT_PATH", str(tmp_path / "v" / "vault.json"))
     monkeypatch.delenv("AGOS_BYOK_KEK", raising=False)
-    monkeypatch.delenv("AGOS_ENV", raising=False)
+    monkeypatch.setenv("AGOS_ENV", "dev")
     from app import key_authority
     monkeypatch.setattr(key_authority, "integrity", lambda *a: (_ for _ in ()).throw(RuntimeError("no kek")))
     m1 = reg._policy_signer().mac(b"x")
