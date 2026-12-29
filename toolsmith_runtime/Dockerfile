@@ -9,7 +9,7 @@
 # The host builds it (docs/security/TOOLSMITH_RUNTIME.md); the toolsmith runs it with --pull never. Built from the
 # repository root (context "."), scanned as a built image (security/scan-targets.json), and tested by
 # tests/test_toolsmith_runtime.py with the toolsmith's own flags.
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 COPY --chmod=0755 sandbox_worker/deb_pin.sh /usr/local/sbin/deb_pin
 RUN deb_pin sources trixie 20261215T210359Z \
     && apt-get update && apt-get -y --no-install-recommends upgrade \

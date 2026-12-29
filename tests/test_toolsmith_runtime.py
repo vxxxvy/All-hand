@@ -25,7 +25,7 @@ REQUIRED = os.environ.get("AGOS_REQUIRE_TOOLSMITH_RUNTIME") == "1"
 BASE = re.findall(r"^FROM\s+(\S+)", DOCKERFILE.read_text(), re.M)[0]
 # ABI_PROBE run on BASE itself (its linux/amd64 rootfs, digest 5b5fe805..., 2026-12-18): the facts the
 # toolsmith ran on before the switch. A base bump must re-record them in a reviewed change.
-BASE_FACTS = {"version": "3.12.16 (main, Nov 24 2026, 05:00:06) [GCC 14.2.0]", "info": [3, 12, 16],
+BASE_FACTS = {"version": "3.12.16 (main, Dec 19 2026, 03:02:40) [GCC 14.2.0]", "info": [3, 12, 16],
               "cache_tag": "cpython-312", "soabi": "cpython-312-x86_64-linux-gnu", "multiarch": "x86_64-linux-gnu",
               "libc": ["glibc", "2.41"],
               "exe_sha256": "0e6475dfda68a9b2d93501449fc47593ca169010e8f4881577b97463fd0c1263"}
@@ -38,7 +38,7 @@ def test_production_default_is_agos_toolsmith():
     """Owner decision 2026-12-18: the toolsmith runs agos-toolsmith, never the base directly, never pulled."""
     assert toolsmith.DEFAULT_IMAGE == "agos-toolsmith"
     assert BASE.startswith("python:3.12") and BASE.endswith(
-        "@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016")  # the digest BASE_FACTS describe
+        "@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76")  # the digest BASE_FACTS describe
     data = json.loads((ROOT / "security" / "scan-targets.json").read_text())
     py = [t for t in data["registry_images"] if t["ref"].startswith("python:")]
     assert [t["ref"] for t in py] == [BASE] and py[0]["roles"] == ["base"]
