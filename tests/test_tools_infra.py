@@ -469,3 +469,29 @@ def test_git_import_refused_with_the_alternative_when_git_is_missing(tdir, monke
         tool_loader.import_git("https://github.com/owner/project")
     monkeypatch.setattr(tool_loader, "git_available", lambda: True)
     assert c.get("/api/admin/tools/discovered").json()["git_import"] is True
+
+
+def test_runner_code_pin(runner_env, monkeypatch):
+    """Review 2026-12-29 M-5: the code the runner reports is pinned beside its contract."""
+    monkeypatch.delenv("AGOS_RUNNER_CONTRACT", raising=False)
+    monkeypatch.setenv("AGOS_RUNNER_CODE", "a" * 64)
+    private_runner.TRANSPORT = fake_runner(lambda j: (200, {"ok": True, "runner": {"code_sha": "b" * 64}}))
+    with pytest.raises(private_runner.RunnerError, match="code_mismatch"):
+        asyncio.run(private_runner.ping())
+    private_runner.TRANSPORT = fake_runner(lambda j: (200, {"ok": True, "runner": {"code_sha": "a" * 64}}))
+    assert asyncio.run(private_runner.ping())["ok"]
+
+
+def test_runner_code_pin_is_required_in_production(runner_env, monkeypatch):
+    monkeypatch.setenv("AGOS_ENV", "production")
+    monkeypatch.setenv("AGOS_RUNNER_CONTRACT", "c" * 64)
+    monkeypatch.delenv("AGOS_RUNNER_CODE", raising=False)
+    private_runner.TRANSPORT = fake_runner(lambda j: (200, {"ok": True, "runner": {"contract_sha": "c" * 64,
+                                                                                   "code_sha": "d" * 64}}))
+    with pytest.raises(private_runner.RunnerError, match="code_not_pinned"):
+        asyncio.run(private_runner.ping())
+
+
+def test_deploy_runner_pins_the_code_from_the_deployed_runner():
+    src = open(os.path.join(os.path.dirname(__file__), "..", "scripts", "deploy_runner.sh"), encoding="utf-8").read()
+    assert "agos-runner code [0-9a-f]{64}" in src and "AGOS_RUNNER_CODE=" in src

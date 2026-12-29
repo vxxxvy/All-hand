@@ -97,7 +97,15 @@ if [ "$PIN" = 1 ]; then
   else
     echo "AGOS_RUNNER_CONTRACT=$contract" >> .env
   fi
-  echo "pinned AGOS_RUNNER_CONTRACT=$contract in .env: redeploy the app (scripts/deploy.sh) to apply it"
+  # review 2026-12-29 M-5: the code sha comes from the deployed runner itself (it depends on the server's arch)
+  code="\$(grep -oE 'agos-runner code [0-9a-f]{64}' <<<"\$logs" | tail -1 | awk '{print \$3}')"
+  [ -n "\$code" ] || { echo "the runner did not log its code sha (agos-runner code ...)"; exit 1; }
+  if grep -q '^AGOS_RUNNER_CODE=' .env; then
+    sed -i "s/^AGOS_RUNNER_CODE=.*/AGOS_RUNNER_CODE=\$code/" .env
+  else
+    echo "AGOS_RUNNER_CODE=\$code" >> .env
+  fi
+  echo "pinned AGOS_RUNNER_CONTRACT=$contract and AGOS_RUNNER_CODE=\$code in .env: redeploy the app (scripts/deploy.sh) to apply it"
 fi
 echo "runner deployed: REVISION \$(cat runner-src/REVISION), db not recreated"
 REMOTE

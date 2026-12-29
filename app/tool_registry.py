@@ -1321,14 +1321,9 @@ async def call(name: str, args, allowed) -> str:
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused", "detail": "forbidden",
                                  "attempts": 0})
         return f"خطأ: الأداة '{name}' محظورة بقرار المالك ولا يمكن تشغيلها. أكمل دونها واذكر ذلك في إجابتك."
-    if name in ("web_search", "research_sources") and isinstance(args, dict):
-        from . import router  # noqa: PLC0415
-        if router.crisis(" ".join(str(v) for v in args.values() if isinstance(v, str))):
-            # report 7, C-2: a crisis message is not sent to a search engine word for word, by any caller
-            tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
-                                     "detail": "crisis_query", "attempts": 0})
-            return ("خطأ: لم يُرسل هذا البحث لأن نصه يتعلق بإيذاء النفس أو وسيلة له. لا تبحث عن وسائل؛ أجب الكاتب "
-                    "بعناية واقترح عليه طلب المساعدة الآن (الطوارئ 911 أو 937 في السعودية).")
+    refusal = _search_refusal(name, args)
+    if refusal:
+        return refusal
     if eff.tier == "approval" and not spec.native_approval:
         async def runner(s, a):
             return file_request(s, a)
@@ -1476,6 +1471,30 @@ MANAGER = "research_manager"
 MANAGER_TOOLS = frozenset({"web_search", "research_sources", "world_bank", "fetch_url"})
 
 
+SEARCH_CLASS = frozenset({"web_search", "research_sources"})
+
+
+def search_class(name: str) -> bool:
+    """A tool that sends its arguments to an outside search engine as a query. A new search tool joins SEARCH_CLASS
+    and so inherits the gate in both entry points; tests/test_review7.py checks every DATA tool is classified."""
+    return name in SEARCH_CLASS
+
+
+def _search_refusal(name: str, args) -> str | None:
+    """The one outbound-query gate of `call` and `call_data` (review 2026-12-29 L-5): a crisis message is not sent
+    to a search engine word for word, by any caller (report 7, C-2), whichever entry point it comes through."""
+    if not isinstance(name, str) or not search_class(name) or not isinstance(args, (dict, str)):
+        return None
+    from . import router, tool_contract  # noqa: PLC0415
+    vals = [args] if isinstance(args, str) else [str(v) for v in args.values() if isinstance(v, str)]
+    if not router.crisis(" ".join(vals)):
+        return None
+    tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
+                             "detail": "crisis_query", "attempts": 0})
+    return ("خطأ: لم يُرسل هذا البحث لأن نصه يتعلق بإيذاء النفس أو وسيلة له. لا تبحث عن وسائل؛ أجب الكاتب "
+            "بعناية واقترح عليه طلب المساعدة الآن (الطوارئ 911 أو 937 في السعودية).")
+
+
 async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: str = "") -> tuple[str, object, str]:
     """The same gate as `call` for a caller that needs the tool's data rather than its text: (text, data, status).
 
@@ -1499,6 +1518,9 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
                                  "detail": f"tier {eff.tier}", "caller": caller[:64], "attempts": 0})
         return (f"خطأ: الأداة '{name}' ليست تلقائية (مستواها: {eff.tier}) فلا تُشغَّل هنا. لم يُنفَّذ شيء.",
                 None, "refused")
+    refusal = _search_refusal(name, args)
+    if refusal:
+        return refusal, None, "refused"
     box: dict = {}
 
     async def runner(s, a):

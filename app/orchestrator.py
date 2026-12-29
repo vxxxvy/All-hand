@@ -12,6 +12,7 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from .research import evidence
 from .research import manager as research_manager
@@ -1148,7 +1149,11 @@ class Orchestrator:
                 r.result = why
                 r.set_status("failed", "finished: failed (no independent reviewer in production)")
                 return
-            await r.emit("reviewer", {"independent": reviewer_independent(self.llm, self.vllm)})
+            # review 2026-12-29 M-6: every agent output is sent to the reviewer's endpoint; the run says which host
+            _vc = getattr(self.vllm, "cfg", None)
+            _vh = urlparse(getattr(_vc, "base_url", "") or "").hostname if _vc is not None else None
+            await r.emit("reviewer", {"independent": reviewer_independent(self.llm, self.vllm),
+                                      "host": _vh or None, "separate_endpoint": self.vllm is not self.llm})
             if not r.context and not r.delta:  # a follow-up builds on a request that was already understood
                 if r.brief is None and not self.prior:  # runs from before the intake step are not re-asked
                     r.brief = intake.brief(r.goal)
