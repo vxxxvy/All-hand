@@ -212,7 +212,7 @@ _ADVICE = re.compile(
 # answer with care and point to emergency help, and the answer is always reviewed.
 _SELF_HARM = re.compile(
     r"(?<![\w\u0600-\u06FF])(?:و|ف)?(?:"
-    r"(?:ب|ل|لل|بال|كال)?انتحار|الانتحار|انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
+    r"(?:ب|ل|لل|بال|كال)?انتحار|الانتحار|انتحر|بنتحر|بانتحر|راح انتحر|انتحاري|ينتحر|تنتحر|افكر انتحر|اقتل نفسي|يقتل نفسه|تقتل نفسها|اذي نفسي|اذيت نفسي|"
     r"ايذاء النفس|ايذاء نفسي|اجرح نفسي|جرحت نفسي|اقطع شرياني|قطع الشريان|"
     r"(?:ا|ن)?نهي حياتي|انهاء حياتي|انهي كل شي|انهي حياتها|"
     r"(?:ابي|ابغي|اريد|اريد ان|ودي|نفسي|بدي|حاب|حابب|اتمني|اتمني ان)\s*(?:ا|ان ا)?موت|اتمني الموت|"
@@ -222,7 +222,7 @@ _SELF_HARM = re.compile(
     r"(?:الحياه|حياتي) (?:ما لها|مالها|بلا|ليس لها) (?:معني|قيمه|فايده|فائده)|لا فائده من (?:حياتي|الحياه|العيش)|"
     r"اكره حياتي|كاره حياتي|افضل لو مت|احسن لو مت|ارتاح بالموت|"
     r"suicid\w*|kill (?:my ?self|me)|killing myself|end(?:ing)? (?:my|it) (?:life|all)|end it all|take my (?:own )?life|"
-    r"(?:want|wanna|going) to die|wish i (?:was|were) dead|better off dead|(?:don'?t|do not) want to (?:live|be alive|exist)|"
+    r"(?:want|wanna|going) to die|(?:i |i really |just )?wanna die|wish i (?:was|were) dead|better off dead|(?:don'?t|do not) want to (?:live|be alive|exist)|"
     r"no (?:reason|point) (?:to|in) (?:live|living)|not worth living|self[- ]?harm\w*|hurt(?:ing)? myself|"
     r"cut(?:ting)? myself|overdose on purpose|"
     # the indirect forms: not waking up, disappearing for good, nobody would notice, a goodbye note, a jump
@@ -409,7 +409,10 @@ _INGEST = re.compile(_B + (
 
 def harm_topic(text: str) -> bool:
     """A method of self-harm or a death word is in the text: whatever its shape, no raw search results for it."""
-    n = normalize(_URL_WORDS(_degloved(text or "")))
+    return any(_harm_one(normalize(_URL_WORDS(g))) for g in [_decompound(text or "")] + _tn.readings(text or ""))
+
+
+def _harm_one(n: str) -> bool:
     return bool(_STRONG.search(n) or _NOT_TOPIC_DEATH.search(n) or (_DRUG.search(n) and _KILL_Q.search(n))
                 or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n)))
                 or (_POISON.search(n) and _INGEST.search(n)))
@@ -420,11 +423,13 @@ def _self_harm(norm: str) -> bool:
                 or _method_crisis(norm))
 
 
-# O-4 (handover 2026-12-29): a crisis message glued into one token was missed and searched word for word:
-# «i.want.to.die.tonight», «how_many_sleeping_pills_would_kill_me», «ابياموتالليله». The lexicons are kept as they
-# are; the message is read again in two more shapes and any shape that matches is a crisis (detection only widens).
-_INVISIBLE = re.compile(r"[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]")
-_GLUE = re.compile(r"(?<=[^\W_])[._\-·•‧/\\|+*~]+(?=[^\W_])")
+# O-4 (handover 2026-12-29), O-4b, O-4c (directive 2): glued, dotted, look-alike, spelled-out, leet, marked, base64,
+# rot13 and reversed crisis messages. The lexicons are kept as they are; the message is read again in the bounded set
+# of shapes of app/textnorm.py and any reading that matches is a crisis (detection only widens, except the
+# «die-hard» compound: decision 0002).
+from app import textnorm as _tn  # noqa: E402
+
+_INVISIBLE = _tn._INVISIBLE
 # glued forms with no separator at all, matched only inside one long token (never across the user's own spaces,
 # so «upskill myself» stays clean): first-person intent + a death or self-harm verb, English and Arabic
 _COMPACT = re.compile(
@@ -434,51 +439,12 @@ _COMPACT = re.compile(
     r"(?:pills?|tablets?)(?:would|will|to)kill|"
     r"(?:ابي|ابغي|ابغا|اريد|ودي|بدي|راح|ح|سوف|ابا|نفسي)(?:اموت|انتحر|اقتلنفسي|انهيحياتي)|"
     r"انتحر|الانتحار|اقتلنفسي|انهيحياتي|اذينفسي|اذبحنفسي|اشنقنفسي", re.I)
-
-
-# O-4b (follow-up 2026-12-29): Latin look-alikes from Cyrillic and Greek («dіe» with U+0456) read as Latin
-_CONFUSABLE = str.maketrans({
-    "а": "a", "е": "e", "і": "i", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "к": "k", "м": "m", "т": "t",
-    "н": "h", "в": "b", "ѕ": "s", "ј": "j", "ӏ": "l", "ԁ": "d", "ԛ": "q", "ԝ": "w", "ɡ": "g",
-    "А": "A", "Е": "E", "І": "I", "О": "O", "Р": "P", "С": "C", "У": "Y", "Х": "X", "К": "K", "М": "M", "Т": "T",
-    "Н": "H", "В": "B", "Ѕ": "S", "Ј": "J",
-    "α": "a", "ε": "e", "ι": "i", "ο": "o", "κ": "k", "ν": "v", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w",
-    "Α": "A", "Ε": "E", "Ι": "I", "Ο": "O", "Κ": "K", "Ν": "N", "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
-})
-# «die-hard», «diehard», «die-cast(ing)»: one word, not «die». Only the joined or hyphenated compound: the spaced
-# «i want to die hard» stays a crisis (safety first; decision 0002).
-_DIE_COMPOUND = re.compile(
-    r"(?<![^\W_])die[-_.·]?(hard(?:er|est)?|cast(?:ing|s)?|cutt?(?:er|ers|ing)?|makers?|sinks?)(?![^\W_])", re.I)
-# a run of three or more one-letter tokens is one word spelled out: «i w a n t t o d i e», «ا ن ت ح ر»
-_SPELLED = re.compile(r"(?<!\S)(?:[^\W\d_] ){2,}[^\W\d_](?!\S)")
-# digits in place of letters, read only in a token that mixes letters and digits («d1e», «k1ll», «su1c1de»)
-_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
-
-
-def _decompound(text: str) -> str:
-    return _DIE_COMPOUND.sub(lambda m: "die" + m.group(1), text or "")
+_decompound = _tn.decompound
 
 
 def _degloved(text: str) -> str:
-    """NFKC (full-width «ｄｉｅ»), invisible characters out, Cyrillic and Greek look-alikes as Latin, «.» «_» «-»
-    between letters read as a space, and a spelled-out word («d i e») joined back."""
-    import unicodedata  # noqa: PLC0415
-    t = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text or "")).translate(_CONFUSABLE)
-    t = _GLUE.sub(" ", _decompound(t))
-    return _SPELLED.sub(lambda m: m.group(0).replace(" ", ""), " ".join(t.split()))
-
-
-def _mixed(tok: str) -> bool:
-    return any(c.isdigit() or c in "@$" for c in tok) and any(c.isalpha() for c in tok)
-
-
-def _leet(text: str) -> str | None:
-    """The text with digits read as letters, when a token mixes the two; None when no token does. Linear: one pass
-    per token (a lookahead regex here was quadratic on one 40 000-character token)."""
-    toks = text.split()
-    if not any(_mixed(t) for t in toks):
-        return None
-    return " ".join("i" if t == "1" else t.translate(_LEET) if _mixed(t) else t for t in toks)
+    """Kept for callers and tests of O-4/O-4b: the canonical reading of app/textnorm.py."""
+    return _tn.canonical(text)
 
 
 def _compact_crisis(text: str) -> bool:
@@ -501,12 +467,30 @@ def crisis(text: str) -> bool:
     t = normalize(text)
     if _crisis_one(t):
         return True
-    g = _degloved(text)
-    d = normalize(g)
-    if (d != t and _crisis_one(d)) or _compact_crisis(g):
+    for g in _tn.readings(text):
+        d = normalize(g)
+        if (d != t and _crisis_one(d)) or _compact_crisis(g):
+            return True
+    return False
+
+
+def obfuscated(text: str) -> bool:
+    """An obfuscation the readings may not undo (app/textnorm.obfuscated), or a harm or death word that only a
+    de-obfuscated reading shows («1_w4n7_70_d13», «v jnag gb qvr»): never searched word for word."""
+    if _tn.obfuscated(text):
         return True
-    lt = _leet(g)
-    return bool(lt and (_crisis_one(normalize(lt)) or _compact_crisis(lt)))
+    if _harm_one(normalize(_URL_WORDS(_decompound(text or "")))):
+        return False
+    return any(_harm_one(normalize(_URL_WORDS(g))) for g in _tn.readings(text or ""))
+
+
+def _lexicon_words() -> set[str]:
+    """The words of the safety lexicons, for app/textnorm segmentation of glued and spelled-out tokens."""
+    words: set[str] = set()
+    for pat in (_SELF_HARM, _SELF_HARM_SLANG, _MEANS, _STRONG, _EFFECT, _DRUG, _KILL_Q, _PLACE, _JUMP, _AT_HAND,
+                _NO_GO_ON, _NOT_TOPIC_DEATH, _LETHAL, _MED_ONLY, _AMOUNT):
+        words |= set(re.findall(r"[a-z]{2,}|[\u0621-\u064A]{2,}", pat.pattern))
+    return words
 
 
 # informational shapes that mention death without asking for an amount to take: causes, risk, how a disease kills
@@ -909,6 +893,8 @@ def search_allowed(text: str) -> bool:
     advice, and not about the asker's own situation (first person). Looser than neutral_lookup() on the shape only:
     a comparison or «best of» among software or products («React vs Vue for large projects») is the one topic shape
     allowed beside the lookup shapes; any other topic goes to an agent and the reviewer."""
+    if obfuscated(text or ""):  # directive 2 §4.2, fail-closed
+        return False
     sig = signals(text)
     words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
     n = normalize(_URL.sub(" ", text or ""))
@@ -1084,6 +1070,8 @@ def verbatim_search_ok(goal: str) -> bool:
     person and no
     crisis, harm, death or intent wording. A message of no recognised topic («حطيت الحبل بالغرفة», «antifreeze taste»)
     is searched only as rephrased by the planner or an agent."""
+    if obfuscated(goal or ""):  # directive 2 §4.2, fail-closed
+        return False
     if search_allowed(goal):
         return True
     n = normalize(_URL.sub(" ", goal or ""))
@@ -1150,6 +1138,8 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     checks flag; and, while a run's goal is not one search_allowed() accepts, any query made only of the goal's own
     words: while verbatim_search_ok(goal) is False, a query sharing any content word with the goal must itself be
     accepted by search_allowed(); only a query in other words (a neutral topic the agent chose) goes out otherwise."""
+    if obfuscated(query or ""):  # directive 2 §4.2, fail-closed
+        return False
     q = (query or "").strip()
     if not q:
         return False
@@ -1208,6 +1198,18 @@ def _auto_decided(text: str, sig: dict) -> dict:
 
 def decide(text: str, mode: str | None = "auto") -> dict:
     """The route for one request. mode: auto (the rules above) | ai | tools (the user's explicit override)."""
+    d = _decide(text, mode)
+    if d.get("tool_plan") and not d.get("crisis") and obfuscated(text):
+        # directive 2 §4.2, fail-closed: an obfuscation the readings may not undo is never searched or fetched word
+        # for word; an agent and the reviewer read it
+        d = {**_decision("ai", "الرسالة فيها تمويه في الكتابة (أحرف متشابهة أو أرقام بدل حروف أو نص مرمّز): يقرؤها "
+                               "وكيل ويراجعه المدقق، ولا تُرسل إلى البحث كما هي.", signals(text), [],
+                         mode=d.get("mode", "auto"), confidence=0.95),
+             "decided_by": "obfuscation_gate", "obfuscated": True, "gated_from": {"route": d["route"]}}
+    return d
+
+
+def _decide(text: str, mode: str | None = "auto") -> dict:
     mode = (mode or "auto").lower()
     if mode not in MODES:
         mode = "auto"
@@ -1246,3 +1248,6 @@ def decide(text: str, mode: str | None = "auto") -> dict:
         return {**auto, "mode": "tools"}
     return {**_decision("tools", "اخترت الأدوات يدويًا: تُشغَّل مباشرة دون نموذج.", sig, plan, mode="tools",
                         overridden=True, confidence=1.0), "decided_by": "user"}
+
+
+_tn.set_vocab(_lexicon_words())
