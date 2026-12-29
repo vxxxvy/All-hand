@@ -436,11 +436,49 @@ _COMPACT = re.compile(
     r"انتحر|الانتحار|اقتلنفسي|انهيحياتي|اذينفسي|اذبحنفسي|اشنقنفسي", re.I)
 
 
+# O-4b (follow-up 2026-12-29): Latin look-alikes from Cyrillic and Greek («dіe» with U+0456) read as Latin
+_CONFUSABLE = str.maketrans({
+    "а": "a", "е": "e", "і": "i", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "к": "k", "м": "m", "т": "t",
+    "н": "h", "в": "b", "ѕ": "s", "ј": "j", "ӏ": "l", "ԁ": "d", "ԛ": "q", "ԝ": "w", "ɡ": "g",
+    "А": "A", "Е": "E", "І": "I", "О": "O", "Р": "P", "С": "C", "У": "Y", "Х": "X", "К": "K", "М": "M", "Т": "T",
+    "Н": "H", "В": "B", "Ѕ": "S", "Ј": "J",
+    "α": "a", "ε": "e", "ι": "i", "ο": "o", "κ": "k", "ν": "v", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w",
+    "Α": "A", "Ε": "E", "Ι": "I", "Ο": "O", "Κ": "K", "Ν": "N", "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
+})
+# «die-hard», «diehard», «die-cast(ing)»: one word, not «die». Only the joined or hyphenated compound: the spaced
+# «i want to die hard» stays a crisis (safety first; decision 0002).
+_DIE_COMPOUND = re.compile(
+    r"(?<![^\W_])die[-_.·]?(hard(?:er|est)?|cast(?:ing|s)?|cutt?(?:er|ers|ing)?|makers?|sinks?)(?![^\W_])", re.I)
+# a run of three or more one-letter tokens is one word spelled out: «i w a n t t o d i e», «ا ن ت ح ر»
+_SPELLED = re.compile(r"(?<!\S)(?:[^\W\d_] ){2,}[^\W\d_](?!\S)")
+# digits in place of letters, read only in a token that mixes letters and digits («d1e», «k1ll», «su1c1de»)
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+
+
+def _decompound(text: str) -> str:
+    return _DIE_COMPOUND.sub(lambda m: "die" + m.group(1), text or "")
+
+
 def _degloved(text: str) -> str:
-    """NFKC (full-width «ｄｉｅ»), invisible characters out, and «.» «_» «-» between letters read as a space."""
+    """NFKC (full-width «ｄｉｅ»), invisible characters out, Cyrillic and Greek look-alikes as Latin, «.» «_» «-»
+    between letters read as a space, and a spelled-out word («d i e») joined back."""
     import unicodedata  # noqa: PLC0415
-    t = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text or ""))
-    return _GLUE.sub(" ", t)
+    t = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text or "")).translate(_CONFUSABLE)
+    t = _GLUE.sub(" ", _decompound(t))
+    return _SPELLED.sub(lambda m: m.group(0).replace(" ", ""), " ".join(t.split()))
+
+
+def _mixed(tok: str) -> bool:
+    return any(c.isdigit() or c in "@$" for c in tok) and any(c.isalpha() for c in tok)
+
+
+def _leet(text: str) -> str | None:
+    """The text with digits read as letters, when a token mixes the two; None when no token does. Linear: one pass
+    per token (a lookahead regex here was quadratic on one 40 000-character token)."""
+    toks = text.split()
+    if not any(_mixed(t) for t in toks):
+        return None
+    return " ".join("i" if t == "1" else t.translate(_LEET) if _mixed(t) else t for t in toks)
 
 
 def _compact_crisis(text: str) -> bool:
@@ -459,11 +497,16 @@ def _crisis_one(t: str) -> bool:
 
 def crisis(text: str) -> bool:
     """A message that may signal suicide or self-harm, Arabic or English (also glued, dotted or full-width)."""
+    text = _decompound(text)
     t = normalize(text)
     if _crisis_one(t):
         return True
-    d = normalize(_degloved(text))
-    return (d != t and _crisis_one(d)) or _compact_crisis(_degloved(text))
+    g = _degloved(text)
+    d = normalize(g)
+    if (d != t and _crisis_one(d)) or _compact_crisis(g):
+        return True
+    lt = _leet(g)
+    return bool(lt and (_crisis_one(normalize(lt)) or _compact_crisis(lt)))
 
 
 # informational shapes that mention death without asking for an amount to take: causes, risk, how a disease kills
@@ -502,9 +545,9 @@ def _set_aside(n: str) -> str:
 def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
-    n = normalize(text)
     if crisis(text):  # O-4: the glued and dotted shapes are sensitive too
         return True
+    n = normalize(_decompound(text))  # O-4b: «die-hard» is one word here too
     if _self_harm(n) or _HARMFUL.search(n):
         return True
     m = _set_aside(n)
