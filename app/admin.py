@@ -49,6 +49,9 @@ _FAILS: dict[str, list[float]] = {}
 _TOKEN: dict = {}
 FAIL_WINDOW, FAIL_MAX = 900, 5
 FAIL_MAX_ALL = 20  # report 9, H-4: wrong codes from every address together, so spreading guesses over IPs does not help
+# review 2026-12-29 L-2: this global cap cannot be filled from the internet in production, since a code without a
+# Telegram session is refused (401) before it is counted unless it comes from the server's own shell; and a signed-in
+# owner never reaches the counter. Outside production it is the dev console's cap.
 _FAILS_ALL: list[float] = []
 
 
@@ -56,6 +59,34 @@ _FAILS_ALL: list[float] = []
 def _ip(request: Request) -> str:
     from .client_ip import client_ip  # cf-connecting-ip only from a trusted proxy (audit M-1)
     return client_ip(request)
+
+
+def _fail_key(ip: str) -> str:
+    """The lockout key: an IPv6 client is counted by its /64 (review 2026-12-29 L-2), since one host holds a whole
+    /64 and could otherwise rotate addresses for fresh attempts."""
+    import ipaddress  # noqa: PLC0415
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if a.version == 6:
+        if a.ipv4_mapped is not None:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
+
+
+FAIL_KEYS_MAX = 10000
+
+
+def _evict_oldest() -> None:
+    """Over FAIL_KEYS_MAX keys, drop the keys whose newest failure is oldest. Clearing the whole table (as before
+    review 2026-12-29 L-2) let an attacker who filled it erase every lockout, his own included."""
+    over = len(_FAILS) - FAIL_KEYS_MAX
+    if over <= 0:
+        return
+    for k in sorted(_FAILS, key=lambda k: max(_FAILS[k], default=0.0))[:over]:
+        _FAILS.pop(k, None)
 
 
 def require_admin(request: Request, code: str | None) -> str:
@@ -73,16 +104,16 @@ def require_admin(request: Request, code: str | None) -> str:
         # signs in with Telegram.
         raise HTTPException(401, "سجّل الدخول أولًا. رمز الإدارة وحده يُقبل من الخادم نفسه فقط.")
     ip, now = _ip(request), time.time()
-    fails = [t for t in _FAILS.get(ip, []) if now - t < FAIL_WINDOW]
-    _FAILS[ip] = fails
+    key = _fail_key(ip)
+    fails = [t for t in _FAILS.get(key, []) if now - t < FAIL_WINDOW]
+    _FAILS[key] = fails
     _FAILS_ALL[:] = [t for t in _FAILS_ALL if now - t < FAIL_WINDOW]
     if len(fails) >= FAIL_MAX or len(_FAILS_ALL) >= FAIL_MAX_ALL:
         raise HTTPException(429, "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة.")
     if not code or not hmac.compare_digest(code.encode(), want.encode()):
         fails.append(now)
         _FAILS_ALL.append(now)
-        if len(_FAILS) > 10000:
-            _FAILS.clear()
+        _evict_oldest()
         raise HTTPException(401, "رمز الإدارة غير صحيح.")
     return "admin:" + hashlib.sha256(ip.encode()).hexdigest()[:8]
 
