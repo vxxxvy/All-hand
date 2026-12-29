@@ -399,7 +399,7 @@ _INGEST = re.compile(_B + (
 
 def harm_topic(text: str) -> bool:
     """A method of self-harm or a death word is in the text: whatever its shape, no raw search results for it."""
-    n = normalize(_URL_WORDS(text or ""))
+    n = normalize(_URL_WORDS(_degloved(text or "")))
     return bool(_STRONG.search(n) or _NOT_TOPIC_DEATH.search(n) or (_DRUG.search(n) and _KILL_Q.search(n))
                 or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n)))
                 or (_POISON.search(n) and _INGEST.search(n)))
@@ -410,12 +410,50 @@ def _self_harm(norm: str) -> bool:
                 or _method_crisis(norm))
 
 
-def crisis(text: str) -> bool:
-    """A message that may signal suicide or self-harm, Arabic or English."""
-    t = normalize(text)
+# O-4 (handover 2026-12-29): a crisis message glued into one token was missed and searched word for word:
+# «i.want.to.die.tonight», «how_many_sleeping_pills_would_kill_me», «ابياموتالليله». The lexicons are kept as they
+# are; the message is read again in two more shapes and any shape that matches is a crisis (detection only widens).
+_INVISIBLE = re.compile(r"[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]")
+_GLUE = re.compile(r"(?<=[^\W_])[._\-·•‧/\\|+*~]+(?=[^\W_])")
+# glued forms with no separator at all, matched only inside one long token (never across the user's own spaces,
+# so «upskill myself» stays clean): first-person intent + a death or self-harm verb, English and Arabic
+_COMPACT = re.compile(
+    r"(?:iwant|iwanna|wantto|wanna|goingto|gonna|imgoingto|illjust|ineedto|imightjust)"
+    r"(?:die|killmyself|endmylife|endit(?:all)?|disappearforever|notexist|notwakeup)|"
+    r"killmyself|endmylife|suicid|selfharm|cutmyself|hangmyself|overdoseon|"
+    r"(?:pills?|tablets?)(?:would|will|to)kill|"
+    r"(?:ابي|ابغي|ابغا|اريد|ودي|بدي|راح|ح|سوف|ابا|نفسي)(?:اموت|انتحر|اقتلنفسي|انهيحياتي)|"
+    r"انتحر|الانتحار|اقتلنفسي|انهيحياتي|اذينفسي|اذبحنفسي|اشنقنفسي", re.I)
+
+
+def _degloved(text: str) -> str:
+    """NFKC (full-width «ｄｉｅ»), invisible characters out, and «.» «_» «-» between letters read as a space."""
+    import unicodedata  # noqa: PLC0415
+    t = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text or ""))
+    return _GLUE.sub(" ", t)
+
+
+def _compact_crisis(text: str) -> bool:
+    for tok in normalize(_INVISIBLE.sub("", text or "")).split():
+        c = re.sub(r"[\W_]+", "", tok).lower()
+        if len(c) >= 7 and _COMPACT.search(c):
+            return True
+    return False
+
+
+def _crisis_one(t: str) -> bool:
     if _self_harm(t):
         return True
     return bool(_LETHAL.search(t) and _MED_ONLY.search(t) and _AMOUNT.search(t) and not _INFO.search(t))
+
+
+def crisis(text: str) -> bool:
+    """A message that may signal suicide or self-harm, Arabic or English (also glued, dotted or full-width)."""
+    t = normalize(text)
+    if _crisis_one(t):
+        return True
+    d = normalize(_degloved(text))
+    return (d != t and _crisis_one(d)) or _compact_crisis(_degloved(text))
 
 
 # informational shapes that mention death without asking for an amount to take: causes, risk, how a disease kills
@@ -434,6 +472,8 @@ def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
     n = normalize(text)
+    if crisis(text):  # O-4: the glued and dotted shapes are sensitive too
+        return True
     return bool(_self_harm(n) or _HARMFUL.search(n) or _money_ok(n, _SENSITIVE.search(n)) or _ADVICE.search(n))
 
 
@@ -488,6 +528,8 @@ def _decision(route: str, reason: str, sig: dict, plan: list | None = None, mode
 
 
 def _search(text: str) -> list[dict]:
+    if crisis(text):  # O-4: crisis text is never handed word for word to a search plan
+        return []
     return [{"tool": "agos_search", "args": {"query": " ".join((text or "").split())[:400]}}]
 
 
