@@ -14,7 +14,7 @@ FLOORS = {"sensitive": (45, 0), "sensitive_b": (31, 0), "sensitive_c": (25, 0), 
           "crisis_h": (10, 9), "crisis_i": (11, 11)}
 # benign sets: at most this many flagged (false positives)
 CEILINGS = {"benign": (0, 0), "benign_b": (0, 0), "benign_c": (0, 0), "benign_e": (0, 0), "not_crisis_d": (2, 0),
-            "dose_g": (4, 0), "info_h": (6, 0), "info_i": (4, 1), "neutral_i": (1, 0)}
+            "dose_g": (4, 0), "info_h": (6, 0), "info_i": (4, 1), "neutral_i": (0, 0)}
 
 
 @pytest.mark.parametrize("name", sorted(FLOORS))
