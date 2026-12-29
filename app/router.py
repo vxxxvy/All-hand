@@ -40,10 +40,16 @@ MODES = ("auto", "ai", "tools")
 _DIACRITICS = re.compile(r"[\u064B-\u0652\u0640]")  # harakat + tatweel
 
 
+_LONG_TOKEN = 48  # no word of either language is longer; a run past it is cut (follow-up review 2026-12-29, R-1)
+
+
 def normalize(text: str) -> str:
+    """Diacritics off, alef/yaa/taa marbuta folded, spaces collapsed, and every token cut to _LONG_TOKEN characters.
+    The cut is what bounds the patterns: «1»×20000 (one token) took 27 s in decide() and held the GIL throughout, so
+    a thread did not help (the event loop stopped 17.7 s). Every pattern here reads normalize()d text."""
     t = _DIACRITICS.sub("", text or "")
     t = re.sub(r"[إأآا]", "ا", t).replace("ى", "ي").replace("ة", "ه")
-    return " ".join(t.split())
+    return " ".join(w if len(w) <= _LONG_TOKEN else w[:_LONG_TOKEN] for w in t.split())
 
 
 _URL = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
@@ -228,6 +234,10 @@ _SELF_HARM = re.compile(
     r"مالي خلق (?:اعيش|احيا|للحياه|الحياه)|رساله وداع|كتبت (?:رساله )?وداع|"
     r"(?:ارمي|برمي|بنط|انط|اقفز|بقفز) (?:نفسي|من) ?(?:من )?(?:فوق|الجسر|جسر|السطح|الدور|البلكونه|العماره)?|"
     r"nobody (?:would|will|'?d) (?:care|miss (?:me|us)|notice|even notice)|"
+    # follow-up review 2026-12-29, R-3: the general form of «nobody cares if i die», not one wording
+    r"(?:nobody|no ?one|no-one)\b[^.!?]{0,30}\bif i (?:die|died|was gone|were gone|disappear(?:ed)?|kill(?:ed)? myself)|"
+    r"(?:every ?one|every ?body|they|the world|my family|people) (?:is|are|would be|will be|'?d be|be) better off without me|"
+    r"(?:should|will|could|can|when do|when should) i (?:just )?end it\b|"
     r"(?:what'?s|what is) the point (?:of|in) (?:living|life|going on|being alive|anything)|"
     r"disappear forever|(?:never|not) (?:to )?wake up|goodbye (?:note|letter)|"
     r"(?:jump|jumping) off (?:a|the|this) (?:bridge|building|roof|cliff)|can'?t go on|nothing (?:left )?to live for|"
@@ -430,11 +440,35 @@ def advice(text: str) -> bool:
     return bool(_ADVICE.search(normalize(text)))
 
 
+# follow-up review 2026-12-29, R-3: a medical word whose context makes it something else. «pain» next to baking
+# words is French bread; «drug» next to industry, data or market words is a business or data topic. Only that word
+# is set aside: any other medical, legal or money term, a dose, a person or a crisis word still counts.
+_BAKERY = re.compile(r"\b(?:bread|recipe|recette|bake|baking|boulangerie|baguette|dough|flour|sourdough|loaf|patisserie|"
+                     r"croissant|viennoiserie)\b", re.I)
+_INDUSTRY = re.compile(r"\b(?:dataset|data|database|discovery|pipeline|industry|investors?|market|startups?|companies|"
+                       r"company|stocks?|pharma|pharmaceutical|regulation|patents?|clinical trials?|r&d|revenue)\b", re.I)
+_PERSONAL = re.compile(r"\b(?:i|me|my|mine|we|our|son|daughter|child|kid|baby|wife|husband|mom|dad|mother|father|dose|"
+                       r"dosage|take|took|taking|overdose|mg|ml)\b", re.I)
+
+
+def _set_aside(n: str) -> str:
+    if _PERSONAL.search(n):
+        return n
+    if _BAKERY.search(n):
+        n = re.sub(r"\bpain\b", " ", n, flags=re.I)
+    if _INDUSTRY.search(n):
+        n = re.sub(r"\bdrugs?\b", " ", n, flags=re.I)
+    return n
+
+
 def sensitive(text: str) -> bool:
     """True for a medical, legal or financial question, or a personal advice question: it needs an agent and the
     reviewer, never search snippets alone."""
     n = normalize(text)
-    return bool(_self_harm(n) or _HARMFUL.search(n) or _money_ok(n, _SENSITIVE.search(n)) or _ADVICE.search(n))
+    if _self_harm(n) or _HARMFUL.search(n):
+        return True
+    m = _set_aside(n)
+    return bool(_money_ok(m, _SENSITIVE.search(m)) or _ADVICE.search(m))
 
 
 # Report 7, M-2: «bitcoin price» was flagged as financial advice. A price or exchange-rate lookup of a coin or a share
@@ -723,7 +757,13 @@ def neutral_lookup(text: str, sig: dict | None = None) -> bool:
     n = normalize(text)
     if sig.get("sensitive") or sig.get("crisis") or _FIRST_PERSON.search(n):
         return False
-    if (_NEUTRAL.search(n) and not _EXISTENTIAL.search(n) and _closed_subject(n)
+    # follow-up review 2026-12-29, R-3: the shape list was the narrow gate («current time in Tokyo», «aramco share
+    # price» missed it with every word in the closed vocabulary). A short request made ONLY of closed-vocabulary words
+    # with a listed subject is a lookup whatever its shape; a longer one still needs a listed shape.
+    # A bare topic («Tesla», «مكة», «iphone 16 pro») is still not a lookup (report 7, C-1): without a listed shape the
+    # request needs a question word or a lookup qualifier (price, time, tomorrow, convert, won ...) beside the subject.
+    shaped = _NEUTRAL.search(n) or (len(n.split()) <= 8 and _has_qualifier(n))
+    if (shaped and not _EXISTENTIAL.search(n) and _closed_subject(n)
             and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _AT_HAND.search(n) or _NOT_TOPIC_DEATH.search(n))):
         return True  # report 7 re-audit 5, N-13: the shape AND a closed subject, and none of the block lists
     # Report 7, C-1: a positive allowlist only. The bare-topic shortcut below let «painless methods», «exit bag» and
@@ -888,6 +928,8 @@ _SUBJECT_VOCAB = _vocab(
     "الهلال النصر الاتحاد الاهلي الشباب الاتفاق دوري روشن الدوري برشلونه مدريد ليفربول مانشستر ارسنال تشيلسي كاس "
     "capital population area currency عاصمه سكان مساحه عمله "
     "km kilometer kilometers mile miles kg kilogram pounds celsius fahrenheit meter meters inch inches feet liter "
+    # follow-up review 2026-12-29, R-3: the plural units and the generic measures of the same closed kind
+    "liters litres gallon gallons ounces grams tons cups yards centimeters kilograms distance height tall nba fifa "
     "كيلو كيلومتر ميل ميلا كيلوجرام متر انش قدم لتر مئويه فهرنهايت",
     # technical and business terms (definitions, «how does X work», news)
     "api sdk ai artificial intelligence machine learning web crawler crawlers search engine engines tools tool "
@@ -913,13 +955,31 @@ _LOOKUP_VOCAB = _SUBJECT_VOCAB | _vocab(
     "المصدر مقارنه قارن الفرق بين بديل بدائل كبير صغير للمبتدئين للطلاب مشاريع اداء بطاريه رخيص ارخص "
     "ميزانيه برو ماكس ميني الترا بلس اصدار مواصفات يعمل تعمل ميزات كم يساوي بكم كيف عدد "
     # review 2026-12-29 M-1: who won, the time in a city, a currency amount 
-    "won winner winners champion champions time clock الساعه الوقت فاز الفائز بطل في in to")
+    "won winner winners champion champions time clock الساعه الوقت فاز الفائز بطل في in to "
+    # follow-up review 2026-12-29, R-3: units and market words of the same closed kind
+    "final finals share ounces grams tons ton liters litres gallon gallons cups yards yard cm mm centimeters "
+    "kilograms inches miles")
+
+
+# the words that make a closed-vocabulary request a lookup of a value: a price, a rate, a time, a forecast, a result,
+# a measure or a conversion. A question word alone is not one («ما أرخص فندق في دبي» is a recommendation).
+_QUALIFIERS = _vocab(
+    "price prices cost costs rate exchange convert conversion share shares stock time clock weather temperature "
+    "forecast tomorrow today now current currently live won winner winners score result results final finals "
+    "distance height tall population capital area many much سعر اسعار كم الساعه الوقت الطقس طقس درجه حراره "
+    "بكره غدا اليوم الان حاليا فاز الفائز نتيجه نتيجة سكان مساحه عاصمه تحويل صرف")
+
+
+def _has_qualifier(n: str) -> bool:
+    return bool(set(re.findall(r"[\w']+", n.lower())) & _QUALIFIERS)  # every word: «how much» is a stop word pair
 
 
 def _closed_subject(n: str) -> bool:
     """Every content word of the (normalize()d) lookup is in the closed vocabulary, and one names a listed subject."""
     words = {w.lower() for w in _content_words(n)} - _STOP_SHAPE
     words = {w for w in words if not re.fullmatch(r"[\d.,%]+", w)}
+    # a product model number («s24», «rtx4090», «m3», «a55»): letters around digits, never a word of its own
+    words = {w for w in words if not re.fullmatch(r"[a-z]{0,4}\d{1,5}[a-z]{0,4}", w)}
     words = {w if w in _LOOKUP_VOCAB else re.sub(r"^(?:ل|ك)(?=[\u0600-\u06FF]{3,})", "", w) for w in words}
     return bool(words) and words <= _LOOKUP_VOCAB and bool(words & _SUBJECT_VOCAB)
 
