@@ -645,12 +645,12 @@ class _HttpSession:
                 self.sid = sid
             ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
             if ctype == "application/json":
-                raw, size = b"", 0
+                buf = bytearray()  # audit 2026-12-29, L-5: the same quadratic «bytes += chunk» as the webhook
                 async for chunk in r.aiter_bytes():
-                    size += len(chunk)
-                    if size > MAX_RESPONSE:
+                    buf += chunk
+                    if len(buf) > MAX_RESPONSE:
                         raise McpError("response_too_large")
-                    raw += chunk
+                raw = bytes(buf)
                 try:
                     data = json.loads(raw)
                 except ValueError as e:

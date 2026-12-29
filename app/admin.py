@@ -400,7 +400,14 @@ async def google_account_effect(spec: dict) -> str:
 
 
 async def access_token() -> str:
-    """A fresh Google access token from the stored refresh token (cached until a minute before it expires)."""
+    """A fresh Google access token from the stored refresh token (cached until a minute before it expires).
+
+    The gateway is checked before the cache (ledger D-0006): the cached token used to be returned to any caller, so
+    a token a builtin had fetched was readable outside the registry, and the refusal test passed or failed with
+    whatever an earlier test in the same worker had left in _TOKEN."""
+    from . import tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in GOOGLE_GATEWAY_TOOLS:
+        raise OutsideGateway()
     if _TOKEN.get("access") and time.time() < _TOKEN.get("exp", 0):
         return _TOKEN["access"]
     refresh = vault.read("GOOGLE_REFRESH_TOKEN", GOOGLE, "refresh access token")

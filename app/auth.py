@@ -229,9 +229,16 @@ def _adopt(p: dict, client_key: str | None) -> dict:
 
 
 # ------------------------------------------------------------------ gate (used by the middleware in main.py)
+# D-0046 (found while fixing audit 2026-12-29 §7): FastAPI's schema and docs live outside /api/, so they answered
+# without sign-in and listed every route. They are gated exactly like /api; tests/adversarial/test_D0046.py keeps every
+# other route outside /api/ on a closed list, so a router mounted elsewhere fails CI instead of being open.
+_GATED_OUTSIDE_API = ("/openapi.json", "/docs", "/redoc")
+
+
 def gate(request: Request) -> JSONResponse | None:
     path = request.url.path
-    if not path.startswith("/api/") or path.startswith(OPEN) or path == "/api/formats":
+    gated = path.startswith("/api/") or any(path == g or path.startswith(g + "/") for g in _GATED_OUTSIDE_API)
+    if not gated or path.startswith(OPEN) or path == "/api/formats":
         return None
     if enabled():
         if session_ok(request):

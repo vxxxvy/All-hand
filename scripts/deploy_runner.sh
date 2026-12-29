@@ -77,6 +77,10 @@ assert r.get("read_only") is True, "read_only"
 assert any("no-new-privileges" in x for x in r.get("security_opt") or []), "no-new-privileges"
 assert list(r.get("networks") or {}) == ["agos_runner_net"], "networks"
 assert not r.get("env_file"), "env_file"
+# adversarial audit 2026-12-29 H-3: /tmp and /dev/shm are the runner's (0711), never a directory jobs share
+tm = {t.split(":", 1)[0]: t for t in (r.get("tmpfs") or [])}
+for d in ("/tmp", "/dev/shm"):
+    assert d in tm and "mode=0711" in tm[d] and "uid=10001" in tm[d], "tmpfs " + d
 PY
 "\${P[@]}" build runner
 "\${P[@]}" up -d --no-deps runner
