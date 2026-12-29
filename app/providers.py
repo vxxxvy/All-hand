@@ -235,6 +235,27 @@ class RouterLLM(LLM):
         self.switches: list[dict] = []
         self.on_switch = None  # async callable(dict): the run records the switch as an event
         self._lock = asyncio.Lock()
+        self.exclude_vendor = ""  # set by orchestrator.bind_router_to_reviewer: the reviewer's vendor
+
+    def _filtered(self, chain: list[LLMConfig]) -> list[LLMConfig]:
+        if not self.exclude_vendor:
+            return chain
+        from .orchestrator import config_vendor  # noqa: PLC0415
+        return [m for m in chain if (v := config_vendor(m)) and v != self.exclude_vendor]
+
+    def exclude(self, vendor: str) -> None:
+        """Keep `vendor`, and every member whose vendor is unknown, out of the chain (review 2026-12-29)."""
+        self.exclude_vendor = vendor
+        if self.chain is not None:
+            current = self.cfg
+            self.chain = self._filtered(self.chain)
+            self.router.members = self.chain
+            if self.chain:
+                self._use(self.chain.index(current) if current in self.chain else self._first_available(0))
+
+    def chain_ok(self) -> bool:
+        """The chain, if built, has a member left after the exclusion (an empty one refuses at the first call)."""
+        return self.chain is None or bool(self.chain)
 
     async def _ensure(self):
         if self.chain is None:
@@ -243,10 +264,12 @@ class RouterLLM(LLM):
                     rest = await members()
                     if self.router.local_only:
                         rest = [m for m in rest if m.provider == "local"]
-                    self.chain = ([self.router.lead] if self.router.lead else []) + rest
+                    self.chain = self._filtered(([self.router.lead] if self.router.lead else []) + rest)
                     self.router.members = self.chain
                     if not self.chain:
-                        raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم.")
+                        raise LLMError("لا يوجد أي مزود نماذج مجاني مهيأ على هذا الخادم."
+                                       + (f" (بعد استبعاد نماذج {self.exclude_vendor}، مزوّد المدقق، والمزودين غير "
+                                          "المعروفين)" if self.exclude_vendor else ""))
                     self._use(self._first_available(0))
 
     def _first_available(self, start: int) -> int:

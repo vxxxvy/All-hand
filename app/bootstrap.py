@@ -53,7 +53,8 @@ def production() -> bool:
 
 
 def env_explicit() -> bool:
-    """/health reports whether the environment was named explicitly (deploy/compose.production.yml sets it)."""
+    """/health reports whether the environment was named explicitly (the server .env sets AGOS_ENV=production, and
+    scripts/deploy.sh refuses to deploy without it)."""
     return bool(os.environ.get("AGOS_ENV", "").strip())
 
 
