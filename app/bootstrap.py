@@ -44,7 +44,17 @@ SUBDIRS = ("local", "oss")
 
 
 def production() -> bool:
-    return (os.environ.get("AGOS_ENV", "dev").strip().lower() or "dev") in PROD_ENVS
+    """Fail-safe (independent review 2026-12-29, high): an UNSET or empty AGOS_ENV is production. Every production
+    guarantee (independent verifier, no ephemeral stores, no generated keys, secure cookies ...) used to hang on a
+    variable whose default was "dev" and that no deploy file set, so a server started without it ran unprotected.
+    Only an explicit non-production name (dev, test, staging, ...) turns the guarantees off."""
+    v = os.environ.get("AGOS_ENV", "").strip().lower()
+    return not v or v in PROD_ENVS
+
+
+def env_explicit() -> bool:
+    """/health reports whether the environment was named explicitly (deploy/compose.production.yml sets it)."""
+    return bool(os.environ.get("AGOS_ENV", "").strip())
 
 
 def _can_use(d: str) -> bool:

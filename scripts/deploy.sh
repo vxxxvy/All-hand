@@ -43,6 +43,15 @@ db_before="$(created db)"
 [ "$db_before" != none ] || die "the db service is not running: this is not an app-only deploy (see DEPLOY.md, db procedure)"
 say "db container created at $db_before"
 
+# ---- 0b. the environment must be named explicitly (independent review 2026-12-29, high). An unset AGOS_ENV is now
+# production in the code (app/bootstrap.py), but a deploy that relies on that is refused: the .env must say it.
+envname="$( { grep -E '^AGOS_ENV=' .env 2>/dev/null || true; } | tail -1 | cut -d= -f2- | tr -d '"'"'"' \r' | tr 'A-Z' 'a-z')"
+case "$envname" in
+  production|prod) say "AGOS_ENV=$envname (explicit)" ;;
+  "") die "AGOS_ENV is not set in $DIR/.env: add AGOS_ENV=production. If AGOS_KEY_AUTHORITY=vault-transit ran without it, add AGOS_KEY_AAD_ENV=dev too (old ciphertexts were bound to \"dev\")" ;;
+  *) die "AGOS_ENV=$envname in $DIR/.env: this script deploys production only (AGOS_ENV=production)" ;;
+esac
+
 # ---- 1. no live run
 live="$(admin_health runs_live)"
 [ "$live" = 0 ] || die "runs_live=$live: wait until no run is live"
@@ -79,4 +88,6 @@ db_after="$(created db)"
 got="$(admin_health build.commit)"
 [ "$got" != unknown ] || die "build.commit is unknown: the image was built without AGOS_BUILD_COMMIT"
 [ "$got" = "$new" ] || die "build.commit $got != deployed $new"
+[ "$(admin_health environment.production)" = True ] || die "the app does not run in production mode"
+[ "$(admin_health environment.explicit)" = True ] || die "AGOS_ENV did not reach the app container (env_file?)"
 say "ok: /health ok, build.commit=$got, db not recreated ($db_after), backup backups/agos_predeploy_$ts.sql"

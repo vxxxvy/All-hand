@@ -40,6 +40,7 @@ def tdir(tmp_path, monkeypatch):
     for name in ("AGOS_BYOK_KEK", "AGOS_KEY_AUTHORITY", "AGOS_ENV", receipts.TEST_KEY_ENV, tool_contract.EPHEMERAL_ENV):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
+    monkeypatch.setenv("AGOS_ENV", "dev")  # an unset AGOS_ENV is production now (review 2026-12-29)
     receipts._MAC_OK.clear()
     tool_loader._CACHE.clear()
     yield d

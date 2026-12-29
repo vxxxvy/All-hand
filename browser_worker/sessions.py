@@ -134,7 +134,8 @@ async def login_start(request: Request):
     browser = await worker._ensure_browser()
     ctx = await browser.new_context(user_agent=worker.UA, locale=worker.LOCALE, timezone_id="Asia/Riyadh",
                                     viewport=VIEW, accept_downloads=False, service_workers="block",
-                                    extra_http_headers={"Accept-Language": f"{worker.LOCALE},ar;q=0.9,en;q=0.8"})
+                                    extra_http_headers={"Accept-Language": f"{worker.LOCALE},ar;q=0.9,en;q=0.8"},
+                                    **worker.proxy_opts())
     L = {"ctx": ctx, "created": time.monotonic(), "touched": time.monotonic(), "unsafe": False}
 
     async def guard(route):

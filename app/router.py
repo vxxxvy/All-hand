@@ -142,9 +142,11 @@ _MED_TERMS = (
     r"xanax|valium|ambien|adderall|ritalin|tramadol|oxycontin|percocet|vicodin|viagra|cialis|ozempic|wegovy|"
     r"prozac|zoloft|lexapro|wellbutrin|benadryl|augmentin|zithromax|keflex|"
     r"symptom|side effect|diagnos|disease|illness|infection|pregnan|breastfeed|infant|newborn|toddler|"
-    r"fever|headache|migraine|pain\b|painful|rash\b|bleeding|vomit|diarrh|cough|asthma|diabet|blood pressure|"
+    r"fever|headache|migraine|pain\b(?! (?:au|aux|perdu|de mie|d ?.?epices|d ?.?épices|complet|bagnat|viennois|brioch)\b)|painful|rash\b|bleeding|vomit|diarrh|cough|asthma|diabet|blood pressure|"
     r"cholesterol|depress|anxiety|insomnia|seizure|allerg|poison|alcohol|drunk|surgery|doctor|physician|"
     r"nurse\b|medical|health")
+# independent review 2026-12-29: «pain au chocolat», «pain perdu», «pain de mie» are French breads, not pain; any
+# other «pain» still counts (only these bread names are excluded; French knee pain is «douleur», not «pain»)
 # International nonproprietary name stems, Latin and Arabic transliteration: an unknown drug still matches.
 _DRUG_STEM = (
     r"\b[a-z]{2,}(?:cillin|mycin|micin|cycline|floxacin|azole|prazole|tidine|statin|pril|sartan|olol|dipine|"
