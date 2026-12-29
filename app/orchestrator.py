@@ -560,6 +560,12 @@ def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
     # model behind another gateway as independent. Report 9, H-3: «gpt-4o-mini» reviewing «gpt-4o» is the same
     # vendor's training and the same blind spots. Independence is another vendor; an unknown vendor falls back to
     # another model family, and an empty model name is never independent.
+    if getattr(llm, "router", None) is not None and hasattr(llm, "exclude_vendor"):
+        # review 2026-12-29 (deploy): the owner's «auto» router picks a model per request. It is independent of the
+        # reviewer only when bound to it (bind_router_to_reviewer): every member of the reviewer's vendor, and every
+        # member whose vendor cannot be told, is out of the chain, so no answer the reviewer judges is its own.
+        vb = endpoint_vendor(getattr(b, "base_url", "")) or model_vendor(b.model)
+        return bool(vb and not is_model_router(b.model) and llm.exclude_vendor == vb and llm.chain_ok())
     fa, fb = model_family(a.model), model_family(b.model)
     if not fa or not fb or fa == fb:
         return False
@@ -571,8 +577,7 @@ def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
     # start of the name, and an unknown vendor fell back to «another name»), and the endpoint was never looked at.
     # The vendor is now read from the endpoint first (a single-vendor API serves only that vendor's models, whatever
     # the name says), then from anywhere in the name; a side whose vendor cannot be told is never independent.
-    va = endpoint_vendor(getattr(a, "base_url", "")) or model_vendor(a.model)
-    vb = endpoint_vendor(getattr(b, "base_url", "")) or model_vendor(b.model)
+    va, vb = config_vendor(a), config_vendor(b)
     return bool(va and vb and va != vb)
 
 
@@ -580,14 +585,15 @@ def reviewer_independent(llm: LLM, vllm: LLM) -> bool:
 _ENDPOINT_VENDORS = (
     ("openai", ("api.openai.com", ".openai.azure.com", "chatgpt.com")),
     ("anthropic", ("api.anthropic.com",)),
-    ("google", ("generativelanguage.googleapis.com", "aiplatform.googleapis.com")),
+    ("google", ("generativelanguage.googleapis.com",)),  # not Vertex (aiplatform): it serves Claude and Llama too
     ("mistral", ("api.mistral.ai", "codestral.mistral.ai")),
     ("deepseek", ("api.deepseek.com",)),
     ("xai", ("api.x.ai",)),
     ("cohere", ("api.cohere.com", "api.cohere.ai")),
     ("moonshot", ("api.moonshot.ai", "api.moonshot.cn")),
     ("zhipu", ("open.bigmodel.cn", "api.z.ai")),
-    ("alibaba", ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com")),
+    # not DashScope: Alibaba Model Studio serves DeepSeek, Kimi, GLM and MiniMax models too (follow-up review
+    # 2026-12-29, R-2), so the host says nothing about the vendor there
 )
 
 
@@ -630,7 +636,7 @@ def model_family(model: str) -> str:
 # The vendor that trained a model, from its name (a router prefix such as «openai/» is only a hint: the same model is
 # sold under many gateways). Report 9, H-3.
 _VENDORS = (
-    ("openai", r"gpt|o[1-9](?:\b|-)|chatgpt|davinci|text-embedding|whisper|dall-e|codex"),
+    ("openai", r"gpt|o[1-9](?:\b|-)|chatgpt|davinci|text-embedding|whisper|dall-e|codex|openai(?![a-z0-9])"),
     ("anthropic", r"claude"),
     ("google", r"gemini|gemma|palm|bison"),
     ("meta", r"llama|meta-llama"),
@@ -665,6 +671,28 @@ def model_vendor(model: str) -> str:
         return {"meta-llama": "meta", "mistralai": "mistral", "qwen": "alibaba", "x-ai": "xai",
                 "moonshotai": "moonshot", "z-ai": "zhipu"}.get(m.split("/", 1)[0], m.split("/", 1)[0])
     return ""
+
+
+def config_vendor(cfg) -> str:
+    """The vendor of one configured model, or "" when it cannot be told. A single-vendor endpoint names it; when the
+    model name names ANOTHER vendor the two contradict, and the answer is unknown (follow-up review 2026-12-29,
+    R-2: a host list entry that also serves other vendors would otherwise win over the name)."""
+    ev = endpoint_vendor(getattr(cfg, "base_url", "") or "")
+    nv = model_vendor(getattr(cfg, "model", "") or "")
+    if ev and nv and ev != nv:
+        return ""
+    return ev or nv
+
+
+def bind_router_to_reviewer(llm: LLM, vllm: LLM) -> None:
+    """A router agents' model reviewed by a separate model: keep the reviewer's vendor (and unknown vendors) out of
+    the router's chain, so the review stays a second vendor's reading whichever member answers."""
+    if vllm is llm or not hasattr(llm, "exclude_vendor") or getattr(llm, "router", None) is None:
+        return
+    b = getattr(vllm, "cfg", None)
+    vb = config_vendor(b) if b is not None else ""
+    if vb and not is_model_router(getattr(b, "model", "")):
+        llm.exclude(vb)
 
 
 def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
@@ -1143,6 +1171,7 @@ class Orchestrator:
                 r.result = f"لم يُنفَّذ شيء: {issue}، فلا تُشغَّل أي أداة بعده حتى يُراجعه المالك."
                 r.set_status("failed", f"finished: failed (receipt chain broken at seq {self.ledger_broken})")
                 return
+            bind_router_to_reviewer(self.llm, self.vllm)
             why = reviewer_policy_error(self.llm, self.vllm)
             if why:  # nothing has run yet: no model call, no tool
                 r.verdict = {"pass": False, "issues": [why]}

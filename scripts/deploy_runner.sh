@@ -39,6 +39,10 @@ sha="$(sha256sum "$tar" | cut -d' ' -f1)"
 contract="$(git -C "$REPO" show "$commit:runner/contract.json" | sha256sum | cut -d' ' -f1)"
 echo "runner $commit  archive sha256 $sha  contract $contract"
 
+# The archive travels on its own connection first. It used to be read by `cat` from the same stdin as the script
+# (`bash -s`), which swallowed the rest of the script instead of the archive (review 2026-12-29, deploy).
+ssh "$HOST" "umask 077 && cat > '$DIR/runner-src.$commit.tar'" < "$tar"
+
 # shellcheck disable=SC2087  # the variables below are meant to expand here, on the operator's side
 ssh "$HOST" "bash -s" < <(cat <<REMOTE
 set -euo pipefail
@@ -48,7 +52,6 @@ ts=\$(date -u +%Y%m%dT%H%M%SZ)
 P=(sudo docker compose -p agos)
 "\${P[@]}" ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
 db_before=\$(sudo docker inspect -f '{{.Created}}' \$("\${P[@]}" ps -q db))
-cat > "runner-src.$commit.tar"
 echo "$sha  runner-src.$commit.tar" | sha256sum -c -
 rm -rf runner-src.new && mkdir runner-src.new
 tar -xf "runner-src.$commit.tar" -C runner-src.new && rm -f "runner-src.$commit.tar"
@@ -57,8 +60,11 @@ echo "$commit" > runner-src.new/REVISION
 mv runner-src.new runner-src
 chmod -R a+rX runner-src
 # the runner service is defined by the private repository's runner/compose.runner.yml (audit 2026-12-27 M-6), merged
-# over compose.yaml; the effective service must have the per-job-uid capabilities and start as root, or no deploy
-P=(sudo docker compose -p agos -f compose.yaml -f runner-src/runner/compose.runner.yml)
+# over the main compose file; the effective service must have the per-job-uid capabilities and start as root, or no deploy
+# the server's main compose file: docker-compose.yml on the AGOS server (compose.yaml accepted too)
+base=docker-compose.yml; [ -f "\$base" ] || base=compose.yaml
+[ -f "\$base" ] || { echo "no docker-compose.yml or compose.yaml in $DIR"; exit 1; }
+P=(sudo docker compose -p agos -f "\$base" -f runner-src/runner/compose.runner.yml)
 cfg="\$("\${P[@]}" config --format json)"
 python3 - "\$cfg" <<'PY' || { echo "the effective runner service does not match runner/compose.runner.yml"; exit 1; }
 import json, sys
