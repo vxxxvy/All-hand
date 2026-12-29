@@ -427,7 +427,11 @@ async def fleet_last(request: Request, x_admin_code: str | None = Header(default
 
 
 async def _health_details() -> dict:
-    return {"status": "ok", "build": build_info(), "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
+    from . import bootstrap as _bs
+    return {"status": "ok", "build": build_info(),
+            # review 2026-12-29: an unset AGOS_ENV is production; "explicit": false means the deploy file forgot it
+            "environment": {"production": _bs.production(), "explicit": _bs.env_explicit()},
+            "uptime_s": round(time.time() - STARTED), "runs_live": _running(),
             "history": "supabase" if store.enabled() else "memory",
             "durability": await store.readiness(),  # run store: backend, ready, reasons, write/read failure counts
             "telegram_state": telegram_api.tg_state.health(),  # backend (postgres | sqlite) and why; no secrets

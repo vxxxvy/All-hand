@@ -59,3 +59,45 @@ def test_r5_underflow_is_refused_like_overflow(prog):
 
 def test_r5_real_zero_is_still_zero():
     assert _calc("0*5.5").endswith("= 0.0") and "خطأ" not in _calc("0*5.5")
+
+
+# ------------------------------------------------------------------ independent review 2026-12-29 (high)
+class _CfgU:
+    def __init__(self, model, base_url):
+        self.model, self.base_url = model, base_url
+
+
+class _LLMU:
+    def __init__(self, model, base_url=""):
+        self.cfg = _CfgU(model, base_url)
+
+
+OPENAI = _LLMU("gpt-4o", "https://api.openai.com/v1")
+
+
+@pytest.mark.parametrize("model, url", [
+    ("my-gpt-4o", "https://llm.example.com/v1"),          # the vendor is named inside the name
+    ("corp-gpt-4o-proxy", "https://llm.example.com/v1"),
+    ("claude-sonnet-4", "https://api.openai.com/v1"),      # an OpenAI host serves OpenAI's models, whatever the name
+    ("anything", "https://myres.openai.azure.com/openai"),
+    ("m2", "https://llm.example.com/v1"),                  # a vendor nobody can tell is never independent
+    ("", "https://api.anthropic.com/v1"),
+])
+def test_review7_independence_is_not_a_name_game(model, url):
+    assert not o.reviewer_independent(OPENAI, _LLMU(model, url))
+
+
+@pytest.mark.parametrize("model, url", [
+    ("claude-sonnet-4", "https://api.anthropic.com/v1"),
+    ("anthropic/claude-sonnet-4", "https://openrouter.ai/api/v1"),
+    ("gemini-2.5-pro", "https://generativelanguage.googleapis.com/v1beta/openai"),
+])
+def test_review7_another_vendor_still_is(model, url):
+    assert o.reviewer_independent(OPENAI, _LLMU(model, url))
+
+
+def test_review7_endpoint_vendor():
+    assert o.endpoint_vendor("https://api.openai.com/v1") == "openai"
+    assert o.endpoint_vendor("https://x.openai.azure.com/") == "openai"
+    assert o.endpoint_vendor("https://evil-openai.com.example/") == ""
+    assert o.endpoint_vendor("https://openrouter.ai/api/v1") == ""

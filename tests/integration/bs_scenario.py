@@ -185,7 +185,10 @@ def full_scenario(monkeypatch, tmp_path, t: T, caplog) -> dict:  # noqa: C901 - 
     # 7. SSRF still holds: internal redirect, internal sub-requests, internal start URLs
     t.reset()
     res = run(bs._render_with_session(sid, t.url("shop.test", "/internal-redirect")))
-    assert not res.ok and res.failure == "unsafe_redirect" and "INTERNAL-ONLY" not in res.text
+    # review 2026-12-29: the address-pinning proxy now refuses the internal hop itself (403 -> network_error), before
+    # the worker's own after-the-fact check (unsafe_redirect) would see it; either way nothing internal is returned
+    assert not res.ok and res.failure in ("unsafe_redirect", "network_error") and "INTERNAL-ONLY" not in res.text
+    assert not any(e["path"] == "/secret" for e in t.log())
     # (a main-frame redirect hop is not seen by Playwright's route(); the hop's page is discarded, see the doc)
     checks["note_internal_redirect_hop_not_requested"] = not any(e["path"] == "/secret" for e in t.log())
     t.reset()

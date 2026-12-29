@@ -51,7 +51,9 @@ CLASS_KINDS = {
     "model_egress": {"httpx.AsyncClient"},
     "internal_worker": {"httpx.AsyncClient", "httpx.AsyncHTTPTransport"},  # UDS transport to the local sandbox
     "worker_service": {"socket.getaddrinfo", "*.goto", "playwright.async_api.async_playwright",
-                       "asyncio.create_subprocess_exec", "subprocess.run"},  # subprocess.run: gawk corpus (#565)
+                       "asyncio.create_subprocess_exec", "subprocess.run",  # subprocess.run: gawk corpus (#565)
+                       # the browser's address-pinning proxy (review 2026-12-29): connects only to a vetted address
+                       "asyncio.open_connection", "asyncio.start_server"},
     # the deny-by-default CONNECT proxy (#540): a separate process in front of the worker namespace, never imported
     # by the server (test_egress_proxy_is_not_imported_by_the_server)
     "egress_proxy": {"asyncio.start_server", "*.getaddrinfo", "asyncio.open_connection"},
@@ -135,6 +137,9 @@ PINNED = {
     "app/oss_runner.py::quota_mount": ("offline_cli", {"subprocess.run"}, set()),
     "app/oss_runner.py::quota_release": ("offline_cli", {"subprocess.run"}, set()),
     # worker_service: separate processes (their own containers), driven only by signed requests from the app
+    "browser_worker/pinproxy.py::handle": ("worker_service", {"asyncio.open_connection"}, set()),
+    "browser_worker/pinproxy.py::resolve_vetted": ("worker_service", {"socket.getaddrinfo"}, set()),
+    "browser_worker/pinproxy.py::start": ("worker_service", {"asyncio.start_server"}, set()),
     "browser_worker/safety.py::host_is_public": ("worker_service", {"socket.getaddrinfo"}, set()),
     "browser_worker/sessions.py::login_input": ("worker_service", {"*.goto"}, set()),
     "browser_worker/sessions.py::login_start": ("worker_service", {"*.goto"}, set()),

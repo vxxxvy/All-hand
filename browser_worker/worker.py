@@ -50,7 +50,10 @@ LOCALE = os.environ.get("BROWSER_LOCALE", "ar-SA")
 # "chromium" = Chromium's own (new) headless mode, the same browser a person runs; no stealth patches are applied.
 CHANNEL = os.environ.get("BROWSER_CHANNEL", "chromium")
 LAUNCH_ARGS = ["--disable-dev-shm-usage", "--disable-extensions", "--disable-background-networking", "--disable-sync",
-               "--no-first-run", "--disable-features=Translate,MediaRouter"]
+               "--no-first-run", "--disable-features=Translate,MediaRouter",
+               # WebRTC must not open UDP around the proxy (pinproxy.py is the only route out)
+               "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+               "--webrtc-ip-handling-policy=disable_non_proxied_udp"]
 
 log = logging.getLogger("agos.browser")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -60,7 +63,17 @@ STATE: dict = {"pw": None, "browser": None, "sem": None, "started": time.time(),
 
 from safety import TEST_ALLOW_HOSTS, detect_gate, host_is_public, soft_block, url_is_allowed, verify_signature  # noqa: E402
 import domains  # noqa: E402
+import pinproxy  # noqa: E402
 import sessions  # noqa: E402
+
+
+def proxy_opts() -> dict:
+    """Chromium never resolves a name itself: every connection goes through pinproxy (review 2026-12-29, rebinding)."""
+    return pinproxy.launch_options(STATE["proxy"])
+
+
+async def _launch():
+    return await STATE["pw"].chromium.launch(channel=CHANNEL or None, headless=True, args=LAUNCH_ARGS, **proxy_opts())
 
 app.include_router(sessions.router)
 if TEST_ALLOW_HOSTS:
@@ -71,8 +84,9 @@ if TEST_ALLOW_HOSTS:
 @app.on_event("startup")
 async def _startup():
     STATE["sem"] = asyncio.Semaphore(MAX_CONCURRENCY)
+    STATE["proxy"] = await pinproxy.start()
     STATE["pw"] = await async_playwright().start()
-    STATE["browser"] = await STATE["pw"].chromium.launch(channel=CHANNEL or None, headless=True, args=LAUNCH_ARGS)
+    STATE["browser"] = await _launch()
     log.info("browser ready: chromium %s, concurrency %s", STATE["browser"].version, MAX_CONCURRENCY)
 
 
@@ -89,7 +103,7 @@ async def _ensure_browser():
     b = STATE.get("browser")
     if b is None or not b.is_connected():
         log.warning("browser disconnected; relaunching")
-        STATE["browser"] = await STATE["pw"].chromium.launch(channel=CHANNEL or None, headless=True, args=LAUNCH_ARGS)
+        STATE["browser"] = await _launch()
     return STATE["browser"]
 
 
@@ -99,7 +113,8 @@ async def health():
     return {"status": "ok" if b is not None and b.is_connected() else "degraded",
             "chromium": b.version if b is not None else None, "uptime_s": round(time.time() - STATE["started"]),
             "concurrency": MAX_CONCURRENCY, "actions": list(ACTIONS), "stats": STATE["stats"],
-            "sessions": sessions.health(), "test_allow_hosts": sorted(TEST_ALLOW_HOSTS)}
+            "sessions": sessions.health(), "test_allow_hosts": sorted(TEST_ALLOW_HOSTS),
+            "address_pinning_proxy": dict(pinproxy.STATS)}
 
 
 def _fail(url: str, failure: str, status: int | None = None, needs_human: str | None = None, notes=None, **extra):
@@ -167,7 +182,8 @@ async def _render(url: str, action: str, wait_s: float, session: dict | None = N
     ctx = await browser.new_context(user_agent=UA, locale=LOCALE, timezone_id="Asia/Riyadh",
                                     viewport={"width": 1366, "height": 900}, java_script_enabled=True,
                                     accept_downloads=False, service_workers="block",
-                                    extra_http_headers={"Accept-Language": f"{LOCALE},ar;q=0.9,en;q=0.8"}, **extra)
+                                    extra_http_headers={"Accept-Language": f"{LOCALE},ar;q=0.9,en;q=0.8"},
+                                    **proxy_opts(), **extra)
     if session:
         sessions.register(sid, ctx)  # revoke closes it immediately
         sessions.STATS["session_renders"] += 1

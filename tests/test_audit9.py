@@ -152,7 +152,7 @@ def test_admin_code_alone_is_refused_from_the_internet_in_production(monkeypatch
 
 def test_wrong_codes_are_capped_across_addresses(monkeypatch):
     monkeypatch.setenv("AGOS_ADMIN_CODE", "x" * 24)
-    monkeypatch.delenv("AGOS_ENV", raising=False)
+    monkeypatch.setenv("AGOS_ENV", "dev")
 
     class R:
         def __init__(self, host):

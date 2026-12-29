@@ -432,6 +432,21 @@
       "dest": "WhatsApp Cloud API (graph.facebook.com)",
       "reason": "approvals.require_gateway('whatsapp.send'): only inside approved_whatsapp_send."
     },
+    "browser_worker/pinproxy.py::handle": {
+      "class": "worker_service",
+      "dest": "the vetted public address of the page Chromium asked for (one resolution, review 2026-12-29)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "browser_worker/pinproxy.py::resolve_vetted": {
+      "class": "worker_service",
+      "dest": "DNS lookup (once per connection; every address must be public)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
+    "browser_worker/pinproxy.py::start": {
+      "class": "worker_service",
+      "dest": "local listener on 127.0.0.1 (Chromium's only proxy)",
+      "reason": "A separate worker process in its own container, driven only by HMAC-signed requests from the app's gated paths; it applies its own public-destination checks. Pinned in PINNED."
+    },
     "browser_worker/safety.py::host_is_public": {
       "class": "worker_service",
       "dest": "DNS lookup (public-address check)",
