@@ -252,7 +252,9 @@ def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list
             bare = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", _URL.sub("", line))
             figures = [n for n in _NUM.findall(bare) if (_num_value(n) or 0) >= 10]
             sourced = bool(_SOURCE_TAG.search(line) or figures)
-            known = u in read or any(r.startswith(u) or u.startswith(r) for r in read)
+            # D-0067: a prefix matched any page under a read one (example.com read, example.com/fabricated passed) and
+            # any host that starts the same (example.com.attacker.net). The link must be the page read, up to a fragment.
+            known = u in read or u.split("#", 1)[0].rstrip("/") in read
             if not known:
                 if sourced:
                     out.append(_claim("source", f"{raw}: {line}", False, f"الرابط {raw} مذكور كمصدر ولم يُقرأ في التشغيل (لا إيصال قراءة)"))
@@ -263,8 +265,9 @@ def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list
             if text is None or len(set(_URL.findall(line))) > 1 or _COMPUTED.search(line):
                 continue  # read by the research manager (checked by the evidence ledger), several sources, or computed
             nums = figures
-            body = re.sub(r"[,\u066c ]", "", text.translate(_AR_DIGITS))
-            missing = [n for n in nums if re.sub(r"[,\u066c ]", "", n.translate(_AR_DIGITS)) not in body]
+            # D-0068: «not in body» was a substring test: 201 was found in «2012», 99 in «1999». A figure is in the page
+            # only as a whole number (same rule as the market figures, _in_text).
+            missing = [n for n in nums if not _in_text(_plain_num(n.translate(_AR_DIGITS)), text)]
             if missing:
                 out.append(_claim("figure", f"{raw}: {line}", False,
                                   f"الأرقام {', '.join(missing[:4])} منسوبة إلى {raw} ولا ترد في نص الصفحة المحفوظ في الإيصال"))
