@@ -506,12 +506,28 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
         raise HTTPException(422, {"code": "goal_has_secret", "message":
                                   "يبدو أن نص المهمة يحوي كلمة مرور أو مفتاحًا. لم تبدأ المهمة ولم يُحفظ النص. "
                                   "احفظ السر من «عمليات AGOS» ثم اكتب المهمة دونه، وسيستخدم AGOS الحساب المحفوظ."})
-    if _running() >= MAX_CONCURRENT_RUNS:
-        raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
     quota = _quota_key(request)
-    if _running(owner) >= MAX_RUNS_PER_OWNER or _running_quota(quota) >= MAX_RUNS_PER_OWNER:
+    # D-0052: the caps were checked here and the run entered RUNS/_QUOTA only after several awaits, so requests sent
+    # together all passed. A slot is reserved now, before the first await, and released once the run is registered.
+    pend = list(_PENDING.values())
+    if _running() + len(pend) >= MAX_CONCURRENT_RUNS:
+        raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
+    if _running(owner) + sum(o == owner for o, _ in pend) >= MAX_RUNS_PER_OWNER or \
+            _running_quota(quota) + sum(q == quota for _, q in pend) >= MAX_RUNS_PER_OWNER:
         # audit 2026-12-27 M-5: one caller cannot hold every slot; report 9, L-2: nor by rotating X-Client-Key
         raise HTTPException(429, f"لديك {MAX_RUNS_PER_OWNER} مهام قيد العمل؛ انتظر حتى تنتهي إحداها.")
+    slot = object()
+    _PENDING[slot] = (owner, quota)
+    try:
+        return await _create_run(req, request, owner, quota, x_exec_token, x_admin_code)
+    finally:
+        _PENDING.pop(slot, None)
+
+
+_PENDING: dict[object, tuple[str, str]] = {}  # D-0052: admitted requests whose run is not in RUNS yet -> (owner, quota)
+
+
+async def _create_run(req: RunRequest, request: Request, owner: str, quota: str, x_exec_token, x_admin_code):
     gated = (req.provider or "").lower() in ("platform", "auto")
     ip, now = admin_api._ip(request), time.time()
     if gated:  # the access code unlocks the owner's models: a guessing loop is stopped, like the admin code

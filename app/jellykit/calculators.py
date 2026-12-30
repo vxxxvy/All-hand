@@ -56,6 +56,10 @@ def _int(v, what: str = "قيمة") -> int:
 def _fmt(d: Decimal, places: int | None = None) -> str:
     if places is None:
         places = 6
+        # D-0051: a non-zero value below half a millionth printed as «0», so a tool printed false equations
+        # («0.0000001 + 0 = 0», «0 ^ -100 = …»): such a value keeps six significant digits instead
+        if d.is_finite() and d != 0 and abs(d) < Decimal("0.0000005"):
+            places = min(-d.adjusted() + 5, 4000)
     with localcontext() as ctx:
         ctx.prec = 5000  # exact digits for big results (factorial(1000) has 2568 digits)
         q = d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
@@ -65,6 +69,17 @@ def _fmt(d: Decimal, places: int | None = None) -> str:
     if s in ("", "-0"):
         s = "0"
     return s
+
+
+def _pow(base: Decimal, exp: Decimal) -> Decimal:
+    """base ** exp. D-0050: a non-integer power at the 2500-digit precision _safe sets took ~0.5 s of C code that holds
+    the GIL, so asyncio.to_thread did not keep the event loop free. A non-integer power is not exact at any precision;
+    60 significant digits is far beyond the six decimals printed, and returns in microseconds."""
+    if exp == exp.to_integral_value():
+        return base ** exp
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (+base) ** (+exp)  # unary plus rounds a 2500-digit operand (1 / years) to the 60 digits too
 
 
 def _pct(x: Decimal, places: int = 2) -> str:
@@ -174,7 +189,7 @@ def compound_interest(args) -> str:
         return "خطأ: عدد المركّبات يجب أن يكون أكبر من صفر."
     if n > 1000 or t < 0 or t > 1000:
         return "خطأ: عدد المركّبات حتى 1000 والمدة بين 0 و1000 سنة."
-    amt = p * (1 + r / 100 / n) ** (n * t)
+    amt = p * _pow(1 + r / 100 / n, n * t)
     return f"المركّب بعد {_fmt(t)} سنوات = {_fmt(amt)}"
 
 
@@ -185,7 +200,7 @@ def cagr_calculator(args) -> str:
         return "خطأ: القيمة البداية وعدد السنوات يجب أن يكونا أكبر من صفر."
     if end < 0:
         return "خطأ: القيمة النهائية لا يمكن أن تكون سالبة."
-    cagr = (end / beg) ** (1 / years) - 1
+    cagr = _pow(end / beg, 1 / years) - 1
     return f"معدل النمو المركب (CAGR) = {_pct(cagr * 100)}"
 
 
@@ -312,7 +327,7 @@ def exponent_calculator(args) -> str:
     exp = _num(args.get("exponent", ""), "الأس")
     if abs(float(exp)) > 100 or abs(float(base)) > 1e9:
         return "خطأ: الأس أو الأساس خارج النطاق الآمن."
-    return f"{_fmt(base)} ^ {_fmt(exp)} = {_fmt(Decimal(str(base ** exp)))}"
+    return f"{_fmt(base)} ^ {_fmt(exp)} = {_fmt(_pow(base, exp))}"
 
 
 def logarithm_calculator(args) -> str:

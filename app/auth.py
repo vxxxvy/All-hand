@@ -375,9 +375,17 @@ async def verify(body: VerifyIn, request: Request, response: Response):
     if entry and entry.get("undelivered"):
         _CODE.pop(ch, None)
         raise _undelivered(entry["undelivered"])
-    if not entry or now > entry["until"]:
+    if not entry or now > entry["until"] or _CODE.get(ch) is not entry:
         _CODE.pop(ch, None)
         raise HTTPException(400, "انتهت صلاحية الرمز أو لم يُطلب من هذا المتصفح. اطلب رمزًا جديدًا.")
+    # D-0049: the checks above the delivery wait were passed by every request that arrived while the code was being
+    # sent, so each got one comparison. Both budgets are checked again here, after the last await, before comparing.
+    fails = _window(_FAILS, _net(ip), time.time())
+    if len(fails) >= 10:
+        raise HTTPException(429, "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة.")
+    if entry["tries"] >= CODE_TRIES:
+        _CODE.pop(ch, None)
+        raise HTTPException(400, "الرمز غير صحيح. انتهت المحاولات؛ اطلب رمزًا جديدًا.")
     ok = hmac.compare_digest(tid.encode(), owner_id().encode()) and \
         hmac.compare_digest(_sha(entry["salt"] + re.sub(r"\D", "", body.code)), entry["sha"])
     if not ok:
