@@ -53,7 +53,9 @@ class OtpError(Exception):
 
 
 # ------------------------------------------------------------------ extraction (deterministic, no model)
-_KEYWORDS = r"(?:code|otp|passcode|pin|verification|verify|security|one[- ]time|رمز|كود|التحقق|تحقق)"
+# D-0064: the Latin keywords are whole words only ("pin" in "shipping", "code" in "barcode" were keywords)
+_KEYWORDS = (r"(?:(?<![a-z])(?:codes?|otp|passcode|pin|verification|verify|security|one[- ]time)(?![a-z])"
+             r"|رمز|كود|التحقق|تحقق)")
 _CODE_NEAR = re.compile(_KEYWORDS + r"[^\n\d]{0,40}?\b(\d{4,8})\b", re.I)
 _CODE_BEFORE = re.compile(r"\b(\d{4,8})\b[^\n\d]{0,30}?" + _KEYWORDS, re.I)
 
