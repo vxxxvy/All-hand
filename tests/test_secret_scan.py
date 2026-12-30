@@ -9,6 +9,7 @@ Locally the tests skip without gitleaks; in CI AGOS_REQUIRE_GITLEAKS=1 turns a s
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -48,14 +49,26 @@ def _need_full_history() -> None:
 
 # ---------- fake secrets, built at run time ----------
 
+def _entropy(s: str) -> float:
+    return -sum(s.count(c) / len(s) * math.log2(s.count(c) / len(s)) for c in set(s))
+
+
+def _random_secret(prefix: str, alphabet: str, n: int) -> str:
+    # D-0065: gitleaks drops a match whose Shannon entropy is under the rule's threshold (aws-access-token: 3.0).
+    # About 1 random AWS key id in 4500 is under it, so the positive test failed at random. Draw again until the fake
+    # is well above every threshold; the scan is then expected to find it every time.
+    while True:
+        s = prefix + "".join(secrets.choice(alphabet) for _ in range(n))
+        if _entropy(s) >= 3.5:
+            return s
+
+
 def _fake_github_pat() -> str:
-    alnum = string.ascii_letters + string.digits
-    return "gh" + "p_" + "".join(secrets.choice(alnum) for _ in range(36))
+    return _random_secret("gh" + "p_", string.ascii_letters + string.digits, 36)
 
 
 def _fake_aws_key_id() -> str:
-    b32 = string.ascii_uppercase + "234567"
-    return "AK" + "IA" + "".join(secrets.choice(b32) for _ in range(16))
+    return _random_secret("AK" + "IA", string.ascii_uppercase + "234567", 16)
 
 
 # ---------- helpers ----------

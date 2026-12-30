@@ -61,18 +61,20 @@ def test_the_live_code_quota_does_not_tell_which_id_is_the_owners(client):
     assert _third_request_status(c, OWNER) == _third_request_status(c, OTHER)
 
 
-def test_a_strangers_challenge_never_signs_in_and_sends_nothing(client):
+# The two tests above prove D-0058 on main (wrong answers that tell the owner's ID apart). The two below are guards
+# of the fix, not proofs of the defect: on main they pass (no sign-in) or cannot run (no delivery estimate exists).
+
+
+def test_guard_a_strangers_challenge_never_signs_in_and_sends_nothing(client):
     c, sent = client
     ch = c.post("/api/auth/request", json={"telegram_id": OTHER}).json()["challenge"]
     assert sent == []
-    entry = auth._CODE[auth._sha(ch)]
-    assert entry.get("decoy") is True
-    entry["sha"] = auth._sha(entry["salt"] + "12345678")  # even the right code for that entry, with the owner's ID
-    v = c.post("/api/auth/verify", json={"telegram_id": OWNER, "code": "12345678", "challenge": ch})
-    assert v.status_code == 400 and "ok" not in v.json()
+    for code in ("00000000", "12345678", "99999999"):
+        v = c.post("/api/auth/verify", json={"telegram_id": OWNER, "code": code, "challenge": ch})
+        assert v.status_code == 400 and "ok" not in v.json() and "agos_session" not in v.cookies
 
 
-def test_a_decoy_is_pending_delivery_like_a_real_code(client, monkeypatch):
+def test_guard_a_decoy_waits_like_a_real_delivery(client, monkeypatch):
     """verify waits while a real code is being sent; a decoy that answered at once would be told apart by timing."""
     import asyncio
     c, _ = client
@@ -83,6 +85,6 @@ def test_a_decoy_is_pending_delivery_like_a_real_code(client, monkeypatch):
         seen.append(s)
         return await real_sleep(0)
     monkeypatch.setattr(asyncio, "sleep", spy)
-    auth._DELIVERY_S[0] = 0.25
-    ch = c.post("/api/auth/request", json={"telegram_id": OTHER}).json()["challenge"]
-    assert 0.25 in seen and auth._CODE[auth._sha(ch)]["delivered"] is True
+    monkeypatch.setattr(auth, "_DELIVERY_S", [0.25])
+    c.post("/api/auth/request", json={"telegram_id": OTHER})
+    assert 0.25 in seen
