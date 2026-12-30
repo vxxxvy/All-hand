@@ -61,3 +61,26 @@ def test_decoys_are_bounded_on_their_own(c, monkeypatch):
         r = c.post("/api/auth/request", json={"telegram_id": f"7{net}0000000"}, headers={"x-test-ip": f"203.0.{net}.7"})
         assert r.status_code == 200
     assert sum(1 for v in auth._CODE.values() if v.get("decoy")) == 5
+
+
+def _probe(c, candidate):
+    for net in range(10):
+        for i in range(auth.IP_LIVE):
+            c.post("/api/auth/request", json={"telegram_id": candidate}, headers={"x-test-ip": f"203.0.{net}.{i + 7}"})
+    return c.post("/api/auth/request", json={"telegram_id": "777777777"},
+                  headers={"x-test-ip": "198.18.0.9"}).status_code
+
+
+def test_documented_residual_d10(c):
+    """Review of #637, point 3: with ten /24 networks the global MAX_LIVE still tells whether a candidate is the
+    owner's ID (only real codes fill it). Kept on purpose and written down in docs/security/DECISIONS.md, D10; this
+    test pins the behaviour so a change to it is deliberate and updates D10."""
+    from pathlib import Path
+    assert (auth.MAX_LIVE // auth.IP_LIVE) == 10
+    assert _probe(c, OWNER) == 429
+    for t in (auth._CODE, auth._REQS, auth._FAILS, auth._IP_SENT, auth._LAST):
+        t.clear()
+    auth._SENT.clear()
+    assert _probe(c, "999123456") == 200
+    d = (Path(__file__).resolve().parents[2] / "docs/security/DECISIONS.md").read_text()
+    assert "## D10: the global login quotas count only real codes" in d

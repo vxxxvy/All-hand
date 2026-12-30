@@ -145,3 +145,27 @@ changed, and how to verify it. No secrets or personal data in this public reposi
   needs approval from `xuuux-voox`.
 - **Verify:** `tests/adversarial/test_D0044.py` pins `@all-us` on the `*` rule; `grep -c xuuux .github/CODEOWNERS`
   prints 0.
+
+## D10: the global login quotas count only real codes; the owner's ID stays visible to ten networks (2026-12-30)
+
+- **Context:** review of #637 by `all-us` (D-0066), point 3: "if the global quota still tells the owner's ID to
+  anyone with 10 or more networks, write the trade-off down, do not leave it implicit."
+- **Measured (`tests/adversarial/test_D0066.py::test_documented_residual_d10`):** 20 requests for one candidate ID
+  from 10 /24 networks (`IP_LIVE` = 2 each), then one request for any other ID from an 11th network. If the
+  candidate is the owner's ID, 20 real codes fill `MAX_LIVE` and the probe gets 429. For any other ID it gets 200.
+  `DAY_MAX` behaves the same way with 100 requests.
+- **Options:**
+  1. Count decoys in `MAX_LIVE` / `DAY_MAX` (the D-0058 fix as first written). Random IDs from ten networks then kept
+     the owner at 429 for a day without knowing the ID (D-0066). Rejected: it turns an ID probe into a lockout
+     anyone can run.
+  2. Drop the global quotas. Rejected: they bound the guessing budget (`DAY_MAX` × `CODE_TRIES` against 10^8) and
+     the Telegram messages sent to the owner, whatever the number of networks.
+  3. Keep the global quotas for real codes only (chosen).
+- **Cost of the residual for whoever probes:** 10 /24 networks and 20 requests per candidate ID within 5 minutes.
+  Each probe of the owner's ID sends 20 login codes to the owner's Telegram, so the owner sees it. It also keeps the
+  owner at 429 for 5 minutes, but only for someone who already guessed the ID; that was already true on
+  `main@19c6dc65`. The owner's admin code passes both global quotas.
+- **Not covered:** a Telegram user ID is not a secret on Telegram itself (any bot the owner messaged can see it).
+  This decision only keeps AGOS from being the place that confirms it cheaply.
+- **Revisit if:** the login ever stops sending a real message for every real code, or `IP_LIVE` / `MAX_LIVE` change
+  (the probe cost is `MAX_LIVE / IP_LIVE` networks).
