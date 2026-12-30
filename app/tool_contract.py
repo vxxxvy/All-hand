@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import sys
+import types
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -66,9 +67,16 @@ def _make_admission(label: str, may_open):
     1. what the variable holds is a grant object, and `get()` returns a name only for a genuine grant. Setting a bare
        name (or any other object) on an extracted variable admits nothing: `get()` still answers "".
     2. `set()` mints a grant only for a caller `may_open` accepts (identity of module globals, never a copied name).
-    In-process limit, stated plainly: Python cannot hide state from code running in the same process. Code that walks
-    the closures, reads the seal and builds a grant by hand can still forge one. That is deliberate hostile code in
-    the server process, and only process isolation stops it; this closes every public and accidental path.
+    The registry's admissions accept a caller by the identity of its code object, not of its globals (adversarial
+    audit 2026-12-29, H-1: `exec(src, tool_registry.__dict__)` made a function whose globals ARE the registry's, and
+    that one line opened the gateway). Only code objects compiled from app/tool_registry.py itself, collected once
+    when that module finished loading (seal_registry), open it; code compiled anywhere else, whatever its globals or
+    its co_filename, does not.
+    In-process limit, stated plainly: Python cannot hide state from code running in the same process. Code in the
+    server process can still replace the registry's own functions or globals before they run, or walk these
+    closures and rewrite the sealed set (cell_contents is writable), and then forge a grant. That is deliberate
+    hostile code in the server process, and only process isolation stops it (tools that are not built in run in the
+    runner: tool_loader / toolsmith refuse them without isolation); this closes every public and accidental path.
     """
     var: contextvars.ContextVar = contextvars.ContextVar(f"agos_{label}", default=None)
     seal = object()
@@ -99,9 +107,69 @@ def _make_admission(label: str, may_open):
     return Admission()
 
 
-def _from_registry(frame) -> bool:
-    mod = sys.modules.get("app.tool_registry")
-    return mod is not None and frame.f_globals is getattr(mod, "__dict__", None)
+def _code_objects(namespace: dict, filename: str) -> frozenset:
+    """Every code object compiled from `filename` reachable from the module namespace: its functions (also behind
+    staticmethod / classmethod / functools.wraps), its classes' methods and properties, and the code nested in them."""
+    seen: set = set()
+
+    def code(c) -> None:
+        if c in seen or c.co_filename != filename:
+            return
+        seen.add(c)
+        for k in c.co_consts:
+            if isinstance(k, types.CodeType):
+                code(k)
+
+    def obj(o, depth: int = 0) -> None:
+        if depth > 4:
+            return
+        if isinstance(o, (staticmethod, classmethod)):
+            o = o.__func__
+        if isinstance(o, property):
+            for f in (o.fget, o.fset, o.fdel):
+                if f is not None:
+                    obj(f, depth + 1)
+            return
+        f = getattr(o, "__wrapped__", None)
+        if f is not None:
+            obj(f, depth + 1)
+        c = getattr(o, "__code__", None)
+        if isinstance(c, types.CodeType):
+            code(c)
+        elif isinstance(o, type) and o.__module__ == namespace.get("__name__"):
+            for v in vars(o).values():
+                obj(v, depth + 1)
+
+    for v in list(namespace.values()):
+        obj(v)
+    return frozenset(seen)
+
+
+def _registry_gate():
+    """(seal, may_open) for the registry's admissions. seal runs once, at the end of app/tool_registry.py."""
+    sealed: list = []  # [(module dict, frozenset of code objects)], set once
+
+    def seal(namespace: dict) -> None:
+        if sealed:
+            raise PermissionError("the tool registry is already sealed")
+        mod = sys.modules.get("app.tool_registry")
+        if mod is None or namespace is not getattr(mod, "__dict__", None):
+            raise PermissionError("only app/tool_registry.py seals the tool registry")
+        filename = namespace.get("__file__") or ""
+        sealed.append((namespace, _code_objects(namespace, filename)))
+
+    def may_open(frame) -> bool:
+        if not sealed:
+            return False
+        namespace, codes = sealed[0]
+        mod = sys.modules.get("app.tool_registry")
+        return (mod is not None and namespace is getattr(mod, "__dict__", None) and frame.f_globals is namespace
+                and frame.f_code in codes)
+
+    return seal, may_open
+
+
+seal_registry, _from_registry = _registry_gate()
 
 
 def _from_here(frame) -> bool:

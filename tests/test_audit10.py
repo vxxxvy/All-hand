@@ -10,6 +10,9 @@ from app import tools
 class _Cfg:
     def __init__(self, model):
         self.model = model
+        # a gateway that serves the model its name asks for: there the name may tell the vendor (adversarial audit
+        # 2026-12-29, H-2; tests/adversarial/test_D0024.py: at an unknown host it does not)
+        self.base_url = "https://openrouter.ai/api/v1"
 
 
 class _LLM:

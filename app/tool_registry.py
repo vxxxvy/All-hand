@@ -1627,3 +1627,9 @@ async def _approved_outcome(status: str, k: str) -> str:
             return "in_doubt"
         return "failed" if row and row.get("status") == "failed" else "in_doubt"
     return "failed"
+
+
+# Adversarial audit 2026-12-29, H-1: the admissions accept only code objects compiled from this file (tool_contract).
+from . import tool_contract as _tool_contract  # noqa: E402
+
+_tool_contract.seal_registry(globals())

@@ -170,7 +170,12 @@ def test_production_refuses_a_run_without_an_independent_reviewer(monkeypatch):
     monkeypatch.setenv("AGOS_ENV", "production")
     monkeypatch.delenv("AGOS_VERIFIER_SAME_MODEL", raising=False)
     assert orch.reviewer_policy_error(a, a)
-    assert not orch.reviewer_policy_error(a, b)
+    # adversarial audit 2026-12-29, H-2: two names at one unknown host (a proxy can call anything «claude») are not
+    # two vendors; at a gateway that serves the model its name asks for, or with declared vendors, they are
+    assert orch.reviewer_policy_error(a, b)
+    ga = LLM(LLMConfig(provider="byok", base_url="https://openrouter.ai/api/v1", model="openai/gpt-4o"))
+    gb = LLM(LLMConfig(provider="platform", base_url="https://api.anthropic.com/v1", model="claude-sonnet-4"))
+    assert not orch.reviewer_policy_error(ga, gb)
     # independent review 2026-12-29: two names whose vendor cannot be told («m1», «m2») are not independent
     assert orch.reviewer_policy_error(a, LLM(LLMConfig(provider="platform", base_url="https://api.example.com/v1",
                                                         model="m2")))

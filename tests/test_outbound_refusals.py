@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import imaplib
+import os
 import pathlib
 import sys
 import threading
@@ -414,6 +415,7 @@ def test_vault_anchor_and_transit_check_the_destination(sent, monkeypatch, tmp_p
 # gated choke point -> refusal tests (tests/test_outbound_inventory.py checks this covers every one)
 COVERS = {
     "app/admin.py::_http": ["test_google_client_refused_outside_its_builtins"],
+    "app/admin.py::access_token": ["test_google_leaves_refused"],  # ledger D-0006: checked before its cache
     "app/admin.py::google_account_effect": ["test_google_builtins_answer_not_admitted"],
     "app/mail_otp.py::_imap_connect": ["test_imap_refused_before_connecting"],
     "app/accounts.py::_probe": ["test_credential_probe_refused"],
@@ -431,7 +433,23 @@ def test_covers_are_behavioural(request):
     claims to cover it; those tests assert the refusal and an empty recorder themselves. Must stay last in the file."""
     missing_runs = sorted({t for ts in COVERS.values() for t in ts if t not in ENTERED})
     if missing_runs:
-        if request.config.option.keyword or request.config.option.markexpr:
+        # Ledger D-0006: under pytest-xdist the covering tests can run in another worker, whose ENTERED this
+        # process never sees. Then run this file's covering tests and this check together in one fresh, serial
+        # pytest process (same profiler, same assertions), and require it to pass: never a skip.
+        if os.environ.get("AGOS_COVERS_CHILD") != "1" and not (request.config.option.keyword
+                                                               or request.config.option.markexpr):
+            names = sorted({t for ts in COVERS.values() for t in ts}) + ["test_covers_are_behavioural",
+                                                                       "test_profiler_detects_a_test_that_never_calls_its_target"]
+            r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:randomly", "-p", "no:xdist",
+                                "-p", "no:cacheprovider", str(request.node.fspath), "-k", " or ".join(names)],
+                               env={**os.environ, "AGOS_COVERS_CHILD": "1"}, capture_output=True, text=True,
+                               timeout=600, cwd=str(request.config.rootpath))
+            assert r.returncode == 0, f"serial coverage run failed:\n{r.stdout[-3000:]}{r.stderr[-2000:]}"
+            assert " passed" in r.stdout and "skipped" not in r.stdout.splitlines()[-1], r.stdout[-1500:]
+            return
+    if missing_runs:
+        if (request.config.option.keyword or request.config.option.markexpr) and \
+                os.environ.get("AGOS_COVERS_CHILD") != "1":
             pytest.skip(f"partial run (-k/-m): covering tests not run: {missing_runs}")
         pytest.fail(f"covering tests did not run in this session: {missing_runs}")
     bad = []
