@@ -52,16 +52,16 @@
 | D-0046 | منخفض | مغلق | 20 المصادقة والجلسات | `—` | `app/auth.py:234@9307718a` | هذا الطلب (audit19) |
 | D-0047 | متوسط | مغلق | 10 العدّاء الخاص وseccomp | `—` | `runner/runner.py:940@0e0f349 (All-hand-private)` | All-hand-private#18 |
 | D-0048 | منخفض | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/router.py:4@d54c8ab3` | هذا الطلب (audit19) |
-| D-0049 | متوسط | مغلق | 20 المصادقة والجلسات | `200 verify متزامنة أثناء التسليم` | `app/auth.py:363@4418cb0b` | PENDING |
-| D-0050 | متوسط | مغلق | 28 الأداء وحجب حلقة الأحداث | `exponent_calculator(2, 0.5)` | `app/jellykit/calculators.py:671@4418cb0b` | PENDING |
-| D-0051 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `add(0.0000001, 0)` | `app/jellykit/calculators.py:58@4418cb0b` | PENDING |
-| D-0052 | متوسط | مغلق | 27 التزامن والسباقات | `20 × POST /api/runs متزامنة` | `app/main.py:512@4418cb0b` | PENDING |
-| D-0053 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `add(a=0.4999995, b=0.4999995)` | `app/jellykit/calculators.py:81@4418cb0b` | PENDING |
-| D-0054 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `fraction_calculator(n1=1, d1=2, n2=1, d2=-3)` | `app/jellykit/calculators.py:661@4418cb0b` | PENDING |
-| D-0055 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `speed_converter(value=1000000000000000, from=kmh, to=mps)` | `app/jellykit/calculators.py:450@4418cb0b` | PENDING |
-| D-0056 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `temperature_converter(value=-10, from=k, to=c)` | `app/jellykit/calculators.py:391@4418cb0b` | PENDING |
-| D-0057 | منخفض | مغلق | 5 بوابة الأدوات والسياسات | `50,001 استدعاء count_call لمهام مختلفة أثناء مهمة حية` | `app/tool_contract.py:731@4418cb0b` | PENDING |
-| D-0058 | متوسط | مغلق | 20 المصادقة والجلسات | `POST /api/auth/request {telegram_id: X} ثم POST /api/auth/ve` | `app/auth.py:315@4418cb0b` | PENDING |
+| D-0049 | متوسط | مغلق | 20 المصادقة والجلسات | `200 verify متزامنة أثناء التسليم` | `app/auth.py:363@4418cb0b` | #637 |
+| D-0050 | متوسط | مغلق | 28 الأداء وحجب حلقة الأحداث | `exponent_calculator(2, 0.5)` | `app/jellykit/calculators.py:671@4418cb0b` | #637 |
+| D-0051 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `add(0.0000001, 0)` | `app/jellykit/calculators.py:58@4418cb0b` | #637 |
+| D-0052 | متوسط | مغلق | 27 التزامن والسباقات | `20 × POST /api/runs متزامنة` | `app/main.py:512@4418cb0b` | #637 |
+| D-0053 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `add(a=0.4999995, b=0.4999995)` | `app/jellykit/calculators.py:81@4418cb0b` | #637 |
+| D-0054 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `fraction_calculator(n1=1, d1=2, n2=1, d2=-3)` | `app/jellykit/calculators.py:661@4418cb0b` | #637 |
+| D-0055 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `speed_converter(value=1000000000000000, from=kmh, to=mps)` | `app/jellykit/calculators.py:450@4418cb0b` | #637 |
+| D-0056 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `temperature_converter(value=-10, from=k, to=c)` | `app/jellykit/calculators.py:391@4418cb0b` | #637 |
+| D-0057 | منخفض | مغلق | 5 بوابة الأدوات والسياسات | `50,001 استدعاء count_call لمهام مختلفة أثناء مهمة حية` | `app/tool_contract.py:731@4418cb0b` | #637 |
+| D-0058 | متوسط | مغلق | 20 المصادقة والجلسات | `POST /api/auth/request {telegram_id: X} ثم POST /api/auth/ve` | `app/auth.py:315@4418cb0b` | #637 |
 
 ## العدد حسب الخطورة
 
