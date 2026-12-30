@@ -14,4 +14,7 @@ def test_steps_after_the_secret_scan_are_not_skipped_by_its_failure():
     i = [s.get("name") for s in steps].index("secret scan, current files")
     after = steps[i + 1:]
     assert any(str(s.get("run", "")).startswith("pytest -q") for s in after)
-    assert all(str(s.get("if", "")).replace(" ", "") == "${{!cancelled()}}" for s in after)
+    # review of #640, note 1: a later step runs on success or on a failed scan, not on any failure
+    cond = ("${{!cancelled()&&(success()||steps.scan_history.outcome=='failure'"
+            "||steps.scan_files.outcome=='failure')}}")
+    assert all(str(s.get("if", "")).replace(" ", "") == cond for s in after)
