@@ -161,22 +161,26 @@ def test_ci_pins_one_version_and_one_checksum_and_never_swallows_failure():
     assert "gitleaks" not in others, "secret scan must not move to a non-required job"
 
 
+SCAN_OR_SUCCESS = ("${{!cancelled()&&(success()||steps.scan_history.outcome=='failure'"
+                   "||steps.scan_files.outcome=='failure')}}")
+
+
 def test_a_failed_secret_scan_never_hides_the_test_suite():
     """F-2 (2026-12-30): the scan precedes pytest in the same job, so a scan failure skipped every later step and
-    pytest never ran in CI after the history rewrite. Every step after the scan must run unless the run is
-    cancelled; the scan still fails the required job on its own exit code."""
+    pytest never ran in CI after the history rewrite. Every later step runs if all before it succeeded or a scan
+    step failed. Review of #640, note 1: the bare `!cancelled()` used before also let a failed install run the rest."""
     yaml = pytest.importorskip("yaml")
     steps = yaml.safe_load(CI.read_text())["jobs"]["test"]["steps"]
     names = [s.get("name", "") for s in steps]
-    last_scan = names.index("secret scan, current files")
-    assert names.index("secret scan, full git history") < last_scan
-    for s in steps[: last_scan + 1]:
+    h, f = names.index("secret scan, full git history"), names.index("secret scan, current files")
+    assert h < f and (steps[h].get("id"), steps[f].get("id")) == ("scan_history", "scan_files")
+    for s in steps[: f + 1]:
         assert "if" not in s, f"the scan and its setup run unconditionally: {s}"
-    after = steps[last_scan + 1:]
+    after = steps[f + 1:]
     assert any(str(s.get("run", "")).startswith("pytest -q") for s in after)
     bad = [s.get("name") or s.get("run") or s.get("uses") for s in after
-           if str(s.get("if", "")).replace(" ", "") != "${{!cancelled()}}"]
-    assert bad == [], f"steps after the secret scan that a scan failure would skip: {bad}"
+           if str(s.get("if", "")).replace(" ", "") != SCAN_OR_SUCCESS]
+    assert bad == [], f"steps after the secret scan without the scan-or-success condition: {bad}"
 
 
 def test_installed_gitleaks_is_the_pinned_version():

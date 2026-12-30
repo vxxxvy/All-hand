@@ -44,11 +44,18 @@ def _history_available() -> bool:
     return shallow == "false"
 
 
+def _need_history() -> None:
+    """One rule for all three tests (review of #640, note 2): without full history they skip locally, and fail
+    where AGOS_REQUIRE_GITLEAKS=1 (CI), so a shallow CI checkout can never turn them into silent skips."""
+    if _history_available():
+        return
+    if os.environ.get("AGOS_REQUIRE_GITLEAKS") == "1":
+        pytest.fail("full git history is required here (checkout with fetch-depth: 0)")
+    pytest.skip("no full git history (shallow clone or no .git)")
+
+
 def test_every_gitleaksignore_commit_exists_in_this_repository():
-    if not _history_available():
-        if os.environ.get("AGOS_REQUIRE_GITLEAKS") == "1":
-            pytest.fail("full git history is required here (checkout with fetch-depth: 0)")
-        pytest.skip("no full git history (shallow clone or no .git)")
+    _need_history()
     commits = _ignore_commits(IGNORE.read_text())
     assert commits, ".gitleaksignore has no entries"
     missing = _missing(commits)
@@ -61,8 +68,7 @@ def test_every_gitleaksignore_commit_exists_in_this_repository():
 def test_every_gitleaksignore_commit_is_reachable_from_head():
     """Existing is not enough: a commit kept alive only by refs/pull/* or the object store
     is not scanned by `gitleaks git --log-opts=HEAD`, so its entry would hide nothing and be stale."""
-    if not _history_available():
-        pytest.skip("no full git history")
+    _need_history()
     for c in sorted(_ignore_commits(IGNORE.read_text())):
         r = _git("merge-base", "--is-ancestor", c, "HEAD")
         assert r.returncode == 0, f"{c} is not an ancestor of HEAD"
@@ -70,9 +76,34 @@ def test_every_gitleaksignore_commit_is_reachable_from_head():
 
 def test_the_check_catches_a_rewritten_id(tmp_path):
     """The check itself: a well-formed but non-existent id is reported, a real one is not."""
-    if not _history_available():
-        pytest.skip("no full git history")
+    _need_history()
     head = _git("rev-parse", "HEAD").stdout.strip()
     fake = "0" * 40
     text = f"# why: x\n{head}:a.py:generic-api-key:1\n# why: y\n{fake}:b.py:jwt:2\n"
     assert _missing(_ignore_commits(text)) == [fake]
+
+
+
+@pytest.mark.parametrize("name", ["test_every_gitleaksignore_commit_exists_in_this_repository",
+                                  "test_every_gitleaksignore_commit_is_reachable_from_head",
+                                  "test_the_check_catches_a_rewritten_id"])
+def test_without_history_each_check_fails_under_require_gitleaks(name, monkeypatch, tmp_path):
+    """Review of #640, note 2: on a shallow checkout with AGOS_REQUIRE_GITLEAKS=1 (CI) every check here fails;
+    without it, it skips. Before, two of the three skipped silently either way."""
+    import sys
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(mod, "_history_available", lambda: False)
+    fn = getattr(mod, name)
+    args = (tmp_path,) if name == "test_the_check_catches_a_rewritten_id" else ()
+    def outcome() -> str:
+        try:
+            fn(*args)
+        except pytest.fail.Exception:
+            return "failed"
+        except pytest.skip.Exception:
+            return "skipped"
+        return "ran"
+    monkeypatch.setenv("AGOS_REQUIRE_GITLEAKS", "1")
+    required = outcome()
+    monkeypatch.delenv("AGOS_REQUIRE_GITLEAKS")
+    assert (required, outcome()) == ("failed", "skipped")
