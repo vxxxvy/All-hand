@@ -280,6 +280,7 @@ async def state(request: Request):
             **({} if on or open_mode() else {"unconfigured": True})}
 
 
+DECOY_MAX = 2000  # D-0066: live stranger challenges kept at most; per-address quotas bound each network
 _DELIVERY_S = [0.3]  # D-0058: recent Telegram delivery time (moving average), what a decoy challenge waits
 
 
@@ -311,17 +312,22 @@ async def request_code(body: RequestIn, request: Request, background: Background
     live_ip = sum(1 for v in _CODE.values() if v.get("ip") == ip)
     # report 7 re-audit, N-4: MAX_LIVE is global, so ten networks kept the owner at 429: the admin code passes it too
     if (live_ip >= IP_LIVE or len(ip_sent) >= IP_DAY) and not admin or \
-            (len(_CODE) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
+            (sum(1 for v in _CODE.values() if not v.get("decoy")) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
         raise HTTPException(429, "رموز كثيرة قيد الصلاحية أو أُرسلت اليوم. استعمل الرمز الذي وصلك، أو حاول لاحقًا.")
     if not hmac.compare_digest(tid.encode(), owner_id().encode()):
         # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code and
         # nothing is sent. D-0058: the challenge matched no code, so verify said «expired» (the owner's ID: «wrong
         # code»), and only the owner's ID filled IP_LIVE / MAX_LIVE / DAY_MAX: both told which ID is the owner's. A
-        # stranger's challenge now holds a code that was never sent and can never sign in, counted like a real one.
+        # stranger's challenge now holds a code that was never sent and can never sign in, counted like a real one in
+        # the per-address quotas. D-0066: not in the global MAX_LIVE / DAY_MAX, which only real codes fill: random IDs
+        # from ten networks would otherwise keep the owner at 429 without knowing the owner's ID. Decoys are bounded
+        # on their own (DECOY_MAX, oldest dropped first), never by refusing a request.
         challenge = secrets.token_urlsafe(24)
         salt = secrets.token_hex(8)
-        _SENT.append(now)
         ip_sent.append(now)
+        decoys = [k for k, v in _CODE.items() if v.get("decoy")]
+        for k in sorted(decoys, key=lambda k: _CODE[k]["at"])[: max(0, len(decoys) - DECOY_MAX + 1)]:
+            _CODE.pop(k, None)
         decoy = {"sha": _sha(salt + secrets.token_hex(16)), "salt": salt, "until": now + CODE_TTL,
                  "tries": 0, "at": now, "ip": ip, "delivered": None, "decoy": True}
         _CODE[_sha(challenge)] = decoy
