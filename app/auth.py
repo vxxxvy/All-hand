@@ -280,6 +280,9 @@ async def state(request: Request):
             **({} if on or open_mode() else {"unconfigured": True})}
 
 
+_DELIVERY_S = [0.3]  # D-0058: recent Telegram delivery time (moving average), what a decoy challenge waits
+
+
 @router.post("/api/auth/request")
 async def request_code(body: RequestIn, request: Request, background: BackgroundTasks):
     from . import telegram
@@ -311,10 +314,24 @@ async def request_code(body: RequestIn, request: Request, background: Background
             (len(_CODE) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
         raise HTTPException(429, "رموز كثيرة قيد الصلاحية أو أُرسلت اليوم. استعمل الرمز الذي وصلك، أو حاول لاحقًا.")
     if not hmac.compare_digest(tid.encode(), owner_id().encode()):
-        # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code;
-        # nothing is sent and the challenge matches no code, so verify answers «expired or not requested».
+        # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code and
+        # nothing is sent. D-0058: the challenge matched no code, so verify said «expired» (the owner's ID: «wrong
+        # code»), and only the owner's ID filled IP_LIVE / MAX_LIVE / DAY_MAX: both told which ID is the owner's. A
+        # stranger's challenge now holds a code that was never sent and can never sign in, counted like a real one.
+        challenge = secrets.token_urlsafe(24)
+        salt = secrets.token_hex(8)
+        _SENT.append(now)
         ip_sent.append(now)
-        return {"sent": True, "expires_in": CODE_TTL, "challenge": secrets.token_urlsafe(24), "digits": CODE_DIGITS}
+        decoy = {"sha": _sha(salt + secrets.token_hex(16)), "salt": salt, "until": now + CODE_TTL,
+                 "tries": 0, "at": now, "ip": ip, "delivered": None, "decoy": True}
+        _CODE[_sha(challenge)] = decoy
+
+        async def settle():  # verify waits for a real code's delivery: a decoy takes as long as deliveries do lately
+            import asyncio  # noqa: PLC0415
+            await asyncio.sleep(_DELIVERY_S[0])
+            decoy["delivered"] = True
+        background.add_task(settle)
+        return {"sent": True, "expires_in": CODE_TTL, "challenge": challenge, "digits": CODE_DIGITS}
     code = f"{secrets.randbelow(10**CODE_DIGITS):0{CODE_DIGITS}d}"
     salt = secrets.token_hex(8)
     challenge = secrets.token_urlsafe(24)
@@ -327,6 +344,7 @@ async def request_code(body: RequestIn, request: Request, background: Background
     _CODE[ch] = entry
 
     async def deliver():  # through the outbox like every message; a code Telegram refuses now is cancelled, never late
+        t0 = time.monotonic()
         try:
             r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
                                               "إن لم تطلبه فتجاهل هذه الرسالة.", idem=f"otp:{salt}", retry=False)
@@ -337,6 +355,7 @@ async def request_code(body: RequestIn, request: Request, background: Background
         if not r.get("ok"):
             entry["undelivered"] = r
         entry["delivered"] = bool(r.get("ok"))
+        _DELIVERY_S[0] = min(15.0, 0.8 * _DELIVERY_S[0] + 0.2 * (time.monotonic() - t0))
     # report 7 re-audit, N-4: the owner's path awaited Telegram and a stranger's did not, so the reply time told
     # which ID is the owner's. The code is sent after the response (both paths answer at once); a failed delivery
     # is told at verify (409 «press Start», 502, 503), where only the browser holding this challenge asks.
@@ -387,7 +406,8 @@ async def verify(body: VerifyIn, request: Request, response: Response):
         _CODE.pop(ch, None)
         raise HTTPException(400, "الرمز غير صحيح. انتهت المحاولات؛ اطلب رمزًا جديدًا.")
     ok = hmac.compare_digest(tid.encode(), owner_id().encode()) and \
-        hmac.compare_digest(_sha(entry["salt"] + re.sub(r"\D", "", body.code)), entry["sha"])
+        hmac.compare_digest(_sha(entry["salt"] + re.sub(r"\D", "", body.code)), entry["sha"]) and \
+        not entry.get("decoy")  # D-0058: a stranger's challenge never signs in
     if not ok:
         fails.append(now)
         entry["tries"] += 1

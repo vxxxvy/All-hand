@@ -71,6 +71,16 @@ def _fmt(d: Decimal, places: int | None = None) -> str:
     return s
 
 
+def _in(d: Decimal) -> str:
+    """An operand echoed back exactly as given. D-0053: operands went through _fmt (six decimals), so a tool printed
+    equations that are false for the shown numbers («0.5 + 0.5 = 0.999999», «999999999 ^ 1 = 999999996.93»)."""
+    n = d.normalize()
+    s = format(n, "f")
+    if len(s) > 200:  # 1e-3000 is a valid input: keep it readable rather than 3000 zeros
+        s = str(n)
+    return "0" if s in ("-0", "") else s
+
+
 def _pow(base: Decimal, exp: Decimal) -> Decimal:
     """base ** exp. D-0050: a non-integer power at the 2500-digit precision _safe sets took ~0.5 s of C code that holds
     the GIL, so asyncio.to_thread did not keep the event loop free. A non-integer power is not exact at any precision;
@@ -93,24 +103,24 @@ FUNCS: dict[str, dict] = {}
 
 def add(args) -> str:
     x, y = _num(args.get("a", ""), "العدد الأول"), _num(args.get("b", ""), "العدد الثاني")
-    return f"الجمع: {_fmt(x)} + {_fmt(y)} = {_fmt(x + y)}"
+    return f"الجمع: {_in(x)} + {_in(y)} = {_fmt(x + y)}"
 
 
 def subtract(args) -> str:
     x, y = _num(args.get("a", ""), "العدد الأول"), _num(args.get("b", ""), "العدد الثاني")
-    return f"الطرح: {_fmt(x)} - {_fmt(y)} = {_fmt(x - y)}"
+    return f"الطرح: {_in(x)} - {_in(y)} = {_fmt(x - y)}"
 
 
 def multiply(args) -> str:
     x, y = _num(args.get("a", ""), "العدد الأول"), _num(args.get("b", ""), "العدد الثاني")
-    return f"الضرب: {_fmt(x)} × {_fmt(y)} = {_fmt(x * y)}"
+    return f"الضرب: {_in(x)} × {_in(y)} = {_fmt(x * y)}"
 
 
 def divide(args) -> str:
     x, y = _num(args.get("a", ""), "العدد الأول"), _num(args.get("b", ""), "العدد الثاني")
     if y == 0:
         return "خطأ: القسمة على صفر غير ممكنة."
-    return f"القسمة: {_fmt(x)} ÷ {_fmt(y)} = {_fmt(x / y)}"
+    return f"القسمة: {_in(x)} ÷ {_in(y)} = {_fmt(x / y)}"
 
 
 # ------------------------------------------------------------------ classic calculators
@@ -327,7 +337,7 @@ def exponent_calculator(args) -> str:
     exp = _num(args.get("exponent", ""), "الأس")
     if abs(float(exp)) > 100 or abs(float(base)) > 1e9:
         return "خطأ: الأس أو الأساس خارج النطاق الآمن."
-    return f"{_fmt(base)} ^ {_fmt(exp)} = {_fmt(_pow(base, exp))}"
+    return f"{_in(base)} ^ {_in(exp)} = {_fmt(_pow(base, exp))}"
 
 
 def logarithm_calculator(args) -> str:
@@ -335,7 +345,7 @@ def logarithm_calculator(args) -> str:
     base = _num(args.get("base", ""), "الأساس") if args.get("base") not in (None, "") else Decimal(10)
     if x <= 0 or base <= 0 or base == 1:
         return "خطأ: العدد يجب أن يكون أكبر من صفر، والأساس موجبًا ولا يساوي 1."
-    return f"لوغاريتم {_fmt(x)} للأساس {_fmt(base)} = {_fmt(Decimal(str(math.log(float(x), float(base)))))}"
+    return f"لوغاريتم {_in(x)} للأساس {_in(base)} = {_fmt(Decimal(str(math.log(float(x), float(base)))))}"
 
 
 def quadratic_solver(args) -> str:
@@ -409,6 +419,9 @@ def temperature_converter(args) -> str:
     to = str(args.get("to", "")).strip().lower()
     if fr not in ("c", "f", "k") or to not in ("c", "f", "k"):
         return "خطأ: اختر C أو F أو K."
+    kelvin = {"c": v + Decimal("273.15"), "f": (v - 32) * 5 / 9 + Decimal("273.15"), "k": v}[fr]
+    if kelvin < 0:  # D-0056: -10 K or -500 °C was converted as if it existed
+        return "خطأ: درجة الحرارة أدنى من الصفر المطلق (0 K = -273.15°C = -459.67°F)."
     if fr == to:
         return f"{_fmt(v)}°{fr.upper()}"
     if fr == "c":
@@ -419,7 +432,7 @@ def temperature_converter(args) -> str:
         out = v - Decimal("273.15") if to == "c" else (v - Decimal("273.15")) * 9 / 5 + 32
     else:
         return "خطأ: اختر C أو F أو K."
-    return f"{_fmt(v)}°{fr.upper()} = {_fmt(out)}°{to.upper()}"
+    return f"{_in(v)}°{fr.upper()} = {_fmt(out)}°{to.upper()}"
 
 
 def length_converter(args) -> str:
@@ -431,7 +444,7 @@ def length_converter(args) -> str:
     if fr not in units or to not in units:
         return "خطأ: وحدات غير معروفة (m, km, cm, mm, in, ft, yd, mi)."
     meters = v * Decimal(str(units[fr]))
-    return f"{_fmt(v)} {fr} = {_fmt(meters / Decimal(str(units[to])))} {to}"
+    return f"{_in(v)} {fr} = {_fmt(meters / Decimal(str(units[to])))} {to}"
 
 
 def weight_converter(args) -> str:
@@ -443,7 +456,7 @@ def weight_converter(args) -> str:
     if fr not in units or to not in units:
         return "خطأ: وحدات غير معروفة (kg, g, mg, lb, oz, t)."
     kg = v * Decimal(str(units[fr]))
-    return f"{_fmt(v)} {fr} = {_fmt(kg / Decimal(str(units[to])))} {to}"
+    return f"{_in(v)} {fr} = {_fmt(kg / Decimal(str(units[to])))} {to}"
 
 
 def bytes_converter(args) -> str:
@@ -453,7 +466,7 @@ def bytes_converter(args) -> str:
     units = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4, "pb": 1024 ** 5}
     if fr not in units or to not in units:
         return "خطأ: وحدات غير معروفة (b, kb, mb, gb, tb, pb)."
-    return f"{_fmt(v)} {fr} = {_fmt(v * units[fr] / units[to])} {to}"
+    return f"{_in(v)} {fr} = {_fmt(v * units[fr] / units[to])} {to}"
 
 
 def speed_converter(args) -> str:
@@ -462,10 +475,11 @@ def speed_converter(args) -> str:
     fr = str(args.get("from", "")).strip().lower()
     to = str(args.get("to", "")).strip().lower()
     fr, to = alias.get(fr, fr), alias.get(to, to)
-    mps = {"mps": 1, "kmh": Decimal("0.277777777777778"), "mph": Decimal("0.44704"), "knot": Decimal("0.514444444444444")}
+    # D-0055: km/h and knot were 15-digit truncations of 1/3.6 and 1852/3600, wrong in the sixth decimal for large values
+    mps = {"mps": Decimal(1), "kmh": Decimal(1000) / 3600, "mph": Decimal("0.44704"), "knot": Decimal(1852) / 3600}
     if fr not in mps or to not in mps:
         return "خطأ: وحدات غير معروفة (mps, kmh, mph, knot)."
-    return f"{_fmt(v)} {fr} = {_fmt(v * mps[fr] / mps[to])} {to}"
+    return f"{_in(v)} {fr} = {_fmt(v * mps[fr] / mps[to])} {to}"
 
 
 def area_converter(args) -> str:
@@ -476,7 +490,7 @@ def area_converter(args) -> str:
            "yd2": Decimal("0.83612736"), "acre": Decimal("4046.8564224"), "ha": 10_000}
     if fr not in sqm or to not in sqm:
         return "خطأ: وحدات غير معروفة (m2, km2, cm2, ft2, yd2, acre, ha)."
-    return f"{_fmt(v)} {fr} = {_fmt(v * sqm[fr] / sqm[to])} {to}"
+    return f"{_in(v)} {fr} = {_fmt(v * sqm[fr] / sqm[to])} {to}"
 
 
 def volume_converter(args) -> str:
@@ -487,7 +501,7 @@ def volume_converter(args) -> str:
            "qt": Decimal("0.946352946"), "pt": Decimal("0.473176473"), "cup": Decimal("0.2365882365")}
     if fr not in ltr or to not in ltr:
         return "خطأ: وحدات غير معروفة (l, ml, m3, gal, qt, pt, cup)."
-    return f"{_fmt(v)} {fr} = {_fmt(v * ltr[fr] / ltr[to])} {to}"
+    return f"{_in(v)} {fr} = {_fmt(v * ltr[fr] / ltr[to])} {to}"
 
 
 def unit_converter(args) -> str:
@@ -642,7 +656,7 @@ def modulo_calculator(args) -> str:
     x, y = _num(args.get("a", ""), "العدد"), _num(args.get("b", ""), "المعامل")
     if y == 0:
         return "خطأ: المعامل لا يمكن أن يكون صفرًا."
-    return f"{_fmt(x)} mod {_fmt(y)} = {_fmt(x % y)}"
+    return f"{_in(x)} mod {_in(y)} = {_fmt(x % y)}"
 
 
 def ratio_calculator(args) -> str:
@@ -660,7 +674,7 @@ def proportion_calculator(args) -> str:
     if a == 0:
         return "خطأ: a لا يمكن أن تكون صفرًا."
     d = b * c / a  # a/b = c/d  =>  d = b*c/a (the previous a*c/b printed a false equation, e.g. 2/4 = 10/5)
-    return f"{_fmt(a)}/{_fmt(b)} = {_fmt(c)}/{_fmt(d)} → d = {_fmt(d)}"
+    return f"{_in(a)}/{_in(b)} = {_in(c)}/{_fmt(d)} → d = {_fmt(d)}"
 
 
 def fraction_calculator(args) -> str:
@@ -673,6 +687,8 @@ def fraction_calculator(args) -> str:
     num = n1 * d2 + n2 * d1
     den = d1 * d2
     g = math.gcd(num, den)
+    if den < 0:  # D-0054: 1/2 + 1/-3 printed «-1/-6»; the sign belongs to the numerator
+        g = -g
     return f"{n1}/{d1} + {n2}/{d2} = {num // g}/{den // g}"
 
 

@@ -22,4 +22,4 @@ def test_a_small_sum_is_not_zero():
 
 def test_ordinary_values_keep_six_decimals():
     assert _run("divide", a="1", b="3") == "القسمة: 1 ÷ 3 = 0.333333"
-    assert _run("add", a="0.0000005", b="0") == "الجمع: 0.000001 + 0 = 0.000001"  # half a millionth still rounds up
+    assert _run("add", a="0.0000005", b="0") == "الجمع: 0.0000005 + 0 = 0.000001"  # the result still rounds up (operand echoed as given: D-0053)
