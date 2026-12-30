@@ -388,17 +388,22 @@ def _scrub(s: str, *secrets_: str) -> str:
     return s
 
 
-def precheck(p: dict) -> None:
-    """Re-run the guard and caps at approval time (the window may have closed since the request was filed)."""
+def precheck(p: dict) -> dict:
+    """Re-run the guard and caps at approval time (the window may have closed since the request was filed). Returns
+    the cost as of now: paid if it was paid when filed or is now (D-0063: the free tier may have run out since)."""
     if not enabled():
         raise WhatsAppError("disabled")
     d = _load()
-    classify(p, d=d)
+    now = classify(p, d=d)["cost"]
+    cost = dict(p.get("cost") or {})
+    if now.get("paid") and not cost.get("paid"):
+        cost = {**now, "filed_as": cost.get("label_ar", "")}
     u = usage(d)
     if u["sent_today"] >= u["daily_cap"]:
         raise WhatsAppError("daily_cap")
-    if p.get("cost", {}).get("paid") and u["paid_today"] >= u["daily_paid_cap"]:
+    if cost.get("paid") and u["paid_today"] >= u["daily_paid_cap"]:
         raise WhatsAppError("daily_paid_cap")
+    return cost
 
 
 def _reserve(paid: bool, service: bool) -> None:
@@ -427,9 +432,9 @@ async def execute(req: dict) -> dict:
     its gateway builtin (approvals.require_gateway): called directly it refuses and sends nothing."""
     approvals.require_gateway("whatsapp.send")
     p = req["payload"]
-    precheck(p)
+    cost = precheck(p) or dict(p.get("cost") or {})  # precheck's cost as of now (D-0063)
     token, pnid = _secret("WHATSAPP_TOKEN"), _secret("WHATSAPP_PHONE_NUMBER_ID")
-    _reserve(bool(p.get("cost", {}).get("paid")), p["type"] == "text")
+    _reserve(bool(cost.get("paid")), p["type"] == "text")
     url = f"{graph_base()}/{graph_version()}/{pnid}/messages"
     try:
         async with httpx.AsyncClient(timeout=20, transport=TRANSPORT) as c:
@@ -454,10 +459,10 @@ async def execute(req: dict) -> dict:
     with _LOCK:
         d = _load()
         d["sent"].append({"id": _clip(mid, 200), "request": req["id"], "to": p["to"], "type": p["type"],
-                          "cost": p.get("cost"), "at": int(time.time())})
+                          "cost": cost, "at": int(time.time())})
         d["sent"] = d["sent"][-KEEP_MSG:]
         _save(d)
-    return {"id": mid, "to": p["to"], "type": p["type"], "cost": p.get("cost")}
+    return {"id": mid, "to": p["to"], "type": p["type"], "cost": cost}
 
 
 def status() -> dict:
