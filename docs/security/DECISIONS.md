@@ -131,3 +131,17 @@ changed, and how to verify it. No secrets or personal data in this public reposi
   Classic branch protection stays on. Each merged PR is listed here.
 - **Merged under G5:** #600, #601 (OSS runner and durable nonces; test, egress-netns and toolsmith-runtime green before merge), #602 (agos-sftp-it replaces atmoz/sftp; offsite round trip and test green before merge), #603 (per-task cgroup scope and post-step reap; test and egress-netns green before merge), #604 (per-task disk quota: own ext4 filesystem nosuid,nodev,noexec; test and egress-netns green before merge).
 - **Ends:** with that session. Later PRs follow G1 and G2.
+
+## G6: `@all-us` replaces `@xuuux-voox` as code owner (2026-12-30)
+
+- **Decided by:** repository owner, 2026-12-30, in the adversarial-audit executor session ("replace xuuux-voox with
+  all-us; all-us is the approved reviewer").
+- **Change:** every rule in `.github/CODEOWNERS` now lists `@all-us @reeveero-tech` instead of
+  `@xuuux-voox @reeveero-tech`. The G1 model is otherwise unchanged: one code-owner approval from the account that
+  did not author or last push the work. Ruleset 29704624 is not edited (it names no users; it requires a code-owner
+  review). `all-us` has admin permission on the repository (`gh api repos/vxxxvy/All-hand/collaborators/all-us/permission`).
+- **Effect:** PRs opened by `reeveero-tech` (the executor) need `all-us`'s approval. `xuuux-voox` no longer counts
+  as a code owner once this change is on main. This PR itself is judged against the CODEOWNERS on main, so it still
+  needs approval from `xuuux-voox`.
+- **Verify:** `tests/adversarial/test_D0044.py` pins `@all-us` on the `*` rule; `grep -c xuuux .github/CODEOWNERS`
+  prints 0.
