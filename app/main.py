@@ -207,6 +207,68 @@ async def _auth_gate(request: Request, call_next):
     return denied if denied is not None else await call_next(request)
 
 
+MAX_REQUEST_BYTES = 4 * 1024 * 1024  # above the largest route limit (WhatsApp webhook, 3 MB); every model is far below
+
+
+class _BodyCap:
+    """D-0059: no request body was bounded, so an anonymous POST /api/auth/request with a 60 MB body was read and
+    parsed (about 60 MB of memory each) before any route or field limit ran. A declared Content-Length above the cap
+    is refused at once; a chunked body is counted as it arrives and refused when it passes the cap."""
+
+    def __init__(self, app_):
+        self.app = app_
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        for k, v in scope.get("headers") or ():
+            if k == b"content-length":
+                try:
+                    too_big = int(v) > MAX_REQUEST_BYTES
+                except ValueError:
+                    too_big = True
+                if too_big:
+                    return await self._refuse(send)
+        state = {"seen": 0, "over": False, "replaced": False}
+
+        async def capped():
+            if state["over"]:
+                return {"type": "http.disconnect"}
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                state["seen"] += len(msg.get("body") or b"")
+                if state["seen"] > MAX_REQUEST_BYTES:  # nothing past the cap reaches the app; the reply becomes 413
+                    state["over"] = True
+                    return {"type": "http.disconnect"}
+            return msg
+
+        async def guarded_send(msg):
+            if not state["over"]:
+                return await send(msg)
+            if not state["replaced"]:
+                state["replaced"] = True
+                await self._refuse(send)
+
+        try:
+            await self.app(scope, capped, guarded_send)
+        except Exception:  # noqa: BLE001  a route that failed on the cut body: the answer is still 413
+            if not state["over"]:
+                raise
+        if state["over"] and not state["replaced"]:
+            state["replaced"] = True
+            await self._refuse(send)
+
+    @staticmethod
+    async def _refuse(send):
+        body = json.dumps({"detail": "الطلب أكبر من الحد المسموح."}, ensure_ascii=False).encode()
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_BodyCap)
+
+
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
 app.include_router(accounts_api.router)  # AGOS Operations: sites, accounts, secrets lifecycle (app/accounts.py)
 app.include_router(browser_sessions_api.router)  # owner API: authorized browser sessions (app/browser_sessions.py)
