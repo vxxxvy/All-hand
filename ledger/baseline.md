@@ -16,3 +16,12 @@
   - `required_status_checks: test` (strict)، ومعه `deletion` و`non_fast_forward`.
   - الحماية الكلاسيكية (`branches/main/protection`) تُظهر 0 موافقات، لكنها ليست ما يحكم main.
   - `All-hand-private` يرد 403 على أي حماية (الخطة المجانية): OT-11.
+
+## main@4418cb0b (2026-12-30، دفعة adv/auth-ssrf-2026-12-30)
+
+- البيئة: Python 3.12.15 (uv)، `requirements-dev.txt` + `pytest-xdist`، والأمر `pytest -q -n auto -p no:randomly -rs`.
+- النتيجة: **7173 ناجحًا، 121 متجاوزًا، 7 xfail، 0 فاشل، 331 ثانية.**
+- ملاحظة: `pytest-xdist` غير مذكور في `requirements-dev.txt`، وأمر خط الأساس `-n auto` يحتاجه، فثُبّت يدويًا.
+- L16 (تصنيف التجاوزات الـ121): كلها لأسباب بيئية: nft/root (41)، وage/rclone/gitleaks (34)، وPostgres/PostgREST (21)، وVault (10)، وdocker/playwright (10)، وشبكة (3)، وRUNNER_IT (1)، وholdout OT-12 (1)؛ المجموع 121.
+- في CI (التشغيل 52649072400 على 4418cb0b): مهمة `test` تجاوزت 51، ومهام `egress-netns` و`supply-chain` و`docker e2e` تشغّل اختبارات netns وVault وdocker مع أعلام REQUIRE. التجاوزات الباقية في test_key_authority وtest_anchor هي معامل `double` لاختبارات خاصة بـVault، ومعامل Vault يعمل هناك، فلا عيب.
+- لا تشغّل أي مهمة في CI ثلاثة أشياء: `tests/test_pip_tools_runner.py` (AGOS_RUNNER_IT_URL)، و`tests/integration/test_network_research.py` (شبكة حقيقية؛ ممنوع على المدقق: أطراف ثالثة)، وholdout OT-12.

@@ -207,6 +207,68 @@ async def _auth_gate(request: Request, call_next):
     return denied if denied is not None else await call_next(request)
 
 
+MAX_REQUEST_BYTES = 4 * 1024 * 1024  # above the largest route limit (WhatsApp webhook, 3 MB); every model is far below
+
+
+class _BodyCap:
+    """D-0059: no request body was bounded, so an anonymous POST /api/auth/request with a 60 MB body was read and
+    parsed (about 60 MB of memory each) before any route or field limit ran. A declared Content-Length above the cap
+    is refused at once; a chunked body is counted as it arrives and refused when it passes the cap."""
+
+    def __init__(self, app_):
+        self.app = app_
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        for k, v in scope.get("headers") or ():
+            if k == b"content-length":
+                try:
+                    too_big = int(v) > MAX_REQUEST_BYTES
+                except ValueError:
+                    too_big = True
+                if too_big:
+                    return await self._refuse(send)
+        state = {"seen": 0, "over": False, "replaced": False}
+
+        async def capped():
+            if state["over"]:
+                return {"type": "http.disconnect"}
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                state["seen"] += len(msg.get("body") or b"")
+                if state["seen"] > MAX_REQUEST_BYTES:  # nothing past the cap reaches the app; the reply becomes 413
+                    state["over"] = True
+                    return {"type": "http.disconnect"}
+            return msg
+
+        async def guarded_send(msg):
+            if not state["over"]:
+                return await send(msg)
+            if not state["replaced"]:
+                state["replaced"] = True
+                await self._refuse(send)
+
+        try:
+            await self.app(scope, capped, guarded_send)
+        except Exception:  # noqa: BLE001  a route that failed on the cut body: the answer is still 413
+            if not state["over"]:
+                raise
+        if state["over"] and not state["replaced"]:
+            state["replaced"] = True
+            await self._refuse(send)
+
+    @staticmethod
+    async def _refuse(send):
+        body = json.dumps({"detail": "الطلب أكبر من الحد المسموح."}, ensure_ascii=False).encode()
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_BodyCap)
+
+
 app.include_router(admin_api.router)  # owner API: vault, Google account, AGOS Mail (app/admin.py)
 app.include_router(accounts_api.router)  # AGOS Operations: sites, accounts, secrets lifecycle (app/accounts.py)
 app.include_router(browser_sessions_api.router)  # owner API: authorized browser sessions (app/browser_sessions.py)
@@ -506,12 +568,28 @@ async def create_run(req: RunRequest, request: Request, x_client_key: str | None
         raise HTTPException(422, {"code": "goal_has_secret", "message":
                                   "يبدو أن نص المهمة يحوي كلمة مرور أو مفتاحًا. لم تبدأ المهمة ولم يُحفظ النص. "
                                   "احفظ السر من «عمليات AGOS» ثم اكتب المهمة دونه، وسيستخدم AGOS الحساب المحفوظ."})
-    if _running() >= MAX_CONCURRENT_RUNS:
-        raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
     quota = _quota_key(request)
-    if _running(owner) >= MAX_RUNS_PER_OWNER or _running_quota(quota) >= MAX_RUNS_PER_OWNER:
+    # D-0052: the caps were checked here and the run entered RUNS/_QUOTA only after several awaits, so requests sent
+    # together all passed. A slot is reserved now, before the first await, and released once the run is registered.
+    pend = list(_PENDING.values())
+    if _running() + len(pend) >= MAX_CONCURRENT_RUNS:
+        raise HTTPException(429, "الخادم مشغول بمهام أخرى، حاول بعد قليل.")
+    if _running(owner) + sum(o == owner for o, _ in pend) >= MAX_RUNS_PER_OWNER or \
+            _running_quota(quota) + sum(q == quota for _, q in pend) >= MAX_RUNS_PER_OWNER:
         # audit 2026-12-27 M-5: one caller cannot hold every slot; report 9, L-2: nor by rotating X-Client-Key
         raise HTTPException(429, f"لديك {MAX_RUNS_PER_OWNER} مهام قيد العمل؛ انتظر حتى تنتهي إحداها.")
+    slot = object()
+    _PENDING[slot] = (owner, quota)
+    try:
+        return await _create_run(req, request, owner, quota, x_exec_token, x_admin_code)
+    finally:
+        _PENDING.pop(slot, None)
+
+
+_PENDING: dict[object, tuple[str, str]] = {}  # D-0052: admitted requests whose run is not in RUNS yet -> (owner, quota)
+
+
+async def _create_run(req: RunRequest, request: Request, owner: str, quota: str, x_exec_token, x_admin_code):
     gated = (req.provider or "").lower() in ("platform", "auto")
     ip, now = admin_api._ip(request), time.time()
     if gated:  # the access code unlocks the owner's models: a guessing loop is stopped, like the admin code

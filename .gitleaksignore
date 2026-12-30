@@ -13,6 +13,9 @@
 # each value re-inspected unredacted against main@7af4686d; only the commit ids changed
 # (old ids no longer exist, which broke the CI test job). Guarded by
 # tests/test_gitleaksignore_commits_exist.py, which needs no gitleaks binary.
+# Any future history rewrite must, in the same change, re-run scripts/rebuild_sha_map.py and re-bind
+# every entry here to the new ids (same file:rule:line, values re-inspected), or the CI test job
+# breaks again (review of #640, note 3).
 
 # ---- git history (gitleaks git) ----
 

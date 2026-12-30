@@ -1273,6 +1273,16 @@ async def _execute_other_request(r: dict, actor: str) -> dict:
         return HTTPException(code, err[:1000])
 
     def in_doubt(why: str, **kw):
+        if kind == "account.register":  # D-0060: the registration operation decides, as in recover_stale()
+            from . import accounts  # noqa: PLC0415
+            op_id = (r.get("payload") or {}).get("op_id", "")
+            outcome, ev = accounts.registration_outcome(op_id)
+            if outcome == "not_started":  # stopped before any step (e.g. a timeout in the preamble): nothing made
+                return failed(f"{why} before any registration step started", 502, executed=False, evidence=ev)
+            if outcome == "failed":  # the operation itself recorded that nothing (more) was done
+                return failed(f"{why}: registration {ev.get('op_status')}", 502, executed="failed", evidence=ev)
+            if outcome in ("in_doubt", "done"):  # done: cancelled after the hand-off opened; the owner decides
+                accounts.mark_registration_in_doubt(op_id, f"approval request in_doubt: {why}")
         approvals.finish(req_id, False, {"why": why[:300], **kw}, in_doubt=True)
         return HTTPException(409, IN_DOUBT_ACTION_AR)
 

@@ -280,6 +280,10 @@ async def state(request: Request):
             **({} if on or open_mode() else {"unconfigured": True})}
 
 
+DECOY_MAX = 2000  # D-0066: live stranger challenges kept at most; per-address quotas bound each network
+_DELIVERY_S = [0.3]  # D-0058: recent Telegram delivery time (moving average), what a decoy challenge waits
+
+
 @router.post("/api/auth/request")
 async def request_code(body: RequestIn, request: Request, background: BackgroundTasks):
     from . import telegram
@@ -308,13 +312,32 @@ async def request_code(body: RequestIn, request: Request, background: Background
     live_ip = sum(1 for v in _CODE.values() if v.get("ip") == ip)
     # report 7 re-audit, N-4: MAX_LIVE is global, so ten networks kept the owner at 429: the admin code passes it too
     if (live_ip >= IP_LIVE or len(ip_sent) >= IP_DAY) and not admin or \
-            (len(_CODE) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
+            (sum(1 for v in _CODE.values() if not v.get("decoy")) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
         raise HTTPException(429, "رموز كثيرة قيد الصلاحية أو أُرسلت اليوم. استعمل الرمز الذي وصلك، أو حاول لاحقًا.")
     if not hmac.compare_digest(tid.encode(), owner_id().encode()):
-        # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code;
-        # nothing is sent and the challenge matches no code, so verify answers «expired or not requested».
+        # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code and
+        # nothing is sent. D-0058: the challenge matched no code, so verify said «expired» (the owner's ID: «wrong
+        # code»), and only the owner's ID filled IP_LIVE / MAX_LIVE / DAY_MAX: both told which ID is the owner's. A
+        # stranger's challenge now holds a code that was never sent and can never sign in, counted like a real one in
+        # the per-address quotas. D-0066: not in the global MAX_LIVE / DAY_MAX, which only real codes fill: random IDs
+        # from ten networks would otherwise keep the owner at 429 without knowing the owner's ID. Decoys are bounded
+        # on their own (DECOY_MAX, oldest dropped first), never by refusing a request.
+        challenge = secrets.token_urlsafe(24)
+        salt = secrets.token_hex(8)
         ip_sent.append(now)
-        return {"sent": True, "expires_in": CODE_TTL, "challenge": secrets.token_urlsafe(24), "digits": CODE_DIGITS}
+        decoys = [k for k, v in _CODE.items() if v.get("decoy")]
+        for k in sorted(decoys, key=lambda k: _CODE[k]["at"])[: max(0, len(decoys) - DECOY_MAX + 1)]:
+            _CODE.pop(k, None)
+        decoy = {"sha": _sha(salt + secrets.token_hex(16)), "salt": salt, "until": now + CODE_TTL,
+                 "tries": 0, "at": now, "ip": ip, "delivered": None, "decoy": True}
+        _CODE[_sha(challenge)] = decoy
+
+        async def settle():  # verify waits for a real code's delivery: a decoy takes as long as deliveries do lately
+            import asyncio  # noqa: PLC0415
+            await asyncio.sleep(_DELIVERY_S[0])
+            decoy["delivered"] = True
+        background.add_task(settle)
+        return {"sent": True, "expires_in": CODE_TTL, "challenge": challenge, "digits": CODE_DIGITS}
     code = f"{secrets.randbelow(10**CODE_DIGITS):0{CODE_DIGITS}d}"
     salt = secrets.token_hex(8)
     challenge = secrets.token_urlsafe(24)
@@ -327,6 +350,7 @@ async def request_code(body: RequestIn, request: Request, background: Background
     _CODE[ch] = entry
 
     async def deliver():  # through the outbox like every message; a code Telegram refuses now is cancelled, never late
+        t0 = time.monotonic()
         try:
             r = await telegram.send(int(tid), f"رمز الدخول إلى AGOS: {code}\n\nصالح 5 دقائق. لا تشاركه مع أحد. "
                                               "إن لم تطلبه فتجاهل هذه الرسالة.", idem=f"otp:{salt}", retry=False)
@@ -337,6 +361,7 @@ async def request_code(body: RequestIn, request: Request, background: Background
         if not r.get("ok"):
             entry["undelivered"] = r
         entry["delivered"] = bool(r.get("ok"))
+        _DELIVERY_S[0] = min(15.0, 0.8 * _DELIVERY_S[0] + 0.2 * (time.monotonic() - t0))
     # report 7 re-audit, N-4: the owner's path awaited Telegram and a stranger's did not, so the reply time told
     # which ID is the owner's. The code is sent after the response (both paths answer at once); a failed delivery
     # is told at verify (409 «press Start», 502, 503), where only the browser holding this challenge asks.
@@ -375,11 +400,20 @@ async def verify(body: VerifyIn, request: Request, response: Response):
     if entry and entry.get("undelivered"):
         _CODE.pop(ch, None)
         raise _undelivered(entry["undelivered"])
-    if not entry or now > entry["until"]:
+    if not entry or now > entry["until"] or _CODE.get(ch) is not entry:
         _CODE.pop(ch, None)
         raise HTTPException(400, "انتهت صلاحية الرمز أو لم يُطلب من هذا المتصفح. اطلب رمزًا جديدًا.")
+    # D-0049: the checks above the delivery wait were passed by every request that arrived while the code was being
+    # sent, so each got one comparison. Both budgets are checked again here, after the last await, before comparing.
+    fails = _window(_FAILS, _net(ip), time.time())
+    if len(fails) >= 10:
+        raise HTTPException(429, "محاولات خاطئة كثيرة. حاول بعد 15 دقيقة.")
+    if entry["tries"] >= CODE_TRIES:
+        _CODE.pop(ch, None)
+        raise HTTPException(400, "الرمز غير صحيح. انتهت المحاولات؛ اطلب رمزًا جديدًا.")
     ok = hmac.compare_digest(tid.encode(), owner_id().encode()) and \
-        hmac.compare_digest(_sha(entry["salt"] + re.sub(r"\D", "", body.code)), entry["sha"])
+        hmac.compare_digest(_sha(entry["salt"] + re.sub(r"\D", "", body.code)), entry["sha"]) and \
+        not entry.get("decoy")  # D-0058: a stranger's challenge never signs in
     if not ok:
         fails.append(now)
         entry["tries"] += 1

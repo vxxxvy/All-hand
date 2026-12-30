@@ -24,6 +24,7 @@ The manifest (`manifest()`) is the complete, current list of tools with their co
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextvars
 import hashlib
 import json
@@ -608,6 +609,7 @@ _MEM: list[dict] = []
 KEEP = 2000
 ROTATE_BYTES = 5_000_000
 _CALLS: dict[tuple[str, str], int] = {}
+_RUN_KEYS: "collections.OrderedDict[str, set[tuple[str, str]]]" = collections.OrderedDict()  # run -> its keys, LRU
 # A usage line that could not be written to the durable log. Never silent: counted here (shown in /api/health),
 # kept in memory, and the next call is refused until the log can be written again (audit_ready). No data directory
 # at all is a refusal as well, except in the test suite's explicit ephemeral mode (ephemeral_log_allowed).
@@ -724,18 +726,29 @@ def stats() -> dict[str, dict]:
     return out
 
 
+CALLS_MAX = 50_000
+
+
 def count_call(run_id: str, tool: str, caller: str = "agent") -> int:
     with _LOCK:
-        k = (run_id or "adhoc", tool if caller == "agent" else f"{tool}@{caller}")
+        rid = run_id or "adhoc"
+        k = (rid, tool if caller == "agent" else f"{tool}@{caller}")
         _CALLS[k] = _CALLS.get(k, 0) + 1
-        if len(_CALLS) > 50_000:
-            _CALLS.clear()
+        _RUN_KEYS.setdefault(rid, set()).add(k)
+        _RUN_KEYS.move_to_end(rid)
+        # D-0057: the whole table was cleared here, so every run still working had its per-run limits reset (a
+        # 3-call tool could run 6 times). The runs least recently active are dropped instead, never this one.
+        while len(_CALLS) > CALLS_MAX and len(_RUN_KEYS) > 1:
+            old = next(iter(_RUN_KEYS))
+            for ok in _RUN_KEYS.pop(old):
+                _CALLS.pop(ok, None)
         return _CALLS[k]
 
 
 def reset_counts() -> None:
     with _LOCK:
         _CALLS.clear()
+        _RUN_KEYS.clear()
         _MEM.clear()
 
 
