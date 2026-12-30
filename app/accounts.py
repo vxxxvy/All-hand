@@ -36,6 +36,7 @@ KEY_INFO = b"agos-accounts-v1"
 _LOCK = threading.Lock()
 STATES = ("new", "unverified", "verified", "expired", "consumed", "revoked", "replaced", "disabled")
 LIVE = ("new", "unverified", "verified")
+PRUNABLE = ("replaced", "consumed")  # final: never usable again (a replaced one cannot be revived, an OTP is one use)
 KINDS = ("password", "api_key", "access_token", "refresh_token", "client_secret", "otp", "cookie", "other")
 SITE_RE = re.compile(r"^[a-z0-9.-]{3,80}$")
 ID_RE = re.compile(r"^ac_[A-Za-z0-9]{8,16}$")
@@ -254,8 +255,17 @@ def add_secret(aid_or_site: str, kind: str, value: str, *, identifier: str = "",
                                                                                             actor=actor)
         if not a:
             raise AccountError("not_found")
-        if len(a["secrets"]) >= MAX_SECRETS:
-            raise AccountError("too_many_secrets")
+        if len(a["secrets"]) >= MAX_SECRETS:  # D-0062: spent entries (never usable again) make room, oldest first
+            spent = [x for x in a["secrets"] if x["state"] in PRUNABLE]
+            if not spent:
+                raise AccountError("too_many_secrets")
+            gone = spent[: len(a["secrets"]) - MAX_SECRETS + 1]
+            for x in gone:
+                vault.revoke(x["vault"], actor or "accounts", "spent secret pruned")  # its value is not kept either
+            ids = {id(x) for x in gone}
+            a["secrets"] = [x for x in a["secrets"] if id(x) not in ids]
+            _act(a, "secrets_pruned", f"{len(gone)} spent: " + ", ".join(f"#{x['n']} {x['state']}" for x in gone),
+                 actor=actor)
         label = (label or "").strip()[:60]
         fp = vault.fingerprint(value)
         for old in a["secrets"]:

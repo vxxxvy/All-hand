@@ -56,6 +56,7 @@ GATEWAY_TOOLS = {"browser.session_read": "approved_session_read", "account.regis
                  "tool.promote": "approved_tool_promote", "whatsapp.send": "approved_whatsapp_send"}
 MAX_TOOL_ARGS = 20_000
 MAX_PENDING, MAX_PER_RUN, KEEP = 50, 3, 500
+_DROPPABLE = ("done", "failed", "rejected")  # closed for good: nothing executes or waits on them any more
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}$")
 _TLOCK = threading.Lock()
 
@@ -261,9 +262,10 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
              "payload": payload, "run_id": run_id[:64], "source": source[:20], "status": "pending",
              "created": int(time.time()), "decided": None, "decided_by": "", "result": None}
         d["requests"].append(r)
-        # Keep the newest KEEP entries, but never drop a pending one.
+        # Keep the newest KEEP entries, but drop only closed history (D-0061): never a request that is pending,
+        # approved or executing (its effect is under way: finish() must find it) or in_doubt (the owner decides)
         if len(d["requests"]) > KEEP:
-            done = [x for x in d["requests"] if x["status"] != "pending"]
+            done = [x for x in d["requests"] if x["status"] in _DROPPABLE]
             drop = {x["id"] for x in done[: len(d["requests"]) - KEEP]}
             d["requests"] = [x for x in d["requests"] if x["id"] not in drop]
         _save(d)
