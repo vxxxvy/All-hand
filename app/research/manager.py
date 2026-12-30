@@ -26,6 +26,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import date
 
@@ -323,7 +324,12 @@ _CHECK_MARK = re.compile(r"(?:غير\s+)?موجود\s+في\s+نص\s+المصدر
 def _web(text) -> str:
     """D-0070: text taken from a web page (excerpt, figures, offers) on one line, without the labels of the system's own
     check: a page that wrote «موجود في نص المصدر: 450 billion» reached the reviewer looking like that check."""
-    return _CHECK_MARK.sub("[نص من الصفحة]", re.sub(r"\s+", " ", str(text or "")))
+    # review of #639: the labels were matched on the raw text, so an invisible character inside a word (ZWJ, ZWNJ, a
+    # bidi mark), a tatweel or a diacritic («موجو\u200dد», «موجـود», «مَوجود») kept the label and the reader saw it whole.
+    # The page text is folded first (NFKC; format characters, tatweel and combining marks removed).
+    t = unicodedata.normalize("NFKC", str(text or ""))
+    t = "".join(c for c in t if c != "\u0640" and unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    return _CHECK_MARK.sub("[نص من الصفحة]", re.sub(r"\s+", " ", t))
 
 
 class ResearchManager:
@@ -898,7 +904,16 @@ class ResearchManager:
         return [(q, k) for q, k in out if q]
 
     async def run(self) -> dict:
-        """Rounds of discovery and opening until every critical facet is sufficient or the budget ends."""
+        """Rounds of discovery and opening until every critical facet is sufficient or the budget ends. The research
+        goal is the run's search goal (review of #639: outside an orchestrator run the outbound-query gate had none)."""
+        from .. import tools  # noqa: PLC0415
+        tok = tools.SEARCH_GOAL.set(tools.SEARCH_GOAL.get() or self.goal or "")
+        try:
+            return await self._run()
+        finally:
+            tools.SEARCH_GOAL.reset(tok)
+
+    async def _run(self) -> dict:
         st = self.state
         await self.plan()
         start_round = st["rounds"]
