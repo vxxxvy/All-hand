@@ -11,4 +11,4 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_codeowners_requires_the_owner_on_everything():
     co = next(p for p in (ROOT / ".github" / "CODEOWNERS", ROOT / "CODEOWNERS") if p.exists()).read_text()
-    assert any(line.split()[:1] == ["*"] and "@xuuux-voox" in line for line in co.splitlines()), co
+    assert any(line.split()[:1] == ["*"] and "@all-us" in line for line in co.splitlines()), co

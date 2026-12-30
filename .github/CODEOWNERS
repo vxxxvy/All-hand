@@ -1,9 +1,10 @@
 # AGOS code owners.
 #
 # Two-account review model, decided by the repository owner on 2026-12-18
-# (supersedes the 2026-12-16 single-owner entry; see docs/security/DECISIONS.md, decision G1):
+# (supersedes the 2026-12-16 single-owner entry; see docs/security/DECISIONS.md, decision G1).
+# On 2026-12-30 the owner replaced @xuuux-voox with @all-us as the approving reviewer (decision G6):
 #
-#   Every path is owned by BOTH @xuuux-voox and @reeveero-tech. ONE approving code-owner review is
+#   Every path is owned by BOTH @all-us and @reeveero-tech. ONE approving code-owner review is
 #   enough, but it must come from the account that did NOT create the work:
 #     - GitHub never lets a PR author approve their own PR, so a PR opened by one account needs
 #       the other account's approval.
@@ -18,70 +19,70 @@
 # paths are kept so coverage of critical areas stays auditable and survives a future split.
 
 # Default: everything in the repository.
-*                               @xuuux-voox @reeveero-tech
+*                               @all-us @reeveero-tech
 
 # Ownership rules themselves, CI and workflows.
-/.github/                       @xuuux-voox @reeveero-tech
-/.github/CODEOWNERS             @xuuux-voox @reeveero-tech
-/.github/workflows/             @xuuux-voox @reeveero-tech
+/.github/                       @all-us @reeveero-tech
+/.github/CODEOWNERS             @all-us @reeveero-tech
+/.github/workflows/             @all-us @reeveero-tech
 
 # Security policy, vulnerability gate, exceptions and approvers.
-/security/                      @xuuux-voox @reeveero-tech
-/docs/security/                 @xuuux-voox @reeveero-tech
-/app/vuln_gate.py               @xuuux-voox @reeveero-tech
+/security/                      @all-us @reeveero-tech
+/docs/security/                 @all-us @reeveero-tech
+/app/vuln_gate.py               @all-us @reeveero-tech
 
 # Orchestration and agents.
-/app/orchestrator.py            @xuuux-voox @reeveero-tech
-/app/agents.py                  @xuuux-voox @reeveero-tech
-/app/resumer.py                 @xuuux-voox @reeveero-tech
-/app/gates.py                   @xuuux-voox @reeveero-tech
-/app/final_review.py            @xuuux-voox @reeveero-tech
-/app/verification_chain.py      @xuuux-voox @reeveero-tech
+/app/orchestrator.py            @all-us @reeveero-tech
+/app/agents.py                  @all-us @reeveero-tech
+/app/resumer.py                 @all-us @reeveero-tech
+/app/gates.py                   @all-us @reeveero-tech
+/app/final_review.py            @all-us @reeveero-tech
+/app/verification_chain.py      @all-us @reeveero-tech
 
 # Tool registry, contracts, side-effect gateway and approvals.
-/app/tool_registry.py           @xuuux-voox @reeveero-tech
-/app/tool_contract.py           @xuuux-voox @reeveero-tech
-/app/tool_admin.py              @xuuux-voox @reeveero-tech
-/app/tools.py                   @xuuux-voox @reeveero-tech
-/app/toolsmith.py               @xuuux-voox @reeveero-tech
-/app/effects.py                 @xuuux-voox @reeveero-tech
-/app/approvals.py               @xuuux-voox @reeveero-tech
-/app/mcp_client.py              @xuuux-voox @reeveero-tech
-/app/tool_manifest.json         @xuuux-voox @reeveero-tech
-/scripts/tool_manifest.py       @xuuux-voox @reeveero-tech
+/app/tool_registry.py           @all-us @reeveero-tech
+/app/tool_contract.py           @all-us @reeveero-tech
+/app/tool_admin.py              @all-us @reeveero-tech
+/app/tools.py                   @all-us @reeveero-tech
+/app/toolsmith.py               @all-us @reeveero-tech
+/app/effects.py                 @all-us @reeveero-tech
+/app/approvals.py               @all-us @reeveero-tech
+/app/mcp_client.py              @all-us @reeveero-tech
+/app/tool_manifest.json         @all-us @reeveero-tech
+/scripts/tool_manifest.py       @all-us @reeveero-tech
 
 # Receipts, durable state and evidence.
-/app/receipts.py                @xuuux-voox @reeveero-tech
-/app/store.py                   @xuuux-voox @reeveero-tech
-/app/anchor.py                  @xuuux-voox @reeveero-tech
+/app/receipts.py                @all-us @reeveero-tech
+/app/store.py                   @all-us @reeveero-tech
+/app/anchor.py                  @all-us @reeveero-tech
 
 # Memory (hybrid graph + vector).
-/app/memory.py                  @xuuux-voox @reeveero-tech
-/app/memory_hybrid.py           @xuuux-voox @reeveero-tech
+/app/memory.py                  @all-us @reeveero-tech
+/app/memory_hybrid.py           @all-us @reeveero-tech
 
 # Secrets, keys, auth, owner channels and sandboxing.
-/app/vault.py                   @xuuux-voox @reeveero-tech
-/app/auth.py                    @xuuux-voox @reeveero-tech
-/app/key_authority.py           @xuuux-voox @reeveero-tech
-/app/key_migration.py           @xuuux-voox @reeveero-tech
-/app/sensitive.py               @xuuux-voox @reeveero-tech
-/app/exec_guard.py              @xuuux-voox @reeveero-tech
-/app/sandbox.py                 @xuuux-voox @reeveero-tech
-/app/accounts.py                @xuuux-voox @reeveero-tech
-/app/admin.py                   @xuuux-voox @reeveero-tech
-/app/browser_sessions.py        @xuuux-voox @reeveero-tech
-/app/mail_otp.py                @xuuux-voox @reeveero-tech
-/app/telegram.py                @xuuux-voox @reeveero-tech
-/app/tg_state.py                @xuuux-voox @reeveero-tech
-/app/whatsapp.py                @xuuux-voox @reeveero-tech
+/app/vault.py                   @all-us @reeveero-tech
+/app/auth.py                    @all-us @reeveero-tech
+/app/key_authority.py           @all-us @reeveero-tech
+/app/key_migration.py           @all-us @reeveero-tech
+/app/sensitive.py               @all-us @reeveero-tech
+/app/exec_guard.py              @all-us @reeveero-tech
+/app/sandbox.py                 @all-us @reeveero-tech
+/app/accounts.py                @all-us @reeveero-tech
+/app/admin.py                   @all-us @reeveero-tech
+/app/browser_sessions.py        @all-us @reeveero-tech
+/app/mail_otp.py                @all-us @reeveero-tech
+/app/telegram.py                @all-us @reeveero-tech
+/app/tg_state.py                @all-us @reeveero-tech
+/app/whatsapp.py                @all-us @reeveero-tech
 
 # Workers, images, dependencies, deployment and database migrations.
-/sandbox_worker/                @xuuux-voox @reeveero-tech
-/browser_worker/                @xuuux-voox @reeveero-tech
-/Dockerfile                     @xuuux-voox @reeveero-tech
-/requirements.txt               @xuuux-voox @reeveero-tech
-/requirements.lock              @xuuux-voox @reeveero-tech
-/requirements-dev.txt           @xuuux-voox @reeveero-tech
-/deploy/                        @xuuux-voox @reeveero-tech
-/migrations/                    @xuuux-voox @reeveero-tech
-/manifests/                     @xuuux-voox @reeveero-tech
+/sandbox_worker/                @all-us @reeveero-tech
+/browser_worker/                @all-us @reeveero-tech
+/Dockerfile                     @all-us @reeveero-tech
+/requirements.txt               @all-us @reeveero-tech
+/requirements.lock              @all-us @reeveero-tech
+/requirements-dev.txt           @all-us @reeveero-tech
+/deploy/                        @all-us @reeveero-tech
+/migrations/                    @all-us @reeveero-tech
+/manifests/                     @all-us @reeveero-tech
