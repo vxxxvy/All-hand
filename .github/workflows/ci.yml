@@ -36,39 +36,51 @@ jobs:
           echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
       # Deterministic, no LLM: the step fails on gitleaks' own exit code. Values are redacted.
       # Known non-secrets are listed one fingerprint at a time in .gitleaksignore.
+      # Every later step of this job runs with `if: ${{ !cancelled() }}`: a failed scan still fails the required job
+      # `test`, but it no longer hides whether the test suite passes (F-2, 2026-12-30: after the history rewrite the
+      # scan failed and pytest never ran in CI). Guarded by tests/test_secret_scan.py.
       - name: secret scan, full git history
         run: gitleaks git --redact --no-banner --exit-code 1 --log-opts="HEAD" .
       - name: secret scan, current files
         run: gitleaks dir --redact --no-banner --exit-code 1 .
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0 (node24)
+        if: ${{ !cancelled() }}
         with:
           python-version: "3.12"
       # git-lfs: the mirror tests fetch and verify LFS objects (tests/test_oss_mirror.py); AGOS_REQUIRE_LFS below
       # makes a missing binary a failure rather than a silent skip.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-hosny-amiri rclone age git-lfs  # rclone + age: off-server backup tests
+        if: ${{ !cancelled() }}
       - run: pip install -r requirements-dev.txt playwright==1.65.3
+        if: ${{ !cancelled() }}
       # The v4 UI (docs/UI_VERIFICATION.md): the committed bundle web/v4 (what the image serves) must be exactly what
       # ui/ builds from its lockfile, and that bundle is driven in a real Chromium by tests/browser in `pytest -q`
       # below (AGOS_REQUIRE_BROWSER=1: a missing browser fails, never skips). A green vite build alone proves nothing.
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0 (node24)
+        if: ${{ !cancelled() }}
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - name: build the UI from the lockfile (tsc + vite)
+        if: ${{ !cancelled() }}
         working-directory: ui
         run: npm ci --no-audit --no-fund && npm run build
       - name: the committed web/v4 is byte-identical to the fresh build
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           drift="$(git status --porcelain --untracked-files=all web/v4)"
           if [ -n "$drift" ]; then echo "$drift"; echo "web/v4 differs from a fresh build of ui/: rebuild and commit it"; exit 1; fi
       - run: python -m playwright install --with-deps chromium
+        if: ${{ !cancelled() }}
       # docs/ecosystem/OSS_INTEGRATION_POLICY.md §5/§6: a manifest may not declare an integration level its
       # evidence does not cover (deterministic, offline, no model).
       - name: the OSS manifests obey the policy contract
+        if: ${{ !cancelled() }}
         run: python -m app.oss_manifest check manifests/*.yaml
       - name: install PostgREST (pinned version, checksum verified)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/postgrest"
@@ -80,12 +92,14 @@ jobs:
           ./postgrest --version | grep -F "${POSTGREST_VERSION}"
           ls /usr/lib/postgresql/*/bin/initdb   # the runner's PostgreSQL server binaries
       - name: install pgvector for the runner's PostgreSQL (migration 004, tests/test_memory_hybrid_postgres.py)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           v=$(ls /usr/lib/postgresql | sort -n | tail -1)
           sudo apt-get install -y -qq "postgresql-${v}-pgvector"
           ls "/usr/share/postgresql/${v}/extension/vector.control"
       - name: cache the embedding model
+        if: ${{ !cancelled() }}
         uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1 (node24)
         with:
           path: ${{ runner.temp }}/models
@@ -96,6 +110,7 @@ jobs:
       # this is safe on pull requests from forks. It proves the Transit integration and the token policies; it is
       # NOT the production authority (docs/architecture/ADR-0001-EXTERNAL-KEY-AUTHORITY.md).
       - name: start the sandbox key authority (Vault Transit, dev mode, agos-vault-v2 built from source)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           docker build --progress=plain -t agos-vault-v2 deploy/vault > vault-v2.build.log 2>&1 \
@@ -113,10 +128,12 @@ jobs:
       # the toolsmith's real isolation container (app/toolsmith.py DEFAULT_IMAGE agos-toolsmith, run with --pull never):
       # without the image tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped (TOOL_AUDIT T-8)
       - run: docker build -q -t agos-toolsmith -f toolsmith_runtime/Dockerfile .
+        if: ${{ !cancelled() }}
       # adversarial audit 2026-12-29, M-4: the sealed crisis set nobody here has seen (tests/test_audit7.py
       # test_n1_external_holdout) ran nowhere. When the owner stores it as the secret AGOS_EXTERNAL_HOLDOUT_JSON it is
       # written to the runner's temp dir (never printed, never committed) and its recall floor is asserted.
       - name: external crisis holdout (owner secret, optional)
+        if: ${{ !cancelled() }}
         env:
           HOLDOUT: ${{ secrets.AGOS_EXTERNAL_HOLDOUT_JSON }}
         run: |
@@ -130,6 +147,7 @@ jobs:
             echo "external holdout: not provided (owner task OT-12); the test is skipped and the ledger keeps D-0021 open"
           fi
       - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
+        if: ${{ !cancelled() }}
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200
           AGOS_REQUIRE_LFS: "1"  # a mirror test that silently skipped would leave the LFS claim unproven
@@ -142,14 +160,20 @@ jobs:
           AGOS_REQUIRE_BROWSER: "1"    # tests/browser must drive the real Chromium here
           AGOS_EMBED_CACHE: ${{ runner.temp }}/models
       - run: docker build --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand .
+        if: ${{ !cancelled() }}
       - name: the image knows the commit it was built from (owner diagnostics, /api/admin/health build.commit)
+        if: ${{ !cancelled() }}
         run: docker run --rm -e EXPECT=${{ github.sha }} all-hand python -c "import os; c = os.environ['AGOS_BUILD_COMMIT']; print(c); assert c == os.environ['EXPECT']"
       - name: the image can build every report format (PDF needs its Arabic font)
+        if: ${{ !cancelled() }}
         run: docker run --rm all-hand python -c "from app import formats; a = formats.available(); print(a); assert all(a.values()); [formats.build(f, '# عنوان\n\n| أ | ب |\n|---|---|\n| 1 | 2 |', 't') for f in ('docx', 'xlsx', 'pptx', 'pdf', 'csv')]"
       - name: the image loads the baked embedding model offline (vector memory)
+        if: ${{ !cancelled() }}
         run: docker run --rm --network none all-hand python -c "from app import memory_hybrid as m; m.reset_embedder(); e = m.embedder(); print(e.name, m._EMB['reason']); assert e.name == m.FAST_MODEL; assert len(e.embed(['ميزانية التسويق'])[0]) == m.DIM"
       - run: docker build -t agos-browser browser_worker
+        if: ${{ !cancelled() }}
       - name: agos-browser ships Chromium only (no WebKit, Firefox, FFmpeg or headless shell)
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           docker run --rm --network none --user 0 --entrypoint sh agos-browser -c '
@@ -161,11 +185,13 @@ jobs:
       # The real worker container (Chromium + Playwright from the base image) must pass the authorized-session
       # end-to-end scenario: building the image alone proves nothing about the browser inside it.
       - name: browser worker container end to end (tests/integration/test_browser_sessions_docker.py)
+        if: ${{ !cancelled() }}
         run: pytest -q -rs tests/integration/test_browser_sessions_docker.py
         env:
           AGOS_DOCKER_E2E: "1"
           AGOS_BROWSER_IMAGE: agos-browser
       - run: docker build -t agos-sandbox sandbox_worker
+        if: ${{ !cancelled() }}
 
   # agos-toolsmith (toolsmith_runtime/Dockerfile, docs/security/TOOLSMITH_RUNTIME.md): app/toolsmith.py DEFAULT_IMAGE
   # since the owner decision of 2026-12-18. Built here and tested with the toolsmith's own docker flags against the
