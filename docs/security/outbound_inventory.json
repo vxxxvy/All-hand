@@ -492,6 +492,11 @@
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): git rev-parse HEAD of the checkout (local). Not imported by the server."
     },
+    "scripts/rebuild_sha_map.py::git": {
+      "class": "offline_cli",
+      "dest": "local process (no network)",
+      "reason": "F-3 (2026-12-30): local git plumbing (rev-list, cat-file, diff-tree) in an owner-run mirror to rebuild ledger/sha_map.tsv. Not imported by the server."
+    },
     "scripts/f4_staging_receipt.py::_http": {
       "class": "infra_backend",
       "dest": "Supabase PostgREST staging run store; optional staging AGOS /ready",

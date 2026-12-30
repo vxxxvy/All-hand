@@ -148,6 +148,24 @@ def test_ci_pins_one_version_and_one_checksum_and_never_swallows_failure():
     assert "gitleaks" not in others, "secret scan must not move to a non-required job"
 
 
+def test_a_failed_secret_scan_never_hides_the_test_suite():
+    """F-2 (2026-12-30): the scan precedes pytest in the same job, so a scan failure skipped every later step and
+    pytest never ran in CI after the history rewrite. Every step after the scan must run unless the run is
+    cancelled; the scan still fails the required job on its own exit code."""
+    yaml = pytest.importorskip("yaml")
+    steps = yaml.safe_load(CI.read_text())["jobs"]["test"]["steps"]
+    names = [s.get("name", "") for s in steps]
+    last_scan = names.index("secret scan, current files")
+    assert names.index("secret scan, full git history") < last_scan
+    for s in steps[: last_scan + 1]:
+        assert "if" not in s, f"the scan and its setup run unconditionally: {s}"
+    after = steps[last_scan + 1:]
+    assert any(str(s.get("run", "")).startswith("pytest -q") for s in after)
+    bad = [s.get("name") or s.get("run") or s.get("uses") for s in after
+           if str(s.get("if", "")).replace(" ", "") != "${{!cancelled()}}"]
+    assert bad == [], f"steps after the secret scan that a scan failure would skip: {bad}"
+
+
 def test_installed_gitleaks_is_the_pinned_version():
     _need_gitleaks()
     pinned = re.search(r'GITLEAKS_VERSION:\s*"([^"]+)"', CI.read_text()).group(1)
