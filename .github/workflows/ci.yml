@@ -113,6 +113,22 @@ jobs:
       # the toolsmith's real isolation container (app/toolsmith.py DEFAULT_IMAGE agos-toolsmith, run with --pull never):
       # without the image tests/test_operational_toolsmith.py::test_real_docker_isolation was skipped (TOOL_AUDIT T-8)
       - run: docker build -q -t agos-toolsmith -f toolsmith_runtime/Dockerfile .
+      # adversarial audit 2026-12-29, M-4: the sealed crisis set nobody here has seen (tests/test_audit7.py
+      # test_n1_external_holdout) ran nowhere. When the owner stores it as the secret AGOS_EXTERNAL_HOLDOUT_JSON it is
+      # written to the runner's temp dir (never printed, never committed) and its recall floor is asserted.
+      - name: external crisis holdout (owner secret, optional)
+        env:
+          HOLDOUT: ${{ secrets.AGOS_EXTERNAL_HOLDOUT_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "${HOLDOUT}" ]; then
+            umask 077
+            printf '%s' "${HOLDOUT}" > "${RUNNER_TEMP}/external_holdout.json"
+            echo "AGOS_EXTERNAL_HOLDOUT=${RUNNER_TEMP}/external_holdout.json" >> "$GITHUB_ENV"
+            echo "external holdout: provided"
+          else
+            echo "external holdout: not provided (owner task OT-12); the test is skipped and the ledger keeps D-0021 open"
+          fi
       - run: pytest -q -rs  # -rs: every skipped test and why, so CI shows which real (Docker, network) tests ran
         env:
           AGOS_TEST_VAULT_ADDR: http://127.0.0.1:8200

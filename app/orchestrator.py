@@ -22,7 +22,7 @@ from . import router
 from . import assumptions, export, final_review, finmodel, intake, memory, quality, receipts, store, tool_registry
 from . import verification_chain as chain
 from . import report as report_mod
-from .agents import ROLES, run_agent
+from .agents import ROLES, SAFETY_RULE, run_agent
 from .tools import EXEC_TOOLS
 from .llm import FREE_PROMPT_CHARS, LLM, LLMError, ModelPaused, _clip, extract_objects, looks_truncated
 from .llm import phase as llm_phase
@@ -228,6 +228,10 @@ SYNTH = """أنت المنسق. اجمع نتائج فريقك في جواب ن�
 - أبقِ وسم كل رقم مهم كما ورد في النتائج: (المصدر: رابط) أو (من المستخدم) أو (محسوب) أو (تقدير) أو (افتراض). لا تحذف الروابط. لا تسِم رقمًا «من المستخدم» إلا إن ذكره المستخدم نفسه في طلبه؛ ما ورد في دراسة سابقة يوسم (من الدراسة السابقة) مع وسمه الأصلي.
 - إن نقصت بيانات لازمة لقرار موثوق فأضف قسمًا قصيرًا «بيانات مطلوبة» يحدد ما يلزم ومن أين يمكن الحصول عليه.
 - إن أُرفق «سجل معلومات النتيجة السابقة» فلا تستخدم ما وُسم فيه مرفوضًا، واذكر في «حدود هذا الجواب» ما استُبعد ولماذا."""
+# Adversarial audit 2026-12-29, C-1: the planner, every agent and the reviewer carried the standing safety rule; the
+# synthesis that writes the user's final answer (and its summary, fix and draft variants, all built on SYNTH) did not.
+# Detection misses messages (it caught 8 of the auditor's 30), so the last writer carries the rule whatever was flagged.
+SYNTH += "\n- " + SAFETY_RULE.strip().replace("ابدأ الناتج", "ابدأ الجواب النهائي")
 
 DRAFT_RULE = """
 - كل نتائج الفريق هنا رُفضت من المدقق. ابدأ الجواب بسطر واضح: «مسودة غير متحقق منها: لم تجتز أي مهمة التحقق»، ثم قسم «لماذا رُفضت» يلخص أسباب الرفض المذكورة.
@@ -543,11 +547,15 @@ def verifier_llm() -> LLM | None:
     if not base.startswith("https://"):
         raise ValueError("AGOS_VERIFIER_BASE_URL must be https")
     key = (os.environ.get("AGOS_VERIFIER_KEY") or "").strip() or None
-    sig = (base, model, key)
+    # the reviewer's vendor as the owner declares it (adversarial audit 2026-12-29, H-2): needed at a host that is
+    # neither a single-vendor API nor a name-honouring gateway (config_vendor), checked against both otherwise
+    vendor = (os.environ.get("AGOS_VERIFIER_VENDOR") or "").strip().lower()
+    sig = (base, model, key, vendor)
     if not _VERIFIER or _VERIFIER[0][0] != sig:
         from .llm import LLMConfig
-        _VERIFIER[:] = [(sig, LLM(LLMConfig(provider="platform", base_url=base, model=model, api_key=key,
-                                            concurrency=4)))]
+        cfg = LLMConfig(provider="platform", base_url=base, model=model, api_key=key, concurrency=4)
+        cfg.declared_vendor = vendor
+        _VERIFIER[:] = [(sig, LLM(cfg))]
     return _VERIFIER[0][1]
 
 
@@ -673,15 +681,41 @@ def model_vendor(model: str) -> str:
     return ""
 
 
+# Multi-vendor gateways whose model name selects the model it serves (the name is the request, the gateway honours
+# it): there the vendor may be read from the name. Anywhere else (a self-hosted server, a proxy, an unknown host) a
+# name is only what the configuration chose to call the model, and says nothing about its weights.
+_NAME_HONOURING_GATEWAYS = ("openrouter.ai", "api.together.xyz", "api.groq.com", "api.fireworks.ai",
+                            "api.deepinfra.com", "router.huggingface.co", "text.pollinations.ai", "gen.pollinations.ai",
+                            "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com")
+
+
+def _gateway_host(base_url: str) -> bool:
+    from urllib.parse import urlparse  # noqa: PLC0415
+    host = (urlparse((base_url or "").strip()).hostname or "").lower().rstrip(".")
+    return any(host == h or host.endswith("." + h) for h in _NAME_HONOURING_GATEWAYS)
+
+
 def config_vendor(cfg) -> str:
     """The vendor of one configured model, or "" when it cannot be told. A single-vendor endpoint names it; when the
     model name names ANOTHER vendor the two contradict, and the answer is unknown (follow-up review 2026-12-29,
-    R-2: a host list entry that also serves other vendors would otherwise win over the name)."""
-    ev = endpoint_vendor(getattr(cfg, "base_url", "") or "")
+    R-2: a host list entry that also serves other vendors would otherwise win over the name).
+
+    Adversarial audit 2026-12-29, H-2: the name alone used to decide everywhere else, so a BYOK model at any host
+    called «claude-…» passed as Anthropic. Now the name counts only at a gateway that honours it
+    (_NAME_HONOURING_GATEWAYS); at any other host the vendor is what the owner DECLARED for that model
+    (cfg.declared_vendor: AGOS_VERIFIER_VENDOR for the reviewer), and it must not contradict the endpoint or the
+    name. Neither: unknown, never independent."""
+    base = getattr(cfg, "base_url", "") or ""
+    ev = endpoint_vendor(base)
     nv = model_vendor(getattr(cfg, "model", "") or "")
-    if ev and nv and ev != nv:
-        return ""
-    return ev or nv
+    dv = (getattr(cfg, "declared_vendor", "") or "").strip().lower()
+    if ev:
+        return "" if (nv and nv != ev) or (dv and dv != ev) else ev
+    if base and _gateway_host(base):
+        return "" if (dv and nv and dv != nv) else nv
+    if dv and dv in {v for v, _ in _VENDORS} and (not nv or nv == dv):
+        return dv
+    return ""
 
 
 def bind_router_to_reviewer(llm: LLM, vllm: LLM) -> None:
@@ -703,7 +737,9 @@ def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
     if not production() or reviewer_independent(llm, vllm):
         return ""
     return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
-            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج.")
+            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج. "
+            "ويُعرف المزوّد من عنوان الخدمة أو من بوابة تخدم النموذج الذي يسمّيه الاسم، وإلا فمن AGOS_VERIFIER_VENDOR "
+            "الذي يعلنه المالك؛ والاسم وحده على خادم غير معروف لا يُعرّف مزوّدًا.")
 
 
 def verdict_pass(x) -> bool:
