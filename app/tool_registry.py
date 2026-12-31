@@ -499,10 +499,10 @@ def _builtin_schema(name: str, arg: str) -> dict:
 
 
 def builtins() -> dict[str, ToolSpec]:
-    from . import tools
+    from . import ports  # noqa: PLC0415  app/tools.py installs the builtins (BuiltinTools); none installed: none
     from .agents import ROLES
     out = {}
-    for name, t in tools.TOOLS.items():
+    for name, t in ports.builtin_tools().TOOLS.items():
         side, tier = BUILTIN_POLICY.get(name, ("write_external", "approval"))  # a new builtin without policy: not auto
         roles = frozenset(r.id for r in ROLES.values() if name in r.tools)
         out[name] = ToolSpec(name, t["desc"], _builtin_schema(name, t["arg"]), "builtin", tier, side, roles,
@@ -627,9 +627,9 @@ def local_key_may_grant() -> bool:
     """A signed policy may loosen a tool only when no untrusted code runs as the app's uid. With AGOS_LOCAL_EXEC=1
     (code runs as this uid and can read any key the app holds: the local key, dev_kek, a KEK in the environment) only
     tightenings are honoured, whichever key signed (report 7, H-4 with M-1; re-audit 2, N-7)."""
-    from . import tools  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415  not installed: local code is assumed to run, so only tightenings count
     try:
-        return not tools.local_exec_enabled()
+        return not ports.builtin_tools().local_exec_enabled()
     except Exception:  # noqa: BLE001
         return False
 
@@ -1403,10 +1403,10 @@ async def execute(spec: ToolSpec, args) -> str:
             out = await src["execute"](spec, a)
         audit(_CALL_EVENT[kind], spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
         return out
-    from . import tool_contract, tools
+    from . import ports, tool_contract  # noqa: PLC0415  app/tools.py, injected (BuiltinTools)
     tok = tool_contract.GATEWAY.set(spec.name)  # admitted by the registry: the builtin may run (tools._gate)
     try:
-        return await tools.call_builtin(spec.name, args)
+        return await ports.builtin_tools().call_builtin(spec.name, args)
     finally:
         tool_contract.GATEWAY.reset(tok)
 
@@ -1504,9 +1504,9 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
     filed on the caller's behalf, and a forbidden one never runs); then tool_contract.run: input schema, per-run limit
     (counted per caller), usage-log check, timeout, retry, output verification and the usage line. The data is that of
     the attempt the contract accepted; None when nothing ran. Only builtin tools with a structured form (tools.DATA)."""
-    from . import tool_contract, tools
+    from . import ports, tool_contract  # noqa: PLC0415  app/tools.py, injected (BuiltinTools)
     spec = get(name) if isinstance(name, str) else None
-    fn = tools.DATA.get(name) if spec is not None and spec.source == "builtin" else None
+    fn = ports.builtin_tools().DATA.get(name) if spec is not None and spec.source == "builtin" else None
     if spec is None or name not in allowed or fn is None:
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
                                  "detail": "unknown" if spec is None else ("role" if name not in allowed else "no data form"),

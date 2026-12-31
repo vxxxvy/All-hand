@@ -29,7 +29,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import date
 
+from .. import ports
 from . import access as acc
+from . import extract as rx
 from . import registry, specialized
 from . import relevance as rel
 from .registry import normalize_url
@@ -316,12 +318,33 @@ def _year(s: str) -> int | None:
 NOT_RUN = frozenset({"refused", "limit", "invalid_input"})
 
 
+# ---------------------------------------------------------------- the tools as the manager sees them
+class _ToolView:
+    """The marks (ports), the extractor (research/extract.py), the registry's call, and the formatting helpers of
+    the builtin tools (injected, app/ports.py BuiltinTools; read at call time). No tool function is reachable."""
+    __slots__ = ()
+    READ_MARK = ports.READ_MARK
+    PAGE_MARK = ports.PAGE_MARK
+    rx = rx
+    excerpt = property(lambda self: ports.builtin_tools().excerpt)
+    _result_line = property(lambda self: ports.builtin_tools()._result_line)
+    _clip = property(lambda self: ports.builtin_tools()._clip)
+
+    @staticmethod
+    async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
+        from .. import tool_registry  # noqa: PLC0415
+        return await tool_registry.call(name, args, allowed)
+
+
+_TOOL_VIEW = _ToolView()
+
+
 # ---------------------------------------------------------------- the manager
 class ResearchManager:
     def __init__(self, goal: str, emit=None, llm=None, budget: Budget | None = None, state: dict | None = None,
                  reuse: dict | None = None, persist=None, clock=time.monotonic, today: date | None = None):
-        from .. import tools  # formatting helpers only (excerpt, result lines, marks); every search and read runs
-        self.tools = tools    # through the tool registry's gateway (self._tool), never a tool function directly
+        self.tools = _TOOL_VIEW  # formatting helpers only (excerpt, result lines, marks); every search and read runs
+        #                         through the tool registry's gateway (self._tool), never a tool function directly
         self.goal, self.emit_fn, self.llm, self.persist = goal, emit, llm, persist
         self.budget = budget or Budget()
         self.clock, self.today = clock, today or date.today()

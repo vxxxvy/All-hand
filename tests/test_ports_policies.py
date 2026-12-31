@@ -249,3 +249,39 @@ def test_an_unregistered_builtin_gets_the_strictest_contract():
                            source="builtin", schema=None)
     assert tool_contract.contract_of(spec).version == "missing"
     assert tool_contract.input_schema(spec)["type"] == "string"
+
+
+# ---- BuiltinTools (no module of the orchestrator set imports app/tools.py) --------------------------------------
+def test_tools_installs_itself_and_reexports_the_moved_names():
+    from app import tools
+    bt = ports.builtin_tools()
+    assert isinstance(bt, tools._BuiltinTools)
+    assert all(getattr(bt, a) is getattr(tools, a) for a in ports.BUILTIN_TOOLS_ATTRS)
+    for n in ("PAGE_MARK", "READ_MARK", "EXEC_TOOLS", "NET_TOOLS", "SEARCH_GOAL", "NotThroughGateway"):
+        assert getattr(tools, n) is getattr(ports, n), n
+    with pytest.raises(AttributeError):
+        bt.ask_owner  # only the names of ports.BUILTIN_TOOLS_ATTRS
+    with pytest.raises(TypeError):
+        ports.install_builtin_tools(object())
+
+
+def test_no_builtin_tools_installed_fails_closed(monkeypatch):
+    import asyncio
+    from app import agents, orchestrator, tool_registry as reg
+    from app.research import browser
+    monkeypatch.setattr(ports, "_BUILTIN_TOOLS", None)
+    bt = ports.builtin_tools()
+    assert reg.builtins() == {}  # no builtin exists
+    assert not agents.exec_allowed("run_python", True) and not agents.exec_allowed("web_search", True)
+    assert reg.local_key_may_grant() is False  # a loosening of the tool policy is refused
+    assert bt._resolve_public("example.com") is None  # no address is public
+    out = asyncio.run(bt.call_builtin("web_search", {"query": "x"}))
+    assert out.startswith("خطأ") and "لم يُنفَّذ" in out
+    assert orchestrator._exact("2+2") is None  # no calculator: no exact value
+    with pytest.raises(ports.BuiltinToolsUnavailable):
+        bt._clip("x", 1)
+    with pytest.raises(TypeError):
+        bt.TOOLS["x"] = {}  # the empty tables are read-only
+    monkeypatch.setenv("BROWSER_WORKER_URL", "http://w")
+    monkeypatch.setenv("BROWSER_WORKER_SECRET", "s")
+    assert browser.status()["fallback"] == {}

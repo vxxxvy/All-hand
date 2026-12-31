@@ -16,6 +16,7 @@ import hmac
 import json
 import contextvars
 import os
+from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 # ---- RuntimeMode ------------------------------------------------------------------------------------------------
@@ -317,3 +318,87 @@ def tool_source(kind: str) -> dict | None:
 # default): app/sandbox.py re-exports this very object, so setting either name sets the same variable. The registry
 # carries it into an approved call without importing the sandbox.
 WORKSPACE: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_workspace", default="adhoc")
+
+
+# ---- BuiltinTools ---------------------------------------------------------------------------------------------------
+# The builtin tools (app/tools.py: search, page reads, the calculator, the sandbox, ...) live outside the orchestrator
+# set. Their fixed vocabulary, which the orchestrator parses or sets, lives here and app/tools.py re-exports these very
+# objects: the marks of a builtin's text output, the execution and network tool names, the gateway error, and the goal
+# that searches are checked against (moved unchanged). Everything else is reached through builtin_tools(), which
+# app/tools.py installs at import (an explicit adapter: each name is read from app/tools.py at call time, so a
+# monkeypatched attribute there is what the orchestrator sees). Nothing installed: no builtin exists or runs, nothing is
+# allowed to execute, no address is public, a loosening of the tool policy is refused (local code is assumed to run),
+# and every helper raises BuiltinToolsUnavailable.
+PAGE_MARK = "[الصفحة: "
+READ_MARK = "[قُرئت: "
+EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
+NET_TOOLS = ("web_search", "fetch_url", "research_sources", "world_bank")
+SEARCH_GOAL: contextvars.ContextVar[str] = contextvars.ContextVar("agos_search_goal", default="")
+
+
+class NotThroughGateway(RuntimeError):
+    """A builtin tool was asked to run outside the tool registry's gateway (tool_registry.execute / call_data)."""
+
+
+class BuiltinToolsUnavailable(RuntimeError):
+    """app/tools.py is not installed (ports.install_builtin_tools)."""
+
+
+BUILTIN_TOOLS_ATTRS = ("TOOLS", "DATA", "BROWSER_STATS", "call_builtin", "local_exec_enabled", "exec_allowed",
+                       "fetch_meta", "search_meta", "_resolve_public", "_result_line", "_clip", "excerpt",
+                       "_calc_eval")
+
+
+class _NoBuiltinTools:
+    __slots__ = ()
+    TOOLS = MappingProxyType({})
+    DATA = MappingProxyType({})
+
+    @property
+    def BROWSER_STATS(self) -> dict:
+        return {}
+
+    async def call_builtin(self, name, args) -> str:
+        return f"خطأ: الأدوات المدمجة غير مثبّتة؛ لم يُنفَّذ '{name}'."
+
+    def local_exec_enabled(self) -> bool:
+        return True  # fail closed: assume untrusted code runs as this uid, so only tightenings are honoured
+
+    def exec_allowed(self, tool, can_exec) -> bool:
+        return False
+
+    def fetch_meta(self, result, asked="") -> dict:
+        return {}
+
+    def search_meta(self, result) -> dict:
+        return {}
+
+    def _resolve_public(self, host):
+        return None  # no address is public
+
+    def _calc_eval(self, node, env):
+        raise ValueError("builtin tools not installed")  # the caller treats it as "no exact value"
+
+    def _unavailable(self, *a, **k):
+        raise BuiltinToolsUnavailable("builtin tools not installed")
+
+    _result_line = _clip = excerpt = _unavailable
+
+
+_NO_BUILTIN_TOOLS = _NoBuiltinTools()
+_BUILTIN_TOOLS = None
+
+
+def install_builtin_tools(bt) -> None:
+    """Install the builtin tools (an object with every name of BUILTIN_TOOLS_ATTRS), or None to remove them."""
+    global _BUILTIN_TOOLS
+    if bt is not None:
+        missing = [a for a in BUILTIN_TOOLS_ATTRS if not hasattr(bt, a)]
+        if missing:
+            raise TypeError(f"builtin tools lack {missing}")
+    _BUILTIN_TOOLS = bt
+
+
+def builtin_tools():
+    """The installed builtin tools, or the fail-closed default."""
+    return _BUILTIN_TOOLS if _BUILTIN_TOOLS is not None else _NO_BUILTIN_TOOLS

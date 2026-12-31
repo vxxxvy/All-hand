@@ -33,6 +33,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from . import approvals, vault
+from . import tools  # noqa: F401  the owner's admin tools are builtins app/tools.py registers (ports.install_builtin_tools)
 
 router = APIRouter()
 GOOGLE_TRANSPORT = None  # tests: an httpx.MockTransport standing in for Google

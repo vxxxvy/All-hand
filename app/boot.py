@@ -10,3 +10,4 @@ from . import accounts, admin, browser_sessions, mcp_client, telegram  # noqa: F
 from . import toolsmith, whatsapp  # noqa: F401  approval kinds (ports.register_approval_kind)
 from . import tool_loader  # noqa: F401  tool sources: mcp_client, toolsmith, tool_loader (ports.register_tool_source)
 from . import jellykit  # noqa: F401  builtin contracts of the jellykit tools (tool_contract.register_builtin_contracts)
+from . import tools  # noqa: F401  the builtin tools (ports.install_builtin_tools)

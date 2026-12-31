@@ -24,10 +24,10 @@ from . import registry
 
 
 def _net_gate(fn: str) -> None:
-    """F3 (#579): only inside a registry-admitted read builtin (app/tools.py NET_TOOLS)."""
-    from .. import tool_contract, tools  # noqa: PLC0415
-    if tool_contract.GATEWAY.get() not in tools.NET_TOOLS:
-        raise tools.NotThroughGateway(fn)
+    """F3 (#579): only inside a registry-admitted read builtin (ports.NET_TOOLS, re-exported by app/tools.py)."""
+    from .. import ports, tool_contract  # noqa: PLC0415
+    if tool_contract.GATEWAY.get() not in ports.NET_TOOLS:
+        raise ports.NotThroughGateway(fn)
 
 UA = "Mozilla/5.0 (compatible; All-hand-agent/1.0; +https://github.com/reeveero-tech/All-hand)"
 MAILTO = os.environ.get("RESEARCH_MAILTO", "")

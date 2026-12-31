@@ -94,8 +94,9 @@ def configured() -> bool:
 def status() -> dict:
     if not configured():
         return {"enabled": False, "note": "غير مفعّل: لا يوجد عامل متصفح مستضاف (BROWSER_WORKER_URL / BROWSER_WORKER_SECRET)"}
-    from .. import tools
-    return {"enabled": True, "note": "Chromium عبر عامل مستقل على شبكة الخادم الخاصة", "fallback": dict(tools.BROWSER_STATS)}
+    from .. import ports
+    return {"enabled": True, "note": "Chromium عبر عامل مستقل على شبكة الخادم الخاصة",
+            "fallback": dict(ports.builtin_tools().BROWSER_STATS)}
 
 
 class BrowserClient:
@@ -114,10 +115,10 @@ class BrowserClient:
         bad = req.validate()
         if bad:
             return BrowserResult(False, req.url, failure=bad, needs_human="login" if bad == "needs_human_approval" else None)
-        from .. import tools  # the same public-address rule as every other request
+        from .. import ports  # the same public-address rule as every other request (app/tools.py, injected)
         from urllib.parse import urlparse
         import asyncio
-        if not await asyncio.to_thread(tools._resolve_public, urlparse(req.url).hostname):
+        if not await asyncio.to_thread(ports.builtin_tools()._resolve_public, urlparse(req.url).hostname):
             return BrowserResult(False, req.url, failure="unsafe_address")
         import httpx
         payload = asdict(req)
