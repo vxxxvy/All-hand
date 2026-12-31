@@ -558,20 +558,21 @@ def test_closure_cached_signature_still_checks_freshness(env, ext, tmp_path, mon
 
 
 def test_cli_init_and_accept_restore(env, tmp_path, monkeypatch, capsys):
+    from app import anchor_cli  # the CLI moved out of app/anchor.py (review of #647, round 2): same commands
     monkeypatch.setenv("AGOS_ANCHOR", anchor.OFF)
     vault.put("API_TOKEN", VALUE)
     monkeypatch.setenv("AGOS_ANCHOR", anchor.VAULT_KV)
-    assert anchor._cli(["--init", "vault"]) == 0
+    assert anchor_cli._cli(["--init", "vault"]) == 0
     assert anchor.current("vault")["seq"] == 1
-    assert anchor._cli(["--init", "vault"]) == 0 and anchor.current("vault")["seq"] == 1  # idempotent
+    assert anchor_cli._cli(["--init", "vault"]) == 0 and anchor.current("vault")["seq"] == 1  # idempotent
     old = _backup(tmp_path, "old.json")
     vault.put("API_TOKEN", VALUE + "2")
     _restore(old)
-    assert anchor._cli(["--accept-restore", "vault", "--actor", "owner"]) == 2  # a reason is required
-    assert anchor._cli(["--accept-restore", "vault", "--actor", "owner", "--reason", "restored"]) == 0
+    assert anchor_cli._cli(["--accept-restore", "vault", "--actor", "owner"]) == 2  # a reason is required
+    assert anchor_cli._cli(["--accept-restore", "vault", "--actor", "owner", "--reason", "restored"]) == 0
     anchor.clear_cache()
     assert vault.read("API_TOKEN", "owner", "t") == VALUE
-    assert anchor._cli(["--status"]) == 0
+    assert anchor_cli._cli(["--status"]) == 0
     out = capsys.readouterr().out
     assert VALUE not in out
     if env.kind == "vault":

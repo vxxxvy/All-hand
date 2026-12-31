@@ -20,11 +20,11 @@ from fastapi.responses import Response, FileResponse, JSONResponse, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import boot  # noqa: F401  first: installs the interfaces of app/ports.py
 from . import admin as admin_api
 from . import browser_sessions as browser_sessions_api
 from . import accounts as accounts_api
 from . import approvals
-from . import mcp_client, telegram  # noqa: F401  their contract policies register at import (ports.register_policy)
 from . import assumptions, exec_guard, export, intake, memory, router, store, tool_contract, toolbox, tools, vault
 from . import report as report_mod
 from .research import browser, documents, evidence

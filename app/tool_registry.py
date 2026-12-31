@@ -636,9 +636,9 @@ def local_key_may_grant() -> bool:
 
 
 def _policy_signer():
-    from . import key_authority
+    from . import ports  # noqa: PLC0415
     try:
-        return key_authority.integrity(POLICY_INFO)
+        return ports.key_authority().integrity(POLICY_INFO)
     except Exception:  # noqa: BLE001  (no KEK / authority)
         import hmac as _hmac
 
@@ -669,8 +669,8 @@ def _seal_put(ov: dict) -> None:
     tool_policy.json still cannot lift a tightening the owner made (the vault, unlike the policy file, is
     authenticated with the KEK)."""
     try:
-        from . import vault  # noqa: PLC0415
-        vault.put(SEAL_NAME, json.dumps(ov or {"_": "empty"}, sort_keys=True, ensure_ascii=False, default=str), "tool_policy",
+        from . import ports  # noqa: PLC0415
+        ports.vault().put(SEAL_NAME, json.dumps(ov or {"_": "empty"}, sort_keys=True, ensure_ascii=False, default=str), "tool_policy",
                   readers=["server:tool_policy"])
     except Exception as e:  # noqa: BLE001  no vault key: the file MAC alone
         # report 7 re-audit 2, N-7: this failed silently, so with no vault a restart lost the owner's tightenings
@@ -693,8 +693,8 @@ def policy_seal_ok() -> bool:
 
 def _seal_get() -> dict | None:
     try:
-        from . import vault  # noqa: PLC0415
-        raw = vault.read(SEAL_NAME, "server:tool_policy", "policy seal")
+        from . import ports  # noqa: PLC0415
+        raw = ports.vault().read(SEAL_NAME, "server:tool_policy", "policy seal")
         d = json.loads(raw) if raw else None
         if isinstance(d, dict):
             d.pop("_", None)

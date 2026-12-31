@@ -438,6 +438,7 @@ async def main(argv=None) -> int:
     state = Path(tempfile.mkdtemp(prefix="agos-eval-state-"))
     isolate(state)
     sys.path.insert(0, str(ROOT))
+    from app import boot  # noqa: F401  start-up after isolation: installs the interfaces of app/ports.py
     from app import store, tools  # noqa: F401  (imported after isolation: no database URL can be picked up)
     assert not store.URL, "isolation failed: a database URL is still configured"
     can_exec = os.environ.get("ALLOW_CODE_EXEC") == "1"

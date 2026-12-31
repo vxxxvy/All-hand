@@ -36,6 +36,7 @@ Z = {"payee": "IBAN-9", "amount": 50}    # B: a call of slot 2 of the same tool 
 
 CHILD = r"""
 import asyncio, json, os, sys
+import app.boot  # the services' start-up (app/ports.py), as in the deployed process
 from app import approvals, effects, receipts, tool_contract as tc, tool_registry as reg
 chain, task, skip, args, world = sys.argv[1], sys.argv[2], int(sys.argv[3]), json.loads(sys.argv[4]), sys.argv[5]
 spec = reg.ToolSpec("mcp:pay.transfer", "pay", {"type": "object", "properties": {

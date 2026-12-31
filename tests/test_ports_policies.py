@@ -80,3 +80,19 @@ def test_the_owner_action_caller_is_installed_once(monkeypatch):
     with pytest.raises(TypeError):
         monkeypatch.setattr(ports, "_OWNER_ACTION_GLOBALS", None)
         ports.install_owner_action_caller(object())
+
+
+def test_no_vault_installed_is_the_vault_off(monkeypatch):
+    """Nothing installed: no value is known (redact is the identity), read None, exists False, and put / subkey raise
+    VaultError, so a keyed ledger refuses rather than run unkeyed. app/vault.py installs itself and its VaultError is a
+    ports.VaultError."""
+    from app import vault
+    assert ports.vault().read is vault.read and issubclass(vault.VaultError, ports.VaultError)
+    monkeypatch.setattr(ports, "_VAULT", None)
+    v = ports.vault()
+    assert v.redact("x") == "x" and v.read("A", "server:providers", "p") is None and v.exists("A") is False
+    for call in (lambda: v.put("A", "b"), lambda: v.subkey(b"i")):
+        with pytest.raises(ports.VaultError):
+            call()
+    with pytest.raises(TypeError):
+        ports.install_vault(object())

@@ -36,7 +36,7 @@ after review: accept_restore() advances the anchor (CAS) to a NEW seq that chain
 a signed receipt. The old head stays in the anchor's KV version history.
 
 Mode (AGOS_ANCHOR): "off" (default: today's production, unchanged: the gap stays open, and
-`python -m app.anchor --status` says so) or "vault-kv". Any other value is "invalid" and fails closed (never off).
+`python -m app.anchor_cli --status` says so) or "vault-kv". Any other value is "invalid" and fails closed (never off).
 Configuration (vault-kv): AGOS_KMS_ADDR / AGOS_KMS_CACERT (the same service as the key authority, or another one),
 AGOS_ANCHOR_MOUNT (default "agos-anchor", a KV v2 mount with cas_required=true), AGOS_ANCHOR_TOKEN_FILE (the anchor
 identity's token, read on every call, never cached or logged). The MAC uses the integrity authority
@@ -58,7 +58,7 @@ import re
 import time
 from urllib.parse import quote, urlparse
 
-from . import key_authority
+from . import ports
 
 SCHEMA = "agos-anchor-v1"
 SEAL_SCHEMA = "agos-seal-v1"
@@ -124,7 +124,7 @@ class VaultKV:
         return t
 
     def _url(self, stream: str) -> str:
-        return f"{self.addr}/v1/{self.mount}/data/{quote(key_authority.env_name(), safe='')}/{stream}"
+        return f"{self.addr}/v1/{self.mount}/data/{quote(ports.env_name(), safe='')}/{stream}"
 
     def _send(self, method: str, stream: str, body: dict | None = None):
         import httpx
@@ -190,12 +190,12 @@ def store():
 def _integrity():
     """The integrity authority, without the closure gate (the anchor is part of what the gate verifies: going
     through key_authority.integrity() would recurse). External mode: Transit HMAC; legacy: the KEK-derived key."""
-    if key_authority.external():
-        return key_authority.TransitIntegrity()
-    k = key_authority.legacy_subkey(MAC_INFO)
+    if ports.key_authority().external():
+        return ports.key_authority().TransitIntegrity()
+    k = ports.key_authority().legacy_subkey(MAC_INFO)
     if k is None:
         raise AnchorError("anchor_not_configured")
-    return key_authority.LocalIntegrity(k)
+    return ports.LocalIntegrity(k)
 
 
 def current(stream: str) -> dict | None:
@@ -205,16 +205,16 @@ def current(stream: str) -> dict | None:
 
 
 def _body(kind: str, d: dict) -> bytes:
-    return f"{kind}|".encode() + key_authority.canon({k: v for k, v in d.items() if k != "mac"})
+    return f"{kind}|".encode() + ports.canon({k: v for k, v in d.items() if k != "mac"})
 
 
 def content_digest(obj) -> str:
-    return hashlib.sha256(key_authority.canon(obj)).hexdigest()
+    return hashlib.sha256(ports.canon(obj)).hexdigest()
 
 
 def head_of(stream: str, seq: int, prev: str, digest: str) -> str:
-    return hashlib.sha256(b"agos-anchor-head|" + key_authority.canon(
-        {"stream": stream, "env": key_authority.env_name(), "seq": int(seq), "prev": prev, "digest": digest}
+    return hashlib.sha256(b"agos-anchor-head|" + ports.canon(
+        {"stream": stream, "env": ports.env_name(), "seq": int(seq), "prev": prev, "digest": digest}
     )).hexdigest()
 
 
@@ -225,7 +225,7 @@ def new_seal(stream: str, digest: str, prev_seal: dict | None) -> dict:
         raise AnchorError("anchor_not_configured")
     seq = int(prev_seal["seq"]) + 1 if prev_seal else 1
     prev = prev_seal["head"] if prev_seal else ""
-    s = {"schema": SEAL_SCHEMA, "stream": stream, "env": key_authority.env_name(), "seq": seq, "prev": prev,
+    s = {"schema": SEAL_SCHEMA, "stream": stream, "env": ports.env_name(), "seq": seq, "prev": prev,
          "digest": digest, "head": head_of(stream, seq, prev, digest)}
     s["mac"] = _integrity().mac(_body("seal", s))
     return s
@@ -234,7 +234,7 @@ def new_seal(stream: str, digest: str, prev_seal: dict | None) -> dict:
 def seal_ok(stream: str, s, digest: str) -> bool:
     if not isinstance(s, dict) or s.get("schema") != SEAL_SCHEMA or s.get("stream") != stream:
         return False
-    if s.get("env") != key_authority.env_name() or s.get("digest") != digest:
+    if s.get("env") != ports.env_name() or s.get("digest") != digest:
         return False
     seq = s.get("seq")
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
@@ -247,14 +247,14 @@ def seal_ok(stream: str, s, digest: str) -> bool:
 
 
 def _record(stream: str, seal: dict, version: int, why: str = "commit") -> dict:
-    r = {"schema": SCHEMA, "env": key_authority.env_name(), "stream": stream, "seq": seal["seq"],
+    r = {"schema": SCHEMA, "env": ports.env_name(), "stream": stream, "seq": seal["seq"],
          "head": seal["head"], "prev": seal["prev"], "v": int(version) + 1, "at": int(time.time()), "why": why}
     r["mac"] = _integrity().mac(_body("anchor", r))
     return r
 
 
 def _record_ok(stream: str, version: int, r: dict) -> bool:
-    if r.get("schema") != SCHEMA or r.get("env") != key_authority.env_name() or r.get("stream") != stream:
+    if r.get("schema") != SCHEMA or r.get("env") != ports.env_name() or r.get("stream") != stream:
         return False
     if r.get("v") != version or not isinstance(r.get("seq"), int) or not _HEX64.match(str(r.get("head") or "")):
         return False
@@ -343,7 +343,7 @@ def accept_restore(stream: str, digest: str, actor: str, reason: str) -> tuple[d
     if not store().cas(stream, ver, _record(stream, s, ver, "restore_accepted")):
         _refuse(stream, "conflict")
     STATS["restores_accepted"] += 1
-    receipt = {"schema": "agos-anchor-restore-v1", "stream": stream, "env": key_authority.env_name(),
+    receipt = {"schema": "agos-anchor-restore-v1", "stream": stream, "env": ports.env_name(),
                "actor": actor, "reason": reason[:500], "at": int(time.time()), "superseded_seq": prev["seq"] if prev
                else 0, "superseded_head": prev["head"] if prev else "", "seq": s["seq"], "head": s["head"],
                "digest": digest, "anchor_version": ver + 1}
@@ -368,40 +368,3 @@ def status() -> dict:
         except AnchorError:
             out["configured"] = False
     return out
-
-
-def _cli(argv=None) -> int:
-    """python -m app.anchor --status | --init vault | --accept-restore vault --actor A --reason R
-    --init seals an existing vault now (otherwise the first change does), so that an older copy is detected from
-    this point on. A replayed closure certificate is not "accepted": run the inventory again
-    (python -m app.key_migration --close-check --attest), which issues a new one chained to the anchor."""
-    import argparse
-    import json
-    import sys
-    p = argparse.ArgumentParser(prog="python -m app.anchor")
-    g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--status", action="store_true")
-    g.add_argument("--init", choices=["vault"])
-    g.add_argument("--accept-restore", choices=["vault"])
-    p.add_argument("--actor", default="")
-    p.add_argument("--reason", default="")
-    a = p.parse_args(argv)
-    from . import vault  # noqa: PLC0415
-    try:
-        if a.status:
-            out = status()
-            if enforced():
-                out["streams"] = {s: current(s) for s in ("vault", key_authority.CLOSURE_STREAM)}
-        elif a.init:
-            out = vault.anchor_init()
-        else:
-            out = vault.accept_restore(a.actor, a.reason)
-    except (AnchorError, vault.VaultError, ValueError) as e:
-        print(json.dumps({"error": str(e)}), file=sys.stderr)
-        return 2
-    print(json.dumps(out, indent=2, sort_keys=True))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_cli())

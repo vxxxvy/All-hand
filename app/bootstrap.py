@@ -151,6 +151,7 @@ def ensure() -> dict:
     _ensure_data_dir(report)
     ensure_dev_key(report)
     ensure_tools_dir(report)
+    from . import boot  # noqa: F401,PLC0415  installs the interfaces of app/ports.py (vault, key authority, ...)
     return report
 
 

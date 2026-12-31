@@ -672,9 +672,9 @@ def ephemeral_log_allowed() -> bool:
     operating mode. All three must hold, so no production setting can turn it on: the explicit flag, the process
     is a pytest run (the app server never imports pytest), and AGOS_ENV is not a production name."""
     import sys  # noqa: PLC0415
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
     return (os.environ.get(EPHEMERAL_ENV) == "1" and "_pytest" in sys.modules
-            and key_authority.env_name().lower() not in PROD_ENVS)
+            and ports.env_name().lower() not in PROD_ENVS)
 
 
 def audit_ready() -> str:
@@ -873,8 +873,8 @@ async def run(spec, args, runner) -> str:
         return None
 
     def done(status, text, **kw):
-        from . import vault  # noqa: PLC0415  what reaches the model never carries a vault value
-        text = vault.redact(text)
+        from . import ports  # noqa: PLC0415  what reaches the model never carries a vault value
+        text = ports.vault().redact(text)
         why = receipt_end(status, text)
         if why is not None and status in ("ok", "replayed", "pending"):  # no receipt, no claim
             unknown = state["started"] and effect_possible

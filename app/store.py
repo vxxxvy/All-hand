@@ -75,9 +75,9 @@ def ephemeral_allowed() -> bool:
     """True only for the test suite: runs without a durable store, labelled "ephemeral". All three must hold, so
     no production setting can turn it on: the explicit flag, a pytest process, and a non-production AGOS_ENV."""
     import sys  # noqa: PLC0415
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
     return (os.environ.get(EPHEMERAL_ENV) == "1" and "_pytest" in sys.modules
-            and key_authority.env_name().lower() not in PROD_ENVS)
+            and ports.env_name().lower() not in PROD_ENVS)
 
 
 def mode() -> str:

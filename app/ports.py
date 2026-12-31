@@ -11,6 +11,9 @@ the runtime is production unless AGOS_ENV names a non-production environment).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 from typing import Protocol, runtime_checkable
 
@@ -48,6 +51,119 @@ def register_policy(name: str, fn) -> None:
 def policy(name: str):
     """The registered rule of ``name``, or None (nobody registered it: the caller refuses)."""
     return _POLICIES.get(name)
+
+
+# ---- KeyAuthority -------------------------------------------------------------------------------------------------
+# app/key_authority.py (All-hand-apps) installs itself here at import. The orchestrator signs and verifies receipts,
+# seals and policies only through key_authority(). Nothing installed: every call raises KeyAuthorityError, so a
+# durable receipt is never written or accepted unsigned (receipts.signer answers ReceiptUnavailable), and a keyed
+# effects ledger refuses rather than run unkeyed. The three pure pieces the orchestrator also needs on its own (the
+# canonical JSON, the environment name bound into every seal, the local HMAC signer) live here; app/key_authority.py
+# re-exports them unchanged.
+class KeyAuthorityError(Exception):
+    """The key authority cannot do it (absent, refused, unreachable). app/key_authority.py's is a subclass."""
+
+
+def canon(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
+def env_name() -> str:
+    """The environment name bound into every AAD. AGOS_KEY_AAD_ENV pins it on its own: a server that ran with AGOS_ENV
+    unset wrote AAD "dev"; when it now sets AGOS_ENV=production (review 2026-12-29: production must be explicit) it
+    keeps AGOS_KEY_AAD_ENV=dev so existing ciphertexts still open (scripts/deploy.sh says so before it changes anything)."""
+    return (os.environ.get("AGOS_KEY_AAD_ENV", "").strip() or os.environ.get("AGOS_ENV", "dev").strip() or "dev")
+
+
+class LocalIntegrity:
+    """Legacy: HMAC-SHA256 under a key derived from the KEK. Same tags as before this module (hex)."""
+    name = "legacy-kek"
+
+    def __init__(self, key: bytes):
+        self._k = key
+
+    def mac(self, msg: bytes) -> str:
+        return hmac.new(self._k, msg, hashlib.sha256).hexdigest()
+
+    def verify(self, msg: bytes, tag: str) -> bool:
+        return hmac.compare_digest(str(tag or ""), self.mac(msg))
+
+    def key_id(self) -> str:
+        return self.name
+
+
+class _NoKeyAuthority:
+    def __getattr__(self, attr):
+        raise KeyAuthorityError("kms_not_configured")
+
+
+_NO_KEY_AUTHORITY = _NoKeyAuthority()
+_KEY_AUTHORITY = None
+
+
+def install_key_authority(ka) -> None:
+    global _KEY_AUTHORITY
+    if ka is not None and not all(callable(getattr(ka, n, None)) for n in ("integrity", "external", "domain_key")):
+        raise TypeError("the key authority must implement integrity, external and domain_key")
+    _KEY_AUTHORITY = ka
+
+
+def key_authority():
+    return _KEY_AUTHORITY if _KEY_AUTHORITY is not None else _NO_KEY_AUTHORITY
+
+
+# ---- Vault --------------------------------------------------------------------------------------------------------
+# app/vault.py (All-hand-apps) installs itself here at import. The orchestrator reads secrets, redacts the values the
+# vault handled and derives subkeys only through vault(). Nothing installed: the vault is absent, which is what the
+# code already handled as "vault off" (no value is known, so nothing to redact; read None; exists False; put and
+# subkey raise VaultError, so a keyed ledger refuses rather than run unkeyed).
+class VaultError(Exception):
+    """The vault cannot do it (absent, refused, unreachable). app/vault.py's VaultError is a subclass."""
+
+
+@runtime_checkable
+class Vault(Protocol):
+    def redact(self, text): ...
+
+    def read(self, name: str, principal: str, purpose: str) -> str | None: ...
+
+    def exists(self, name: str) -> bool: ...
+
+    def put(self, name: str, value: str, actor: str = "owner", **kw): ...
+
+    def subkey(self, info: bytes) -> bytes: ...
+
+
+class _NoVault:
+    def redact(self, text):
+        return text  # no vault in this process: it handled no value
+
+    def read(self, name, principal, purpose):
+        return None
+
+    def exists(self, name):
+        return False
+
+    def put(self, name, value, actor="owner", **kw):
+        raise VaultError("no vault installed")
+
+    def subkey(self, info):
+        raise VaultError("no vault installed")
+
+
+_NO_VAULT = _NoVault()
+_VAULT = None
+
+
+def install_vault(v) -> None:
+    global _VAULT
+    if v is not None and not all(callable(getattr(v, n, None)) for n in ("redact", "read", "exists", "put", "subkey")):
+        raise TypeError("the vault must implement redact, read, exists, put and subkey")
+    _VAULT = v
+
+
+def vault():
+    return _VAULT if _VAULT is not None else _NO_VAULT
 
 
 # ---- the owner-action caller -------------------------------------------------------------------------------------
