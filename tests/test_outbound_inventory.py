@@ -162,8 +162,6 @@ PINNED = {
 VIOLATIONS = {
     # POLICIES refs are ("app.<module>", "<function>") constants (test_policy_loader_loads_only_app_constants)
     "app/tool_contract.py::policy_check": {"import:importlib", "importlib.import_module"},
-    # arithmetic check of «a op b = r» with no builtins, on an expression built from float literals only
-    "app/verification_chain.py::calculations": {"eval"},
     # prctl(PR_SET_DUMPABLE, 0): no core dumps / ptrace of the server process
     "app/main.py::<module>": {"import:ctypes"},
     # prctl and the seccomp BPF of the opt-in local run_python (no network for the job, a subreaper around it)
