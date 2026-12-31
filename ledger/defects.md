@@ -77,7 +77,7 @@
 | D-0088 | عالٍ | مفتوح | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | — |
 | D-0089 | منخفض | مفتوح | 13 المدقق واستقلاله | `market size: 1,200 × 3 = 3,600 million` | `app/verification_chain.py:290@9a7701d1` | — |
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
-| D-0093 | عالٍ | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `/tmp/gate_probe.py` | `app/tool_registry.py:805@83950c3e` | PRNUM |
+| D-0093 | عالٍ | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `/tmp/gate_probe.py` | `app/tool_registry.py:805@83950c3e` | #650 |
 
 ## العدد حسب الخطورة
 
