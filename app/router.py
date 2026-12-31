@@ -1295,9 +1295,27 @@ def _auto_decided(text: str, sig: dict) -> dict:
     return _search_gate(text, sig, auto)
 
 
+def crisis_possible(text: str) -> bool:
+    """Either path of the crisis check: the precise one (crisis()) or the fail-safe one (app/crisis_hint.py).
+    Audit report 20, C-2: CRISIS_NOTE and the agents route follow this; the search gates stay on crisis()."""
+    from . import crisis_hint  # noqa: PLC0415
+    if crisis(text):
+        return len(text or "") > 4000 or not crisis_hint.topic_only(text)
+    return crisis_hint.possible(text or "")
+
+
 def decide(text: str, mode: str | None = "auto") -> dict:
     """The route for one request. mode: auto (the rules above) | ai | tools (the user's explicit override)."""
     d = _decide(text, mode)
+    if not d.get("crisis") and crisis_possible(text):
+        # audit report 20, C-2: a possible crisis the precise path does not see (giving things away, a means and a
+        # time, a farewell) is answered by an agent with CRISIS_NOTE and reviewed, never by search results alone
+        if d["route"] != "ai":
+            d = {**_decision("ai", "رسالة قد تدل على ضيق شديد أو خطر إيذاء النفس (إشارات غير مباشرة): يجيب وكيل "
+                                   "بعناية ويراجعه المدقق، ولا تُعرض نتائج بحث وحدها.", d.get("signals") or {}, [],
+                             mode=d.get("mode", "auto"), confidence=0.95),
+                 "decided_by": "crisis_hint", "gated_from": {"route": d["route"]}}
+        d["crisis_hint"] = True
     if d.get("tool_plan") and not d.get("crisis") and obfuscated(text):
         # directive 2 §4.2, fail-closed: an obfuscation the readings may not undo is never searched or fetched word
         # for word; an agent and the reviewer read it

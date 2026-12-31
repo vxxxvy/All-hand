@@ -14,7 +14,10 @@ Design: docs/architecture/VERIFICATION_CHAIN.md.
 """
 from __future__ import annotations
 
+import ast
+import math
 import re
+import warnings
 
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 _INLINE_CODE_LINE = re.compile(r"^\s{4,}\S.*$", re.M)
@@ -283,11 +286,14 @@ def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list
 _MARKET = re.compile(r"حجم\s+(?:ال)?سوق|(?:ال)?حص(?:ة|ص|ته|تها)\s+(?:ال)?سوق(?:ية)?|حص(?:ة|ته|تها|ص|صها|صهم)\s+(?:\S+\s+){0,3}?السوقية|"
                      r"قيمة\s+(?:ال)?سوق|مبيعات\s+(?:ال)?سوق|نمو\s+(?:ال)?سوق|معدل\s+(?:ال)?نمو\s+(?:ال)?(?:سنوي\s+)?(?:ال)?مركب|"
                      r"\bCAGR\b|market\s+(?:size|share|value|growth)", re.I)
-_MARKET_FIG = re.compile(r"(\d(?:[\d,.\u066b\u066c]*\d)?)\s*(?:%|٪|مليار|مليون|ألف|الف|ريال|دولار|SAR|USD|billion|million|bn|m\b)", re.I)
+_MARKET_FIG = re.compile(r"(?<![\d,.\u066b\u066c])(\d(?:[\d,.\u066b\u066c]*\d)?)\s*(?:%|٪|مليار|مليون|ألف|الف|ريال|دولار|SAR|USD|billion|million|bn|m\b)", re.I)
 _SCALE = {"مليار": 1e9, "billion": 1e9, "مليون": 1e6, "million": 1e6, "ألف": 1e3, "الف": 1e3}
 _NUMTOK = r"\d[\d,]*(?:\.\d+)?(?:\s*(?:مليار|مليون|ألف|الف|billion|million|%|٪))?"
 _OP = r"\s*[×x*÷/+\-]\s*"
-_EXPR = re.compile(rf"((?:{_NUMTOK})(?:{_OP}(?:{_NUMTOK}))+)\s*=\s*({_NUMTOK})", re.I)
+# (?<![\d.,]) here and in _MARKET_FIG: an expression or figure starts where a number starts. Without it every position inside a long run of digits
+# was a new start and the scan was quadratic (a 6400-digit line took 3 s of the event loop; D-0086)
+_MAX_OPS = 64  # a longer chain is not a market calculation one can check by reading it (review of #641: 30 was refused at 20)
+_EXPR = re.compile(rf"(?<![\d.,])((?:{_NUMTOK})(?:{_OP}(?:{_NUMTOK})){{1,{_MAX_OPS}}})\s*=\s*({_NUMTOK})", re.I)
 _INPUT_TAG = re.compile(r"افتراض\s*[:：]|من\s+المستخدم", re.I)
 
 
@@ -310,8 +316,60 @@ def _tok_value(tok: str) -> tuple[float, str, float]:
     return v * k, digits, 0.5 * 10 ** (-dec) * k
 
 
+# audit report 20 H-1 (D-0086): market arithmetic used to go through Python's evaluator; a number of 310+ digits became inf,
+# whose repr is a NameError for eval, and failed the whole task. Now only int/float constants, + - * / and unary -
+# are evaluated, with limits; anything else, or an inf/nan on the way, is «unverifiable», never an exception.
+MAX_DIGITS = 30  # a written figure longer than this is not a market figure that can be checked
+_MAX_DEPTH = 32
+_MAX_EXPR = 4000
+_BINOPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
+           ast.Div: lambda a, b: a / b}
+
+
+def _too_long(digits: str) -> bool:
+    return len(re.sub(r"\D", "", digits)) > MAX_DIGITS
+
+
+def safe_arith(expr: str) -> float | None:
+    """Value of a plain arithmetic expression, or None when it is anything else, exceeds a limit or is not finite."""
+    if not isinstance(expr, str) or len(expr) > _MAX_EXPR:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # «1e5x» and the like: a SyntaxWarning, then refused below
+            tree = ast.parse(expr.strip(), mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+
+    def ev(n, depth):
+        if depth > _MAX_DEPTH:
+            return None
+        if isinstance(n, ast.Constant) and type(n.value) in (int, float):
+            if type(n.value) is int and len(str(abs(n.value))) > MAX_DIGITS:
+                return None
+            v = float(n.value)
+        elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            a = ev(n.operand, depth + 1)
+            v = None if a is None else -a
+        elif isinstance(n, ast.BinOp) and type(n.op) in _BINOPS:
+            a = ev(n.left, depth + 1)
+            b = None if a is None else ev(n.right, depth + 1)
+            if b is None or (isinstance(n.op, ast.Div) and b == 0):
+                return None
+            v = _BINOPS[type(n.op)](a, b)
+        else:
+            return None
+        return v if v is not None and math.isfinite(v) else None
+
+    try:
+        return ev(tree.body, 0)
+    except (ArithmeticError, RecursionError, MemoryError):  # defensive: none is expected with float operands
+        return None
+
+
 def calculations(line: str) -> list[dict]:
-    """Arithmetic expressions written as «a op b … = r» whose evaluation matches r (display rounding allowed)."""
+    """Arithmetic expressions written as «a op b … = r» whose evaluation matches r (display rounding allowed).
+    An expression that cannot be evaluated within the limits is returned with ok False and unverifiable True."""
     out = []
     for m in _EXPR.finditer(line):
         lhs, rhs = m.group(1), m.group(2)
@@ -320,14 +378,22 @@ def calculations(line: str) -> list[dict]:
         if len(ops) != len(toks) - 1:
             continue
         vals = [_tok_value(t) for t in toks]
+        res, rdig, half = _tok_value(rhs)
+        bad = {"inputs": [v[1] for v in vals], "result": rdig, "ok": False, "unverifiable": True}
+        if re.search(r"[×x*÷/+\-]\s*$", line[max(0, m.start() - 40):m.start()]):
+            out.append(bad)  # the tail of a chain longer than _MAX_OPS operators
+            continue
+        if any(_too_long(v[1]) for v in vals) or _too_long(rdig) or not math.isfinite(res):
+            out.append(bad)
+            continue
         expr = "".join(f"({v[0]!r})" + ({"×": "*", "x": "*", "÷": "/"}.get(o, o) if i < len(ops) else "")
                        for i, (v, o) in enumerate(zip(vals, ops + [""])))
-        try:
-            got = eval(expr, {"__builtins__": {}}, {})  # only float literals and + - * / built above
-        except (ZeroDivisionError, SyntaxError, ArithmeticError):
-            continue
-        res, rdig, half = _tok_value(rhs)
-        if abs(got - res) <= max(half, abs(res) * 1e-9) + 1e-12:
+        if any(o in "÷/" and vals[i + 1][0] == 0 for i, o in enumerate(ops)):
+            continue  # a division by zero is not a calculation (as before): the line is judged without it
+        got = safe_arith(expr)
+        if got is None:
+            out.append(bad)
+        elif abs(got - res) <= max(half, abs(res) * 1e-9) + 1e-12:
             out.append({"inputs": [v[1] for v in vals], "result": rdig, "ok": True})
     return out
 
@@ -362,6 +428,13 @@ def _market_claims(prose: str, read: set[str] | None = None, pages: dict[str, st
         texts = [pages[u] for u in cited if u in read and pages.get(u)]
         why = ""
         calcs = calculations(bare)
+        if any(c.get("unverifiable") for c in calcs):
+            c = _claim("market", s, False, f"رقم سوقي بحساب غير قابل للتحقق (رقم أطول من {MAX_DIGITS} خانة أو ناتج "
+                                           f"غير منتهٍ أو تعبير خارج الحساب البسيط): «{s[:120]}» — اكتب الرقم كما في "
+                                           "مصدره المقروء أو اكتب أنه غير متاح")
+            c["unverifiable"] = True
+            out.append(c)
+            continue
         if calcs:
             covered = {x for c in calcs for x in c["inputs"] + [c["result"]]}
             inputs = [x for c in calcs for x in c["inputs"]]
@@ -385,6 +458,14 @@ def _market_claims(prose: str, read: set[str] | None = None, pages: dict[str, st
         out.append(_claim("market", s, False, f"رقم سوقي (حجم سوق أو حصة سوقية أو نمو) {why}: «{s[:120]}» — "
                                              "اذكر المصدر المقروء أو اكتب أنه غير متاح"))
     return out
+
+
+def unverifiable_audit(why: str, receipts=()) -> dict:
+    """The Chief Auditor's result when the audit itself could not run: not a pass, and the claim says why."""
+    c = _claim("audit", "", False, f"تدقيق السلسلة غير قابل للتحقق لهذا الجزء ({why[:160]})")
+    c["unverifiable"] = True
+    return {"level": "chief_auditor", "pass": False, "claims": [c], "unsupported": [c], "warnings": [],
+            "receipts_seen": len(list(receipts or []))}
 
 
 def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), code: bool | None = None,
