@@ -39,7 +39,11 @@ def _setup(on, tiers: dict[str, str] | None = None, index: dict | None = None): 
             return f
         on.setattr(mod, name, wrap())
     ov = {n: {"tier": t} for n, t in (tiers or {}).items()}
-    on.setattr(tool_registry, "overrides", lambda: ov)
+    # the owner's tightenings as the registry holds what the owner API wrote (_SIGNED), read by the real overrides():
+    # rebinding overrides() itself is refused since audit report 20, H-3 (tool_contract.TIER_NAMES)
+    p = tool_registry.policy_path()
+    assert not os.path.exists(p)
+    on.setitem(tool_registry._SIGNED, p, ov)
     tool_contract._MEM.clear()
     on.setattr(tool_registry, "writable", lambda: False)
     return web, seen

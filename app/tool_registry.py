@@ -1132,6 +1132,22 @@ def _side_ok(spec: ToolSpec, side: str) -> bool:
     return not (spec.side_floor in NEVER_AUTO and side not in NEVER_AUTO)
 
 
+def _tier_guard(name: str, caller: str) -> str:
+    """Audit report 20, H-3: "" when the names the tier decision reads are the ones sealed with this module
+    (tool_contract.TIER_NAMES); otherwise the refusal. A rebound `effective` (or `overrides`, `binding`…) once let a
+    tool the owner forbade through the tier check; now the call is refused, audited and logged, and the gateway does
+    not open for it either (tool_contract._registry_gate)."""
+    from . import tool_contract
+    bad = tool_contract.registry_tampered()
+    if not bad:
+        return ""
+    audit("refused_registry_tampered", str(name)[:200], caller, ",".join(bad)[:200], None)
+    tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
+                             "detail": "registry_tampered", "caller": caller[:64], "attempts": 0})
+    return (f"خطأ: قرار مستوى الأداة '{name}' لا يُوثق به الآن (أُعيد ربط {', '.join(bad)} في سجل الأدوات بعد ختمه)؛ "
+            "لم يُنفَّذ شيء.")
+
+
 def tier_of(name: str) -> str | None:
     spec = get(name)
     return effective(spec).tier if spec else None
@@ -1315,6 +1331,9 @@ async def call(name: str, args, allowed) -> str:
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
                                  "detail": "owner_action", "attempts": 0})
         return _refused(name, allowed)
+    tampered = _tier_guard(name, "agent")
+    if tampered:
+        return tampered
     eff = effective(spec)
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, "agent", "", args if isinstance(args, (dict, str)) else None)
@@ -1447,6 +1466,9 @@ def run_owner_action(eff: ToolSpec, args):
         if name not in OWNER_ACTION_TOOLS or spec is None:
             audit("refused_owner_action", name[:200], "agent", "", None)
             return f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض. لم يُنفَّذ شيء."
+        tampered = _tier_guard(name, "owner")
+        if tampered:
+            return f"{tool_contract.ERROR_MARK}: " + tampered.removeprefix("خطأ: ")
         cur = effective(spec)
         if cur.tier == "forbidden":
             audit("refused_forbidden", cur.name, "owner", "", None)
@@ -1557,6 +1579,9 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
                                  "detail": "unknown" if spec is None else ("role" if name not in allowed else "no data form"),
                                  "caller": caller[:64], "attempts": 0})
         return _refused(name, allowed), None, "refused"
+    tampered = _tier_guard(name, caller)
+    if tampered:
+        return tampered, None, "refused"
     eff = effective(spec)
     if eff.tier != "auto":
         if eff.tier == "forbidden":
@@ -1611,6 +1636,9 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     if p.get("spec_sha") != spec_sha(spec):  # the owner approved another definition of this tool (or an unbound one)
         audit("approval_failed", name, req.get("decided_by", ""), "spec_changed", args, run_id=req.get("run_id", ""))
         return False, {"error": "تعريف الأداة تغيّر منذ الطلب (أو الطلب بلا بصمة)؛ لم يُنفَّذ شيء. أعد الطلب."}
+    tampered = _tier_guard(name, req.get("decided_by", "") or "owner")
+    if tampered:
+        return False, {"error": tampered}
     eff = effective(spec)
     if eff.tier == "forbidden":
         audit("refused_forbidden", name, req.get("decided_by", ""), "at_approval", args, run_id=req.get("run_id", ""))
