@@ -77,13 +77,15 @@
 | D-0088 | عالٍ | مفتوح | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | — |
 | D-0089 | منخفض | مفتوح | 13 المدقق واستقلاله | `market size: 1,200 × 3 = 3,600 million` | `app/verification_chain.py:290@9a7701d1` | — |
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
+| D-0091 | عالٍ | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | PRNUM |
+| D-0092 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `https://en.wikipedia.org/wiki/Python_(programming_language)` | `app/textnorm.py:358@83950c3e` | — |
 
 ## العدد حسب الخطورة
 
 | الخطورة | مفتوح | مُصلح على فرع | مغلق |
 |---|---|---|---|
 | حرج | 1 | 0 | 1 |
-| عالٍ | 1 | 2 | 20 |
+| عالٍ | 1 | 3 | 20 |
 | متوسط | 4 | 10 | 8 |
-| منخفض | 7 | 7 | 10 |
-| المجموع | 13 | 19 | 39 |
+| منخفض | 8 | 7 | 10 |
+| المجموع | 14 | 20 | 39 |

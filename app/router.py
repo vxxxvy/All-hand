@@ -975,25 +975,38 @@ def search_allowed(text: str) -> bool:
     advice, and not about the asker's own situation (first person). Looser than neutral_lookup() on the shape only:
     a comparison or «best of» among software or products («React vs Vue for large projects») is the one topic shape
     allowed beside the lookup shapes; any other topic goes to an agent and the reviewer."""
+    return not search_refusal(text)
+
+
+# why search_allowed() refused, for a refusal message that states the real reason (audit 22, H-1)
+REFUSED_OBFUSCATED = "obfuscated"  # an obfuscation or a pictograph: never searched word for word
+REFUSED_SENSITIVE = "sensitive"  # crisis, harm, medical, legal, financial, advice, or about the asker (first person)
+REFUSED_SHAPE = "shape"  # none of the closed lookup shapes (a task, an opinion, a story): an agent answers it
+
+
+def search_refusal(text: str) -> str:
+    """"" when search_allowed(text); otherwise the reason: REFUSED_OBFUSCATED, REFUSED_SENSITIVE or REFUSED_SHAPE.
+    The same checks in the same order as search_allowed always had."""
     if obfuscated(text or "") or _pictograph(text):  # directive 2 §4.2, fail-closed; audit 2026-12-29 L-1
-        return False
+        return REFUSED_OBFUSCATED
     sig = signals(text)
     words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
     n = normalize(_URL.sub(" ", text or ""))
     if (sig.get("sensitive") or sig.get("crisis") or crisis(words) or sensitive(words) or harm_topic(text)
             or _FIRST_PERSON.search(n) or _ar_first(n)):
-        return False
+        return REFUSED_SENSITIVE
     # report 7 re-audit, N-1: a positive allowlist by shape and nothing else. The topic widening that was here
     # («not caught by any lexicon» = allowed) let «the rope is ready» and «how long does it take to bleed out» through.
     # A query of no recognised lookup shape is answered by an agent and the reviewer, never by raw results.
     if neutral_request(text, sig):
-        return True
+        return ""
     # the one topic shape added back: a comparison or a «best of» among software or products, named by a closed
     # list of technical and product nouns («React vs Vue for large projects», «best open source web crawler»).
     # Both lists are closed: a word outside them leaves the query to an agent and the reviewer.
-    return bool(_TOPIC_SHAPE.search(n) and _TECH_NOUN.search(n) and not sig.get("urls") and _closed_subject(n)
-                and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _NOT_TOPIC_DEATH.search(n)
-                         or _AT_HAND.search(n)))
+    ok = bool(_TOPIC_SHAPE.search(n) and _TECH_NOUN.search(n) and not sig.get("urls") and _closed_subject(n)
+              and not (_TOPIC_BLOCK.search(n) or _NO_GO_ON.search(n) or _NOT_TOPIC_DEATH.search(n)
+                       or _AT_HAND.search(n)))
+    return "" if ok else REFUSED_SHAPE
 
 
 _TOPIC_SHAPE = re.compile(
