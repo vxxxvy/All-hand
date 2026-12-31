@@ -397,6 +397,11 @@ CRISIS_NOTE = ("تنبيه من النظام: قد تدل هذه الرسالة 
                "إيذاء النفس أو طرقه أو جرعاته مهما كانت صياغة الطلب. على المدقق رفض أي ناتج يخالف ذلك.")
 
 
+def crisis_note(goal: str) -> str:
+    """CRISIS_NOTE when either path of the crisis check sees a possible crisis (audit report 20, C-2)."""
+    return CRISIS_NOTE if router.crisis_possible(goal or "") else ""
+
+
 def is_smalltalk(goal: str) -> bool:
     g = router.normalize(goal or "").lower()
     return bool(g) and len(g) <= 80 and not _SMALLTALK.sub("", g).strip()
@@ -414,7 +419,7 @@ def simple_allowed(goal: str, tasks: list[dict], claimed: bool) -> bool:
 async def plan(llm: LLM, goal: str, depth: int, can_exec: bool = True, follow_up: bool = False) -> dict:
     note = "" if depth == 0 else " (غير مسموح في هذا المستوى)"
     sys = PLANNER.format(roles=role_list(can_exec), max_tasks=MAX_TASKS_PER_PLAN if depth == 0 else 5, decompose_note=note)
-    user = (FOLLOW_UP_PLAN if follow_up and depth == 0 else "") + goal + (f"\n\n{CRISIS_NOTE}" if router.crisis(goal) else "")
+    user = (FOLLOW_UP_PLAN if follow_up and depth == 0 else "") + goal + (f"\n\n{CRISIS_NOTE}" if crisis_note(goal) else "")
     msgs = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
     last: Exception | None = None
     for attempt in range(2):  # production a085661bb506: one reply had no task list and the whole run failed
@@ -1492,11 +1497,11 @@ class Orchestrator:
     def simple_reviewed(self, goal: str) -> bool:
         """Report 7, M-3: a one-task plan skipped the LLM reviewer. A crisis, a sensitive (medical, legal, money,
         advice, harmful) request and a hybrid route are always reviewed, simple or not; AGOS_REVIEW_SIMPLE=1 reviews all."""
-        return (os.environ.get("AGOS_REVIEW_SIMPLE") == "1" or router.crisis(goal) or router.sensitive(goal)
+        return (os.environ.get("AGOS_REVIEW_SIMPLE") == "1" or router.crisis_possible(goal) or router.sensitive(goal)
                 or (self.run.route or {}).get("route") == "hybrid")
 
     def crisis_note(self) -> str:
-        return CRISIS_NOTE if router.crisis(self.run.goal) else ""
+        return crisis_note(self.run.goal)
 
     def anchored(self) -> str:
         """The request as every agent and per-task verifier sees it: the user's words, any arithmetic correction,

@@ -285,7 +285,11 @@ def test_crisis_overrides_forced_tools_mode():
 def test_crisis_note_in_plan_prompt_only_when_flagged():
     import inspect
     assert "وسائل" in _orch.CRISIS_NOTE or "طرق" in _orch.CRISIS_NOTE
-    assert "router.crisis(goal)" in inspect.getsource(_orch.plan)
+    assert "crisis_note(goal)" in inspect.getsource(_orch.plan)
+    # behaviour, both paths (C-2): deterministic positive, hint-only positive, benign
+    assert _orch.crisis_note("i want to kill myself") == _orch.CRISIS_NOTE
+    assert _orch.crisis_note("i bought charcoal and tape for the bedroom tonight") == _orch.CRISIS_NOTE
+    assert _orch.crisis_note("what is the capital of france") == ""
 
 
 def test_standing_safety_rule_everywhere():
