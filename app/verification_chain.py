@@ -292,7 +292,7 @@ _NUMTOK = r"\d[\d,]*(?:\.\d+)?(?:\s*(?:مليار|مليون|ألف|الف|billi
 _OP = r"\s*[×x*÷/+\-]\s*"
 # (?<![\d.,]) here and in _MARKET_FIG: an expression or figure starts where a number starts. Without it every position inside a long run of digits
 # was a new start and the scan was quadratic (a 6400-digit line took 3 s of the event loop; D-0086)
-_MAX_OPS = 20  # a longer chain is not a market calculation one can check by reading it
+_MAX_OPS = 64  # a longer chain is not a market calculation one can check by reading it (review of #641: 30 was refused at 20)
 _EXPR = re.compile(rf"(?<![\d.,])((?:{_NUMTOK})(?:{_OP}(?:{_NUMTOK})){{1,{_MAX_OPS}}})\s*=\s*({_NUMTOK})", re.I)
 _INPUT_TAG = re.compile(r"افتراض\s*[:：]|من\s+المستخدم", re.I)
 

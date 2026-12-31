@@ -70,7 +70,8 @@ def test_long_lines_are_linear(line):
 
 
 def test_a_chain_longer_than_the_limit_is_unverifiable():
-    calcs = vc.calculations("1 + " * 25 + "1 = 26")
+    n = vc._MAX_OPS + 5
+    calcs = vc.calculations("1 + " * n + f"1 = {n + 1}")
     assert calcs and all(c.get("unverifiable") for c in calcs)
     assert vc.calculations("1 + 2 + 3 = 6") == [{"inputs": ["1", "2", "3"], "result": "6", "ok": True}]
 
@@ -160,3 +161,12 @@ async def test_a_run_level_error_in_a_node_still_stops_the_run(monkeypatch):
     monkeypatch.setattr(orch.Orchestrator, "run_task", run_task)
     run = await run_with(FakeLLM(plan_of(T("a"), T("b"))))
     assert run.status == "failed" and "disk full" in (run.error or "")
+
+
+def test_a_correct_chain_of_30_operations_is_still_checked():
+    # review of #641 (all-us, 2026-12-31): «1 + 1 + … = 31» (30 operations) passed on main and was unverifiable at
+    # _MAX_OPS = 20; a chain up to _MAX_OPS operators is evaluated, and a longer one stays unverifiable
+    ok = vc.calculations("market size: " + " + ".join(["1"] * 31) + " = 31")
+    assert ok and ok[0]["ok"] is True and not ok[0].get("unverifiable"), ok
+    long = vc.calculations("market size: " + " + ".join(["1"] * (vc._MAX_OPS + 2)) + f" = {vc._MAX_OPS + 2}")
+    assert long and all(not c["ok"] for c in long), long
