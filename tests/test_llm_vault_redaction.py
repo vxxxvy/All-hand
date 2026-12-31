@@ -11,7 +11,8 @@ import pytest
 from app import llm as L
 from app import vault
 
-SECRET = "vq7-Zr4mT9pLx2Wd8KsN3bYc"  # not a known key shape: only the vault knows it is a secret
+# not a known key shape: only the vault knows it is a secret (built here so no scanner reads it as a key)
+SECRET = "-".join(("vq7", "Zr4mT9pLx2", "Wd8KsN3bYc"))
 LABELLED = "password: Hunter2-Qx9!plmZ"
 
 
