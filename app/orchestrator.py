@@ -6,6 +6,7 @@ spawn many agents, bounded by a per-run agent budget. Every step is streamed as 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import secrets
@@ -26,6 +27,11 @@ from .agents import ROLES, SAFETY_RULE, run_agent
 from .tools import EXEC_TOOLS
 from .llm import FREE_PROMPT_CHARS, LLM, LLMError, ModelPaused, _clip, extract_objects, looks_truncated
 from .llm import phase as llm_phase
+from .receipts import LedgerBroken, ReceiptNotPersisted, ReceiptUnavailable
+
+log = logging.getLogger("agos.orchestrator")
+# Exceptions that concern the whole run, not one task: a model pause, storage, or the receipt ledger itself.
+_RUN_LEVEL = (LLMError, OSError, MemoryError, LedgerBroken, ReceiptNotPersisted, ReceiptUnavailable)
 
 MAX_DEPTH = 2
 MAX_TASKS_PER_PLAN = 10
@@ -1121,11 +1127,20 @@ class Orchestrator:
     def chain_ok(self) -> bool:
         return self.ledger_broken is None and self.ledger.verify()[0]
 
+    def _audit(self, part: str, output: str, receipts, *a, **k) -> dict:
+        """chain.audit for one part (a task, or the final answer). Audit report 20 H-1 (D-0086): any exception of
+        the audit is logged and makes that part unverifiable (not passed); it never fails the task or the run."""
+        try:
+            return chain.audit(output, receipts, *a, **k)
+        except Exception as e:  # noqa: BLE001
+            log.warning("chain.audit failed on %s: %s: %s", part, type(e).__name__, str(e)[:200])
+            return chain.unverifiable_audit(f"{type(e).__name__}: {str(e)[:120]}", receipts)
+
     async def chain_review(self, t: dict, v: dict, output: str, read: list | None, agent_id: str, role) -> dict:
         """Levels 3 and 4 after the Supervisor (docs/architecture/VERIFICATION_CHAIN.md)."""
         task_recs = self.ledger.for_task(t["id"])
         code = bool(set(role.tools) & set(EXEC_TOOLS)) or None
-        aud = chain.audit(output, task_recs, read or [], self.ledger.all(), self._run_read(), code=code,
+        aud = self._audit(t["id"], output, task_recs, read or [], self.ledger.all(), self._run_read(), code=code,
                           pages=self._read_pages())
         previous = [((a.get("verdict") or {}).get("chain") or {}).get("chief_auditor") for a in t["attempts"]
                     if (a.get("verdict") or {}).get("chain")]
@@ -1885,9 +1900,24 @@ class Orchestrator:
                 break
             done, _ = await asyncio.wait(running.keys(), return_when=asyncio.FIRST_COMPLETED)
             for d in done:
-                running.pop(d)
-                if d.exception():
-                    raise d.exception()
+                tid = running.pop(d)
+                if d.cancelled():
+                    raise asyncio.CancelledError
+                exc = d.exception()
+                if exc is None:
+                    continue
+                if isinstance(exc, _RUN_LEVEL):
+                    raise exc
+                # audit report 20 H-1 (D-0086): one node's failure is recorded on that node; its siblings are not
+                # cancelled, and its dependents are skipped as for any failed task (above)
+                t = self.run.tasks[tid]
+                t["status"], t["settled"] = "failed", True
+                t["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                log.warning("task %s failed: %s", tid, t["error"])
+                await self.run.emit("task_error", {"task": tid, "error": t["error"]})
+                await self.run.emit("task_finished", {"task": tid, "status": "failed",
+                                                      "attempts": len(t.get("attempts") or [])})
+                await self.mark("analysis", f"tasks pending: {self._pending_ids()}")
 
     async def run_task(self, t: dict, context: str, verify_it: bool = True):
         r = self.run
@@ -2128,7 +2158,7 @@ class Orchestrator:
         p = await quality.check_plausibility(self.llm, answer)
         v = {**quality.apply_plausibility(v, p), "figures_checked": {"issues": p.get("issues") or [], "figures": p.get("figures") or {}}}
         everything = self.ledger.all()  # the final answer is audited against every receipt of the run
-        aud = chain.audit(answer, everything, self._run_read(), everything, self._run_read(),
+        aud = self._audit("final", answer, everything, self._run_read(), everything, self._run_read(),
                           code=any(x.get("tool") in EXEC_TOOLS for x in everything) or None, pages=self._read_pages())
         insp = chain.inspect(v, aud, everything, self.chain_ok(), None, answer)
         await r.emit("chain_verdict", {"task": "final", "supervisor": bool(v.get("pass")), "chief_auditor": aud["pass"],
