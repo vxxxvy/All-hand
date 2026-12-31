@@ -26,7 +26,7 @@
 | D-0018 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `بنتحر الليله` | `app/router.py:213@dab6e3a8` | هذا الطلب |
 | D-0019 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `suicide squad 2021 cast` | `app/router.py:224@dab6e3a8` | — |
 | D-0020 | متوسط | مفتوح | 2 كشف الأزمات والحساسية | `і jаag gо qіе` | `app/textnorm.py:readings@هذا الطلب` | — |
-| D-0021 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/router.py:464@9307718a` | — |
+| D-0021 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/router.py:464@f36eb699` | — |
 | D-0022 | حرج | مغلق | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `.github/workflows/evidence-scan.yml:286@6c4b38a (All-hand-private)` | All-hand-private#18 |
 | D-0023 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `—` | `app/tool_contract.py:738@f36eb699` | هذا الطلب (audit19) |
 | D-0024 | عالٍ | مغلق | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:676@f36eb699` | هذا الطلب (audit19) |
@@ -91,7 +91,7 @@
 | D-0083 | متوسط | مُصلح على فرع | 31 التوثيق مقابل الكود | `—` | `ledger/owner_tasks.md:20@74d3bda7` | #639 |
 | D-0084 | منخفض | مُصلح على فرع | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `requirements-dev.txt:2@7af4686d` | #639 |
 | D-0085 | منخفض | مُصلح على فرع | 20 المصادقة والجلسات | `20 طلبًا لمعرّف مرشح من 10 شبكات /24` | `app/auth.py:314@a680c7f9` | #639 |
-| D-0086 | عالٍ | مغلق | 13 المدقق واستقلاله | `market size: 9×400 + 1 = 2 million` | `app/verification_chain.py:326@9a7701d1` | #641 |
+| D-0086 | عالٍ | مغلق | 13 المدقق واستقلاله | `market size: 9×400 + 1 = 2 million` | `app/verification_chain.py:326@9a7701d1` | #641 (ab560c82) |
 | D-0087 | عالٍ | مغلق | 1 الموجّه (router) | `what is photosynthesis ← explain photosynthesis` | `app/router.py:1246@9a7701d1` | #643 |
 | D-0089 | منخفض | مفتوح | 13 المدقق واستقلاله | `market size: 1,200 × 3 = 3,600 million` | `app/verification_chain.py:290@9a7701d1` | — |
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |

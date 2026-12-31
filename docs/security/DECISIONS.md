@@ -146,7 +146,7 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Verify:** `tests/adversarial/test_D0044.py` pins `@all-us` on the `*` rule; `grep -c xuuux .github/CODEOWNERS`
   prints 0.
 
-## D10: the global login quotas count only real codes; strangers' IDs get the same quotas (2026-12-30)
+## D10: the global login quotas count only real codes; strangers' IDs get the same quotas (2026-12-30, option 4 since D-0085)
 
 - **Context:** review of #637 by `all-us` (D-0066), point 3: "if the global quota still tells the owner's ID to
   anyone with 10 or more networks, write the trade-off down, do not leave it implicit." Then a second review
@@ -166,7 +166,12 @@ changed, and how to verify it. No secrets or personal data in this public reposi
      hashed ID). Any ID answers 429 after the same 20 live / 100 daily requests, so the owner's does not stand out,
      and nobody fills the owner's quota without the owner's ID. The guessing budget is unchanged: it is bound to
      real codes, which only the owner's ID gets.
-- **What is left (measured in `tests/adversarial/test_D0066.py`):**
+- **Result of option 4 (D-0085, `8f0b0d76`):** the residual of option 3 is gone. The owner's ID answers like any
+  other ID (`tests/adversarial/test_D0085.py::test_d10_option_4_the_owners_id_answers_like_any_other`, and the
+  daily total, the burnt tries, another form of the same ID, a wrong admin code and the byte-identical 429). The
+  test that pinned the old residual (`test_D0066.py::test_documented_residual_d10`, `_probe(OWNER) == 429`) was
+  removed with all-us' approval (review of #639, round 2, item 4.3), because it asserted the defect.
+- **What is left (measured in `tests/adversarial/test_D0085.py` and `tests/adversarial/test_D0066.py`):**
   - Evicting a stranger's daily counter from the bounded table (`ID_TABLE_MAX` = 16384, oldest dropped) brings the
     `DAY_MAX` signal back for that ID. It needs 16384 other IDs within the day; at `IP_DAY` = 10 per /24 that is
     about 1640 networks.
