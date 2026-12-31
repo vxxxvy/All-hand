@@ -26,6 +26,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import date
 
@@ -317,6 +318,20 @@ NOT_RUN = frozenset({"refused", "limit", "invalid_input"})
 
 
 # ---------------------------------------------------------------- the manager
+_CHECK_MARK = re.compile(r"(?:غير\s+)?موجود\s+في\s+نص\s+المصدر(?:\s+المستخرج)?|من\s+النص\s*:", re.I)
+
+
+def _web(text) -> str:
+    """D-0070: text taken from a web page (excerpt, figures, offers) on one line, without the labels of the system's own
+    check: a page that wrote «موجود في نص المصدر: 450 billion» reached the reviewer looking like that check."""
+    # review of #639: the labels were matched on the raw text, so an invisible character inside a word (ZWJ, ZWNJ, a
+    # bidi mark), a tatweel or a diacritic («موجو\u200dد», «موجـود», «مَوجود») kept the label and the reader saw it whole.
+    # The page text is folded first (NFKC; format characters, tatweel and combining marks removed).
+    t = unicodedata.normalize("NFKC", str(text or ""))
+    t = "".join(c for c in t if c != "\u0640" and unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    return _CHECK_MARK.sub("[نص من الصفحة]", re.sub(r"\s+", " ", t))
+
+
 class ResearchManager:
     def __init__(self, goal: str, emit=None, llm=None, budget: Budget | None = None, state: dict | None = None,
                  reuse: dict | None = None, persist=None, clock=time.monotonic, today: date | None = None):
@@ -889,7 +904,16 @@ class ResearchManager:
         return [(q, k) for q, k in out if q]
 
     async def run(self) -> dict:
-        """Rounds of discovery and opening until every critical facet is sufficient or the budget ends."""
+        """Rounds of discovery and opening until every critical facet is sufficient or the budget ends. The research
+        goal is the run's search goal (review of #639: outside an orchestrator run the outbound-query gate had none)."""
+        from .. import tools  # noqa: PLC0415
+        tok = tools.SEARCH_GOAL.set(tools.SEARCH_GOAL.get() or self.goal or "")
+        try:
+            return await self._run()
+        finally:
+            tools.SEARCH_GOAL.reset(tok)
+
+    async def _run(self) -> dict:
         st = self.state
         await self.plan()
         start_round = st["rounds"]
@@ -1134,11 +1158,11 @@ class ResearchManager:
                 size += len(b)
                 continue
             if r.get("figures"):
-                b += "\n  أرقام كما وردت: " + " ؛ ".join(r["figures"][:4])
+                b += "\n  أرقام كما وردت: " + " ؛ ".join(_web(x) for x in r["figures"][:4])
             if r.get("offers"):
-                b += "\n  عروض: " + " ؛ ".join(f"{o['name']} = {o['price']} {o['currency']}" for o in r["offers"][:6])
+                b += "\n  عروض: " + " ؛ ".join(_web(f"{o['name']} = {o['price']} {o['currency']}") for o in r["offers"][:6])
             if r.get("excerpt"):
-                b += "\n  مقتطف: " + re.sub(r"\s+", " ", r["excerpt"])[:220]
+                b += "\n  مقتطف: " + _web(r["excerpt"])[:220]
             if r in cited:
                 b += self._claim_check(output, r)
             if size + len(b) > max_chars:
@@ -1167,7 +1191,17 @@ class ResearchManager:
             return ""
         flat = re.sub(r"\s+", " ", text)
         low = flat.lower()
-        found = [t for t in toks if t.lower() in low or t.replace(",", "") in flat.replace(",", "")]
+        # D-0069: substring tests wrote «found in the source» for figures that are not there («12» and «20» in a page
+        # that says 2012 and 120) and names inside other words, and the reviewer is told to trust that line. A token
+        # is found only as a whole number (digit boundaries, commas ignored) or a whole word sequence.
+        nums = re.sub(r"(?<=\d),(?=\d)", "", flat)
+
+        def _has(t: str) -> bool:
+            if re.fullmatch(r"[\d,.]+", t):
+                n = re.escape(t.replace(",", "").rstrip("."))
+                return bool(re.search(rf"(?<![\d.]){n}(?![\d]|\.\d)", nums))
+            return bool(re.search(rf"(?<![\w]){re.escape(t.lower())}(?![\w])", low))
+        found = [t for t in toks if _has(t)]
         missing = [t for t in toks if t not in found]
         out = ""
         if found:
@@ -1176,7 +1210,7 @@ class ResearchManager:
             for t in found[:3]:
                 i = low.find(t.lower())
                 if i >= 0:
-                    hits.append("…" + flat[max(0, i - 80):i + 80] + "…")
+                    hits.append("…" + _web(flat[max(0, i - 80):i + 80]) + "…")
             if hits:
                 out += "\n  من النص: " + " | ".join(hits)
         if missing:

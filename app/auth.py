@@ -67,6 +67,8 @@ TABLE_MAX = 4096  # addresses kept in _REQS / _FAILS; the oldest are dropped bey
 _CODE: dict = {}  # challenge sha -> {"sha", "salt", "until", "tries", "at"}
 _SENT: list[float] = []  # send times, last 24 h (DAY_MAX)
 _IP_SENT: dict[str, list[float]] = {}  # per address: send times, last 24 h (IP_DAY)
+_ID_SENT: dict[str, list[float]] = {}  # D-0085: per stranger ID (hashed): decoy times, last 24 h (DAY_MAX)
+ID_TABLE_MAX = 16384  # D-0085: stranger IDs kept in _ID_SENT; evicting one needs about ID_TABLE_MAX / IP_DAY networks
 _LAST: dict[str, float] = {}  # (address, id) -> last request (RESEND_GAP)
 _REQS: dict[str, list[float]] = {}
 _FAILS: dict[str, list[float]] = {}
@@ -114,13 +116,14 @@ def open_mode() -> bool:
     return os.environ.get("AGOS_OPEN_MODE") == "1" and not production()
 
 
-def _window(table: dict, key: str, now: float, span: float | None = None) -> list[float]:
-    """The times in the last IP_WINDOW (or span) for key; the table never holds more than TABLE_MAX addresses."""
+def _window(table: dict, key: str, now: float, span: float | None = None, cap: int | None = None) -> list[float]:
+    """The times in the last IP_WINDOW (or span) for key; the table never holds more than TABLE_MAX (or cap) keys."""
     span = IP_WINDOW if span is None else span
-    if len(table) >= TABLE_MAX and key not in table:
+    cap = TABLE_MAX if cap is None else cap
+    if len(table) >= cap and key not in table:
         for k in [k for k, v in table.items() if not v or now - v[-1] >= span]:
             table.pop(k, None)
-        while len(table) >= TABLE_MAX:
+        while len(table) >= cap:
             table.pop(min(table, key=lambda k: table[k][-1] if table[k] else 0.0))
     v = [t for t in table.get(key, []) if now - t < span]
     table[key] = v
@@ -310,26 +313,41 @@ async def request_code(body: RequestIn, request: Request, background: Background
             del _LAST[k]
     _LAST[gk] = now
     live_ip = sum(1 for v in _CODE.values() if v.get("ip") == ip)
-    # report 7 re-audit, N-4: MAX_LIVE is global, so ten networks kept the owner at 429: the admin code passes it too
+    is_owner = hmac.compare_digest(tid.encode(), owner_id().encode())
+    # report 7 re-audit, N-4: MAX_LIVE is global, so ten networks kept the owner at 429: the admin code passes it too.
+    # D-0085 (review of #637, D10 option 4): the global MAX_LIVE / DAY_MAX applied before the branch on the ID, so a
+    # stranger saw 429 once real codes filled them: 20 requests for a candidate from ten networks told whether it is
+    # the owner's ID. They now apply to the owner's ID only (they hold real codes only), and every other ID has its
+    # own decoy counters with the same numbers, so any ID answers 429 after the same requests, and nobody fills the
+    # owner's quota without the owner's ID.
+    if is_owner:
+        live_id = sum(1 for v in _CODE.values() if not v.get("decoy"))
+        sent_id = _SENT
+    else:
+        hid = _sha("id|" + tid)
+        live_id = sum(1 for v in _CODE.values() if v.get("decoy") and v.get("tid") == hid)
+        sent_id = _window(_ID_SENT, hid, now, 86400, ID_TABLE_MAX)
     if (live_ip >= IP_LIVE or len(ip_sent) >= IP_DAY) and not admin or \
-            (sum(1 for v in _CODE.values() if not v.get("decoy")) >= MAX_LIVE or len(_SENT) >= DAY_MAX) and not admin:
+            (live_id >= MAX_LIVE or len(sent_id) >= DAY_MAX) and not admin:
         raise HTTPException(429, "رموز كثيرة قيد الصلاحية أو أُرسلت اليوم. استعمل الرمز الذي وصلك، أو حاول لاحقًا.")
-    if not hmac.compare_digest(tid.encode(), owner_id().encode()):
+    if not is_owner:
         # report 7, M-10: a 403 here told a stranger which ID is the owner's. The answer is the same as a sent code and
         # nothing is sent. D-0058: the challenge matched no code, so verify said «expired» (the owner's ID: «wrong
         # code»), and only the owner's ID filled IP_LIVE / MAX_LIVE / DAY_MAX: both told which ID is the owner's. A
         # stranger's challenge now holds a code that was never sent and can never sign in, counted like a real one in
-        # the per-address quotas. D-0066: not in the global MAX_LIVE / DAY_MAX, which only real codes fill: random IDs
-        # from ten networks would otherwise keep the owner at 429 without knowing the owner's ID. Decoys are bounded
-        # on their own (DECOY_MAX, oldest dropped first), never by refusing a request.
+        # the per-address quotas. D-0066: not in the owner's MAX_LIVE / DAY_MAX, which only real codes fill: random IDs
+        # from ten networks would otherwise keep the owner at 429 without knowing the owner's ID. D-0085: each ID has
+        # its own (above). Decoys are bounded on their own (DECOY_MAX, oldest dropped first), never by refusing a
+        # request. docs/security/DECISIONS.md D10.
         challenge = secrets.token_urlsafe(24)
         salt = secrets.token_hex(8)
         ip_sent.append(now)
+        sent_id.append(now)
         decoys = [k for k, v in _CODE.items() if v.get("decoy")]
         for k in sorted(decoys, key=lambda k: _CODE[k]["at"])[: max(0, len(decoys) - DECOY_MAX + 1)]:
             _CODE.pop(k, None)
         decoy = {"sha": _sha(salt + secrets.token_hex(16)), "salt": salt, "until": now + CODE_TTL,
-                 "tries": 0, "at": now, "ip": ip, "delivered": None, "decoy": True}
+                 "tries": 0, "at": now, "ip": ip, "delivered": None, "decoy": True, "tid": hid}
         _CODE[_sha(challenge)] = decoy
 
         async def settle():  # verify waits for a real code's delivery: a decoy takes as long as deliveries do lately

@@ -988,6 +988,15 @@ async def run(spec, args, runner) -> str:
                         "(لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipt start: {e}"[:240])
         state["started"] = True
     else:
+        # D-0074 (audit report 3, M-4): a read tool has no start receipt, so a missing receipt key («kms_not_configured»)
+        # was found only at its end receipt, after the request had left. The signer is checked before it runs.
+        try:
+            sg = receipts.signer()
+            if hasattr(sg, "check"):
+                sg.check()
+        except Exception as e:  # noqa: BLE001  ReceiptUnavailable, KeyAuthorityError: no receipt can be kept
+            return done("refused", f"{ERROR_MARK}: لا يمكن توقيع إيصال الأداة {spec.name} الآن ({str(e)[:120]})، فلم "
+                        "تُنفَّذ (لا تنفيذ دون إيصال). أكمل دونها واذكر ذلك.", error=f"receipt signer: {e}"[:240])
         state["started"] = True  # idempotent: re-running it is harmless, its end receipt is its record
     active = effects.ACTIVE.set((led["key"], spec.name) if led else None)  # the recorded slot, for this call only
     try:
