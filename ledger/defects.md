@@ -72,7 +72,7 @@
 | D-0064 | متوسط | مُصلح على فرع | 32 طبقة النطاق الجديدة | `نص رسالة تحقق فيه shipping/barcode/shopping قبل رقم آخر` | `app/mail_otp.py:56@19c6dc65` | #637 |
 | D-0065 | منخفض | مُصلح على فرع | 30 CI وسلسلة التوريد | `مفتاح AWS مزيف عشوائي منخفض الإنتروبيا` | `tests/test_secret_scan.py:56@19c6dc65` | #637 |
 | D-0066 | متوسط | مُصلح على فرع | 20 المصادقة والجلسات | `20 طلبًا بمعرّفات عشوائية من 10 شبكات /24 ثم طلب المالك` | `app/auth.py:323@828554fa` | #637 |
-| D-0087 | عالٍ | مُصلح على فرع | 1 الموجّه (router) | `what is photosynthesis ← explain photosynthesis` | `app/router.py:1246@9a7701d1` | #643 |
+| D-0087 | عالٍ | مفتوح | 1 الموجّه (router) | `what is photosynthesis ← explain photosynthesis` | `app/router.py:1246@9a7701d1` | — |
 
 ## العدد حسب الخطورة
 

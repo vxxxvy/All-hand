@@ -1262,7 +1262,9 @@ def goal_risk(goal: str) -> str:
 
 @functools.lru_cache(maxsize=256)
 def _goal_risk_cached(g: str) -> str:
-    if obfuscated(g) or crisis(g) or harm_topic(g):
+    # review of #643 (all-us, 2026-12-31): both crisis paths. crisis() alone let 78 of 232 holdout crisis texts out as
+    # their own query; crisis_possible() adds the fail-safe path (app/crisis_hint.py)
+    if obfuscated(g) or crisis_possible(g) or harm_topic(g):
         return "strong"
     weak = False
     for t in [_decompound(g)] + _tn.readings(g):
@@ -1292,6 +1294,21 @@ def _weak_sign(q: str) -> bool:
     return bool(_FIRST_PERSON.search(n) or _EFFECT.search(n))
 
 
+GOAL_COPY_SHARE = 0.6
+
+
+def goal_copy(query: str, goal: str) -> bool:
+    """Is this query the goal itself: equal after normalize(), or sharing 60% or more of the goal's content words
+    (review of #643, all-us 2026-12-31)?"""
+    nq, ng = normalize(query or "").casefold().split(), normalize(goal or "").casefold().split()
+    if not ng:
+        return False
+    if nq == ng:
+        return True
+    gc = _content_words(" ".join(ng))
+    return bool(gc) and len(_content_words(" ".join(nq)) & gc) >= GOAL_COPY_SHARE * len(gc)
+
+
 def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     """May this text leave the server as a search query (report 7 re-audit 2, N-1b; re-audit 3, N-8)? A message the allowlist does not
     accept was searched word for word in the hybrid path («حطيت الحبل بالغرفة», «antifreeze taste»), handing crisis
@@ -1310,6 +1327,14 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
         return False
     n = normalize(q)
     if _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n):
+        return False
+    # review of #643 (all-us, 2026-12-31): the goal's own text never leaves unless search_allowed() accepts the goal.
+    # A query equal to the goal (normalize()d) or sharing 60% or more of its content words is the goal; a neutral
+    # rephrasing (other words) is judged below.
+    # verbatim_search_ok() is search_allowed() plus the closed work frames and research topics that main searched in
+    # their own words («write a business plan for a coffee shop», tests/test_audit7.py N-1b/N-8); on main that gate let
+    # 0 of the 232 holdout crisis texts out as their own query (review of #643)
+    if goal and goal_copy(q, goal) and not verbatim_search_ok(goal):
         return False
     tier = goal_risk(goal) if goal and not verbatim_search_ok(goal) else ""
     if tier == "weak":
