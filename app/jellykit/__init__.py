@@ -18,6 +18,7 @@ from . import devdata as _devdata
 from . import finstats as _finstats
 from .schemata import S as _S_calc
 from .textutils_schemata import S as _S_text
+from . import contracts as _contracts  # noqa: F401  registers the contracts in app/tool_contract.py
 
 # Every registered jellykit builtin name. Kept here so app/tools.py,
 # app/tool_registry.py and app/tool_contract.py stay in step (a test checks it).

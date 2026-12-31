@@ -226,3 +226,26 @@ def test_a_source_must_name_known_hooks(monkeypatch):
     with pytest.raises(TypeError):
         ports.register_tool_source("mcp", registered_tools=list)
     assert ports._TOOL_SOURCES == {}
+
+
+# ---- builtin contracts of jellykit (tool_contract never imports app/jellykit) ------------------------------------
+def test_jellykit_registers_its_contracts_and_cannot_replace_one():
+    from app import jellykit, tool_contract
+    assert all(n in tool_contract.BUILTIN for n in jellykit.JK_TOOLS)
+    name = sorted(jellykit.JK_TOOLS)[0]
+    schema, c = tool_contract.BUILTIN[name]
+    tool_contract.register_builtin_contracts({name: (schema, c)})  # the same entry again: no change
+    looser = tool_contract.Contract("1", timeout_s=999, idempotent=True, limits=tool_contract.Limits(10**9, 10**9, 10**6))
+    with pytest.raises(ValueError):
+        tool_contract.register_builtin_contracts({name: (schema, looser)})
+    assert tool_contract.BUILTIN[name] == (schema, c)
+    with pytest.raises(ValueError):  # nor a contract of the orchestrator's own builtins
+        tool_contract.register_builtin_contracts({"web_search": ({"type": "object"}, looser)})
+
+
+def test_an_unregistered_builtin_gets_the_strictest_contract():
+    from app import tool_contract
+    spec = SimpleNamespace(name="not_registered_anywhere", is_mcp=False, is_discovered=False, is_generated=False,
+                           source="builtin", schema=None)
+    assert tool_contract.contract_of(spec).version == "missing"
+    assert tool_contract.input_schema(spec)["type"] == "string"

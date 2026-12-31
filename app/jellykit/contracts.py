@@ -31,3 +31,12 @@ def contract(name: str):
     )
 
 BUILTIN: dict[str, tuple[dict, "object"]] = {n: (S[n], contract(n)) for n in S}
+
+
+def _register() -> None:
+    """Install these contracts in app/tool_contract.py (it never imports this package)."""
+    from app.tool_contract import register_builtin_contracts  # noqa: PLC0415
+    register_builtin_contracts(BUILTIN)
+
+
+_register()

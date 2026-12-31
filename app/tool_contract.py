@@ -437,9 +437,23 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  output={"type": "text", "verifier": "request_filed",
                          "note": "tests run in isolation; promotion is the owner's decision (tool.promote)"})),
 }
-from .jellykit.contracts import BUILTIN as _JK_BUILTIN  # noqa: E402
-BUILTIN.update({n: (s, c) for n, (s, c) in _JK_BUILTIN.items()})  # jellykit calculators
 OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
+
+
+def register_builtin_contracts(entries: dict) -> None:
+    """A tool package outside the orchestrator set (app/jellykit, All-hand-apps) adds the contracts of its builtins at
+    import; this module never imports it. Only new names: an existing contract is never replaced or loosened. Not
+    registered: its tools get the strictest contract (contract_of, "missing") and a string-only input schema, so an
+    object call is refused at validation (fail closed)."""
+    for n, (schema_, c) in entries.items():
+        if not isinstance(n, str) or not n.isidentifier() or not isinstance(schema_, dict) or not isinstance(c, Contract):
+            raise TypeError(f"bad builtin contract entry: {n!r}")
+        if n in BUILTIN and BUILTIN[n] != (schema_, c):
+            raise ValueError(f"builtin contract already registered: {n}")
+    for n, (schema_, c) in entries.items():
+        BUILTIN[n] = (schema_, c)
+        if schema_.get("type") == "object":
+            OBJECT_INPUT.add(n)
 
 
 def mcp_contract(spec) -> Contract:

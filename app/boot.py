@@ -9,3 +9,4 @@ from . import key_authority, vault  # noqa: F401  ports.install_key_authority / 
 from . import accounts, admin, browser_sessions, mcp_client, telegram  # noqa: F401  contract policies, owner channel
 from . import toolsmith, whatsapp  # noqa: F401  approval kinds (ports.register_approval_kind)
 from . import tool_loader  # noqa: F401  tool sources: mcp_client, toolsmith, tool_loader (ports.register_tool_source)
+from . import jellykit  # noqa: F401  builtin contracts of the jellykit tools (tool_contract.register_builtin_contracts)

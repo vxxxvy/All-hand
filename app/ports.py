@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import contextvars
 import os
 from typing import Protocol, runtime_checkable
 
@@ -309,3 +310,10 @@ def register_tool_source(kind: str, **hooks) -> None:
 def tool_source(kind: str) -> dict | None:
     """The installed hooks of source ``kind``, or None (nothing installed: no tool of it exists or runs)."""
     return _TOOL_SOURCES.get(kind)
+
+
+# ---- workspace of the current run ---------------------------------------------------------------------------------
+# The name of the workspace the tools of the current run use. Moved from app/sandbox.py unchanged (same name, same
+# default): app/sandbox.py re-exports this very object, so setting either name sets the same variable. The registry
+# carries it into an approved call without importing the sandbox.
+WORKSPACE: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_workspace", default="adhoc")

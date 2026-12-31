@@ -36,7 +36,6 @@ TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
 TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
 SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
 SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
-from . import jellykit  # noqa: E402  (pure-compute tools, object input)
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
 GEN_PREFIX = "gen:"
@@ -1360,7 +1359,7 @@ _CALL_EVENT = {"discovered": "discovered_call", "generated": "generated_call", "
 
 
 def file_request(spec: ToolSpec, args) -> str:
-    from . import approvals, sandbox
+    from . import approvals, ports
     a = _as_args(spec, args)
     if not approvals.enabled():
         audit("approval_unavailable", spec.name, "agent", "", a)
@@ -1368,7 +1367,7 @@ def file_request(spec: ToolSpec, args) -> str:
                 "لم يُنفَّذ شيء. أكمل دونها.")
     try:
         r = approvals.create("tool.call", f"تشغيل {spec.name}", {"tool": spec.name, "args": a,
-                                                                  "workspace": sandbox.WORKSPACE.get(),
+                                                                  "workspace": ports.WORKSPACE.get(),
                                                                   "source": spec.source,
                                                                   "side_effect": spec.side_effect,
                                                                   # the registered spec, not the owner-tiered view:
@@ -1550,7 +1549,7 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
 
 async def execute_approved(req: dict) -> tuple[bool, dict]:
     """The owner approved `req` (already claimed, so this runs at most once): run its stored arguments."""
-    from . import approvals, sandbox
+    from . import approvals, ports
     p = req.get("payload") or {}
     name, args = p.get("tool", ""), p.get("args")
     spec = get(name)
@@ -1576,7 +1575,7 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     # (message / money / write_external) records its intent before acting, a restored or re-approved request is
     # replayed or held, never executed twice; read/compute tools are not guarded and run as before.
     chain = approved_call_chain(req.get("id", ""))
-    toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
+    toks = (ports.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
             tool_contract.LAST_STATUS.set(""), tool_contract.DECISION.set("owner_approved"),
             receipts.SCOPE.set("approved_call"))  # out of the run: its receipt goes to the system ledger
@@ -1586,7 +1585,7 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
         status = tool_contract.LAST_STATUS.get()
     finally:
         tool_contract.ENTRY.reset(etok)
-        for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
+        for var, t in zip((ports.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
                            tool_contract.LAST_STATUS, tool_contract.DECISION, receipts.SCOPE), toks):
             var.reset(t)
     ok = status in ("ok", "replayed", "pending") and not out.startswith("خطأ")
