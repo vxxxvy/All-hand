@@ -249,6 +249,22 @@ jobs:
         if: always()
         run: sudo deploy/netns/agos-netns.sh down
 
+  # Audit 22, M-2 (directive P1-4): the ledger must not contradict GitHub. Red while a record says «مُصلح على فرع»
+  # for a merged PR, or «مغلق» for an unmerged one (scripts/ledger_pr_states.py, `gh pr view` per PR). A separate job:
+  # the required check `test` is unchanged until the owner adds this one to the rules.
+  ledger-pr-states:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+      - name: every PR named in ledger/defects.jsonl agrees with its status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+        shell: bash
+
   # Supply chain (docs/security/VULN_POLICY.md): CycloneDX SBOM + deterministic Critical/High gate, no model.
   # Separate job so the existing required check `test` is unchanged until the owner adds this one to the rules.
   # Only the REDACTED summary leaves this job (job summary). Detailed SBOMs and scanner reports are never uploaded
