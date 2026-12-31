@@ -55,6 +55,18 @@ sudo docker compose -p agos up -d --no-deps app
 sudo docker inspect -f '{{.Created}}' $(sudo docker compose -p agos ps -q db)   # يجب أن يطابق ما قبله
 ```
 
+## حالة سياسة الأدوات (`AGOS_POLICY_STATE_DIR`)
+
+هذا المتغير إلزامي في الإنتاج. يجب أن يشير إلى volume منفصل خارج `data/vault`، يملكه uid ‏10001 بصلاحية 700. يرد `/ready` بـ503 في ثلاث حالات: إن لم يُضبط، أو لم يكن قابلًا للكتابة، أو كان داخل مجلد الخزنة.
+
+بعد أول نشر بهذا التغيير، يشغّل المالك مرة واحدة:
+
+```bash
+sudo docker compose -p agos exec app python -m app.cli policy init --force
+```
+
+قبل ذلك تُحظر كل أداة ليست `read`، ومنها ضبط Telegram. التفاصيل وتعريف compose في [`deploy/POLICY_STATE.md`](../deploy/POLICY_STATE.md).
+
 ## التراجع
 
 ```bash

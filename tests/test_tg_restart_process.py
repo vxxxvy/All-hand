@@ -187,11 +187,18 @@ def env(tmp_path):
               "AGOS_APPROVALS_PATH": str(tmp_path / "a" / "approvals.json"), "PYTHONPATH": ROOT,
               "AGOS_TG_LEASE": LEASE,  # short leases: a dead process's work is taken over within seconds
               "AGOS_POLICY_STATE_DIR": str(tmp_path / "policy_state")})
-    # audit 22, H-2: production does not infer a fresh install from missing files; the owner declares it once
-    r = subprocess.run([sys.executable, "-m", "app.cli", "policy", "init"], env=e, cwd=ROOT, capture_output=True,
-                       text=True, timeout=60)
-    assert r.returncode == 0, r.stdout + r.stderr
+    policy_init(e)
     return e
+
+
+def policy_init(e: dict) -> None:
+    """Audit 22, H-2, and directive 5 §1.2: production does not infer a fresh install from missing files; the owner
+    declares it once, with --force (in production «uninitialised» is what a deleted folder looks like). Every fixture
+    that runs the app in production mode calls this (pg_env in test_tg_state_postgres.py too)."""
+    assert e.get("AGOS_POLICY_STATE_DIR"), "production needs AGOS_POLICY_STATE_DIR outside the vault folder"
+    r = subprocess.run([sys.executable, "-m", "app.cli", "policy", "init", "--force"], env=e, cwd=ROOT,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 

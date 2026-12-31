@@ -733,18 +733,59 @@ def _production() -> bool:
         return True
 
 
+def _strict() -> bool:
+    """Production, or AGOS_POLICY_REQUIRE_INIT=1: a fresh install is declared, never inferred, and the state
+    directory outside the vault folder is required (directive 5, §1.2)."""
+    return _production() or os.environ.get("AGOS_POLICY_REQUIRE_INIT", "").strip() == "1"
+
+
 def policy_state_dir() -> str:
+    """AGOS_POLICY_STATE_DIR. Outside strict mode only, ~/.config/agos when unset. In strict mode there is no
+    fallback: the production image has HOME=/nonexistent (Dockerfile:39), so the fallback was never writable and the
+    seal was silently never written (directive 5, §1.2 b). "" when unusable in strict mode (policy_state_dir_problem)."""
     explicit = os.environ.get("AGOS_POLICY_STATE_DIR", "").strip()
-    if explicit:
-        return explicit
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "agos")
+    if not explicit and not _strict():
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        explicit = os.path.join(base, "agos")
+    if _strict() and policy_state_dir_problem(explicit):
+        return ""
+    return explicit
+
+
+def policy_state_dir_problem(d: str | None = None) -> str:
+    """Why the state directory cannot hold the outside seal ("" when it can). Strict mode: unset, inside
+    dirname(AGOS_VAULT_PATH) (deleting the vault folder would take the seal with it), or not writable (created when
+    missing, then a probe file is written and removed). /ready answers 503 while this is not "" in production."""
+    if d is None:
+        d = os.environ.get("AGOS_POLICY_STATE_DIR", "").strip()
+        if not d and not _strict():
+            return ""
+    if not d:
+        return "AGOS_POLICY_STATE_DIR is not set"
+    real = os.path.realpath(d)
+    vault_dir = os.path.dirname(os.environ.get("AGOS_VAULT_PATH", "/data/vault/vault.json"))  # its folder only
+    for folder in {os.path.realpath(vault_dir or "."), os.path.realpath(_dir() or ".")}:
+        if real == folder or real.startswith(folder + os.sep):  # the vault folder, or the policy's own folder
+            return "AGOS_POLICY_STATE_DIR is inside the vault folder"
+    try:
+        os.makedirs(real, mode=0o700, exist_ok=True)
+        probe = os.path.join(real, f".probe.{os.getpid()}")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+    except OSError as e:
+        return f"AGOS_POLICY_STATE_DIR is not writable ({type(e).__name__})"
+    return ""
 
 
 def policy_seal_path() -> str:
-    """The outside seal of the policy of this tools folder (one per folder, like the development key)."""
+    """The outside seal of the policy of this tools folder (one per folder, like the development key); "" when the
+    state directory is unusable in strict mode (nothing is written next to the working directory)."""
+    d = policy_state_dir()
+    if not d:
+        return ""
     tag = hashlib.sha256(os.path.realpath(os.path.dirname(policy_path()) or ".").encode()).hexdigest()[:16]
-    return os.path.join(policy_state_dir(), f"tool_policy.{tag}.seal.json")
+    return os.path.join(d, f"tool_policy.{tag}.seal.json")
 
 
 def _seal_file_body(ov: dict, epoch: int, init: bool) -> bytes:
@@ -755,7 +796,7 @@ def _seal_file_body(ov: dict, epoch: int, init: bool) -> bytes:
 def _seal_file_get() -> tuple[bool, dict | None, int]:
     """(exists, the owner's overrides when the MAC verifies else None, epoch)."""
     path = policy_seal_path()
-    if not os.path.exists(path):
+    if not path or not os.path.exists(path):
         return False, None, 0
     d = read_json(path, {})
     ov = d.get("overrides") if isinstance(d.get("overrides"), dict) else None
@@ -795,6 +836,8 @@ def _record_epoch(ov: dict, init: bool = False) -> None:
     try:
         d = {"epoch": epoch, "init": bool(init), "at": int(time.time()), "overrides": ov,
              "mac": _policy_signer().mac(_seal_file_body(ov, epoch, init))}
+        if not policy_seal_path():
+            raise OSError(policy_state_dir_problem())
         write_json(policy_seal_path(), d)
     except Exception as e:  # noqa: BLE001
         _SEAL_FAILED.add(policy_path())
@@ -845,14 +888,17 @@ def _absent_policy() -> tuple[str, dict]:
     exists, sealed, _epoch = _seal_file_get()
     if exists or _epoch_get() or _owner_trace():
         state = "lost"
-    elif _production() or os.environ.get("AGOS_POLICY_REQUIRE_INIT", "").strip() == "1":
+    elif _strict():
         state = "uninitialised"
     else:
         _ABSENT[p] = (key, "fresh", {})
         return "fresh", {}
     base = {k: dict(v) for k, v in (sealed or {}).items() if isinstance(v, dict)}
     out = {k: dict(v) for k, v in base.items()}
-    strict = ("read",) if (state == "lost" and sealed is None and exists) else ("read", "compute")
+    # «uninitialised» (no trace at all) and a seal that does not verify say nothing of the owner's decisions: only
+    # read stays. Compute stays only when a verified outside seal carries them (directive 5, §1.2 c: an owner's
+    # «forbidden» on a compute tool fell to auto under the compute exemption).
+    strict = ("read", "compute") if (state == "lost" and sealed is not None) else ("read",)
     for name, spec in _floor_tools().items():
         if spec.side_effect not in strict:
             out[name] = {**{k: v for k, v in out.get(name, {}).items() if k != "spec_sha"}, "tier": "forbidden",
@@ -863,8 +909,8 @@ def _absent_policy() -> tuple[str, dict]:
                 f"folder: {'verified' if sealed is not None else 'absent or not verified' }): every tool that is "
                 "not read or compute is forbidden until the owner writes the policy again")
                if state == "lost" else
-               "production without a declared install (agos policy init): every tool that is not read or compute "
-               "is forbidden")
+               "production without a declared install (agos policy init --force): every tool that is not read is "
+               "forbidden")
     _ABSENT[p] = (key, state, out)
     return state, {k: dict(v) for k, v in out.items()}
 
@@ -897,14 +943,18 @@ def policy_init(actor: str = "owner", force: bool = False) -> tuple[bool, str]:
     """`agos policy init`: the owner declares a fresh install (an empty, signed policy and its seals). Refused over
     an existing policy, seal or owner trace unless force (then audited as policy_init_forced)."""
     st = policy_state()
-    if st["state"] not in ("fresh", "uninitialised") and not force:
+    # directive 5, §1.2 c: in strict mode «uninitialised» is what a deleted folder looks like when the outside seal
+    # is gone too, so it needs --force like any other state but «fresh» (outside strict mode, nothing at all)
+    if st["state"] != "fresh" and not force:
         return False, f"refused: the tool policy is {st['state']} (use --force to declare a fresh install anyway)"
+    if _strict() and policy_state_dir_problem():
+        return False, f"refused: {policy_state_dir_problem()} (the seal outside the vault folder cannot be written)"
     if not writable():
         return False, "refused: the tools folder is not writable"
     with _LOCK:
         _LOST.pop(policy_path(), None)
         write_policy({"overrides": {}}, init=True)
-    audit("policy_init_forced" if force and st["state"] not in ("fresh", "uninitialised") else "policy_init", "",
+    audit("policy_init_forced" if st["state"] != "fresh" else "policy_init", "",
           actor, f"fresh install declared (was {st['state']})", run_id="")
     return True, "ok: fresh install declared"
 

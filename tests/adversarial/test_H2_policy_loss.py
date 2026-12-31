@@ -9,7 +9,8 @@ Now:
 - with a seal or an epoch or an owner trace in the audit, and no policy file and no vault seal, the policy is «lost»:
   the outside seal's decisions apply and every tool that is neither read nor compute is forbidden; a policy_lost event
   is written;
-- «fresh install» is declared by the owner (`agos policy init`). Production does not infer it from missing files.
+- «fresh install» is declared by the owner (`agos policy init`, with --force in production). Production does not
+  infer it from missing files.
 
 The first test is /tmp/gate_probe.py of the audit (§3, H-2), step for step."""
 import asyncio
@@ -132,7 +133,11 @@ def test_production_without_init_is_not_a_fresh_install(gate, monkeypatch):
     assert st["state"] == "uninitialised"
     spec = next(s for s in tr.all_tools().values() if s.side_effect not in ("read", "compute"))
     assert tr.effective(spec).tier == "forbidden"
-    assert tr.effective(tr.get("calculate"), tr.overrides().get("calculate") or {}).tier == "auto"
+    # directive 5, §1.2 c: nothing tells what the owner decided, so compute is forbidden too; only read stays
+    assert tr.effective(tr.get("calculate"), tr.overrides().get("calculate") or {}).tier == "forbidden"
+    reads = [s for s in tr.all_tools().values() if s.side_effect == "read"]
+    assert reads and all(tr.effective(s, tr.overrides().get(s.name) or {}).tier == tr.effective(s, {}).tier
+                         for s in reads)
 
 
 def test_the_seal_is_outside_the_vault_folder(gate):
