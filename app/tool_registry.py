@@ -1431,10 +1431,10 @@ def run_owner_action(eff: ToolSpec, args):
     forbidden. The tier is read again from the registry, never taken from the caller's spec. The owner's authenticated
     admin request is the approval for these three tools (their default tier is `approval`, and the admin request is
     that approval); no other tool ever reaches this path, whatever its tier."""
-    from . import tool_contract
-    admin = sys.modules.get("app.admin")
+    from . import ports, tool_contract
+    caller = ports.owner_action_caller()  # app/admin.py's globals, installed at its import; None: refuse
     name = getattr(eff, "name", "")
-    if (admin is None or sys._getframe(1).f_globals is not getattr(admin, "__dict__", None)  # noqa: SLF001
+    if (caller is None or sys._getframe(1).f_globals is not caller  # noqa: SLF001
             or not isinstance(name, str) or name not in OWNER_ACTION_TOOLS or get(name) is None):
         audit("refused_owner_action", str(name)[:200], "agent", "", None)
         return _refuse_text(f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض؛ "

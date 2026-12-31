@@ -1743,3 +1743,15 @@ def _rejected(r: dict, actor: str) -> None:
 async def requests_reject(req_id: str, body: RejectIn, request: Request, x_admin_code: str | None = Header(None)):
     actor = require_admin(request, x_admin_code)
     return {"request": reject_request(req_id, actor, body.reason)}
+
+
+# ---- contract policies (tool_contract.POLICIES), registered at import (app/ports.py) ---------------------------
+# Each rule is looked up by name at call time, so a monkeypatched module attribute is the rule that runs.
+def _register_policies() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.install_owner_action_caller(globals())  # tool_registry.run_owner_action admits only this module's frames
+    ports.register_policy("google_account_admin", lambda args: google_account_policy(args))
+    ports.register_policy("owner_mailbox_read", lambda args: mailbox_policy(args))
+
+
+_register_policies()

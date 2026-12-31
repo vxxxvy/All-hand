@@ -762,30 +762,35 @@ def backoff_scale() -> float:
 
 # ------------------------------------------------------------------ security policy (F3)
 # A tool's own security rule, decided by the contract before anything runs (after the schema, before the limit and
-# the runner): "" admits, any other answer is the refusal code (never a value of the input). The table is fixed here;
-# each rule lives next to the state it reads. A rule that fails is a refusal (fail closed).
-POLICIES: dict[str, tuple[str, str]] = {
-    "owner_browser_input": ("app.browser_sessions", "input_policy"),
-    "owner_browser_fill": ("app.browser_sessions", "fill_policy"),
-    "telegram_owner_send": ("app.telegram", "send_policy"),
-    "telegram_owner_chat": ("app.telegram", "chat_policy"),
-    "telegram_bot_admin": ("app.telegram", "bot_admin_policy"),
-    "google_account_admin": ("app.admin", "google_account_policy"),
-    "owner_mailbox_read": ("app.admin", "mailbox_policy"),
-    "credential_probe_read": ("app.accounts", "probe_policy"),
-    "mcp_server_admin": ("app.mcp_client", "admin_policy"),
-    "owner_browser_login": ("app.browser_sessions", "login_policy"),
-}
+# the runner): "" admits, any other answer is the refusal code (never a value of the input). The table of names is
+# fixed here; each rule lives next to the state it reads and registers itself through ports.register_policy when its
+# module is imported (browser_sessions, telegram, admin, accounts, mcp_client). A rule that fails, or that nobody
+# registered, is a refusal (fail closed).
+POLICIES: frozenset[str] = frozenset({
+    "owner_browser_input",    # browser_sessions.input_policy
+    "owner_browser_fill",     # browser_sessions.fill_policy
+    "telegram_owner_send",    # telegram.send_policy
+    "telegram_owner_chat",    # telegram.chat_policy
+    "telegram_bot_admin",     # telegram.bot_admin_policy
+    "google_account_admin",   # admin.google_account_policy
+    "owner_mailbox_read",     # admin.mailbox_policy
+    "credential_probe_read",  # accounts.probe_policy
+    "mcp_server_admin",       # mcp_client.admin_policy
+    "owner_browser_login",    # browser_sessions.login_policy
+})
 POLICY_CODE = re.compile(r"^[a-z][a-z0-9_:]{0,79}$")
 
 
 def policy_check(spec, args) -> str:
-    ref = POLICIES.get(getattr(spec, "name", ""))
-    if ref is None or getattr(spec, "source", "builtin") != "builtin":
+    name = getattr(spec, "name", "")
+    if name not in POLICIES or getattr(spec, "source", "builtin") != "builtin":
         return ""
-    import importlib  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
+    rule = ports.policy(name)
+    if rule is None:  # the module that owns the rule was not loaded: refuse, never admit
+        return "policy_refused"
     try:
-        why = getattr(importlib.import_module(ref[0]), ref[1])(args if isinstance(args, dict) else {})
+        why = rule(args if isinstance(args, dict) else {})
     except Exception as e:  # noqa: BLE001  a rule that cannot decide refuses
         return f"policy_error:{type(e).__name__.lower()}"[:80]
     why = str(why or "")

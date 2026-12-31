@@ -763,3 +763,13 @@ async def _http_ops(cfg: dict, ops: list[dict]) -> dict:
     info = init.get("serverInfo") if isinstance(init.get("serverInfo"), dict) else {}
     return {"ok": True, "protocol": s.version, "server_info": {k: str(info.get(k, ""))[:100] for k in ("name", "version")},
             "results": results}
+
+
+# ---- contract policies (tool_contract.POLICIES), registered at import (app/ports.py) ---------------------------
+# Each rule is looked up by name at call time, so a monkeypatched module attribute is the rule that runs.
+def _register_policies() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_policy("mcp_server_admin", lambda args: admin_policy(args))
+
+
+_register_policies()

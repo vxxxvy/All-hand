@@ -1443,3 +1443,15 @@ async def owner_fill(args: dict, actor: str) -> dict:
     res = await admin.run_owner_effect(FILL_TOOL, args, actor, task=FILL_TOOL,
                                        chain=args.get("op_id") or args.get("login_id") or "")
     return _effect_result(res)
+
+
+# ---- contract policies (tool_contract.POLICIES), registered at import (app/ports.py) ---------------------------
+# Each rule is looked up by name at call time, so a monkeypatched module attribute is the rule that runs.
+def _register_policies() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_policy("owner_browser_input", lambda args: input_policy(args))
+    ports.register_policy("owner_browser_fill", lambda args: fill_policy(args))
+    ports.register_policy("owner_browser_login", lambda args: login_policy(args))
+
+
+_register_policies()

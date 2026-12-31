@@ -2016,3 +2016,15 @@ def _install_owner_channel() -> None:
 
 
 _install_owner_channel()
+
+
+# ---- contract policies (tool_contract.POLICIES), registered at import (app/ports.py) ---------------------------
+# Each rule is looked up by name at call time, so a monkeypatched module attribute is the rule that runs.
+def _register_policies() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_policy("telegram_owner_send", lambda args: send_policy(args))
+    ports.register_policy("telegram_owner_chat", lambda args: chat_policy(args))
+    ports.register_policy("telegram_bot_admin", lambda args: bot_admin_policy(args))
+
+
+_register_policies()

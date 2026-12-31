@@ -27,6 +27,49 @@ def production() -> bool:
     return not v or v in PROD_ENVS
 
 
+# ---- contract policies ------------------------------------------------------------------------------------------
+# A builtin tool's own security rule (tool_contract.POLICIES) lives next to the state it reads, in a module outside the
+# orchestrator set (telegram, admin, accounts, browser_sessions, mcp_client). That module registers the rule here when
+# it is imported (All-hand-apps imports it at start-up); tool_contract.policy_check never imports it (review of #647
+# by all-us, round 2, item 5.2). A rule nobody registered refuses (fail closed): policy_check answers policy_refused.
+_POLICIES: dict = {}
+
+
+def register_policy(name: str, fn) -> None:
+    """Install the rule of the contract policy ``name``. Only a name of tool_contract.POLICIES is accepted."""
+    from . import tool_contract  # noqa: PLC0415  CORE -> CORE
+    if name not in tool_contract.POLICIES:
+        raise ValueError(f"unknown contract policy: {name!r}")
+    if not callable(fn):
+        raise TypeError("a contract policy must be callable")
+    _POLICIES[name] = fn
+
+
+def policy(name: str):
+    """The registered rule of ``name``, or None (nobody registered it: the caller refuses)."""
+    return _POLICIES.get(name)
+
+
+# ---- the owner-action caller -------------------------------------------------------------------------------------
+# tool_registry.run_owner_action runs only when called from app/admin.py's own code (its module globals). admin.py
+# installs its globals here at import, once; tool_registry no longer looks the module up by name (sys.modules,
+# review of #647, round 2, item 5.1). Nothing installed: no frame matches, every owner action is refused.
+_OWNER_ACTION_GLOBALS: dict | None = None
+
+
+def install_owner_action_caller(module_globals: dict) -> None:
+    global _OWNER_ACTION_GLOBALS
+    if not isinstance(module_globals, dict):
+        raise TypeError("the owner-action caller is a module globals dict")
+    if _OWNER_ACTION_GLOBALS is not None and _OWNER_ACTION_GLOBALS is not module_globals:
+        raise RuntimeError("the owner-action caller is already installed")
+    _OWNER_ACTION_GLOBALS = module_globals
+
+
+def owner_action_caller() -> dict | None:
+    return _OWNER_ACTION_GLOBALS
+
+
 # ---- OwnerChannel -----------------------------------------------------------------------------------------------
 @runtime_checkable
 class OwnerChannel(Protocol):

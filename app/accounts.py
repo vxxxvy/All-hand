@@ -1271,3 +1271,13 @@ async def api_registration_verify(op_id: str, request: Request, x_admin_code: st
         return {"registration": await verify_registration(op_id, actor)}
     except AccountError as e:
         raise HTTPException(409, ERR_AR.get(str(e), str(e))) from e
+
+
+# ---- contract policies (tool_contract.POLICIES), registered at import (app/ports.py) ---------------------------
+# Each rule is looked up by name at call time, so a monkeypatched module attribute is the rule that runs.
+def _register_policies() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_policy("credential_probe_read", lambda args: probe_policy(args))
+
+
+_register_policies()

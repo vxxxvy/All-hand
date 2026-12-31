@@ -6,9 +6,13 @@ service entry points) is injected at start-up through the interfaces of ``app/po
 
 The check is static (AST): every ``import app.x``, ``from app.x import`` and relative import, at module level or
 inside a function, of every file of the set. A lazy import inside a function is still a dependency, so it counts.
+A string constant naming a module outside the set (``"app.telegram"``, ``"app.admin.x"``) counts too: it is what
+``importlib.import_module`` and ``sys.modules`` lookups are fed with (``tool_contract.policy_check``, review of #647 by
+all-us, round 2, item 5.1), so a dynamic import cannot hide a dependency.
 """
 
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +64,18 @@ def _targets(path: Path, node: ast.AST) -> list[str]:
     return [node.module.split(".")[0]] if node.module else [a.name for a in node.names]
 
 
+_DYNAMIC = re.compile(r"^app\.([A-Za-z_][A-Za-z0-9_]*)(\.|$)")
+
+
+def _dynamic(node: ast.AST) -> list[str]:
+    """Top-level names under app/ that a string constant names (a dynamic import)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        m = _DYNAMIC.match(node.value)
+        if m:
+            return [m.group(1)]
+    return []
+
+
 def _exists(name: str) -> bool:
     return (APP / f"{name}.py").exists() or (APP / name).is_dir()
 
@@ -80,6 +96,9 @@ def violations() -> list[str]:
             for name in _targets(p, node):
                 if name not in CORE and _exists(name):
                     bad.append(f"{p.relative_to(ROOT)}:{node.lineno} imports app.{name}")
+            for name in _dynamic(node):
+                if name not in CORE and _exists(name):
+                    bad.append(f"{p.relative_to(ROOT)}:{node.lineno} names app.{name} (dynamic)")
     return bad
 
 
@@ -100,3 +119,14 @@ def test_checker_sees_lazy_and_relative_imports(tmp_path):
     fake = APP / "orchestrator.py"
     found = [t for n in ast.walk(tree) for t in _targets(fake, n)]
     assert found == ["telegram"]
+
+
+def test_checker_sees_dynamic_imports():
+    """The checker itself: a module named in a string (importlib / sys.modules) is found, a CORE one is not."""
+    src = ("import importlib\n"
+           "def f():\n"
+           "    importlib.import_module('app.telegram')\n"
+           "    return ('app.admin.users', 'app.router', 'apps.telegram', 'see app.telegram')\n")
+    found = [t for n in ast.walk(ast.parse(src)) for t in _dynamic(n)]
+    assert found == ["telegram", "admin", "router"]
+    assert [t for t in found if t not in CORE and _exists(t)] == ["telegram", "admin"]
