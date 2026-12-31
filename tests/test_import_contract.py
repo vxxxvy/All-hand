@@ -1,0 +1,102 @@
+"""Import contract of the orchestrator repository (directive of all-us, 2026-12-31, phase 0).
+
+vxxxvy/All-hand keeps only the orchestrator and the algorithms it calls directly (directive, section 5.2). A module of
+that set may import only modules of that set; everything else (channels, vault, key authority, egress, tools, the
+service entry points) is injected at start-up through the interfaces of ``app/ports.py`` by All-hand-apps.
+
+The check is static (AST): every ``import app.x``, ``from app.x import`` and relative import, at module level or
+inside a function, of every file of the set. A lazy import inside a function is still a dependency, so it counts.
+"""
+
+import ast
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "app"
+
+# Section 5.2 / All-hand of the directive. A name is a module of app/ (app/<name>.py) or a package (app/<name>/).
+CORE = frozenset({
+    # the orchestrator loop
+    "__init__", "orchestrator", "router", "agents", "verification_chain", "gates", "quality", "final_review",
+    "report", "intake", "assumptions", "finmodel", "resumer", "offline",
+    # safety
+    "crisis_hint", "textnorm", "sensitive", "data",
+    # research
+    "research",
+    # memory and proof
+    "memory", "memory_hybrid", "receipts", "effects", "anchor", "store",
+    # the model
+    "llm", "providers",
+    # the tool boundary (the gate stays with the orchestrator: lesson of H-3)
+    "tool_registry", "tool_contract", "tool_select", "approvals",
+    # outputs
+    "export", "formats",
+    # injected interfaces (phase 0)
+    "ports",
+})
+
+
+def _top(path: Path) -> str:
+    rel = path.relative_to(APP)
+    return rel.parts[0] if len(rel.parts) > 1 else rel.stem
+
+
+def _targets(path: Path, node: ast.AST) -> list[str]:
+    """Top-level names under app/ that ``node`` imports from ``path``."""
+    depth = len(path.relative_to(APP).parts) - 1  # 0 for app/x.py, 1 for app/pkg/x.py
+    if isinstance(node, ast.Import):
+        return [a.name.split(".")[1] for a in node.names if a.name.startswith("app.") and a.name.count(".") >= 1]
+    if not isinstance(node, ast.ImportFrom):
+        return []
+    if node.level == 0:
+        if not node.module or not (node.module == "app" or node.module.startswith("app.")):
+            return []
+        rest = node.module.split(".")[1:]
+        return [rest[0]] if rest else [a.name for a in node.names]
+    if node.level - 1 < depth:  # relative import inside the same package
+        return []
+    if node.level - 1 > depth:
+        raise AssertionError(f"{path}:{node.lineno}: relative import above app/")
+    return [node.module.split(".")[0]] if node.module else [a.name for a in node.names]
+
+
+def _exists(name: str) -> bool:
+    return (APP / f"{name}.py").exists() or (APP / name).is_dir()
+
+
+def core_files() -> list[Path]:
+    out = []
+    for p in sorted(APP.rglob("*.py")):
+        if _top(p) in CORE:
+            out.append(p)
+    return out
+
+
+def violations() -> list[str]:
+    bad = []
+    for p in core_files():
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for node in ast.walk(tree):
+            for name in _targets(p, node):
+                if name not in CORE and _exists(name):
+                    bad.append(f"{p.relative_to(ROOT)}:{node.lineno} imports app.{name}")
+    return bad
+
+
+def test_core_set_exists():
+    missing = sorted(n for n in CORE - {"ports"} if not _exists(n))
+    assert not missing, f"modules of section 5.2 not found under app/: {missing}"
+
+
+def test_core_imports_only_core():
+    bad = violations()
+    assert not bad, f"{len(bad)} import(s) leave the orchestrator set:\n" + "\n".join(bad)
+
+
+def test_checker_sees_lazy_and_relative_imports(tmp_path):
+    """The checker itself: a lazy relative import inside a function is found."""
+    src = "def f():\n    from . import telegram  # noqa\n"
+    tree = ast.parse(src)
+    fake = APP / "orchestrator.py"
+    found = [t for n in ast.walk(tree) for t in _targets(fake, n)]
+    assert found == ["telegram"]

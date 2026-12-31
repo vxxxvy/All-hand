@@ -175,8 +175,8 @@ def _tool_help(tools: tuple[str, ...]) -> str:
 def role_tools(role: Role, can_exec: bool, task: str = "") -> tuple[str, ...]:
     """The role's tools as the tool registry allows them now (owner tiers/roles, registered MCP tools), plus the
     discovered tools that fit this task (app/tool_select.py: auto read/compute tools only)."""
-    from . import telegram, tool_registry, tool_select
-    owner_reachable = telegram.enabled() and bool(telegram.link())  # no channel: the tool is not offered at all
+    from . import ports, tool_registry, tool_select
+    owner_reachable = ports.owner_reachable()  # no channel installed or not linked: the tool is not offered at all
     base = tuple(t for t in role.tools if exec_allowed(t, can_exec) and (t != "ask_owner" or owner_reachable))
     out = tool_registry.tools_for_role(role.id, base)
     if task:

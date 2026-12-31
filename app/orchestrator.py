@@ -744,7 +744,7 @@ def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
     """In production a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's model).
     Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. Outside production a
     same-model review is allowed and every run says so (the «reviewer» event carries independent=False)."""
-    from .bootstrap import production  # noqa: PLC0415
+    from .ports import production  # noqa: PLC0415
     if not production() or reviewer_independent(llm, vllm):
         return ""
     return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "

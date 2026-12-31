@@ -642,7 +642,7 @@ def _policy_signer():
     except Exception:  # noqa: BLE001  (no KEK / authority)
         import hmac as _hmac
 
-        from .bootstrap import production  # noqa: PLC0415
+        from .ports import production  # noqa: PLC0415
         if production():
             class _Closed:  # production without a key: nothing verifies, nothing can be signed (fail closed)
                 def mac(self, msg: bytes) -> str:

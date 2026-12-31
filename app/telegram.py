@@ -1998,3 +1998,15 @@ async def recover_loop(tries: int = 10, wait: float = 30) -> None:
             STATS["state_errors"] += 1
         except Exception as e:  # noqa: BLE001
             LOG.warning("telegram state loop: %s", type(e).__name__)
+
+
+# Phase 0 of the split (tests/test_import_contract.py): the orchestrator reaches the owner through app/ports.py.
+# The module itself is the channel, so a monkeypatch of telegram.enabled/link still applies.
+def _install_owner_channel() -> None:
+    import sys  # noqa: PLC0415
+
+    from . import ports  # noqa: PLC0415
+    ports.install_owner_channel(sys.modules[__name__])
+
+
+_install_owner_channel()
