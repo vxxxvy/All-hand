@@ -1,7 +1,7 @@
 """Import contract of the orchestrator repository (directive of all-us, 2026-12-31, phase 0).
 
 vxxxvy/All-hand keeps only the orchestrator and the algorithms it calls directly (directive, section 5.2). A module of
-that set may import only modules of that set; everything else (channels, vault, key authority, egress, tools, the
+that set may import only modules of that set; everything else (channels, vault, key authority, the egress proxy, tools, the
 service entry points) is injected at start-up through the interfaces of ``app/ports.py`` by All-hand-apps.
 
 The check is static (AST): every ``import app.x``, ``from app.x import`` and relative import, at module level or
@@ -37,6 +37,10 @@ CORE = frozenset({
     "export", "formats",
     # injected interfaces (phase 0)
     "ports",
+    # the fixed destinations of the orchestrator's own outbound requests (its stores, anchor, effects). Kept with the
+    # orchestrator, not injected, so the outbound inventory (tests/outbound_scan.py) still sees every call site;
+    # decision of all-us on #647, 2026-12-31. app/egress_proxy.py stays out (All-hand-apps).
+    "egress",
 })
 
 
@@ -130,3 +134,30 @@ def test_checker_sees_dynamic_imports():
     found = [t for n in ast.walk(ast.parse(src)) for t in _dynamic(n)]
     assert found == ["telegram", "admin", "router"]
     assert [t for t in found if t not in CORE and _exists(t)] == ["telegram", "admin"]
+
+
+def test_egress_imports_only_core_the_standard_library_and_httpx():
+    """Condition of all-us for keeping app/egress.py in the set: it imports nothing but modules of the set, the
+    standard library and httpx, at module level or inside a function; app/egress_proxy.py stays outside the set."""
+    import sys
+    assert "egress" in CORE and "egress_proxy" not in CORE
+    path = APP / "egress.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                bad += [f"app.{t}" for t in _targets(path, node) if t not in CORE]
+                continue
+            names = [node.module or ""]
+        else:
+            continue
+        for n in names:
+            top = n.split(".")[0]
+            if top == "app":
+                bad += [n] if n.count(".") and n.split(".")[1] not in CORE else []
+            elif top not in sys.stdlib_module_names and top not in ("__future__", "httpx"):
+                bad.append(n)
+    assert bad == [], bad
