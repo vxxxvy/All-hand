@@ -185,7 +185,12 @@ def env(tmp_path):
     e.update({"AGOS_VAULT_PATH": str(tmp_path / "v" / "vault.json"), "AGOS_BYOK_KEK": "k" * 48,
               "AGOS_ADMIN_CODE": CODE, "AGOS_PUBLIC_URL": "https://agos.example",
               "AGOS_APPROVALS_PATH": str(tmp_path / "a" / "approvals.json"), "PYTHONPATH": ROOT,
-              "AGOS_TG_LEASE": LEASE})  # short leases: a dead process's work is taken over within seconds
+              "AGOS_TG_LEASE": LEASE,  # short leases: a dead process's work is taken over within seconds
+              "AGOS_POLICY_STATE_DIR": str(tmp_path / "policy_state")})
+    # audit 22, H-2: production does not infer a fresh install from missing files; the owner declares it once
+    r = subprocess.run([sys.executable, "-m", "app.cli", "policy", "init"], env=e, cwd=ROOT, capture_output=True,
+                       text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
     return e
 
 

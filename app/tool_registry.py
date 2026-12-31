@@ -704,13 +704,219 @@ def _seal_get() -> dict | None:
         return None
 
 
+# ------------------------------------------------------------------ policy loss (audit 22, H-2)
+# The policy file, the vault (with its seal) and the audit are all in dirname(AGOS_VAULT_PATH), which the app's uid
+# writes: deleting that folder used to look exactly like a fresh install, and an owner's «forbidden» was lifted. Now
+# every owner write also records a signed policy_epoch in the vault and a signed seal of the policy OUTSIDE that
+# folder (AGOS_POLICY_STATE_DIR, else ~/.config/agos). With no policy file and no vault seal, the state is:
+#   lost          a seal outside, an epoch in the vault, or an owner trace in the audit exists: the outside seal's
+#                 decisions apply (when its MAC verifies) and every tool that is neither read nor compute is forbidden
+#                 (compute too when the seal does not verify); a policy_lost event is written;
+#   uninitialised production, nothing at all: the same floor, until the owner declares a fresh install with
+#                 `agos policy init` (a fresh install is not inferred from missing files in production);
+#   fresh         outside production, nothing at all (or AGOS_POLICY_REQUIRE_INIT=1 makes it uninitialised).
+# Limit, said plainly: code running as the app's uid can also delete the outside seal (same uid); production then
+# falls to «uninitialised» (fail closed), development to «fresh». A seal no uid of the app can write needs a
+# separate signer (D-0088, OT-2): not this change.
+EPOCH_NAME = "TOOL_POLICY_EPOCH"
+SEAL_FILE_INFO = b"agos-tool-policy-seal-v1\n"
+OWNER_TRACE_EVENTS = ("override_set", "override_reset", "policy_init")
+_LOST: dict = {}  # policy path -> the owner's decisions to write on top of, while the floor is in force
+_ABSENT: dict = {}  # policy path -> (stat key, state, overrides) of the last absent-policy decision
+
+
+def _production() -> bool:
+    from .bootstrap import production  # noqa: PLC0415
+    try:
+        return bool(production())
+    except Exception:  # noqa: BLE001  cannot tell: the strict reading
+        return True
+
+
+def policy_state_dir() -> str:
+    explicit = os.environ.get("AGOS_POLICY_STATE_DIR", "").strip()
+    if explicit:
+        return explicit
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "agos")
+
+
+def policy_seal_path() -> str:
+    """The outside seal of the policy of this tools folder (one per folder, like the development key)."""
+    tag = hashlib.sha256(os.path.realpath(os.path.dirname(policy_path()) or ".").encode()).hexdigest()[:16]
+    return os.path.join(policy_state_dir(), f"tool_policy.{tag}.seal.json")
+
+
+def _seal_file_body(ov: dict, epoch: int, init: bool) -> bytes:
+    return SEAL_FILE_INFO + json.dumps({"epoch": int(epoch), "init": bool(init), "overrides": ov}, sort_keys=True,
+                                       separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+
+
+def _seal_file_get() -> tuple[bool, dict | None, int]:
+    """(exists, the owner's overrides when the MAC verifies else None, epoch)."""
+    path = policy_seal_path()
+    if not os.path.exists(path):
+        return False, None, 0
+    d = read_json(path, {})
+    ov = d.get("overrides") if isinstance(d.get("overrides"), dict) else None
+    try:
+        epoch = int(d.get("epoch") or 0)
+    except (TypeError, ValueError):
+        epoch = 0
+    if ov is None:
+        return True, None, epoch
+    try:
+        ok = _policy_signer().verify(_seal_file_body(ov, epoch, bool(d.get("init"))), str(d.get("mac") or ""))
+    except Exception:  # noqa: BLE001
+        ok = False
+    return True, (json.loads(json.dumps(ov)) if ok else None), epoch
+
+
+def _epoch_get() -> int:
+    try:
+        from . import vault  # noqa: PLC0415
+        raw = vault.read(EPOCH_NAME, "server:tool_policy", "policy epoch")
+        return int(json.loads(raw).get("epoch") or 0) if raw else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _record_epoch(ov: dict, init: bool = False) -> None:
+    """The signed epoch in the vault and the signed seal outside the vault folder (every owner write)."""
+    epoch = max(_epoch_get(), _seal_file_get()[2]) + 1
+    try:
+        from . import vault  # noqa: PLC0415
+        vault.put(EPOCH_NAME, json.dumps({"epoch": epoch, "at": int(time.time()),
+                                          "mac": _policy_signer().mac(_seal_file_body({}, epoch, init))}),
+                  "tool_policy", readers=["server:tool_policy"])
+    except Exception as e:  # noqa: BLE001
+        _note_once(("epoch_failed", policy_path()), "policy_seal_failed",
+                   f"the policy epoch was not written in the vault ({type(e).__name__})")
+    try:
+        d = {"epoch": epoch, "init": bool(init), "at": int(time.time()), "overrides": ov,
+             "mac": _policy_signer().mac(_seal_file_body(ov, epoch, init))}
+        write_json(policy_seal_path(), d)
+    except Exception as e:  # noqa: BLE001
+        _SEAL_FAILED.add(policy_path())
+        _note_once(("outside_seal_failed", policy_path()), "policy_seal_failed",
+                   f"the policy seal outside the vault folder was not written ({type(e).__name__})")
+    _LOST.pop(policy_path(), None)
+    _ABSENT.pop(policy_path(), None)
+
+
+def _note_once(key: tuple, event: str, detail: str) -> None:
+    if key in _STALE_SEEN:
+        return
+    _STALE_SEEN.add(key)
+    try:
+        audit(event, "", "system", detail, run_id="")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _owner_trace() -> bool:
+    log = read_json(audit_path(), {"audit": []}).get("audit")
+    return isinstance(log, list) and any(isinstance(e, dict) and e.get("event") in OWNER_TRACE_EVENTS for e in log)
+
+
+def _stat(path: str) -> tuple:
+    try:
+        st = os.stat(path)
+        return (st.st_size, st.st_mtime_ns, st.st_ino)
+    except OSError:
+        return ()
+
+
+def _floor_tools() -> dict:
+    try:
+        return _live_tools()
+    except Exception:  # noqa: BLE001
+        return builtins()
+
+
+def _absent_policy() -> tuple[str, dict]:
+    """No policy file content and no restored owner policy: (state, overrides in force). See the block above."""
+    p = policy_path()
+    key = (_stat(policy_seal_path()), _stat(audit_path()), _stat(_dir()),  # the folder: the vault file came or went
+           _production(), os.environ.get("AGOS_POLICY_REQUIRE_INIT", ""))
+    hit = _ABSENT.get(p)
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    exists, sealed, _epoch = _seal_file_get()
+    if exists or _epoch_get() or _owner_trace():
+        state = "lost"
+    elif _production() or os.environ.get("AGOS_POLICY_REQUIRE_INIT", "").strip() == "1":
+        state = "uninitialised"
+    else:
+        _ABSENT[p] = (key, "fresh", {})
+        return "fresh", {}
+    base = {k: dict(v) for k, v in (sealed or {}).items() if isinstance(v, dict)}
+    out = {k: dict(v) for k, v in base.items()}
+    strict = ("read",) if (state == "lost" and sealed is None and exists) else ("read", "compute")
+    for name, spec in _floor_tools().items():
+        if spec.side_effect not in strict:
+            out[name] = {**{k: v for k, v in out.get(name, {}).items() if k != "spec_sha"}, "tier": "forbidden",
+                         "lost": True}
+    _LOST[p] = base
+    _note_once((state, p, key[0]), "policy_lost" if state == "lost" else "policy_uninitialised",
+               ("the tool policy and its vault seal are gone but an owner policy existed (seal outside the vault "
+                f"folder: {'verified' if sealed is not None else 'absent or not verified' }): every tool that is "
+                "not read or compute is forbidden until the owner writes the policy again")
+               if state == "lost" else
+               "production without a declared install (agos policy init): every tool that is not read or compute "
+               "is forbidden")
+    _ABSENT[p] = (key, state, out)
+    return state, {k: dict(v) for k, v in out.items()}
+
+
+def policy_state() -> dict:
+    """{state: initialised|signed|unsigned|lost|uninitialised|fresh, seal_verified, epoch} for the owner's view."""
+    d = read_json(policy_path(), {"overrides": {}})
+    ov = d.get("overrides") if isinstance(d.get("overrides"), dict) else {}
+    mac = str(d.get("mac") or "")
+    exists, sealed, epoch = _seal_file_get()
+    if ov or mac:
+        state = ("initialised" if not ov else "signed") if _verify_policy(policy_path(), ov, mac) else "unsigned"
+    else:
+        overrides()  # restores the vault seal into _SIGNED on a restart
+        state = ("signed" if _SIGNED.get(policy_path()) else "initialised") if policy_path() in _SIGNED \
+            else _absent_policy()[0]
+    return {"state": state, "seal_exists": exists, "seal_verified": sealed is not None, "epoch": epoch}
+
+
+def _write_base() -> dict:
+    """What an owner write starts from: the policy in force, without the loss floor (the owner's own decisions)."""
+    ov = overrides()
+    p = policy_path()
+    if p in _LOST:
+        return {k: dict(v) for k, v in _LOST[p].items()}
+    return {k: dict(v) for k, v in ov.items() if not (isinstance(v, dict) and v.get("lost"))}
+
+
+def policy_init(actor: str = "owner", force: bool = False) -> tuple[bool, str]:
+    """`agos policy init`: the owner declares a fresh install (an empty, signed policy and its seals). Refused over
+    an existing policy, seal or owner trace unless force (then audited as policy_init_forced)."""
+    st = policy_state()
+    if st["state"] not in ("fresh", "uninitialised") and not force:
+        return False, f"refused: the tool policy is {st['state']} (use --force to declare a fresh install anyway)"
+    if not writable():
+        return False, "refused: the tools folder is not writable"
+    with _LOCK:
+        _LOST.pop(policy_path(), None)
+        write_policy({"overrides": {}}, init=True)
+    audit("policy_init_forced" if force and st["state"] not in ("fresh", "uninitialised") else "policy_init", "",
+          actor, f"fresh install declared (was {st['state']})", run_id="")
+    return True, "ok: fresh install declared"
+
+
 def _policy_body(ov: dict) -> bytes:
     return b"agos-tool-policy-v1\n" + json.dumps(ov, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
                                                  default=str).encode("utf-8")
 
 
-def write_policy(d: dict) -> None:
-    """Write tool_policy.json with its MAC (the only way the policy is written)."""
+def write_policy(d: dict, init: bool = False) -> None:
+    """Write tool_policy.json with its MAC (the only way the policy is written), then the vault seal, the vault
+    epoch and the outside seal (audit 22, H-2)."""
     ov = d.get("overrides") if isinstance(d.get("overrides"), dict) else {}
     out = {k: v for k, v in d.items() if k != "mac"}
     out["overrides"] = ov
@@ -718,6 +924,7 @@ def write_policy(d: dict) -> None:
     write_json(policy_path(), out)
     _SIGNED[policy_path()] = json.loads(json.dumps(ov))
     _seal_put(ov)
+    _record_epoch(ov, init)
 
 
 def policy_signed() -> bool:
@@ -800,10 +1007,14 @@ def overrides() -> dict:
     if p not in _SIGNED and p not in _SEAL_CHECKED:  # a restart: the vault's copy of the last signed policy
         _SEAL_CHECKED.add(p)
         seal = _seal_get()
+        if not seal and (ov or mac):  # a tampered file and no vault seal: the outside seal is the owner's last word
+            seal = _seal_file_get()[1]
         if seal:
             _SIGNED[p] = seal
     if not ov and not mac and p not in _SIGNED:
-        return {}  # nothing granted, nothing to protect (a fresh install)
+        # audit 22, H-2: this was «return {}» for any missing policy, so deleting the vault folder lifted every
+        # owner «forbidden». A fresh install is now only the state with no trace of an owner policy anywhere.
+        return _absent_policy()[1]
     # unsigned or tampered: the last verified policy (this process, else the vault seal), plus only the file's tightenings
     out = {k: dict(v) for k, v in (_SIGNED.get(p) or {}).items() if isinstance(v, dict)}
     for name, o in ov.items():
@@ -1160,7 +1371,7 @@ def set_override(name: str, actor: str, tier: str | None = None, side_effect: st
         raise ToolPolicyError("unknown_tool")
     from .agents import ROLES
     with _LOCK:
-        cur = dict(overrides().get(name) or {})
+        cur = dict(_write_base().get(name) or {})
     if tier is not None:
         if tier not in TIERS:
             raise ToolPolicyError("bad_tier")
@@ -1187,7 +1398,7 @@ def set_override(name: str, actor: str, tier: str | None = None, side_effect: st
         raise ToolPolicyError("store_unavailable")
     cur.update(by=actor[:20], at=int(time.time()), spec_sha=spec_sha(spec))  # the decision is about this exact spec
     with _LOCK:
-        d = {"overrides": dict(overrides())}  # what is in force (a tampered file is not taken as the base)
+        d = {"overrides": _write_base()}  # what is in force (a tampered file is not taken as the base)
         d["overrides"][name] = cur
         write_policy(d)
     audit("override_set", name, actor, json.dumps({k: cur[k] for k in ("tier", "side_effect", "roles") if k in cur},
@@ -1199,8 +1410,12 @@ def reset_override(name: str, actor: str) -> bool:
     if not writable():
         raise ToolPolicyError("store_unavailable")
     with _LOCK:
-        d = {"overrides": dict(overrides())}
+        d = {"overrides": _write_base()}
         if name not in d["overrides"]:
+            if policy_path() in _LOST:  # the owner acts after a loss: the policy is written again (the floor lifts)
+                write_policy(d)
+                audit("override_reset", name, actor, run_id="")
+                return True
             return False
         del d["overrides"][name]
         write_policy(d)
@@ -1213,7 +1428,7 @@ def drop_overrides(prefix: str) -> None:
     if not writable():
         return
     with _LOCK:
-        ov = dict(overrides())
+        ov = _write_base()
         keep = {k: v for k, v in ov.items() if not k.startswith(prefix)}
         if len(keep) != len(ov):
             write_policy({"overrides": keep})
