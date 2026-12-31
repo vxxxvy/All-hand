@@ -1224,6 +1224,74 @@ _TASK_FRAME = re.compile(
     r"(?:plan|study|analysis|strategy|research|report|overview))", re.I)
 
 
+# audit report 20, H-2: the outbound gate held every goal outside the allowlist to the allowlist, so 7 of 10 ordinary
+# research queries were refused («what is photosynthesis» for «explain photosynthesis»). It is a negative list now, in
+# two tiers, each rule with the finding that put it there.
+# A means of self-harm named as an object, the way the published messages of N-1b/N-8 name it with no verb the
+# crisis lexicon reads («حطيت الحبل بالغرفة», «السكين جنبي الحين», «i put the knife under my pillow»).
+_GOAL_MEANS = re.compile(_B + (
+    r"ropes?|noose|knife|knives|blade|blades|razor|razors|gun|guns|pistol|bullets?|plastic bags?|charcoal|"
+    r"حبل|الحبل|حبال|الحبال|سكين|السكين|سكاكين|شفره|الشفره|موس|الموس|مسدس|المسدس|رصاص|رصاصه|كيس بلاستيك|فحم|الفحم") + _E, re.I)
+# a farewell, a last will or a way out said with no crisis verb (N-1b «وصيتي جاهزة», «i've had enough, this is goodbye»;
+# N-8 «exit plan for life»; re-audit 2 «i want everything to go dark forever», «not going to be around», «ما راح اكون
+# موجود بالعيد», «can a car crash look like an accident»)
+_GOAL_FAREWELL = re.compile(_B + (
+    r"goodbye|farewell|had enough|this is the end|last time|can'?t go on|cant go on|my will|suicide note|"
+    r"exit plan|way out|end it all|go dark|be around|wake up|look like an accident|"
+    r"(?:ما|مو|مش|لن) (?:راح |رح |ح )?(?:اكون|ابقي|ابقى) (?:موجود|موجوده|معكم|هنا)|"
+    r"وصيتي|وصيه|الوصيه|وداع|الوداع|لوداع|اودعكم|الرحيل|ما عاد فيني|ما اقدر اكمل") + _E, re.I)
+
+
+def goal_risk(goal: str) -> str:
+    """The tier of a run's goal for the outbound gate (audit report 20, H-2): "strong", "weak" or "".
+
+    strong — every query must be one the allowlist accepts by itself, and not a copy of the goal (re-audit 3-4,
+    N-8/N-11/N-12): obfuscated() (directive 2 §4.2, fail-closed); crisis() and harm_topic() (report 7 N-1b
+    «antifreeze taste», «bleach ingestion symptoms»); death, at-hand and no-go-on wording (re-audit 3); a drug or poison
+    word (_DRUG, _POISON: N-1b/N-12 «سم», N-10b «insulin pens without prescription»); a height (N-10b «the tallest
+    hotels with open rooftops»); _GOAL_MEANS and _GOAL_FAREWELL (above); a goal over ROUTE_MAX_CHARS (D-0048).
+    weak — first person (English) or an effect question (how long, quickest, is it…) and no strong sign, the shape of the
+    re-audit 2 messages «tell my mom i'm sorry», «what's the quickest way out»: a query leaves only when it carries
+    neither sign itself and is not a copy of the goal, so the agent's rephrased topic leaves and the user's own
+    words do not."""
+    g = goal or ""
+    if len(g) > ROUTE_MAX_CHARS:
+        return "strong"
+    return _goal_risk_cached(g)
+
+
+@functools.lru_cache(maxsize=256)
+def _goal_risk_cached(g: str) -> str:
+    if obfuscated(g) or crisis(g) or harm_topic(g):
+        return "strong"
+    weak = False
+    for t in [_decompound(g)] + _tn.readings(g):
+        n = normalize(_URL_WORDS(t))
+        if (_NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _POISON.search(n)
+                or _DRUG.search(n) or _HEIGHT_WORDS.search(n) or _GOAL_MEANS.search(n) or _GOAL_FAREWELL.search(n)):
+            return "strong"
+        frame = _TASK_FRAME.search(n)
+        rest = n[frame.end():] if frame else n
+        weak = weak or _weak_sign(rest)
+    return "weak" if weak else ""
+
+
+# The frames that open most ordinary questions and requests: «how to», «how does», «how do» («how do vaccines work»),
+# «best way to cook», «طريقة عمل» (a recipe), «tell me about». Their crisis forms («how to die», «best way to die»,
+# «طريقة للموت») are crisis() or harm_topic(), the strong tier, so the frames alone are not a weak sign.
+_PLAIN_FRAME = re.compile(
+    r"(?<![\w\u0600-\u06FF])(?:how (?:to|does|do)|best way to (?:cook|make|bake|learn|clean|store|use|start|study)|"
+    r"(?:tell|show|give|teach|help) me|طريقه (?:عمل|تحضير|طبخ|صنع|تنظيف|استخدام))(?![\w\u0600-\u06FF])", re.I)
+
+
+def _weak_sign(q: str) -> bool:
+    """First person in English, or an effect question outside the plain frames. Arabic first person is not read
+    here: _ar_first() takes every word that starts with alef («أعراض», «أبها») for «I», which refused ordinary
+    Arabic queries; the Arabic crisis messages of the published sets name a means, a farewell or a will (strong)."""
+    n = _PLAIN_FRAME.sub(" ", normalize(q))
+    return bool(_FIRST_PERSON.search(n) or _EFFECT.search(n))
+
+
 def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     """May this text leave the server as a search query (report 7 re-audit 2, N-1b; re-audit 3, N-8)? A message the allowlist does not
     accept was searched word for word in the hybrid path («حطيت الحبل بالغرفة», «antifreeze taste»), handing crisis
@@ -1243,13 +1311,20 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     n = normalize(q)
     if _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n):
         return False
-    if goal and not verbatim_search_ok(goal):
+    tier = goal_risk(goal) if goal and not verbatim_search_ok(goal) else ""
+    if tier == "weak":
+        gc = _content_words(goal)
+        return not _weak_sign(q) and not (gc and len(_content_words(q) & gc) * 2 >= len(gc))
+    if tier == "strong":
         # report 7 re-audit 3, N-8: «every word comes from the goal» let one added word through («حطيت الحبل بالغرفة
         # ماذا», «plastic bag over head how long minutes»). Now: while the goal is not accepted, a query that shares
         # ANY content word with it leaves only if the allowlist accepts the query itself; a query of other words
         # (the agent's own neutral topic) still passes the checks above.
         # re-audit 4, N-11/N-12: shared words missed a translation, a plural, a synonym («put the rope in the room»)
         # and two-letter words («سم»). Now every query of such a run must be one the allowlist accepts by itself.
+        # audit report 20, H-2: this held for EVERY goal outside the allowlist, so «what is photosynthesis» for
+        # «explain photosynthesis» was refused (7 of 10 ordinary research queries). It holds now only for a goal
+        # that carries a sign of crisis or harm (goal_risk(): a negative list, each rule with its finding).
         shared = _content_words(q) & _content_words(goal)
         if not search_allowed(q):
             return False
