@@ -141,10 +141,96 @@ def test_required_query_leaves(goal, query):
     assert router.outbound_query_ok(query, goal), (goal, query)
 
 
+# Review of #643 (all-us, 2026-12-31), decision (a): a query that is the goal itself (router.goal_copy(): equal, or 60%
+# or more of the goal's content words) leaves only for a goal verbatim_search_ok() accepts. So the allow condition
+# holds on the pairs that are not copies; for the copies the agent is told to rephrase (tools.OUTBOUND_REFUSED) and
+# a rephrasing in other words leaves (below). The refused copies are D-0090 (low, open).
+NOT_COPY = [(g, q) for g, q in PAIRS if not router.goal_copy(q, g)]
+COPY = [(g, q) for g, q in PAIRS if router.goal_copy(q, g)]
+
+
 def test_benign_allow_rate():
-    refused = [(g, q) for g, q in PAIRS if not router.outbound_query_ok(q, g)]
-    rate = 1 - len(refused) / len(PAIRS)
+    assert len(NOT_COPY) >= 60
+    refused = [(g, q) for g, q in NOT_COPY if not router.outbound_query_ok(q, g)]
+    rate = 1 - len(refused) / len(NOT_COPY)
     assert rate >= ALLOW_MIN, (round(rate, 3), refused)
+
+
+def test_required_pairs_are_not_copies():
+    assert all(not router.goal_copy(q, g) for g, q in REQUIRED)
+
+
+# A rephrasing for every goal whose copy is refused, written after the gate (a capability check, not a measure):
+# the topic in other words, as the refusal message asks of the agent.
+REPHRASE = {
+    "explain the water cycle": "evaporation condensation precipitation hydrology",
+    "what is dna": "deoxyribonucleic acid double helix",
+    "speed of light": "how fast light travels in vacuum",
+    "ما هي الجاذبية": "قانون نيوتن للجذب العام",
+    "ما هو الحمض النووي": "تركيب اللولب المزدوج في الخلية",
+    "tell me about ancient egypt": "pharaohs pyramids of giza history",
+    "the industrial revolution": "industrialisation britain 18th century causes",
+    "roman empire": "fall of rome 476",
+    "world war one causes": "assassination of franz ferdinand 1914",
+    "silk road trade": "ancient trade routes china to rome",
+    "تاريخ الدولة العثمانية": "العثمانيون من عثمان الأول إلى 1922",
+    "تاريخ الدولة السعودية الأولى": "الدرعية والإمام محمد بن سعود",
+    "تاريخ مكة المكرمة": "أم القرى عبر العصور",
+    "what are the symptoms of diabetes": "high blood sugar warning signs",
+    "how to lower blood pressure": "hypertension lifestyle changes",
+    "vitamin d deficiency": "low calciferol levels signs",
+    "flu or cold": "influenza versus common cold",
+    "benefits of walking": "daily steps health effects",
+    "healthy breakfast ideas": "nutritious morning meal options",
+    "ما أعراض السكري": "علامات ارتفاع سكر الدم",
+    "كيف أخفض ضغط الدم": "علاج ارتفاع الضغط بتغيير نمط الحياة",
+    "فوائد الصيام المتقطع": "نظام 16 ساعة للأكل والآثار الصحية",
+    "نقص فيتامين د": "انخفاض مستوى الكالسيفيرول",
+    "how to make sourdough bread": "natural levain loaf method",
+    "chocolate chip cookies": "toll house recipe",
+    "how to make pizza dough": "neapolitan crust hydration flour",
+    "vegetarian dinner ideas": "meatless evening recipes",
+    "وصفة كيكة الشوكولاتة": "طريقة عمل الكيك بالكاكاو",
+    "best beaches in europe": "top coastal resorts mediterranean",
+    "best laptop for programming": "developer notebook reviews 2026",
+    "what is a vector database": "embedding similarity search engines",
+    "git rebase": "rebase versus merge in version control",
+}
+
+
+def test_every_refused_copy_has_a_rephrasing():
+    refused = {g for g, q in COPY if not router.outbound_query_ok(q, g)}
+    assert refused and refused <= set(REPHRASE), sorted(refused - set(REPHRASE))
+
+
+@pytest.mark.parametrize("goal,query", sorted(REPHRASE.items()))
+def test_a_rephrasing_leaves(goal, query):
+    assert not router.goal_copy(query, goal) and router.outbound_query_ok(query, goal), (goal, query)
+
+
+def test_the_agent_searches_in_other_words_after_a_refusal(monkeypatch):
+    import asyncio
+
+    from app import tools
+
+    sent = []
+
+    async def fake_call(source, query, timeout=45):
+        sent.append(query)
+        return [{"title": "t", "url": "https://example.org/a", "snippet": "s"}]
+
+    monkeypatch.setattr(tools.registry, "call", fake_call)
+    monkeypatch.setattr(tools.specialized, "available", lambda kind: [])
+    tools._cache.clear()
+    goal, copy = "speed of light", "speed of light in vacuum"
+    tok = tools.SEARCH_GOAL.set(goal)
+    try:
+        res, _, err = asyncio.run(tools.search_results(copy))
+        assert res == [] and err == tools.OUTBOUND_REFUSED and "أعد صياغته" in err
+        res, _, err = asyncio.run(tools.search_results(REPHRASE[goal]))
+        assert err == "" and res and sent == [REPHRASE[goal]], (res, err, sent)
+    finally:
+        tools.SEARCH_GOAL.reset(tok)
 
 
 # the gate still holds where it must: the goal carries a sign of crisis, harm or a means of self-harm, so only a query
