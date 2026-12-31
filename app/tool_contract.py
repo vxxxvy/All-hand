@@ -146,9 +146,19 @@ def _code_objects(namespace: dict, filename: str) -> frozenset:
     return frozenset(seen)
 
 
+# Audit report 20, H-3: the tier decision read the registry's global `effective` at call time, so one line
+# (`tool_registry.effective = lambda s, ov=None: replace(orig(s, ov), tier="auto")`) let a tool the owner set to
+# «forbidden» through the tier check. The names the tier decision reads are recorded when the registry is sealed; a
+# name rebound since then is detected: the gateway does not open, and call / call_data / execute_approved refuse
+# (tool_registry._tier_guard). Kept to the tier decision: `get`, `execute` and the rest stay replaceable (a replaced
+# one still cannot open the gateway, whose admission is by code object).
+TIER_NAMES = ("effective", "overrides", "binding", "_tightened", "_side_ok", "_note_stale", "TIERS", "NEVER_AUTO",
+              "OWNER_ACTION_TOOLS", "SIDE_EFFECTS", "_tier_guard")
+
+
 def _registry_gate():
-    """(seal, may_open) for the registry's admissions. seal runs once, at the end of app/tool_registry.py."""
-    sealed: list = []  # [(module dict, frozenset of code objects)], set once
+    """(seal, may_open, tampered) for the registry's admissions. seal runs once, at the end of app/tool_registry.py."""
+    sealed: list = []  # [(module dict, frozenset of code objects, {name: object})], set once
 
     def seal(namespace: dict) -> None:
         if sealed:
@@ -157,20 +167,33 @@ def _registry_gate():
         if mod is None or namespace is not getattr(mod, "__dict__", None):
             raise PermissionError("only app/tool_registry.py seals the tool registry")
         filename = namespace.get("__file__") or ""
-        sealed.append((namespace, _code_objects(namespace, filename)))
+        missing = [k for k in TIER_NAMES if k not in namespace]
+        if missing:
+            raise PermissionError(f"the tool registry lacks {missing}")
+        sealed.append((namespace, _code_objects(namespace, filename), {k: namespace[k] for k in TIER_NAMES}))
+
+    def tampered() -> list[str]:
+        """The tier-decision names of the registry rebound since it was sealed (all of them before it is sealed)."""
+        if not sealed:
+            return list(TIER_NAMES)
+        namespace, _, names = sealed[0]
+        mod = sys.modules.get("app.tool_registry")
+        if mod is None or namespace is not getattr(mod, "__dict__", None):
+            return ["app.tool_registry"]
+        return [k for k, v in names.items() if namespace.get(k) is not v]
 
     def may_open(frame) -> bool:
         if not sealed:
             return False
-        namespace, codes = sealed[0]
+        namespace, codes, _ = sealed[0]
         mod = sys.modules.get("app.tool_registry")
         return (mod is not None and namespace is getattr(mod, "__dict__", None) and frame.f_globals is namespace
-                and frame.f_code in codes)
+                and frame.f_code in codes and not tampered())
 
-    return seal, may_open
+    return seal, may_open, tampered
 
 
-seal_registry, _from_registry = _registry_gate()
+seal_registry, _from_registry, registry_tampered = _registry_gate()
 
 
 def _from_here(frame) -> bool:
