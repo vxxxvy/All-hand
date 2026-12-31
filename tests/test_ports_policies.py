@@ -176,6 +176,53 @@ def test_the_resumer_starts_nothing_without_a_run_table(monkeypatch):
 
 def test_main_installs_itself_as_the_run_table():
     from app import main
-    assert ports.run_table() is main
+    t = ports.run_table()
+    assert isinstance(t, main._RunTable)
+    assert all(getattr(t, a) is getattr(main, a) for a in ports.RUN_TABLE_ATTRS)
+    with pytest.raises(AttributeError):
+        t.app  # only the names of ports.RUN_TABLE_ATTRS are readable through it
     with pytest.raises(TypeError):
         ports.install_run_table(object())
+
+
+# ---- ToolSource (tool_registry / tool_contract never import mcp_client, toolsmith, tool_loader) -----------------
+SOURCE_OWNERS = {"mcp": "mcp_client", "generated": "toolsmith", "discovered": "tool_loader"}
+
+
+def test_every_tool_source_is_registered_by_the_module_that_owns_it():
+    assert set(SOURCE_OWNERS) == set(ports.TOOL_SOURCES)
+    for m in SOURCE_OWNERS.values():
+        importlib.import_module(f"app.{m}")
+    assert {k for k in SOURCE_OWNERS if ports.tool_source(k) is None} == set()
+    assert "listed" in ports.tool_source("discovered") and "timeout_s" in ports.tool_source("mcp")
+
+
+def test_no_source_installed_adds_admits_and_runs_nothing(monkeypatch):
+    import asyncio
+    from app import tool_contract, tool_registry as reg
+    monkeypatch.setattr(ports, "_TOOL_SOURCES", {})
+    live = reg._live_tools()
+    assert not any(s.is_mcp or s.is_generated or s.is_discovered for s in live.values())
+    assert set(live) <= set(reg.admitted(reg.builtins()))
+    spec = SimpleNamespace(name="local:x", is_discovered=True, is_generated=False, is_mcp=False, source="local",
+                           server="", remote_name="", schema={})
+    monkeypatch.setattr(reg, "spec_sha", lambda s: "sha")
+    assert reg.listed(spec)["reason"] == "runtime_admission_not_installed"
+    monkeypatch.setattr(reg, "audit", lambda *a, **k: None)
+    monkeypatch.setattr(reg, "_as_args", lambda s, a: dict(a or {}))
+    # only this test stands in for the contract run (tool_contract.RUN admits only its owner module)
+    monkeypatch.setattr(tool_contract, "RUN", SimpleNamespace(get=lambda: spec.name))
+    out = asyncio.run(reg.execute(spec, {"q": 1}))
+    assert out.startswith("خطأ") and "لم يُنفَّذ شيء" in out
+    assert tool_contract.mcp_contract(SimpleNamespace(server="s")).timeout_s == 15.0
+
+
+def test_a_source_must_name_known_hooks(monkeypatch):
+    monkeypatch.setattr(ports, "_TOOL_SOURCES", {})
+    with pytest.raises(ValueError):
+        ports.register_tool_source("pip", registered_tools=list, execute=lambda s, a: "")
+    with pytest.raises(ValueError):
+        ports.register_tool_source("mcp", registered_tools=list, execute=lambda s, a: "", admit=lambda s: True)
+    with pytest.raises(TypeError):
+        ports.register_tool_source("mcp", registered_tools=list)
+    assert ports._TOOL_SOURCES == {}

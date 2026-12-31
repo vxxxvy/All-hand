@@ -961,8 +961,13 @@ def all_tools() -> dict[str, ToolSpec]:
 
 def _live_tools() -> dict[str, ToolSpec]:
     out = admitted(builtins())
-    from . import mcp_client, tool_loader, toolsmith
-    for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools(), *tool_loader.registered_tools()]:
+    from . import ports  # noqa: PLC0415  the sources install themselves at start-up (app/boot.py)
+    extra = []
+    for kind in ports.TOOL_SOURCES:
+        src = ports.tool_source(kind)
+        if src is not None:  # fail closed: a source nobody installed adds no tool
+            extra.extend(src["registered_tools"]())
+    for spec in extra:
         try:
             _check_new(out, spec)
         except ToolPolicyError:
@@ -1022,11 +1027,14 @@ def listed(spec: ToolSpec) -> dict | None:
     Discovered tools are admitted by the runtime admission list (tool_discovery.json) of the tools directory (app/tool_loader.py), pinned to
     their spec_sha; an MCP tool the repository manifest does not list may be admitted there too, once discovery has
     seen it. Builtins only ever by the repository manifest."""
-    from . import tool_loader
+    from . import ports  # noqa: PLC0415
+    runtime = (ports.tool_source("discovered") or {}).get("listed")  # the runtime admission list (app/tool_loader.py)
     if spec.is_discovered:
-        return tool_loader.listed(spec)
+        if runtime is None:  # fail closed: nothing can admit a discovered tool
+            return {"reason": "runtime_admission_not_installed", "current_sha": spec_sha(spec)}
+        return runtime(spec)
     why = _listed_repo(spec)
-    if why is not None and spec.is_mcp and tool_loader.listed(spec) is None:
+    if why is not None and spec.is_mcp and runtime is not None and runtime(spec) is None:
         return None
     return why
 
@@ -1348,6 +1356,9 @@ def _as_args(spec: ToolSpec, args) -> dict:
     return {}
 
 
+_CALL_EVENT = {"discovered": "discovered_call", "generated": "generated_call", "mcp": "mcp_call"}
+
+
 def file_request(spec: ToolSpec, args) -> str:
     from . import approvals, sandbox
     a = _as_args(spec, args)
@@ -1382,24 +1393,16 @@ async def execute(spec: ToolSpec, args) -> str:
         audit("refused_direct_execute", spec.name, "agent", "", None)
         return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{spec.name}' خارج سجل الأدوات وعقدها مرفوض؛ "
                 "لم يُنفَّذ شيء.")
-    if spec.is_discovered:
-        from . import tool_loader
-        out = await tool_loader.execute(spec, _as_args(spec, args))
-        audit("discovered_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", _as_args(spec, args))
-        return out
-    if spec.is_generated:
-        from . import toolsmith
-        out = await toolsmith.execute(spec, _as_args(spec, args))
-        audit("generated_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", _as_args(spec, args))
-        return out
-    if spec.is_mcp:
-        from . import mcp_client
+    kind = "discovered" if spec.is_discovered else "generated" if spec.is_generated else "mcp" if spec.is_mcp else ""
+    if kind:
+        from . import ports  # noqa: PLC0415
+        src = ports.tool_source(kind)
         a = _as_args(spec, args)
-        try:
-            out = await mcp_client.call_tool(spec.server, spec.remote_name, a, spec.schema)
-        except mcp_client.McpError as e:
-            out = f"خطأ: خادم MCP «{spec.server}»: {e}"
-        audit("mcp_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
+        if src is None:  # fail closed: the source of this tool is not installed
+            out = f"خطأ: مصدر الأداة '{spec.name}' ({kind}) غير مثبّت؛ لم يُنفَّذ شيء."
+        else:
+            out = await src["execute"](spec, a)
+        audit(_CALL_EVENT[kind], spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
         return out
     from . import tool_contract, tools
     tok = tool_contract.GATEWAY.set(spec.name)  # admitted by the registry: the builtin may run (tools._gate)

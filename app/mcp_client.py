@@ -773,3 +773,22 @@ def _register_policies() -> None:
 
 
 _register_policies()
+
+
+# ---- tool source (app/ports.py, ToolSource), registered at import ----------------------------------------------
+# tool_registry never imports this module; each hook is looked up by name at call time, so a monkeypatched module
+# attribute is the one that runs.
+def _register_tool_source() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_tool_source("mcp", registered_tools=lambda: registered_tools(), execute=_execute_spec,
+                               timeout_s=lambda: TIMEOUT_S)
+
+
+async def _execute_spec(spec, a: dict) -> str:
+    try:
+        return await call_tool(spec.server, spec.remote_name, a, spec.schema)
+    except McpError as e:
+        return f"خطأ: خادم MCP «{spec.server}»: {e}"
+
+
+_register_tool_source()

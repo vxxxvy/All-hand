@@ -444,8 +444,9 @@ OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
 
 def mcp_contract(spec) -> Contract:
     """MCP tools: idempotency is unknown, so never retried; the server's own timeout plus a margin."""
-    from . import mcp_client  # noqa: PLC0415
-    return Contract("server", timeout_s=float(mcp_client.TIMEOUT_S) + 15, idempotent=False,
+    from . import ports  # noqa: PLC0415  app/mcp_client.py installs its timeout (ports.ToolSource "mcp")
+    t = (ports.tool_source("mcp") or {}).get("timeout_s")
+    return Contract("server", timeout_s=(float(t()) if t else 0.0) + 15, idempotent=False,
                     limits=Limits(100_000, 20_000, 20),
                     auth={"kind": "mcp_server", "names": [f"server {spec.server} (credentials in the vault)"]},
                     output={"type": "text", "verifier": "text_not_error", "trust": "untrusted external text"})

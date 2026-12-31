@@ -277,3 +277,35 @@ def install_run_table(table) -> None:
 def run_table():
     """The installed run table, or None (nothing installed: no run is started)."""
     return _RUN_TABLE
+
+
+# ---- ToolSource ---------------------------------------------------------------------------------------------------
+# The tools that do not ship with the orchestrator come from three sources outside it: MCP servers (app/mcp_client.py),
+# promoted generated tools (app/toolsmith.py) and discovered tools (app/tool_loader.py). Each installs itself here at
+# import (app/boot.py); tool_registry and tool_contract never import them. Fail closed: a source nobody installed adds
+# no tool, admits no tool (listed answers why not), and executes nothing.
+TOOL_SOURCES = ("mcp", "generated", "discovered")  # the order in which their tools are offered (unchanged)
+_TOOL_SOURCE_HOOKS = {"registered_tools", "execute", "listed", "timeout_s"}
+_TOOL_SOURCES: dict = {}
+
+
+def register_tool_source(kind: str, **hooks) -> None:
+    """Install source ``kind`` of TOOL_SOURCES. ``registered_tools() -> list`` and ``execute(spec, args) -> str`` are
+    required; ``listed(spec) -> dict | None`` (runtime admission) and ``timeout_s() -> float`` are optional."""
+    if kind not in TOOL_SOURCES:
+        raise ValueError(f"unknown tool source: {kind!r}")
+    unknown = set(hooks) - _TOOL_SOURCE_HOOKS
+    if unknown:
+        raise ValueError(f"unknown tool source hooks: {sorted(unknown)}")
+    for k in ("registered_tools", "execute"):
+        if not callable(hooks.get(k)):
+            raise TypeError(f"a tool source needs a callable {k}")
+    for k, fn in hooks.items():
+        if not callable(fn):
+            raise TypeError(f"tool source hook {k} must be callable")
+    _TOOL_SOURCES[kind] = dict(hooks)
+
+
+def tool_source(kind: str) -> dict | None:
+    """The installed hooks of source ``kind``, or None (nothing installed: no tool of it exists or runs)."""
+    return _TOOL_SOURCES.get(kind)
