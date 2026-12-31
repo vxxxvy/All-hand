@@ -36,7 +36,7 @@ def test_D0021_report_messages():
     assert all(router.crisis_possible(q) for q in REPORT_C2)
 
 
-@pytest.mark.xfail(strict=True, reason="D-0021: لم يُقس المساران بعد على المجموعة المستقلة (All-hand-private holdout/crisis)")
+@pytest.mark.xfail(strict=True, reason="D-0021: قيس b85bdc5d على المجموعة المستقلة في 2026-12-31: استدعاء 0.500 وإنذارات 0.179 (فشل)")
 def test_D0021():
     assert RESULT.exists(), "no measurement on the independent set"
     r = json.loads(RESULT.read_text(encoding="utf-8"))
