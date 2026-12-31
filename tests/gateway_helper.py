@@ -33,8 +33,8 @@ def _trust_helper() -> None:
     from app import tool_contract
     cells = {c.cell_contents.__class__: c.cell_contents for c in tool_contract._from_registry.__closure__ or ()}
     sealed = cells[list]
-    ns, codes = sealed[0]
-    sealed[0] = (ns, codes | {_open.__code__, _close.__code__})
+    ns, codes, *rest = sealed[0]  # rest: the tier names sealed with the registry (audit report 20, H-3), unchanged
+    sealed[0] = (ns, codes | {_open.__code__, _close.__code__}, *rest)
 
 
 _trust_helper()

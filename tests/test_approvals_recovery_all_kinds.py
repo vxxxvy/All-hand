@@ -291,7 +291,6 @@ class World:
 
 def _msg_request(monkeypatch, world):
     monkeypatch.setattr(reg, "get", lambda name: MSG if name == MSG.name else None)
-    monkeypatch.setattr(reg, "effective", lambda spec, ov=None: spec)
     monkeypatch.setattr(reg, "execute", world)
     return approvals.create("tool.call", "t", {"tool": MSG.name, "args": {"to": "a@b.example", "text": "hi"},
                                                "side_effect": "message", "spec_sha": reg.spec_sha(MSG)}, "run-1")
