@@ -11,3 +11,6 @@ from . import toolsmith, whatsapp  # noqa: F401  approval kinds (ports.register_
 from . import tool_loader  # noqa: F401  tool sources: mcp_client, toolsmith, tool_loader (ports.register_tool_source)
 from . import jellykit  # noqa: F401  builtin contracts of the jellykit tools (tool_contract.register_builtin_contracts)
 from . import tools  # noqa: F401  the builtin tools (ports.install_builtin_tools)
+from . import ports  # noqa: E402
+
+ports.freeze()  # directive 5, §1.1: after this every ports.install_* / register_* raises "ports frozen" (audited)

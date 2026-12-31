@@ -32,6 +32,75 @@ def production() -> bool:
     return not v or v in PROD_ENVS
 
 
+# ---- freeze (directive 5, §1.1) ----------------------------------------------------------------------------------
+# app/boot.py ends with freeze(). Until then the interfaces below are installed by the modules that own them; after
+# it every install_* and register_* raises RuntimeError("ports frozen") and writes the audit event
+# ports_frozen_install, and every accessor hands out the object recorded at the freeze: a replacement made through
+# the module attribute (ports._VAULT = fake, ports._POLICIES[...] = fake) is compared by id, audited once as
+# ports_tampered, and not used. This is the treatment of D-0088 (a decision name re-bound: detected, then refused)
+# applied to the injection surface of phase 0. One late install is accepted: app/main.py, the entry point, imports
+# app/boot.py first, so its run table arrives after the freeze; it is accepted once while none is installed, then
+# frozen (install_run_table). Limit, said plainly: code in the process can still rewrite _FROZEN itself; the freeze
+# closes the public install surface and makes a swap of an installed object visible, it is not a sandbox (D-0088).
+_FROZEN: dict | None = None
+
+
+def frozen() -> bool:
+    return _FROZEN is not None
+
+
+def freeze() -> None:
+    """Record every installed interface and registry and refuse any later install (idempotent)."""
+    global _FROZEN
+    if _FROZEN is not None:
+        return
+    _FROZEN = {"key_authority": _KEY_AUTHORITY, "vault": _VAULT, "owner_channel": _OWNER_CHANNEL,
+               "run_table": _RUN_TABLE, "builtin_tools": _BUILTIN_TOOLS, "owner_action_caller": _OWNER_ACTION_GLOBALS,
+               "policies": dict(_POLICIES), "approval_kinds": dict(_APPROVAL_KINDS), "tool_sources": dict(_TOOL_SOURCES)}
+
+
+def _audit(event: str, detail: str) -> None:
+    try:
+        from . import tool_registry  # noqa: PLC0415  CORE -> CORE, at call time
+        tool_registry.audit(event, "", "system", detail, run_id="")
+    except Exception:  # noqa: BLE001  the refusal stands even when the audit cannot be written
+        pass
+
+
+def _refuse_if_frozen(what: str, name: str = "") -> None:
+    if _FROZEN is None:
+        return
+    _audit("ports_frozen_install", f"{what}({name})" if name else what)
+    raise RuntimeError("ports frozen")
+
+
+_TAMPER_SEEN: set = set()
+
+
+def _tampered(port: str) -> None:
+    if port not in _TAMPER_SEEN:
+        _TAMPER_SEEN.add(port)
+        _audit("ports_tampered", f"{port}: the installed object is not the one recorded at the freeze")
+
+
+def _frozen_port(port: str, current):
+    if _FROZEN is None:
+        return current
+    rec = _FROZEN[port]
+    if current is not rec:
+        _tampered(port)
+    return rec
+
+
+def _frozen_entry(registry: str, current: dict, name: str):
+    if _FROZEN is None:
+        return current.get(name)
+    rec = _FROZEN[registry].get(name)
+    if current.get(name) is not rec:
+        _tampered(f"{registry}[{name}]")
+    return rec
+
+
 # ---- contract policies ------------------------------------------------------------------------------------------
 # A builtin tool's own security rule (tool_contract.POLICIES) lives next to the state it reads, in a module outside the
 # orchestrator set (telegram, admin, accounts, browser_sessions, mcp_client). That module registers the rule here when
@@ -47,12 +116,14 @@ def register_policy(name: str, fn) -> None:
         raise ValueError(f"unknown contract policy: {name!r}")
     if not callable(fn):
         raise TypeError("a contract policy must be callable")
+    _refuse_if_frozen("register_policy", name)
     _POLICIES[name] = fn
 
 
 def policy(name: str):
-    """The registered rule of ``name``, or None (nobody registered it: the caller refuses)."""
-    return _POLICIES.get(name)
+    """The registered rule of ``name``, or None (nobody registered it: the caller refuses). Frozen: the rule
+    recorded at the freeze (a rule planted in _POLICIES afterwards is audited and not used)."""
+    return _frozen_entry("policies", _POLICIES, name)
 
 
 # ---- approval kinds -----------------------------------------------------------------------------------------------
@@ -79,12 +150,13 @@ def register_approval_kind(kind: str, **hooks) -> None:
     for k, fn in hooks.items():
         if not callable(fn):
             raise TypeError(f"approval hook {k} must be callable")
+    _refuse_if_frozen("register_approval_kind", kind)
     _APPROVAL_KINDS[kind] = dict(hooks)
 
 
 def approval_kind(kind: str) -> dict | None:
     """The registered handlers of ``kind``, or None (nobody registered it: the caller refuses)."""
-    return _APPROVAL_KINDS.get(kind)
+    return _frozen_entry("approval_kinds", _APPROVAL_KINDS, kind)
 
 
 # ---- KeyAuthority -------------------------------------------------------------------------------------------------
@@ -139,11 +211,13 @@ def install_key_authority(ka) -> None:
     global _KEY_AUTHORITY
     if ka is not None and not all(callable(getattr(ka, n, None)) for n in ("integrity", "external", "domain_key")):
         raise TypeError("the key authority must implement integrity, external and domain_key")
+    _refuse_if_frozen("install_key_authority")
     _KEY_AUTHORITY = ka
 
 
 def key_authority():
-    return _KEY_AUTHORITY if _KEY_AUTHORITY is not None else _NO_KEY_AUTHORITY
+    ka = _frozen_port("key_authority", _KEY_AUTHORITY)
+    return ka if ka is not None else _NO_KEY_AUTHORITY
 
 
 # ---- Vault --------------------------------------------------------------------------------------------------------
@@ -193,11 +267,13 @@ def install_vault(v) -> None:
     global _VAULT
     if v is not None and not all(callable(getattr(v, n, None)) for n in ("redact", "read", "exists", "put", "subkey")):
         raise TypeError("the vault must implement redact, read, exists, put and subkey")
+    _refuse_if_frozen("install_vault")
     _VAULT = v
 
 
 def vault():
-    return _VAULT if _VAULT is not None else _NO_VAULT
+    v = _frozen_port("vault", _VAULT)
+    return v if v is not None else _NO_VAULT
 
 
 # ---- the owner-action caller -------------------------------------------------------------------------------------
@@ -213,11 +289,12 @@ def install_owner_action_caller(module_globals: dict) -> None:
         raise TypeError("the owner-action caller is a module globals dict")
     if _OWNER_ACTION_GLOBALS is not None and _OWNER_ACTION_GLOBALS is not module_globals:
         raise RuntimeError("the owner-action caller is already installed")
+    _refuse_if_frozen("install_owner_action_caller")
     _OWNER_ACTION_GLOBALS = module_globals
 
 
 def owner_action_caller() -> dict | None:
-    return _OWNER_ACTION_GLOBALS
+    return _frozen_port("owner_action_caller", _OWNER_ACTION_GLOBALS)
 
 
 # ---- OwnerChannel -----------------------------------------------------------------------------------------------
@@ -238,17 +315,18 @@ def install_owner_channel(channel: OwnerChannel | None) -> None:
     global _OWNER_CHANNEL
     if channel is not None and not isinstance(channel, OwnerChannel):
         raise TypeError("owner channel must implement enabled() and link()")
+    _refuse_if_frozen("install_owner_channel")
     _OWNER_CHANNEL = channel
 
 
 def owner_channel() -> OwnerChannel | None:
-    return _OWNER_CHANNEL
+    return _frozen_port("owner_channel", _OWNER_CHANNEL)
 
 
 def owner_reachable() -> bool:
     """True only when an installed channel is enabled and linked to the owner. No channel: False (ask_owner is not
     offered at all, as before when Telegram was off)."""
-    ch = _OWNER_CHANNEL
+    ch = owner_channel()
     if ch is None:
         return False
     try:
@@ -273,12 +351,20 @@ def install_run_table(table) -> None:
         missing = [a for a in RUN_TABLE_ATTRS if not hasattr(table, a)]
         if missing:
             raise TypeError(f"run table lacks {missing}")
+    if _FROZEN is not None and table is not None and _FROZEN["run_table"] is None and _RUN_TABLE is None:
+        # the one late install: app/main.py (the entry point) imports app/boot.py first, so its run table comes
+        # after the freeze. Accepted once, while none is installed, then frozen like the rest (as
+        # install_owner_action_caller: a second install is refused)
+        _RUN_TABLE = table
+        _FROZEN["run_table"] = table
+        return
+    _refuse_if_frozen("install_run_table")
     _RUN_TABLE = table
 
 
 def run_table():
     """The installed run table, or None (nothing installed: no run is started)."""
-    return _RUN_TABLE
+    return _frozen_port("run_table", _RUN_TABLE)
 
 
 # ---- ToolSource ---------------------------------------------------------------------------------------------------
@@ -305,12 +391,13 @@ def register_tool_source(kind: str, **hooks) -> None:
     for k, fn in hooks.items():
         if not callable(fn):
             raise TypeError(f"tool source hook {k} must be callable")
+    _refuse_if_frozen("register_tool_source", kind)
     _TOOL_SOURCES[kind] = dict(hooks)
 
 
 def tool_source(kind: str) -> dict | None:
     """The installed hooks of source ``kind``, or None (nothing installed: no tool of it exists or runs)."""
-    return _TOOL_SOURCES.get(kind)
+    return _frozen_entry("tool_sources", _TOOL_SOURCES, kind)
 
 
 # ---- workspace of the current run ---------------------------------------------------------------------------------
@@ -396,9 +483,11 @@ def install_builtin_tools(bt) -> None:
         missing = [a for a in BUILTIN_TOOLS_ATTRS if not hasattr(bt, a)]
         if missing:
             raise TypeError(f"builtin tools lack {missing}")
+    _refuse_if_frozen("install_builtin_tools")
     _BUILTIN_TOOLS = bt
 
 
 def builtin_tools():
     """The installed builtin tools, or the fail-closed default."""
-    return _BUILTIN_TOOLS if _BUILTIN_TOOLS is not None else _NO_BUILTIN_TOOLS
+    bt = _frozen_port("builtin_tools", _BUILTIN_TOOLS)
+    return bt if bt is not None else _NO_BUILTIN_TOOLS

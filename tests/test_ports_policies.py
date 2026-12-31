@@ -11,6 +11,13 @@ from app import ports, tool_contract
 OWNERS = ("browser_sessions", "telegram", "admin", "accounts", "mcp_client")
 
 
+@pytest.fixture(autouse=True)
+def _unfrozen(monkeypatch):
+    """These tests are about a process where nothing (or something else) was installed yet, before app/boot.py's
+    ports.freeze() (directive 5, §1.1). The frozen behaviour is tests/adversarial/test_ports_freeze.py."""
+    monkeypatch.setattr(ports, "_FROZEN", None)
+
+
 def _spec(name):
     return SimpleNamespace(name=name, source="builtin")
 
