@@ -1270,3 +1270,14 @@ async def service_worker():
 
 
 app.mount("/static", StaticFiles(directory=WEB), name="static")
+
+
+# The auto-resumer (app/resumer.py, orchestrator set) reads the live runs only through ports.run_table(): this module
+# installs itself, so a monkeypatched attribute of it is what the resumer sees.
+def _install_run_table() -> None:
+    import sys  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
+    ports.install_run_table(sys.modules[__name__])
+
+
+_install_run_table()

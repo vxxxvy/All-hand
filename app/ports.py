@@ -253,3 +253,27 @@ def owner_reachable() -> bool:
         return bool(ch.enabled()) and bool(ch.link())
     except Exception:  # noqa: BLE001  a broken channel is an absent channel
         return False
+
+
+# ---- RunTable -----------------------------------------------------------------------------------------------------
+# The live runs of the service (RUNS, TASKS, the concurrency cap, launch of a resumed run) belong to its entry point,
+# app/main.py (All-hand-apps), which installs itself here at import. The auto-resumer (app/resumer.py) reads them only
+# through run_table(). Nothing installed: the resumer starts nothing (fail closed) and says why in its status.
+RUN_TABLE_ATTRS = ("RUNS", "TASKS", "MAX_CONCURRENT_RUNS", "_running", "_resumable", "RunRequest", "launch",
+                   "ContinuationTaken")
+_RUN_TABLE = None
+
+
+def install_run_table(table) -> None:
+    """Install the service's run table (an object with every name of RUN_TABLE_ATTRS), or None to remove it."""
+    global _RUN_TABLE
+    if table is not None:
+        missing = [a for a in RUN_TABLE_ATTRS if not hasattr(table, a)]
+        if missing:
+            raise TypeError(f"run table lacks {missing}")
+    _RUN_TABLE = table
+
+
+def run_table():
+    """The installed run table, or None (nothing installed: no run is started)."""
+    return _RUN_TABLE

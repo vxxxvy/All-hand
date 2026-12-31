@@ -158,3 +158,24 @@ def test_a_stopped_registration_without_its_reader_is_in_doubt(monkeypatch):
     st, why = approvals._resolve({"kind": "account.register", "payload": {"op_id": "o1"}})
     assert st == "in_doubt" and "not installed" in why["why"]
     assert approvals._resolve({"kind": "mail.send", "payload": {}}) is None
+
+
+# ---- RunTable (app/resumer.py never imports app/main.py) ----------------------------------------------------------
+def test_the_resumer_starts_nothing_without_a_run_table(monkeypatch):
+    import asyncio
+    from app import resumer, store
+
+    async def rows(**kw):
+        raise AssertionError("not reached: without a run table nothing is read or started")
+    monkeypatch.setattr(store, "list_paused", rows)
+    monkeypatch.setattr(ports, "_RUN_TABLE", None)
+    monkeypatch.setitem(resumer.STATE, "last_error", "")
+    assert asyncio.run(resumer.check_once(1.0)) == []
+    assert resumer.STATE["last_error"] == "run_table_not_installed"
+
+
+def test_main_installs_itself_as_the_run_table():
+    from app import main
+    assert ports.run_table() is main
+    with pytest.raises(TypeError):
+        ports.install_run_table(object())
