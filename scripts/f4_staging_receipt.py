@@ -211,6 +211,7 @@ def drive(a) -> dict:
 
 
 def main_() -> int:
+    sys.path.insert(0, ROOT)  # run as a script: app/ is beside scripts/, not on the path
     from app import boot  # noqa: F401,PLC0415  the services' start-up (app/ports.py)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--i-am-staging", action="store_true", help="required: the store is NOT production")
