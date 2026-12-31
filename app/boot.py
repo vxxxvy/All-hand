@@ -3,7 +3,8 @@
 The orchestrator set never imports these modules (tests/test_import_contract.py); a process that runs it imports
 this module first, exactly once, before any run: app/main.py, the scripts, and the child processes of the tests.
 Without it every interface is absent and fails closed (no vault value known, no key authority, every contract policy
-refused, no owner channel, no owner action), never open.
+refused, every approval kind of another module refused, no owner channel, no owner action), never open.
 """
 from . import key_authority, vault  # noqa: F401  ports.install_key_authority / install_vault
 from . import accounts, admin, browser_sessions, mcp_client, telegram  # noqa: F401  contract policies, owner channel
+from . import toolsmith, whatsapp  # noqa: F401  approval kinds (ports.register_approval_kind)

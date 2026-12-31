@@ -1281,3 +1281,16 @@ def _register_policies() -> None:
 
 
 _register_policies()
+
+
+# ---- approval kind (approvals.KINDS), registered at import (app/ports.py) -------------------------------------
+# approvals.create / recovery never import this module; each hook is looked up by name at call time, so a
+# monkeypatched module attribute is the one that runs.
+def _register_approval_kind() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_approval_kind("account.register",
+                                 validate=lambda payload: validate_registration(payload),
+                                 outcome=lambda op_id: registration_outcome(op_id),
+                                 mark_in_doubt=lambda op_id, why: mark_registration_in_doubt(op_id, why))
+
+_register_approval_kind()

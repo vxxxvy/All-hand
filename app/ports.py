@@ -53,6 +53,38 @@ def policy(name: str):
     return _POLICIES.get(name)
 
 
+# ---- approval kinds -----------------------------------------------------------------------------------------------
+# An approval kind whose payload is checked by a module outside the orchestrator set (account.register -> accounts,
+# browser.session_read -> browser_sessions, tool.promote -> toolsmith, whatsapp.send -> whatsapp) registers its
+# handlers here when that module is imported (All-hand-apps imports it at start-up, app/boot.py). approvals.py never
+# imports it. Fail closed: a kind nobody registered is refused by approvals.create (ApprovalError
+# "kind_not_installed"), and a stopped account.register whose outcome reader is absent is recovered as in_doubt.
+_APPROVAL_KINDS: dict = {}
+_APPROVAL_HOOKS = ("validate", "title", "outcome", "mark_in_doubt")
+
+
+def register_approval_kind(kind: str, **hooks) -> None:
+    """Install the handlers of approval ``kind``. ``validate(payload) -> payload`` is required; ``title(payload)``,
+    ``outcome(op_id)`` and ``mark_in_doubt(op_id, why)`` are optional. Only a kind of approvals.KINDS is accepted."""
+    from . import approvals  # noqa: PLC0415  CORE -> CORE
+    if kind not in approvals.KINDS:
+        raise ValueError(f"unknown approval kind: {kind!r}")
+    unknown = set(hooks) - set(_APPROVAL_HOOKS)
+    if unknown:
+        raise ValueError(f"unknown approval hooks: {sorted(unknown)}")
+    if not callable(hooks.get("validate")):
+        raise TypeError("an approval kind needs a callable validate")
+    for k, fn in hooks.items():
+        if not callable(fn):
+            raise TypeError(f"approval hook {k} must be callable")
+    _APPROVAL_KINDS[kind] = dict(hooks)
+
+
+def approval_kind(kind: str) -> dict | None:
+    """The registered handlers of ``kind``, or None (nobody registered it: the caller refuses)."""
+    return _APPROVAL_KINDS.get(kind)
+
+
 # ---- KeyAuthority -------------------------------------------------------------------------------------------------
 # app/key_authority.py (All-hand-apps) installs itself here at import. The orchestrator signs and verifies receipts,
 # seals and policies only through key_authority(). Nothing installed: every call raises KeyAuthorityError, so a

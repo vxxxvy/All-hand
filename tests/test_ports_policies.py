@@ -96,3 +96,65 @@ def test_no_vault_installed_is_the_vault_off(monkeypatch):
             call()
     with pytest.raises(TypeError):
         ports.install_vault(object())
+
+
+# ---- approval kinds (approvals.create never imports accounts, browser_sessions, toolsmith, whatsapp) ------------
+KIND_OWNERS = {"account.register": "accounts", "browser.session_read": "browser_sessions",
+               "tool.promote": "toolsmith", "whatsapp.send": "whatsapp"}
+
+
+@pytest.mark.parametrize("kind", sorted(KIND_OWNERS))
+def test_an_unregistered_approval_kind_is_refused_before_anything_is_stored(kind, monkeypatch, tmp_path):
+    from app import approvals
+    monkeypatch.setenv("AGOS_REQUESTS_PATH", str(tmp_path / "requests.json"))
+    monkeypatch.setattr(ports, "_APPROVAL_KINDS", {})
+    with pytest.raises(approvals.ApprovalError, match="kind_not_installed"):
+        approvals.create(kind, "t", {"op_id": "x", "anything": "at all"})
+    assert not (tmp_path / "requests.json").exists()
+
+
+def test_every_external_approval_kind_is_registered_by_the_module_that_owns_it():
+    from app import approvals
+    assert set(KIND_OWNERS) == set(approvals._EXTERNAL_KINDS)
+    for m in KIND_OWNERS.values():
+        importlib.import_module(f"app.{m}")
+    assert {k for k in KIND_OWNERS if ports.approval_kind(k) is None} == set()
+    assert ports.approval_kind("account.register").keys() >= {"validate", "outcome", "mark_in_doubt"}
+    assert "title" in ports.approval_kind("whatsapp.send")
+
+
+def test_the_registered_check_decides_and_names_the_title(monkeypatch, tmp_path):
+    from app import approvals
+    monkeypatch.setenv("AGOS_REQUESTS_PATH", str(tmp_path / "requests.json"))
+    monkeypatch.setattr(ports, "_APPROVAL_KINDS", {})
+
+    def check(p):
+        if not p.get("ok"):
+            raise approvals.ApprovalError("bad_request")
+        return {"ok": True, "op_id": "o1"}
+    ports.register_approval_kind("tool.promote", validate=check, title=lambda p: "from the owner module")
+    with pytest.raises(approvals.ApprovalError, match="bad_request"):
+        approvals.create("tool.promote", "t", {})
+    r = approvals.create("tool.promote", "ignored", {"ok": 1, "extra": "dropped"})
+    assert r["payload"] == {"ok": True, "op_id": "o1"} and r["title"] == "from the owner module"
+
+
+def test_only_kinds_of_the_fixed_table_and_known_hooks_can_be_registered(monkeypatch):
+    monkeypatch.setattr(ports, "_APPROVAL_KINDS", {})
+    with pytest.raises(ValueError):
+        ports.register_approval_kind("not.a.kind", validate=lambda p: p)
+    with pytest.raises(ValueError):
+        ports.register_approval_kind("tool.promote", validate=lambda p: p, execute=lambda p: p)
+    with pytest.raises(TypeError):
+        ports.register_approval_kind("tool.promote")
+    with pytest.raises(TypeError):
+        ports.register_approval_kind("tool.promote", validate="not callable")
+    assert ports._APPROVAL_KINDS == {}
+
+
+def test_a_stopped_registration_without_its_reader_is_in_doubt(monkeypatch):
+    from app import approvals
+    monkeypatch.setattr(ports, "_APPROVAL_KINDS", {})
+    st, why = approvals._resolve({"kind": "account.register", "payload": {"op_id": "o1"}})
+    assert st == "in_doubt" and "not installed" in why["why"]
+    assert approvals._resolve({"kind": "mail.send", "payload": {}}) is None

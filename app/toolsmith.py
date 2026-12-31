@@ -442,3 +442,13 @@ async def toolsmith(spec) -> str:
     return (f"نجحت اختبارات الأداة {op['data']['name']} في بيئة معزولة ({r['isolation']}): {r['passed']} نجح، 0 فشل؛ "
             f"sha256 {t['sha256']}. بانتظار موافقة المالك على الترقية (الطلب {req['id']}). لا تستخدمها ولا تقل إنها "
             "متاحة قبل موافقته.")
+
+
+# ---- approval kind (approvals.KINDS), registered at import (app/ports.py) -------------------------------------
+# approvals.create / recovery never import this module; each hook is looked up by name at call time, so a
+# monkeypatched module attribute is the one that runs.
+def _register_approval_kind() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_approval_kind("tool.promote", validate=lambda payload: validate_request(payload))
+
+_register_approval_kind()

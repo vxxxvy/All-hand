@@ -40,12 +40,17 @@ import tempfile
 import threading
 import time
 
+from . import ports
+
 RUN_ID: contextvars.ContextVar[str] = contextvars.ContextVar("approvals_run_id", default="")
 KINDS = {"mail.send": "إرسال بريد", "tool.call": "تشغيل أداة", "browser.session_read": "قراءة بجلسة متصفح مصرّح بها",
          "whatsapp.send": "رسالة واتساب", "effect.review": "مراجعة إجراء خارجي لم يُكرَّر",
          "account.register": "تسجيل حساب خدمة", "tool.promote": "ترقية أداة مولّدة"}
 # Kinds whose approval records the owner's decision and executes nothing (app/effects.py: replay_conflict, in_doubt).
 REVIEW_ONLY = ("effect.review",)
+# Kinds whose payload check lives in the module that owns them (outside the orchestrator set); each registers it with
+# ports.register_approval_kind at start-up. An unregistered one is refused (fail closed).
+_EXTERNAL_KINDS = ("browser.session_read", "account.register", "tool.promote", "whatsapp.send")
 # The approved kinds that act outside the requests file, each executed ONLY as its owner-action builtin: app/admin.py
 # _gateway_run → tool_registry.run_owner_action → tool_contract.run (schema, limits, usage line) → the effects ledger
 # under a key derived from the request id (guarded side effects record their intent before acting; a resumed or
@@ -218,23 +223,17 @@ def create(kind: str, title: str, payload: dict, run_id: str = "", source: str =
         raise ApprovalError("bad_kind")
     if kind == "mail.send":
         payload = validate_mail(payload)
-    elif kind == "browser.session_read":  # read-only use of an owner-authorized session (app/browser_sessions.py)
-        from . import browser_sessions
-        payload = browser_sessions.validate_request(payload)
     elif kind == "tool.call":
         payload = validate_tool_call(payload)
     elif kind == "effect.review":
         payload = validate_effect_review(payload)
-    elif kind == "account.register":  # policy, identity and limits re-checked (app/accounts.py, registration)
-        from . import accounts
-        payload = accounts.validate_registration(payload)
-    elif kind == "tool.promote":  # the exact sha256 the owner decides on (app/toolsmith.py)
-        from . import toolsmith
-        payload = toolsmith.validate_request(payload)
-    elif kind == "whatsapp.send":  # cost guard runs before anything is queued (app/whatsapp.py)
-        from . import whatsapp
-        payload = whatsapp.validate_request(payload)
-        title = whatsapp.request_title(payload)
+    elif kind in _EXTERNAL_KINDS:  # checked by the module that owns the kind, installed at start-up (app/ports.py)
+        h = ports.approval_kind(kind)
+        if h is None:  # fail closed: nobody installed the check of this kind
+            raise ApprovalError("kind_not_installed")
+        payload = h["validate"](payload)
+        if "title" in h:
+            title = h["title"](payload)
     with _LOCKED():
         d = _load()
         pending = [r for r in d["requests"] if r["status"] == "pending"]
@@ -387,9 +386,11 @@ def _resolve(r: dict) -> tuple[str, dict] | None:
     registration operation (app/accounts.py registration_outcome). None: decide by crash_effect()."""
     if r.get("kind") != "account.register":
         return None
-    from . import accounts  # noqa: PLC0415
+    outcome = (ports.approval_kind("account.register") or {}).get("outcome")
+    if outcome is None:  # fail closed: the registration record cannot be read, so the effect is unknown
+        return "in_doubt", {"why": "registration unreadable: accounts not installed"}
     try:
-        return accounts.registration_outcome(str((r.get("payload") or {}).get("op_id") or ""))
+        return outcome(str((r.get("payload") or {}).get("op_id") or ""))
     except Exception as e:  # noqa: BLE001
         return "in_doubt", {"why": f"registration unreadable: {type(e).__name__}"}
 
@@ -460,8 +461,10 @@ def recover_stale(now: float | None = None, kinds: tuple = RECOVER_KINDS) -> lis
             _save(d)
     for op_id in after:  # outside the requests lock: the operation is marked in_doubt too (best effort)
         if op_id:
-            from . import accounts  # noqa: PLC0415
-            accounts.mark_registration_in_doubt(op_id, "approval request recovered as in_doubt")
+            mark = (ports.approval_kind("account.register") or {}).get("mark_in_doubt")
+            if mark is None:  # the request itself is already in_doubt; the operation record is unreachable
+                continue
+            mark(op_id, "approval request recovered as in_doubt")
     return changed
 
 
