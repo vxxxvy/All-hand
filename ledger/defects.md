@@ -117,7 +117,7 @@
 | D-0112 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `All-hand-tools (README.md فقط، 351 بايت)` | — |
 | D-0113 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `حطيت الحبل بالغرفة` | `app/router.py@081cb3fc (router.crisis_possible)` | — |
 | D-0114 | حرج | مفتوح | 13 المدقق واستقلاله | `—` | `scripts/staging_eval.py@081cb3fc` | — |
-| D-0115 | عالٍ | مُصلح على فرع | 9 السجل والتوثيق | `—` | `ledger/defects.jsonl@081cb3fc` | #A2PR |
+| D-0115 | عالٍ | مُصلح على فرع | 9 السجل والتوثيق | `—` | `ledger/defects.jsonl@081cb3fc` | #657 |
 | D-0116 | عالٍ | مُصلح على فرع | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `All-hand-private/.github/workflows/evidence-scan.yml (All-hand-private main عند 7d118bd)` | All-hand-private#28 |
 | D-0117 | عالٍ | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `ruleset 29704624 (All-hand)` | — |
 | D-0118 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `docs/ وledger/ (All-hand@081cb3fc مقابل All-hand-docs عند 5245a62)` | — |
