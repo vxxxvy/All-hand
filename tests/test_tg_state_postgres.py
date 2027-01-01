@@ -390,7 +390,10 @@ def pg_env(pg, tmp_path):
     e.update({"AGOS_VAULT_PATH": str(tmp_path / "v" / "vault.json"), "AGOS_BYOK_KEK": "k" * 48,
               "AGOS_ADMIN_CODE": CODE, "AGOS_PUBLIC_URL": "https://agos.example",
               "AGOS_APPROVALS_PATH": str(tmp_path / "a" / "approvals.json"), "PYTHONPATH": os.getcwd(),
-              "SUPABASE_URL": pg.url, "SUPABASE_SERVICE_KEY": pg.key, "AGOS_TG_LEASE": LEASE})
+              "SUPABASE_URL": pg.url, "SUPABASE_SERVICE_KEY": pg.key, "AGOS_TG_LEASE": LEASE,
+              "AGOS_POLICY_STATE_DIR": str(tmp_path / "policy_state")})
+    from tests.test_tg_restart_process import policy_init
+    policy_init(e)  # directive 5, §1.2 a: this fixture was missing it, so CI run 52952614005 failed 3 tests (400)
     return e
 
 

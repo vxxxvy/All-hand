@@ -1,0 +1,3 @@
+#!/bin/sh
+# agos policy init | agos policy status (see app/cli.py)
+cd "$(dirname "$0")/.." && exec python -m app.cli "$@"

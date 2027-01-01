@@ -100,8 +100,10 @@ def test_D0088_untampered_runs(env):
 
 # Review of #644 (all-us, 2026-12-31): closure rejected. Path (b): the in-process gate is a convention, not a security
 # boundary (README «حد معلن»). Only the names in tool_contract.TIER_NAMES are detected; replacing a name outside it
-# still loosens the tier. This test holds that known bypass open as a declared limit (D-0088).
-@pytest.mark.xfail(strict=True, reason="D-0088: declared limit — rebinding an unsealed name (policy_path) is not detected")
+# still loosens the tier (D-0088, open).
+# Directive 5 §1.2 (#650): rebinding policy_path ALONE is now caught. The owner's trace in the audit makes the absent
+# policy «lost», and without a verified outside seal only read stays. That is why this test is no longer an xfail;
+# it is a regression. The declared limit is kept open by the next test, which also rebinds audit_path.
 def test_D0088_policy_path_bypass(tmp_path, monkeypatch):
     # the reviewer's environment: AGOS_TOOLS_DIR set, no vault key, so there is no vault seal of the policy either
     monkeypatch.setenv("AGOS_TOOLS_DIR", str(tmp_path / "t"))
@@ -112,4 +114,20 @@ def test_D0088_policy_path_bypass(tmp_path, monkeypatch):
     tr.set_override("calculate", "owner", tier="forbidden")
     assert tr.effective(tr.get("calculate")).tier == "forbidden"
     monkeypatch.setattr(tr, "policy_path", lambda: str(tmp_path / "x" / "none.json"))
+    assert tr.effective(tr.get("calculate")).tier == "forbidden"
+
+
+@pytest.mark.xfail(strict=True, reason="D-0088: declared limit: rebinding unsealed names (policy_path and audit_path) "
+                                       "is not detected")
+def test_D0088_policy_and_audit_path_bypass(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGOS_TOOLS_DIR", str(tmp_path / "t"))
+    (tmp_path / "t").mkdir()
+    monkeypatch.delenv("AGOS_BYOK_KEK", raising=False)
+    monkeypatch.delenv("AGOS_VAULT_PATH", raising=False)
+    tr._AUDIT_MEM.clear()
+    tr.set_override("calculate", "owner", tier="forbidden")
+    assert tr.effective(tr.get("calculate")).tier == "forbidden"
+    monkeypatch.setattr(tr, "policy_path", lambda: str(tmp_path / "x" / "none.json"))
+    monkeypatch.setattr(tr, "audit_path", lambda: str(tmp_path / "x" / "none_audit.json"))
+    tr._AUDIT_MEM.clear()
     assert tr.effective(tr.get("calculate")).tier == "forbidden"

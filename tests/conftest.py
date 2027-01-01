@@ -189,3 +189,14 @@ def manifest_lists_external_tools(monkeypatch):
     from app import tool_registry as reg
     orig = reg.listed
     monkeypatch.setattr(reg, "listed", lambda spec: None if spec.is_external else orig(spec))
+
+
+@pytest.fixture(autouse=True)
+def _policy_state_dir(tmp_path_factory, monkeypatch):
+    """Audit 22, H-2: owner policy writes leave a seal outside the vault folder (AGOS_POLICY_STATE_DIR, else
+    ~/.config/agos). Each test gets its own, so a seal of one test (or of an earlier run on a fixed /tmp path) is never
+    read as a lost policy by another; tests/adversarial/test_H2_policy_loss.py sets it explicitly."""
+    from app import tool_registry
+    monkeypatch.setenv("AGOS_POLICY_STATE_DIR", str(tmp_path_factory.mktemp("policy_state")))
+    tool_registry._LOST.clear()
+    tool_registry._ABSENT.clear()
