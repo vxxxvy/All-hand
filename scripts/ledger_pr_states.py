@@ -8,9 +8,10 @@ pull request (#N, or <repo>#N for another repository of vxxxvy), read its state 
     location it is judged against, and neither the ledger, nor the test file, nor a file that carries the record id
     counts. Paths match exactly (a directory location ends with "/"); no suffix matching.
 A record whose status or closed_by differs from the main ref (it is being closed or fixed in this PR) must also have
-its registered test (field `test`, read from the main ref) go from failing to passing: the test file of the PR's
-head is run with --runxfail against the PR's base and against its head; it must not pass on the base and must pass
-on the head. --verify-tests all runs this for every record, not only the changed ones.
+its registered test (field `test`, read from the main ref) go from failing to passing: the test file as it is on the
+main ref (REVIEW_14 §3-2) is run with --runxfail against the PR's base and against its head; it must not pass on the
+base and must pass on the head. A PR that changes (or adds) that file closes the record only with the field
+test_approved_by: a reviewer of REVIEWERS on the main ref, not the PR's author, who approved the PR's head. --verify-tests all runs this for every record, not only the changed ones.
 A «مغلق» record whose PR is MERGED is closed only when its merge commit is reachable from the main ref (review 12
 §2-1, F-17), directly or through ledger/sha_map.tsv (commits of the history before the rewrite).
 The PR the check runs on comes from the pull_request event (GITHUB_EVENT_PATH / GITHUB_REF), or from --pr outside
@@ -156,10 +157,48 @@ def test_node(test: str) -> str | None:
     return t[0] if t and t[0].split("::")[0].endswith(".py") else None
 
 
-def make_test_verifier(main_ref: str = "origin/main", git=None, pytest=None, merge_commit=None):
-    """(repo, n, state, test, mine) -> (True | False | None, how). True: the test fails on the PR's base and passes
-    on its head, both with the head's test file and --runxfail. None: it cannot be run here."""
+def reviewers(main_ref: str = "origin/main", git=None) -> list[str] | None:
+    """The approved reviewers: REVIEWERS on the main ref (REVIEW_14 §3-4), one login per line, "#" comments. None when
+    it is missing or empty (nobody can approve a changed test then)."""
+    txt = (git or _git)(["show", f"{main_ref}:REVIEWERS"], True)
+    if txt is None:
+        return None
+    out = [x.split("#")[0].strip() for x in txt.splitlines()]
+    out = [x for x in out if x]
+    return out if out and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", x) for x in out) else None
+
+
+def gh_approval(repo: str, n: int, login: str) -> tuple[bool | None, str]:
+    """Did `login` approve the PR's current head (review state APPROVED, commit_id = headRefOid), and is it not the
+    PR's author? None when GitHub is not readable."""
+    out = _gh(["pr", "view", str(n), "-R", f"{OWNER}/{repo}", "--json", "author,headRefOid"], repo)
+    revs = _gh(["api", "--paginate", f"repos/{OWNER}/{repo}/pulls/{n}/reviews", "--jq",
+                '.[] | [.user.login, .state, .commit_id] | @tsv'], repo)
+    try:
+        pr = json.loads(out) if out else None
+    except ValueError:
+        pr = None
+    if pr is None or revs is None:
+        return None, f"the reviews of {repo}#{n} are not readable with this token"
+    head, author = pr.get("headRefOid", ""), (pr.get("author") or {}).get("login", "")
+    if login == author:
+        return False, f"{login} is the author of {repo}#{n}: no account approves its own work"
+    for line in revs.splitlines():
+        who, state, commit = (line.split("\t") + ["", "", ""])[:3]
+        if who == login and state == "APPROVED" and commit == head:
+            return True, f"approved by {login} at the head {head[:12]}"
+    return False, f"no APPROVED review by {login} on the head {head[:12]} of {repo}#{n}"
+
+
+def make_test_verifier(main_ref: str = "origin/main", git=None, pytest=None, merge_commit=None, approval=None):
+    """(repo, n, state, test, mine[, approved_by]) -> (True | False | None, how). None: it cannot be run here.
+    True: the registered test file as it is on the main ref (REVIEW_14 §3-2: a PR cannot rewrite the test that judges
+    it) fails on the PR's base and passes on its head, with --runxfail. When the PR's head changes that file (or adds
+    it: not on main), its own version must pass on the head too, and the close needs the record's field
+    test_approved_by: a login of REVIEWERS on the main ref, not the PR's author, with an APPROVED review on the
+    PR's head (approval(repo, n, login) -> (ok | None, how))."""
     git, pytest, merge_commit = git or _git, pytest or _pytest, merge_commit or gh_merge_commit
+    approval = approval or gh_approval
 
     def commits(repo: str, n: int, state: str, mine: bool) -> tuple[str, str] | None:
         if mine:
@@ -197,7 +236,8 @@ def make_test_verifier(main_ref: str = "origin/main", git=None, pytest=None, mer
                 git(["worktree", "remove", "--force", tree])
                 shutil.rmtree(tree, ignore_errors=True)
 
-    def verify(repo: str, n: int, state: str, test: str, mine: bool) -> tuple[bool | None, str]:
+    def verify(repo: str, n: int, state: str, test: str, mine: bool,
+               approved_by: str | None = None) -> tuple[bool | None, str]:
         if repo != DEFAULT_REPO:
             return None, f"the test of {repo}#{n} is not run from this repository"
         node = test_node(test)
@@ -207,16 +247,40 @@ def make_test_verifier(main_ref: str = "origin/main", git=None, pytest=None, mer
         if c is None:
             return None, f"the base and head of {repo}#{n} are not readable here"
         base, head = c
-        src = git(["show", f"{head}:{node.split('::')[0]}"], True)
+        path = node.split("::")[0]
+        src = git(["show", f"{head}:{path}"], True)
         if src is None:
             return False, f"{node} is not in the head {head[:12]}"
-        rh, rb = run(head, node, src), run(base, node, src)
-        how = f"{node}: base {base[:12]} rc={rb}, head {head[:12]} rc={rh}"
+        main_src = git(["show", f"{main_ref}:{path}"], True)
+        changed = main_src != src
+        note = ""
+        if changed:
+            who = (approved_by or "").strip()
+            what = "is not on the main ref" if main_src is None else "differs from the main ref"
+            if not who:
+                return False, (f"{path} {what}: this PR changes the registered test, so the close needs the field "
+                               f"test_approved_by and that reviewer's approval on the head (REVIEW_14 §3-2)")
+            listed = reviewers(main_ref, git)
+            if listed is None:
+                return None, "REVIEWERS is not readable on the main ref: a changed test cannot be approved"
+            if who not in listed:
+                return False, f"test_approved_by {who!r} is not in REVIEWERS on the main ref ({', '.join(listed)})"
+            ok, why = approval(repo, n, who)
+            if ok is not True:
+                return ok, f"{path} {what}: {why}"
+            rhc = run(head, node, src)
+            if rhc != 0:
+                return False, f"{node} (the PR's version): head {head[:12]} rc={rhc}: it does not pass on the head"
+            note = f"; the PR's version of the test passes on the head, {why}"
+        if main_src is None:
+            return True, f"{node}: new test, head {head[:12]} rc=0" + note
+        rh, rb = run(head, node, main_src), run(base, node, main_src)
+        how = f"{node} (as on {main_ref}): base {base[:12]} rc={rb}, head {head[:12]} rc={rh}"
         if rh != 0:
             return False, how + ": the test does not pass on the head"
         if rb == 0:
             return False, how + ": the test already passes on the base, so this PR did not fix it"
-        return True, how
+        return True, how + note
     return verify
 
 
@@ -299,7 +363,8 @@ def check(rows: list[dict], state=gh_state, own_pr: int | None = None, merge_com
                                f"ref): a record is not closed by its number, its ledger line or its test alone")
                     continue
             if verify is not None and (verify_ids is None or r["id"] in verify_ids):
-                ok, how = verify(repo, n, s, judged.get("test", ""), mine)
+                kw = {"approved_by": r["test_approved_by"]} if r.get("test_approved_by") else {}
+                ok, how = verify(repo, n, s, judged.get("test", ""), mine, **kw)
                 if ok is None:
                     unknown.append(f"{where}: registered test not verified: {how}")
                     continue

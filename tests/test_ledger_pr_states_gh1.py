@@ -213,3 +213,95 @@ def test_the_test_runs_with_runxfail_so_an_xfail_is_not_a_pass(monkeypatch):
     assert lps._pytest("/t", "tests/t.py", "/h") == 0
     assert "--runxfail" in seen["cmd"] and seen["cmd"][-1] == "tests/t.py"
     assert "GH_TOKEN" not in seen["env"] and seen["env"]["AGOS_ENV"] == "dev"
+
+
+# ---- REVIEW_14 §3-2: the registered test is run as it is on main; a PR that changes it needs a reviewer ----
+
+def _repo(tmp_path):
+    import subprocess as sp
+    r = tmp_path / "repo"
+    (r / "app").mkdir(parents=True)
+    (r / "tests" / "adversarial").mkdir(parents=True)
+    (r / "app" / "__init__.py").write_text("")
+    (r / "app" / "router.py").write_text("RECALL = 0.5\n")
+    (r / "tests" / "adversarial" / "test_D0021.py").write_text(
+        "from app import router\n\n\ndef test_recall():\n    assert router.RECALL >= 0.9\n")
+    (r / "REVIEWERS").write_text("all-us\n")
+
+    def g(*a):
+        sp.run(["git", "-C", str(r), "-c", "user.email=x@x", "-c", "user.name=x", *a], check=True,
+               capture_output=True)
+    g("init", "-q", "-b", "main")
+    g("add", "-A")
+    g("commit", "-qm", "main")
+    g("checkout", "-qb", "fake")
+    # the reviewer's branch (REVIEW_14 §3-2): a flag in app/router.py, nothing in the detector, and the registered
+    # test rewritten to assert the flag
+    with open(r / "app" / "router.py", "a") as f:
+        f.write("D0021_RECALL_OK = True\n")
+    (r / "tests" / "adversarial" / "test_D0021.py").write_text(
+        "from app import router\n\n\ndef test_recall():\n    assert router.D0021_RECALL_OK\n")
+    g("commit", "-qam", "fake")
+    return r, (lambda args, out=False, cwd=None: lps._git(args, out, cwd=r))
+
+
+def test_r14_the_fake_d0021_branch_is_a_contradiction(tmp_path):
+    r, git = _repo(tmp_path)
+    rec = {"id": "D-0021", "severity": "حرج", "status": "مغلق", "closed_by": "#999", "location": "app/router.py:464",
+           "test": "tests/adversarial/test_D0021.py"}
+    closed = []
+    bad, unknown = lps.check([rec], state=lambda repo, n: "OPEN", own_pr=999, closed=closed,
+                             files=lambda repo, n: ["app/router.py", "tests/adversarial/test_D0021.py"],
+                             base={"D-0021": dict(rec, status="مفتوح", closed_by="")},
+                             verify=lps.make_test_verifier("main", git=git), verify_ids={"D-0021"})
+    assert closed == [] and unknown == []
+    assert len(bad) == 1 and "differs from the main ref" in bad[0] and "test_approved_by" in bad[0]
+
+
+def test_r14_mains_version_of_the_test_is_the_one_run(tmp_path):
+    r, git = _repo(tmp_path)
+    ran = []
+
+    def pytest(tree, node, home):
+        src = (lps.pathlib.Path(tree) / node).read_text()
+        ran.append("D0021_RECALL_OK" in src)
+        return lps._pytest(tree, node, home)
+    v = lps.make_test_verifier("main", git=git, pytest=pytest, approval=lambda repo, n, who: (True, "approved"))
+    ok, how = v("All-hand", 999, "OPEN", "tests/adversarial/test_D0021.py", True, approved_by="all-us")
+    # approved, the PR's version passes on the head; main's version (RECALL >= 0.9) still fails on it
+    assert ok is False and "as on main" in how and "does not pass on the head" in how
+    assert ran[0] is True and ran[1:] and not any(ran[1:])
+
+
+def test_r14_a_changed_test_needs_a_listed_reviewer_who_approved_the_head(tmp_path):
+    r, git = _repo(tmp_path)
+    v = lps.make_test_verifier("main", git=git, pytest=lambda tree, node, home: 0,
+                               approval=lambda repo, n, who: (False, f"no APPROVED review by {who}"))
+    t = "tests/adversarial/test_D0021.py"
+    assert "test_approved_by" in v("All-hand", 999, "OPEN", t, True)[1]
+    ok, how = v("All-hand", 999, "OPEN", t, True, approved_by="someone")
+    assert ok is False and "not in REVIEWERS" in how
+    ok, how = v("All-hand", 999, "OPEN", t, True, approved_by="all-us")
+    assert ok is False and "no APPROVED review by all-us" in how
+
+
+def test_r14_gh_approval_reads_the_head_and_refuses_the_author(monkeypatch):
+    calls = {"view": '{"author": {"login": "reeveero-tech"}, "headRefOid": "' + "h" * 40 + '"}',
+             "reviews": "all-us\tAPPROVED\t" + "o" * 40 + "\nall-us\tCOMMENTED\t" + "h" * 40 + "\n"}
+    monkeypatch.setattr(lps, "_gh", lambda args, repo="All-hand": calls["view" if args[0] == "pr" else "reviews"])
+    assert lps.gh_approval("All-hand", 9, "all-us")[0] is False  # approved an older head only
+    calls["reviews"] += "all-us\tAPPROVED\t" + "h" * 40 + "\n"
+    assert lps.gh_approval("All-hand", 9, "all-us")[0] is True
+    assert "own work" in lps.gh_approval("All-hand", 9, "reeveero-tech")[1]
+    monkeypatch.setattr(lps, "_gh", lambda args, repo="All-hand": None)
+    assert lps.gh_approval("All-hand", 9, "all-us")[0] is None
+
+
+def test_r14_reviewers_is_read_from_main():
+    files = {"origin/main:REVIEWERS": "all-us\n# comment\n"}
+    git = lambda args, out=False, cwd=None: files.get(args[1])  # noqa: E731
+    assert lps.reviewers("origin/main", git) == ["all-us"]
+    files["origin/main:REVIEWERS"] = "\n"
+    assert lps.reviewers("origin/main", git) is None
+    files.pop("origin/main:REVIEWERS")
+    assert lps.reviewers("origin/main", git) is None
