@@ -1207,9 +1207,10 @@ def _no_underflow(r, a, b=None):
     return r
 
 
-async def calculate(program: str) -> str:
-    """Exact arithmetic without running code: lines of `name = expression` or bare expressions.
-    Safe on any server (no code execution), so the free provider can calculate too."""
+def calculate_lines(program: str) -> dict:
+    """The calculation as data: {ok, lines: [{expr, value} | {expr, error}], skipped?}. ok is True only when every line
+    produced a value (audit 22, M-1: a failed line used to be text after the expression, so callers that read the
+    output's prefix reported ok for 1/0). calculate() renders this; nothing else decides ok."""
     import ast
     raw = [ln.strip() for ln in str(program or "").replace(";", "\n").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     lines: list[str] = []
@@ -1219,7 +1220,7 @@ async def calculate(program: str) -> str:
         else:
             lines.append(ln)
     if not lines:
-        return "خطأ: لا توجد عمليات."
+        return {"ok": False, "lines": [], "error": "لا توجد عمليات."}
     env, out = {}, []
     for ln in lines[:CALC_MAX_LINES]:
         try:
@@ -1234,13 +1235,34 @@ async def calculate(program: str) -> str:
             # The full value is kept for the next lines; only the display may be shortened (_calc_show).
             if name:
                 env[name] = v
-            out.append(f"{name or expr} = {_calc_show(v)}")
+            out.append({"expr": name or expr, "value": _calc_show(v)})
         except ZeroDivisionError:
-            out.append(f"{ln} → خطأ: قسمة على صفر")
+            out.append({"expr": ln, "error": "قسمة على صفر"})
         except (ValueError, SyntaxError, TypeError, OverflowError) as e:
-            out.append(f"{ln} → خطأ: {e}")
+            out.append({"expr": ln, "error": str(e)})
+    res: dict = {"ok": all("value" in x for x in out), "lines": out}
     if len(lines) > CALC_MAX_LINES:
-        out.append(f"...تُجوهلت {len(lines) - CALC_MAX_LINES} سطرًا")
+        res["skipped"] = len(lines) - CALC_MAX_LINES
+    return res
+
+
+async def calculate(program: str) -> str:
+    """Exact arithmetic without running code: lines of `name = expression` or bare expressions.
+    Safe on any server (no code execution), so the free provider can calculate too.
+    The text is rendered from calculate_lines(): a program with a failed line starts with the error mark on its own
+    line, so every reader of the prefix (toolbox.run, tool_contract.classify, gates.post_tool) agrees with its ok."""
+    from . import tool_contract  # noqa: PLC0415
+    res = calculate_lines(program)
+    if not res["lines"]:
+        return f"{tool_contract.ERROR_MARK}: {res['error']}"
+    out = [f"{x['expr']} = {x['value']}" if "value" in x else f"{x['expr']} → {tool_contract.ERROR_MARK}: {x['error']}"
+           for x in res["lines"]]
+    if res.get("skipped"):
+        out.append(f"...تُجوهلت {res['skipped']} سطرًا")
+    if not res["ok"]:
+        bad = sum("error" in x for x in res["lines"])
+        out.insert(0, f"{tool_contract.ERROR_MARK}: فشل {bad} من {len(res['lines'])} سطر في الحساب؛ "
+                      "لا تبنِ على سطر فاشل.")
     return _clip("\n".join(out))
 
 
