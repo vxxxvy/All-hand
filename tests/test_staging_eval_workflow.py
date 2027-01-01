@@ -44,7 +44,7 @@ def test_the_two_jobs_and_their_gates():
     assert set(jobs) == {"scripted", "real"}
     real = jobs["real"]
     assert "github.event_name == 'workflow_dispatch' && inputs.model == 'real'" in real
-    assert re.search(r"^    environment: staging-eval$", real, re.M)
+    assert re.search(r"^    environment: r161-staging$", real, re.M)  # owner decision, review 12 §5
     assert "--model real" in real and "--model scripted" not in real
 
 
