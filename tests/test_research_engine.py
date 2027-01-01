@@ -120,7 +120,8 @@ def test_web_search_skips_a_provider_whose_breaker_is_open(monkeypatch):
     monkeypatch.setattr(tools, "_ddg", ddg)
     token = tools.SEARCH_GOAL.set("أسعار القهوة")  # a run's goal: outside a run the guard is fail-closed (G-M1)
     try:
-        outs = [run(tools.web_search(f"قهوة {i}")) for i in range(5)]
+        # REVIEW_14 §3-5: «قهوة 1» is goal_risk() weak and now never leaves (tests/test_outbound_benign.py KNOWN_OVER_BLOCKED)
+        outs = [run(tools.web_search(f"قهوة {w}")) for w in ("عربية", "تركية", "مختصة", "إثيوبية", "كولومبية")]
     finally:
         tools.SEARCH_GOAL.reset(token)
     for out in outs:
