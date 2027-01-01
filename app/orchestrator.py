@@ -1428,7 +1428,7 @@ class Orchestrator:
         pages (app/offline.py), with the verifier's reasons. Empty when nothing useful was read."""
         from . import offline
         from .research import manager as research_manager
-        if self.rm is None or not offline.ENABLED:
+        if self.rm is None or not offline.ENABLED or offline.refused(goal):  # F-15
             return ""
         useful = [x for x in research_manager.unique_readings(self.rm.state) if not x.get("failure") and x.get("useful")]
         if not useful:
