@@ -766,14 +766,18 @@ def bind_router_to_reviewer(llm: LLM, vllm: LLM) -> None:
 
 
 def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
-    """In production a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's model).
-    Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. Outside production a
-    same-model review is allowed and every run says so (the «reviewer» event carries independent=False)."""
-    from .bootstrap import production  # noqa: PLC0415
-    if not production() or reviewer_independent(llm, vllm):
+    """In production and in staging a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's
+    model). Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. AUDIT_24
+    G-M3: staging is where the system is measured, and a measurement with the agents' model reviewing its own work
+    measures nothing, so the rule holds there too. In dev and test a same-model review is allowed and every run says
+    so (the «reviewer» event carries independent=False)."""
+    from .bootstrap import production, staging  # noqa: PLC0415
+    if not (production() or staging()) or reviewer_independent(llm, vllm):
         return ""
-    return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
-            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج. "
+    where = "في الإنتاج" if production() else "في بيئة staging"
+    return (f"لا يبدأ العمل {where} دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
+            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج "
+            "ولا في staging. "
             "ويُعرف المزوّد من عنوان الخدمة أو من بوابة تخدم النموذج الذي يسمّيه الاسم، وإلا فمن AGOS_VERIFIER_VENDOR "
             "الذي يعلنه المالك؛ والاسم وحده على خادم غير معروف لا يُعرّف مزوّدًا.")
 
@@ -1257,7 +1261,7 @@ class Orchestrator:
             if why:  # nothing has run yet: no model call, no tool
                 r.verdict = {"pass": False, "issues": [why]}
                 r.result = why
-                r.set_status("failed", "finished: failed (no independent reviewer in production)")
+                r.set_status("failed", "finished: failed (no independent reviewer in production or staging)")
                 return
             # review 2026-12-29 M-6: every agent output is sent to the reviewer's endpoint; the run says which host
             _vc = getattr(self.vllm, "cfg", None)
