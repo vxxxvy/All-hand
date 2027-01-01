@@ -514,7 +514,7 @@
     },
     "scripts/runner_deploy_gate.py::gh_api": {
       "class": "offline_cli",
-      "dest": "the GitHub API through the gh CLI (read-only: commits/<sha>/pulls, pulls/<n>/reviews, commits/<sha>/check-runs)",
+      "dest": "the GitHub API through the gh CLI (read-only: commits/<sha>/pulls, pulls/<n>/reviews, commits/<sha>/check-runs, All-hand contents/REVIEWERS?ref=main)",
       "reason": "Operator-run review gate of scripts/deploy_runner.sh (AUDIT_24 G-M6): checks an independent approval and the latest test run on a private runner commit. Not imported by the server."
     },
     "scripts/receipts_volume_check.py::check_app": {

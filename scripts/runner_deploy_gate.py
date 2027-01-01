@@ -4,17 +4,20 @@
 All-hand-private has no branch protection (GitHub Free), so this script is the control: a commit is deployed only if
 
 1. it is the head or the merge commit of a merged pull request;
-2. that pull request carries an APPROVED review, on its final head, from an account other than its author, and that
-   reviewer's latest decisive review (APPROVED, CHANGES_REQUESTED or DISMISSED) is still that approval;
+2. that pull request carries an APPROVED review, on its final head, from an account listed in `REVIEWERS` on the
+   main branch of vxxxvy/All-hand (read through the API, never from a local checkout) and other than its author, and
+   that reviewer's latest decisive review (APPROVED, CHANGES_REQUESTED or DISMISSED) is still that approval. Any
+   other account with write access does not count (REVIEW_14 §3-4);
 3. the latest `test` check run on the commit (by start time, over every suite and re-run) completed with success.
 
     runner_deploy_gate.py <owner/repo> <commit>
 
 Exit 0 and one line "runner <commit>: PR #n approved by <login> (not the author <login>), CI test success"; otherwise
 exit 1 with the reason. It reads GitHub through `gh api` and fails closed on any error or on a page that may be
-truncated (100 items). Prints no secret."""
+truncated (100 items), and when REVIEWERS is missing, empty or malformed. Prints no secret."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
@@ -24,6 +27,8 @@ PAGE = 100
 DECISIVE = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
+REVIEWERS_REPO = "vxxxvy/All-hand"  # a constant: the list is not chosen by whoever runs the deploy
 
 
 class Refused(Exception):
@@ -50,8 +55,35 @@ def _full(items, what: str):
     return items
 
 
-def approver(pr: dict, reviews: list) -> str | None:
-    """The login of a non-author whose latest decisive review approves the PR's final head, or None."""
+def parse_reviewers(text: str) -> frozenset[str]:
+    """Logins of a REVIEWERS file: one per line, '#' comments and blank lines ignored. Refused if malformed or empty."""
+    out = set()
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if not _LOGIN.match(line):
+            raise Refused(f"REVIEWERS line {n}: {line[:40]!r} is not a GitHub login")
+        out.add(line.lower())
+    if not out:
+        raise Refused("REVIEWERS lists no reviewer")
+    return frozenset(out)
+
+
+def reviewers(api=None) -> frozenset[str]:
+    """REVIEWERS as it is on the main branch of vxxxvy/All-hand."""
+    data = (api or gh_api)(f"repos/{REVIEWERS_REPO}/contents/REVIEWERS?ref=main")
+    if not isinstance(data, dict) or data.get("encoding") != "base64" or data.get("type") != "file":
+        raise Refused(f"REVIEWERS on {REVIEWERS_REPO} main: unexpected answer")
+    try:
+        text = base64.b64decode(data.get("content") or "", validate=False).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        raise Refused("REVIEWERS: not UTF-8 base64") from None
+    return parse_reviewers(text)
+
+
+def approver(pr: dict, reviews: list, allowed: frozenset[str]) -> str | None:
+    """The login of a listed non-author whose latest decisive review approves the PR's final head, or None."""
     author = ((pr.get("user") or {}).get("login") or "").lower()
     head = (pr.get("head") or {}).get("sha")
     latest: dict[str, dict] = {}
@@ -63,7 +95,7 @@ def approver(pr: dict, reviews: list) -> str | None:
         if prev is None or (rv.get("submitted_at") or "") >= (prev.get("submitted_at") or ""):
             latest[login.lower()] = rv
     for key, rv in sorted(latest.items()):
-        if key != author and rv.get("state") == "APPROVED" and head and rv.get("commit_id") == head:
+        if key != author and key in allowed and rv.get("state") == "APPROVED" and head and rv.get("commit_id") == head:
             return rv["user"]["login"]
     return None
 
@@ -85,17 +117,18 @@ def check(repo: str, commit: str, api=gh_api) -> str:
               and commit in ((p.get("head") or {}).get("sha"), p.get("merge_commit_sha"))]
     if not merged:
         raise Refused(f"runner {commit} is not the head or merge commit of a merged pull request")
+    allowed = reviewers(api)
     found = None
     for pr in merged:
         who = approver(pr, _full(api(f"repos/{repo}/pulls/{pr['number']}/reviews?per_page={PAGE}"),
-                                 f"reviews of #{pr['number']}"))
+                                 f"reviews of #{pr['number']}"), allowed)
         if who:
             found = (pr, who)
             break
     if not found:
         nums = ", ".join(f"#{p['number']}" for p in merged)
-        raise Refused(f"runner {commit}: no APPROVED review on the final head from an account other than the "
-                      f"author ({nums})")
+        raise Refused(f"runner {commit}: no APPROVED review on the final head from a reviewer listed in "
+                      f"REVIEWERS ({', '.join(sorted(allowed))}) other than the author ({nums})")
     data = api(f"repos/{repo}/commits/{commit}/check-runs?check_name=test&filter=all&per_page={PAGE}")
     runs = _full((data or {}).get("check_runs") if isinstance(data, dict) else None, "check runs")
     last = latest_test(runs)
@@ -103,7 +136,7 @@ def check(repo: str, commit: str, api=gh_api) -> str:
     if state != "success":
         raise Refused(f"runner CI (test) on {commit}: latest run is '{state}', not success")
     pr, who = found
-    return (f"runner {commit}: PR #{pr['number']} approved by {who} (not the author "
+    return (f"runner {commit}: PR #{pr['number']} approved by {who} (REVIEWERS, not the author "
             f"{pr['user']['login']}), CI test success (latest of {len(runs)} run(s))")
 
 

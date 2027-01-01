@@ -1,11 +1,14 @@
 """AUDIT_24 G-M6: scripts/deploy_runner.sh deployed any commit of a merged pull request, reviewed or not, and took the
 first `test` check run instead of the latest. The gate (scripts/runner_deploy_gate.py) now needs an APPROVED review on
-the final head from an account other than the author, and the latest `test` run by start time.
+the final head from an account other than the author, and the latest `test` run by start time. REVIEW_14 §3-4: that
+account must be listed in REVIEWERS on All-hand main, and skipping the gate takes AGOS_DEPLOY_UNREVIEWED=1 with
+--owner-override and leaves a line in the server's backups/.
 
 Reproduction on the real private repository (read only, before this change): All-hand-private#15 and #16 were merged
 by their author with no review at all; the old checks answered "merged: 1, test: success" for both."""
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -38,8 +41,14 @@ def run(name="test", conclusion="success", at="2027-01-01T02:00:00Z", rid=1, sta
     return {"name": name, "conclusion": conclusion, "status": status, "started_at": at, "id": rid}
 
 
-def api_for(pulls, reviews, runs):
+def contents(text: str) -> dict:
+    return {"type": "file", "encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+
+
+def api_for(pulls, reviews, runs, listed="all-us\n"):
     def api(path):
+        if path == "repos/vxxxvy/All-hand/contents/REVIEWERS?ref=main":
+            return contents(listed)
         if path.startswith(f"repos/{REPO}/commits/{C}/pulls"):
             return pulls
         if "/reviews" in path:
@@ -50,13 +59,13 @@ def api_for(pulls, reviews, runs):
     return api
 
 
-def ok(pulls, reviews, runs):
-    return gate.check(REPO, C, api_for(pulls, reviews, runs))
+def ok(pulls, reviews, runs, listed="all-us\n"):
+    return gate.check(REPO, C, api_for(pulls, reviews, runs, listed))
 
 
-def refused(pulls, reviews, runs) -> str:
+def refused(pulls, reviews, runs, listed="all-us\n") -> str:
     with pytest.raises(gate.Refused) as e:
-        ok(pulls, reviews, runs)
+        ok(pulls, reviews, runs, listed)
     return str(e.value)
 
 
@@ -91,7 +100,7 @@ def test_a_later_comment_does_not_override_the_approval():
 
 def test_an_independent_approval_on_the_final_head_passes():
     out = ok([pr()], {7: [rv("dev", "APPROVED"), rv("all-us", "APPROVED")]}, [run()])
-    assert out.startswith(f"runner {C}: PR #7 approved by all-us (not the author dev), CI test success")
+    assert out.startswith(f"runner {C}: PR #7 approved by all-us (REVIEWERS, not the author dev), CI test success")
 
 
 def test_the_merge_commit_of_an_approved_pull_request_passes():
@@ -135,6 +144,46 @@ def test_a_possibly_truncated_page_and_bad_arguments_are_refused():
         gate.check("x; rm -rf /", C, api_for([], {}, []))
 
 
+# --- REVIEW_14 §3-4: the approved reviewers list ----------------------------------------------------------------------
+
+def test_an_approval_from_a_writer_not_in_reviewers_is_refused():
+    assert "listed in REVIEWERS (all-us)" in refused([pr()], {7: [rv("reeveero-tech", "APPROVED")]}, [run()])
+
+
+def test_the_reviewers_file_of_this_repository_lists_all_us_first():
+    assert (ROOT / "REVIEWERS").read_text(encoding="utf-8").splitlines()[0] == "all-us"
+
+
+def test_a_listed_reviewer_passes_case_insensitively():
+    assert "approved by All-Us (REVIEWERS" in ok([pr()], {7: [rv("All-Us", "APPROVED")]}, [run()])
+
+
+def test_a_listed_author_still_cannot_approve_their_own_pull_request():
+    assert "other than the author" in refused([pr(author="all-us")], {7: [rv("all-us", "APPROVED")]}, [run()])
+
+
+@pytest.mark.parametrize("listed", ["", "\n# nobody\n", "all us\n", "all-us; rm -rf /\n"])
+def test_an_empty_or_malformed_reviewers_file_refuses_every_deploy(listed):
+    assert "REVIEWERS" in refused([pr()], {7: [rv("all-us", "APPROVED")]}, [run()], listed)
+
+
+def test_reviewers_is_read_from_all_hand_main_not_from_a_local_file():
+    seen = []
+    api = api_for([pr()], {7: [rv("all-us", "APPROVED")]}, [run()])
+    gate.check(REPO, C, lambda p: (seen.append(p), api(p))[1])
+    assert "repos/vxxxvy/All-hand/contents/REVIEWERS?ref=main" in seen
+    assert gate.REVIEWERS_REPO == "vxxxvy/All-hand"
+
+
+def test_a_missing_reviewers_file_refuses():
+    def api(path):
+        if "/contents/REVIEWERS" in path:
+            raise gate.Refused("gh api repos/vxxxvy/All-hand/contents/REVIEWERS failed (1: HTTP 404)")
+        return api_for([pr()], {7: [rv("all-us", "APPROVED")]}, [run()])(path)
+    with pytest.raises(gate.Refused, match="REVIEWERS"):
+        gate.check(REPO, C, api)
+
+
 # --- end to end: deploy_runner.sh with stub gh / git / ssh -----------------------------------------------------------
 
 STUB_GH = r'''#!/usr/bin/env python3
@@ -142,7 +191,8 @@ import json, os, sys
 a = sys.argv[1:]
 fx = json.load(open(os.environ["GH_FIXTURE"]))
 path = [x for x in a if x.startswith("repos/")][0]
-key = "pulls" if path.split("?")[0].endswith("/pulls") else "reviews" if "/reviews" in path else "checks"
+key = ("reviewers" if "/contents/REVIEWERS" in path else "pulls" if path.split("?")[0].endswith("/pulls")
+       else "reviews" if "/reviews" in path else "checks")
 data = fx[key]
 if "-q" in a:  # the filters of the script before AUDIT_24 G-M6
     q = a[a.index("-q") + 1]
@@ -155,12 +205,13 @@ else:
 '''
 
 
-def deploy(tmp_path, fixture):
+def deploy(tmp_path, fixture, *args, unreviewed=False):
+    fixture = {"reviewers": contents("all-us\n"), **fixture}
     b = tmp_path / "bin"
     b.mkdir()
     (b / "gh").write_text(STUB_GH)
     (b / "git").write_text(f"#!/bin/sh\ncase \"$*\" in *rev-parse*) echo {C};; *archive*) printf x;; *show*) echo '{{}}';; esac\n")
-    (b / "ssh").write_text("#!/bin/sh\necho ssh >> \"$SSH_LOG\"; cat >/dev/null\n")
+    (b / "ssh").write_text("#!/bin/sh\necho ssh >> \"$SSH_LOG\"; cat >> \"$SSH_LOG.in\"\n")
     for f in b.iterdir():
         f.chmod(0o755)
     fx = tmp_path / "fx.json"
@@ -168,8 +219,10 @@ def deploy(tmp_path, fixture):
     log = tmp_path / "ssh.log"
     env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "GH_FIXTURE": str(fx), "SSH_LOG": str(log)}
     env.pop("AGOS_DEPLOY_UNREVIEWED", None)
+    if unreviewed:
+        env["AGOS_DEPLOY_UNREVIEWED"] = "1"
     env.pop("BASH_ENV", None)  # a shell profile may put another gh before the stubs
-    r = subprocess.run(["bash", str(ROOT / "scripts" / "deploy_runner.sh"), str(tmp_path)], env=env,
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "deploy_runner.sh"), str(tmp_path), *args], env=env,
                        capture_output=True, text=True, timeout=60)
     return r, (log.read_text().count("ssh") if log.exists() else 0)
 
@@ -190,7 +243,7 @@ def test_deploy_runner_refuses_when_the_latest_test_failed_before_any_ssh(tmp_pa
 def test_deploy_runner_goes_on_to_the_server_for_an_approved_commit(tmp_path):
     r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [rv("all-us", "APPROVED")],
                                "checks": {"check_runs": [run()]}})
-    assert "approved by all-us (not the author dev)" in r.stdout, (r.stdout, r.stderr)
+    assert "approved by all-us (REVIEWERS, not the author dev)" in r.stdout, (r.stdout, r.stderr)
     assert ssh == 2  # the archive, then the remote script (both stubbed)
 
 
@@ -199,3 +252,57 @@ def test_deploy_runner_calls_the_gate_and_no_longer_uses_the_old_filters():
     assert "runner_deploy_gate.py" in src and "| first" not in src and "select(.merged_at != null)" not in src
     assert subprocess.run([sys.executable, str(ROOT / "scripts" / "runner_deploy_gate.py")],
                           capture_output=True).returncode == 2
+
+
+def remote_script(tmp_path) -> str:
+    p = tmp_path / "ssh.log.in"
+    return p.read_text() if p.exists() else ""
+
+
+def test_deploy_runner_refuses_an_approval_from_outside_reviewers_before_any_ssh(tmp_path):
+    r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [rv("reeveero-tech", "APPROVED")],
+                               "checks": {"check_runs": [run()]}})
+    assert r.returncode == 1 and ssh == 0, (r.stdout, r.stderr)
+    assert "listed in REVIEWERS" in r.stderr
+
+
+@pytest.mark.parametrize("args,unreviewed", [((), True), (("--owner-override",), False)])
+def test_skipping_the_gate_needs_both_the_variable_and_the_flag(tmp_path, args, unreviewed):
+    r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [], "checks": {"check_runs": []}}, *args,
+                    unreviewed=unreviewed)
+    assert r.returncode == 1 and ssh == 0, (r.stdout, r.stderr)
+    assert "needs both AGOS_DEPLOY_UNREVIEWED=1 and --owner-override" in r.stderr
+
+
+def test_an_owner_override_skips_the_gate_and_logs_the_operator_and_time_in_backups_first(tmp_path):
+    r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [], "checks": {"check_runs": []}}, "--owner-override",
+                    unreviewed=True)
+    assert ssh == 2, (r.stdout, r.stderr)
+    assert f"UNREVIEWED runner deploy of {C}" in r.stderr
+    script = remote_script(tmp_path)
+    line = "printf '%s unreviewed-runner-deploy commit=%s operator=%s flag=--owner-override\\n'"
+    assert line in script and ">> backups/unreviewed_deploys.log" in script
+    # before anything else on the server: the log line precedes the first docker command
+    assert script.index("unreviewed_deploys.log") < script.index("docker compose")
+    # and the values are expanded on the operator's side
+    assert f'"$ts" "{C}" "' in script
+
+
+def test_a_reviewed_deploy_writes_no_override_line(tmp_path):
+    r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [rv("all-us", "APPROVED")],
+                               "checks": {"check_runs": [run()]}})
+    assert ssh == 2, (r.stdout, r.stderr)
+    assert 'if [ "0" = 1 ]' in remote_script(tmp_path)
+
+
+def test_an_unknown_option_is_refused(tmp_path):
+    r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [], "checks": {"check_runs": []}}, "--skip-review")
+    assert r.returncode == 2 and ssh == 0
+
+
+def test_the_remote_script_reaches_the_server(tmp_path):
+    """Before REVIEW_14 the second ssh got "< /dev/null" after the script, so the server ran an empty bash -s."""
+    r, ssh = deploy(tmp_path, {"pulls": [pr()], "reviews": [rv("all-us", "APPROVED")],
+                               "checks": {"check_runs": [run()]}})
+    script = remote_script(tmp_path)
+    assert ssh == 2 and "set -euo pipefail" in script and "runner deployed: REVISION" in script, (r.stderr, script)
