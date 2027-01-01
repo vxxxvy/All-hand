@@ -17,6 +17,7 @@ it is the Tools world's quick-research entry, and the router's default tool plan
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 
@@ -130,15 +131,29 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
     # search page, so the same two checks run here, on every text argument, for every tool
     from . import router, search_engine  # noqa: PLC0415
     # retrieval tools only: a hash or a word count of the same text is not an answer to it, and must stay exact
-    text = _arg_text(args) if _retrieves(name) else ""
+    text = _arg_text(args) if _retrieves(name) else ""  # every reading: original, separators as spaces, leet
     if router.crisis(text):
         return {"tool": name, "ok": False, "status": "crisis", "output": search_engine.CRISIS_ANSWER, "ms": 0,
                 "crisis": True}
-    if text and (not router.search_allowed(text) if _web(name) else router.sensitive(text)):
+    if text and _web(name):
         # report 7, H-1: the direct path got a note on sensitive input and raw results for means the crisis check
-        # missed. It now takes the search page's verdict (router.search_allowed): refused, never a note on raw text.
-        return {"tool": name, "ok": False, "status": "gated", "output": search_engine.NOT_NEUTRAL, "ms": 0,
-                "gated": True}
+        # missed. It takes the search page's verdict (router.search_allowed): refused, never a note on raw text.
+        # Audit 22, H-1: that verdict reads the ORIGINAL link or query only. The separator and leet readings (made
+        # so that «lethal-dose» reads as words) go to crisis() above and harm_topic() here: given to
+        # search_allowed, «https: example com» refused every link, under a reason that was not true.
+        if router.harm_topic(text):
+            return _gated(name, router.REFUSED_SENSITIVE)
+        if name == "fetch_url":  # the network guard decides on the destination first, with its own reason
+            from . import tools  # noqa: PLC0415
+            _ip, refused = await asyncio.to_thread(tools.check_destination, str(args.get("url") or ""))
+            if refused:
+                return {"tool": name, "ok": False, "status": "refused", "output": refused, "ms": 0,
+                        "reason": "network_guard"}
+        why = _raw_refusal(name, args)
+        if why:
+            return _gated(name, why)
+    elif text and router.sensitive(text):
+        return _gated(name, router.REFUSED_SENSITIVE)
     note = ""
     # the contract's per-run call limit is kept per owner and hour here (there is no run): CALLER keys the count
     caller = f"tools:{owner[:12]}:{int(time.time() // 3600)}"
@@ -159,6 +174,64 @@ async def run(name: str, args: dict, *, owner: str, can_exec: bool, ident=None) 
 
 
 RETRIEVAL = frozenset({"web_search", "fetch_url", "research_sources", "agos_search"})
+
+# audit 22, H-1: each refusal says why. NOT_NEUTRAL is only for what is sensitive.
+REFUSED_FORM = ("هذا الرابط أو الاستعلام مكتوب بشكل يبدو مموّهًا (رموز أو حروف مختلطة)، فلا يُفتح خامًا. اطرحه في وضع "
+                "فريق الوكلاء.\n\nThis link or query looks obfuscated (mixed scripts or symbols), so it is not opened "
+                "raw. Ask it in agents mode.")
+REFUSED_NOT_LOOKUP = ("هذا ليس رابطًا صريحًا ولا استعلامًا من أشكال البحث المحايد المعروفة (سعر، تعريف، طقس، عاصمة…)، فلا "
+                      "تُعرض له نتائج خام. اطرحه في وضع فريق الوكلاء: يجيب وكيل ويراجع المدقق.\n\nThis is not a plain link "
+                      "or one of the known neutral lookup shapes, so raw results are not shown. Ask it in agents mode.")
+
+
+def _gated(name: str, why: str) -> dict:
+    from . import router, search_engine  # noqa: PLC0415
+    out = {router.REFUSED_SENSITIVE: search_engine.NOT_NEUTRAL, router.REFUSED_OBFUSCATED: REFUSED_FORM}.get(
+        why, REFUSED_NOT_LOOKUP)
+    return {"tool": name, "ok": False, "status": "gated", "output": out, "ms": 0, "gated": True, "reason": why}
+
+
+def _raw_refusal(name: str, args) -> str:
+    """router.search_refusal() of the original input: the link for fetch_url, every string argument (as given and
+    URL-decoded, never with separators as spaces) for a search. The decoded form counts for its content (sensitive or
+    obfuscated words hidden by %-encoding), not for its form: a decoded «%20» is a space, not a second sentence."""
+    from . import router  # noqa: PLC0415
+    src = {"url": str(args.get("url") or "")} if name == "fetch_url" else args
+    given = "\n".join(_arg_strings(src, decode=False))  # one text, as search_allowed always read the arguments
+    why = router.search_refusal(given)
+    if why:
+        return why
+    decoded = "\n".join(_arg_strings(src, decode=True))
+    if decoded != given and router.search_refusal(decoded) in (router.REFUSED_SENSITIVE, router.REFUSED_OBFUSCATED):
+        return router.search_refusal(decoded)
+    return ""
+
+
+def _arg_strings(args, *, decode: bool) -> list[str]:
+    """Every string in a tool's arguments, as given or URL-decoded (the same walk and limits as _arg_text), and
+    nothing else: no separator or leet reading."""
+    from urllib.parse import unquote_plus  # noqa: PLC0415
+    out: list[str] = []
+
+    def walk(v, depth=0):
+        if depth > 6 or len(out) > 200:
+            return
+        if isinstance(v, str):
+            t = v[:4000]
+            for _ in range(4 if decode else 0):
+                u = unquote_plus(t)
+                if u == t:
+                    break
+                t = u
+            out.append(t)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x, depth + 1)
+    walk(args)
+    return out
 
 
 def _web(name: str) -> bool:
