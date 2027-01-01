@@ -82,6 +82,21 @@ def _is_public_host(host: str) -> bool:
     return _resolve_public(host) is not None
 
 
+BAD_URL = "خطأ: رابط غير صالح (http/https فقط)."
+INTERNAL_URL = "خطأ: العناوين الداخلية/الخاصة ممنوعة."
+
+
+def check_destination(url: str) -> tuple[str | None, str | None]:
+    """The network guard of every fetch, for one hop: -> (address to connect to, None), or (None, the refusal).
+    http/https only, a host, no credentials in the URL, and every address the host resolves to public. Blocking
+    (one DNS lookup): call it in a thread from async code."""
+    p = urlparse(url or "")
+    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+        return None, BAD_URL
+    ip = _resolve_public(p.hostname)
+    return (ip, None) if ip else (None, INTERNAL_URL)
+
+
 MAX_REDIRECTS = 5
 MAX_BYTES = 2_000_000
 from .ports import PAGE_MARK  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
@@ -173,12 +188,9 @@ async def fetch_raw_httpx(url: str, timeout: float = 20.0) -> dict:
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as c:
             for _ in range(MAX_REDIRECTS + 1):
-                p = urlparse(url or "")
-                if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
-                    return {**out, "error": "خطأ: رابط غير صالح (http/https فقط)."}
-                ip = await asyncio.to_thread(_resolve_public, p.hostname)
-                if not ip:
-                    return {**out, "error": "خطأ: العناوين الداخلية/الخاصة ممنوعة."}
+                ip, refused = await asyncio.to_thread(check_destination, url)
+                if refused:
+                    return {**out, "error": refused}
                 target = httpx.URL(url)
                 host_header = target.host if target.port is None else f"{target.host}:{target.port}"
                 req = c.build_request("GET", target.copy_with(host=ip),
@@ -1195,9 +1207,10 @@ def _no_underflow(r, a, b=None):
     return r
 
 
-async def calculate(program: str) -> str:
-    """Exact arithmetic without running code: lines of `name = expression` or bare expressions.
-    Safe on any server (no code execution), so the free provider can calculate too."""
+def calculate_lines(program: str) -> dict:
+    """The calculation as data: {ok, lines: [{expr, value} | {expr, error}], skipped?}. ok is True only when every line
+    produced a value (audit 22, M-1: a failed line used to be text after the expression, so callers that read the
+    output's prefix reported ok for 1/0). calculate() renders this; nothing else decides ok."""
     import ast
     raw = [ln.strip() for ln in str(program or "").replace(";", "\n").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     lines: list[str] = []
@@ -1207,7 +1220,7 @@ async def calculate(program: str) -> str:
         else:
             lines.append(ln)
     if not lines:
-        return "خطأ: لا توجد عمليات."
+        return {"ok": False, "lines": [], "error": "لا توجد عمليات."}
     env, out = {}, []
     for ln in lines[:CALC_MAX_LINES]:
         try:
@@ -1222,13 +1235,34 @@ async def calculate(program: str) -> str:
             # The full value is kept for the next lines; only the display may be shortened (_calc_show).
             if name:
                 env[name] = v
-            out.append(f"{name or expr} = {_calc_show(v)}")
+            out.append({"expr": name or expr, "value": _calc_show(v)})
         except ZeroDivisionError:
-            out.append(f"{ln} → خطأ: قسمة على صفر")
+            out.append({"expr": ln, "error": "قسمة على صفر"})
         except (ValueError, SyntaxError, TypeError, OverflowError) as e:
-            out.append(f"{ln} → خطأ: {e}")
+            out.append({"expr": ln, "error": str(e)})
+    res: dict = {"ok": all("value" in x for x in out), "lines": out}
     if len(lines) > CALC_MAX_LINES:
-        out.append(f"...تُجوهلت {len(lines) - CALC_MAX_LINES} سطرًا")
+        res["skipped"] = len(lines) - CALC_MAX_LINES
+    return res
+
+
+async def calculate(program: str) -> str:
+    """Exact arithmetic without running code: lines of `name = expression` or bare expressions.
+    Safe on any server (no code execution), so the free provider can calculate too.
+    The text is rendered from calculate_lines(): a program with a failed line starts with the error mark on its own
+    line, so every reader of the prefix (toolbox.run, tool_contract.classify, gates.post_tool) agrees with its ok."""
+    from . import tool_contract  # noqa: PLC0415
+    res = calculate_lines(program)
+    if not res["lines"]:
+        return f"{tool_contract.ERROR_MARK}: {res['error']}"
+    out = [f"{x['expr']} = {x['value']}" if "value" in x else f"{x['expr']} → {tool_contract.ERROR_MARK}: {x['error']}"
+           for x in res["lines"]]
+    if res.get("skipped"):
+        out.append(f"...تُجوهلت {res['skipped']} سطرًا")
+    if not res["ok"]:
+        bad = sum("error" in x for x in res["lines"])
+        out.insert(0, f"{tool_contract.ERROR_MARK}: فشل {bad} من {len(res['lines'])} سطر في الحساب؛ "
+                      "لا تبنِ على سطر فاشل.")
     return _clip("\n".join(out))
 
 

@@ -128,7 +128,7 @@ class Evidence:
             for u in f.get("urls") or []:
                 key = u.rstrip("/.").lower()
                 self.read.add(key)
-                if tool == "fetch_url":
+                if tool in ("fetch_url", "world_bank"):  # the tool's output is the page (or the series) read
                     self.page_text[key] = r.get("output") or ""
 
     def has_file(self, path: str) -> bool:
@@ -242,10 +242,11 @@ def _search_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> list[di
     return []
 
 
-def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list[dict], list[str]]:
+def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None,
+                saved: dict[str, str] | None = None) -> tuple[list[dict], list[str]]:
     out, warnings, seen = [], [], set()
     read = ev.read | (run_ev.read if run_ev else set())
-    pages = {**(run_ev.page_text if run_ev else {}), **ev.page_text}
+    pages = {**(run_ev.page_text if run_ev else {}), **ev.page_text, **{_key(u): t for u, t in (saved or {}).items() if t}}
     for line in prose.splitlines():
         for raw in _URL.findall(line):
             u = raw.rstrip(".").rstrip("/").lower()
@@ -255,19 +256,32 @@ def _url_claims(prose: str, ev: Evidence, run_ev: Evidence | None) -> tuple[list
             bare = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", _URL.sub("", line))
             figures = [n for n in _NUM.findall(bare) if (_num_value(n) or 0) >= 10]
             sourced = bool(_SOURCE_TAG.search(line) or figures)
-            known = u in read or any(r.startswith(u) or u.startswith(r) for r in read)
+            # D-0067: a prefix matched any page under a read one (example.com read, example.com/fabricated passed) and
+            # any host that starts the same (example.com.attacker.net). The link must be the page read, up to a fragment.
+            known = u in read or u.split("#", 1)[0].rstrip("/") in read
             if not known:
                 if sourced:
                     out.append(_claim("source", f"{raw}: {line}", False, f"الرابط {raw} مذكور كمصدر ولم يُقرأ في التشغيل (لا إيصال قراءة)"))
                 else:
                     warnings.append(f"رابط لم يُقرأ: {raw}")
                 continue
+            if len(set(_URL.findall(line))) > 1 or _COMPUTED.search(line):
+                continue  # several sources, or computed
             text = pages.get(u)
-            if text is None or len(set(_URL.findall(line))) > 1 or _COMPUTED.search(line):
-                continue  # read by the research manager (checked by the evidence ledger), several sources, or computed
+            if text is None:
+                text = pages.get(u.split("#", 1)[0].rstrip("/"))
+            if text is None:
+                # review of #639 (C-1): a page read with no saved text (opened by the research manager, or a receipt
+                # without output) let every figure attributed to it through unchecked; the comment said the evidence
+                # ledger covered it, and nothing did. A figure is checked against text, or it is not supported.
+                if figures:
+                    out.append(_claim("figure", f"{raw}: {line}", False,
+                                      f"الأرقام {', '.join(figures[:4])} منسوبة إلى {raw} ولا نص محفوظ لهذه الصفحة يُتحقق منه"))
+                continue
             nums = figures
-            body = re.sub(r"[,\u066c ]", "", text.translate(_AR_DIGITS))
-            missing = [n for n in nums if re.sub(r"[,\u066c ]", "", n.translate(_AR_DIGITS)) not in body]
+            # D-0068: «not in body» was a substring test: 201 was found in «2012», 99 in «1999». A figure is in the page
+            # only as a whole number (same rule as the market figures, _in_text).
+            missing = [n for n in nums if not _in_text(_plain_num(n.translate(_AR_DIGITS)), text)]
             if missing:
                 out.append(_claim("figure", f"{raw}: {line}", False,
                                   f"الأرقام {', '.join(missing[:4])} منسوبة إلى {raw} ولا ترد في نص الصفحة المحفوظ في الإيصال"))
@@ -482,7 +496,7 @@ def audit(output: str, receipts, read_urls=(), run_receipts=None, run_read=(), c
     claims = _file_claims(prose, ev) + _test_claims(prose, ev, code) + _search_claims(prose, ev, run_ev)
     if code:
         claims += _lib_claims(prose, ev) + _exec_claims(prose, ev)
-    urls, warnings = _url_claims(prose, ev, run_ev)
+    urls, warnings = _url_claims(prose, ev, run_ev, pages)
     known = ev.read | (run_ev.read if run_ev else set()) | {_key(u) for u, t in (pages or {}).items() if t}
     texts = {**(run_ev.page_text if run_ev else {}), **ev.page_text,
              **{_key(u): t for u, t in (pages or {}).items() if t}}  # saved text of what the research manager read
