@@ -993,7 +993,11 @@ def search_refusal(text: str) -> str:
     words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
     n = normalize(_URL.sub(" ", text or ""))
     if (sig.get("sensitive") or sig.get("crisis") or crisis(words) or sensitive(words) or harm_topic(text)
-            or _FIRST_PERSON.search(n) or _ar_first(n)):
+            or _FIRST_PERSON.search(n) or (_ar_first(n) and not (sig.get("urls") and _LINK_COMMAND.match(n)))):
+        # D-0072 (audit report 3, H-3): «افتح <link>» matched _AR_FIRST (an imperative read as the asker speaking),
+        # so search_allowed refused what tools mode ran raw and auto sent «open <link>» raw but «افتح» to agents.
+        # A link with only a link command («open», «افتح», «لخص») is the same request in both languages and modes.
+        # D-0091 (audit 22, P0-3/H-1): search_refusal returns the reason, so the refusal is REFUSED_SENSITIVE, not False.
         return REFUSED_SENSITIVE
     # report 7 re-audit, N-1: a positive allowlist by shape and nothing else. The topic widening that was here
     # («not caught by any lexicon» = allowed) let «the rope is ready» and «how long does it take to bleed out» through.

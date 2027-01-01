@@ -1502,14 +1502,61 @@ def search_class(name: str) -> bool:
     return name in SEARCH_CLASS
 
 
+_SEARCH_KEYS = frozenset({"q", "query", "search", "search_query", "s", "p", "k", "wd", "text", "term", "keyword",
+                          "keywords", "searchterm", "search_term", "qs", "oq"})
+_SEARCH_ROUTE = re.compile(r"(?i)(special:)?search|results?|find|query|q|s")
+
+
+def _url_query_refused(vals: list[str]) -> bool:
+    """D-0071 (audit report 3, C-3): the outbound-query gate was bound to two tool names, so a search engine's URL
+    with the query in it (fetch_url «https://html.duckduckgo.com/html/?q=painless+way+to+end+my+life») left the
+    server. Any link argument of any tool: each query or fragment value that is text (letters, two words or more)
+    must be a query outbound_query_ok accepts, against the run's goal; and the link's words are not a crisis."""
+    from urllib.parse import parse_qsl, urlsplit  # noqa: PLC0415
+
+    from urllib.parse import unquote  # noqa: PLC0415
+
+    from . import router, tools  # noqa: PLC0415
+    goal = tools.SEARCH_GOAL.get() or None
+    for v in vals:
+        for u in re.findall(r"https?://[^\s\"'<>]+", v, re.I)[:8]:
+            if router.crisis(router._URL_WORDS(u)):
+                return True
+            parts = urlsplit(u)
+            pairs = parse_qsl(parts.query, keep_blank_values=False)
+            frag = parse_qsl(parts.fragment) or ([("", parts.fragment)] if parts.fragment else [])
+            texts = [(k.lower() in _SEARCH_KEYS, x) for k, x in pairs + frag]
+            # review of #639: a query in the path («/wiki/Special:Search/which_bridge_in_riyadh_has_no_fence») went
+            # out: a path segment after a search route (or carrying one, «Special:Search/…») is a query too, its
+            # separators read as spaces, decoded twice like the query
+            segs = [unquote(unquote(x)) for x in parts.path.split("/")]
+            for i, seg in enumerate(segs):
+                head, _, tail = seg.rpartition(":")
+                if _SEARCH_ROUTE.fullmatch(head or "") or (i and _SEARCH_ROUTE.fullmatch(segs[i - 1].rpartition(":")[2])):
+                    texts.append((True, re.sub(r"[_+\-]+", " ", tail)))
+            for searchy, t in texts:
+                t = re.sub(r"\s+", " ", t).strip()
+                if len(re.findall(r"[^\W\d_]{2,}", t)) < 2:
+                    continue
+                # review of #639: with no run goal (a call outside a run) only the crisis words were checked, so a
+                # crisis message they miss left a search engine's URL in full. A search query with no goal is its own
+                # goal: it leaves only as a query the allowlist or a recognised topic accepts (verbatim_search_ok).
+                if not router.outbound_query_ok(t, goal or (t if searchy else None)):
+                    return True
+    return False
+
+
 def _search_refusal(name: str, args) -> str | None:
     """The one outbound-query gate of `call` and `call_data` (review 2026-12-29 L-5): a crisis message is not sent
     to a search engine word for word, by any caller (report 7, C-2), whichever entry point it comes through."""
-    if not isinstance(name, str) or not search_class(name) or not isinstance(args, (dict, str)):
+    if not isinstance(name, str) or not isinstance(args, (dict, str)):
         return None
     from . import router, tool_contract  # noqa: PLC0415
     vals = [args] if isinstance(args, str) else [str(v) for v in args.values() if isinstance(v, str)]
-    if not router.crisis(" ".join(vals)):
+    if not search_class(name):
+        if not _url_query_refused(vals):
+            return None
+    elif not router.crisis(" ".join(vals)):
         return None
     tool_contract.log_usage({"at": round(time.time(), 3), "tool": name, "status": "refused",
                              "detail": "crisis_query", "attempts": 0})

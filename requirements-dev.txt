@@ -1,6 +1,7 @@
 -r requirements.txt
 pytest==9.2.0
 pytest-asyncio==1.5.0
+pytest-xdist==3.9.0  # the baseline command `pytest -q -n auto` (ledger/baseline.md) needs it (D-0084)
 mcp==2.3.0  # tests only: the official MCP SDK runs the real test server (tests/mcp_fixtures); the app does not import it
 pyyaml==6.0.5  # app/image_inventory.py parses YAML image references (was only transitive via fastembed)
 hypothesis==6.179.0  # tests only: property-based fuzzing of the crisis readings (tests/adversarial, directive 2 §4.3)

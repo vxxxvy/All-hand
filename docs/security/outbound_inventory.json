@@ -507,6 +507,11 @@
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
     },
+    "scripts/ledger_pr_states.py::gh_state": {
+      "class": "offline_cli",
+      "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state)",
+      "reason": "CI job ledger-pr-states and the operator (audit 22, M-2): reads the state of each PR the ledger names. Not imported by the server."
+    },
     "scripts/receipts_volume_check.py::check_app": {
       "class": "offline_cli",
       "dest": "local child Python processes (no network)",
