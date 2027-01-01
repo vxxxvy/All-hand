@@ -141,7 +141,7 @@
 | D-0146 | متوسط | مفتوح | 10 العدّاء الخاص وseccomp | `—` | `All-hand-private/runner/runner.py:887` | — |
 | D-0147 | متوسط | مُصلح على فرع | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/deploy_runner.sh:29@b746684a` | #667 |
 | D-0148 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `tests/integration/test_network_research.py@b746684a` | — |
-| D-0149 | منخفض | مفتوح | 31 التوثيق مقابل الكود | `—` | `All-hand-docs PROGRESS.md (All-hand-docs main عند d0d7ecd)` | — |
+| D-0149 | منخفض | مغلق | 31 التوثيق مقابل الكود | `—` | `All-hand-docs PROGRESS.md (All-hand-docs main عند 5b6bb43)` | All-hand-docs@d0d7ecd (دفع مباشر إلى main، لا طلب) |
 | D-0150 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `requirements.txt@b746684a (opentelemetry عبر fastapi/telemetry/_api.py:10)` | — |
 
 ## العدد حسب الخطورة
@@ -151,5 +151,5 @@
 | حرج | 4 | 1 | 4 |
 | عالٍ | 7 | 6 | 30 |
 | متوسط | 14 | 5 | 25 |
-| منخفض | 18 | 0 | 23 |
-| المجموع | 43 | 12 | 82 |
+| منخفض | 17 | 0 | 24 |
+| المجموع | 42 | 12 | 83 |
