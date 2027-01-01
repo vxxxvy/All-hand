@@ -262,17 +262,23 @@ jobs:
         with:
           # full history: a merge commit counts only when reachable from origin/main (review 12 §2-1, F-17)
           fetch-depth: 0
-      - name: every PR named in ledger/defects.jsonl agrees with its status
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
-        shell: bash
-      # review 12 §2-5: the mutation result is this job's log, not a number in a report
+      # review 13 §4-3: the registered test of each record this PR closes or fixes is run on the PR's base and head,
+      # so the test dependencies come before the check
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0 (node24)
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
+      - name: every PR named in ledger/defects.jsonl agrees with its status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # optional, read-only: the state and files of All-hand-private PRs (D-0022 ... D-0079). Without it those
+          # records are unverifiable and the check fails (review 13 §4-3, G-H2: no exception list).
+          LEDGER_READ_TOKEN: ${{ secrets.LEDGER_READ_TOKEN }}
+        run: python scripts/ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+        shell: bash
+      # review 12 §2-5: the mutation result is this job's log, not a number in a report
       - name: mutations of ledger_pr_states are all caught by its tests
+        if: ${{ !cancelled() }}
         run: python3 scripts/mutation_ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
         shell: bash
 

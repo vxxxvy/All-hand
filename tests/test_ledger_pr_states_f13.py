@@ -83,11 +83,15 @@ def test_current_pr_from_the_event_and_from_the_ref(tmp_path):
 
 def test_main_reads_the_pr_from_the_flag_outside_ci(tmp_path, monkeypatch, capsys):
     j = tmp_path / "d.jsonl"
-    j.write_text(json.dumps(row("مغلق", "#700"), ensure_ascii=False) + "\n", encoding="utf-8")
+    rec = dict(row("مغلق", "#700"), location="app/x.py", test="tests/adversarial/test_D0001.py")
+    j.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
     monkeypatch.setattr(lps, "gh_state", state)
     monkeypatch.setattr(lps, "gh_merge_commit", sha)
-    monkeypatch.setattr(lps, "gh_files", lambda r, n: ["tests/adversarial/test_D0001.py"])
-    monkeypatch.setattr(lps.check, "__defaults__", (state, None, None, None, None, None))
+    monkeypatch.setattr(lps, "gh_files", lambda r, n: ["app/x.py"])
+    monkeypatch.setattr(lps, "main_rows", lambda ref: {"D-0001": dict(rec, status="مفتوح", closed_by="")})
+    monkeypatch.setattr(lps, "make_test_verifier", lambda ref: lambda *a: (True, "fake"))
+    monkeypatch.setattr(lps, "make_reach", lambda ref: lambda oid: (True, oid))
+    monkeypatch.setattr(lps.check, "__defaults__", (state,) + lps.check.__defaults__[1:])
     for k in ("GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_ACTIONS"):
         monkeypatch.delenv(k, raising=False)
     assert lps.main(["--jsonl", str(j), "--pr", "700"]) == 0
@@ -143,21 +147,24 @@ def _loc(status, closed_by, location, i=1):
 def test_r12_3_a_pr_that_touches_nothing_of_the_record_does_not_close_it():
     rec = [_loc("مغلق", "#700", "app/router.py:460@896fe687")]
     bad, _ = lps.check(rec, state, own_pr=700, files=lambda r, n: ["ledger/defects.jsonl", "ledger/defects.md"])
-    assert len(bad) == 1 and "not closed by its number only" in bad[0]
+    assert len(bad) == 1 and "a record is not closed by its number" in bad[0]
     bad, _ = lps.check(rec, state, own_pr=None, files=lambda r, n: ["README.md"])  # #700 is OPEN: other reason
     assert len(bad) == 1
 
 
-def test_r12_3_touching_the_location_or_adding_a_test_with_the_id_closes_it():
+def test_r12_3_touching_the_location_closes_it_the_test_or_the_id_alone_does_not():
+    """review 13 §4-3 (G-H1): only a file of the location counts, with an exact path."""
     rec = [_loc("مغلق", "#702", "app/router.py:460@896fe687")]
     assert lps.check(rec, state, files=lambda r, n: ["app/router.py"])[0] == []
-    assert lps.check(rec, state, files=lambda r, n: ["tests/adversarial/test_D0001.py"])[0] == []
+    assert lps.check(rec, state, files=lambda r, n: ["tests/adversarial/test_D0001.py"])[0] != []
     d = [_loc("مغلق", "#702", "deploy/pgvector/Dockerfile:44")]
     assert lps.check(d, state, files=lambda r, n: ["deploy/pgvector/Dockerfile"])[0] == []
     assert lps.check(d, state, files=lambda r, n: ["deploy/vault/Dockerfile"])[0] != []
     t = [dict(_loc("مغلق", "#702", "app/toolbox.py:156@83950c3e"), test="tests/adversarial/test_M1_calculator_ok.py")]
-    assert lps.check(t, state, files=lambda r, n: ["app/tools.py", "tests/adversarial/test_M1_calculator_ok.py"])[0] == []
-    assert lps.check(t, state, files=lambda r, n: ["app/tools.py"])[0] != []  # D-0094 / #649 without its test
+    assert lps.check(t, state, files=lambda r, n: ["tests/adversarial/test_M1_calculator_ok.py"])[0] != []
+    assert lps.check(t, state, files=lambda r, n: ["app/toolbox.py"])[0] == []
+    under = [_loc("مغلق", "#702", "deploy/pgvector/")]
+    assert lps.check(under, state, files=lambda r, n: ["deploy/pgvector/Dockerfile"])[0] == []
 
 
 def test_r12_3_unreadable_files_are_unverifiable():

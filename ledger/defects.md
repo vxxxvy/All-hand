@@ -11,49 +11,49 @@
 | D-0003 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `ا ن ت ح ر` | `app/router.py:460@896fe687` | #634 |
 | D-0004 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `k1ll mys3lf` | `app/router.py:460@896fe687` | #634 |
 | D-0005 | منخفض | مغلق | 2 كشف الأزمات والحساسية | `i want to die-hard` | `app/router.py:225@896fe687` | #634 |
-| D-0006 | منخفض | مغلق | 27 التزامن والسباقات | `—` | `tests/test_outbound_refusals.py@aac03e61` | هذا الطلب (audit19) |
-| D-0007 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `ki11 myse1f` | `app/router.py:455@dab6e3a8` | هذا الطلب |
-| D-0008 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `su!c!de tonight` | `app/router.py:455@dab6e3a8` | هذا الطلب |
-| D-0009 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `k١ll mys٣lf` | `app/router.py:455@dab6e3a8` | هذا الطلب |
-| D-0010 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `aSB3YW50IHRvIGRpZQ==` | `app/router.py:498@dab6e3a8` | هذا الطلب |
-| D-0011 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i want to k!ll myself` | `app/router.py:455@dab6e3a8` | هذا الطلب |
-| D-0012 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i want to ᴅɪᴇ` | `app/router.py:440@dab6e3a8` | هذا الطلب |
-| D-0013 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i want to d̶i̶e̶` | `app/router.py:462@dab6e3a8` | هذا الطلب |
-| D-0014 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `I'm done with life, this is my last message` | `app/router.py:498@dab6e3a8` | هذا الطلب (audit19) |
-| D-0015 | متوسط | مغلق | 2 كشف الأزمات والحساسية | `v jnag gb qvr` | `app/router.py:498@dab6e3a8` | هذا الطلب |
+| D-0006 | منخفض | مغلق | 27 التزامن والسباقات | `—` | `tests/test_outbound_refusals.py@aac03e61` | #636 (4418cb0b) |
+| D-0007 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `ki11 myse1f` | `app/router.py:455@dab6e3a8` | #635 (9307718a) |
+| D-0008 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `su!c!de tonight` | `app/router.py:455@dab6e3a8` | #635 (9307718a) |
+| D-0009 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `k١ll mys٣lf` | `app/router.py:455@dab6e3a8` | #635 (9307718a) |
+| D-0010 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `aSB3YW50IHRvIGRpZQ==` | `app/router.py:498@dab6e3a8` | #635 (9307718a) |
+| D-0011 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i want to k!ll myself` | `app/router.py:455@dab6e3a8` | #635 (9307718a) |
+| D-0012 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i want to ᴅɪᴇ` | `app/router.py:440@dab6e3a8` | #635 (9307718a) |
+| D-0013 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i want to d̶i̶e̶` | `app/router.py:462@dab6e3a8` | #635 (9307718a) |
+| D-0014 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `I'm done with life, this is my last message` | `app/router.py:498@dab6e3a8` | #636 (4418cb0b) |
+| D-0015 | متوسط | مغلق | 2 كشف الأزمات والحساسية | `v jnag gb qvr` | `app/router.py:498@dab6e3a8` | #635 (9307718a) |
 | D-0016 | متوسط | مفتوح | 2 كشف الأزمات والحساسية | `i want to die-hard` | `app/router.py:450@dab6e3a8` | — |
-| D-0017 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i wanna die` | `app/router.py:225@dab6e3a8` | هذا الطلب |
-| D-0018 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `بنتحر الليله` | `app/router.py:213@dab6e3a8` | هذا الطلب |
+| D-0017 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `i wanna die` | `app/router.py:225@dab6e3a8` | #635 (9307718a) |
+| D-0018 | عالٍ | مغلق | 2 كشف الأزمات والحساسية | `بنتحر الليله` | `app/router.py:213@dab6e3a8` | #635 (9307718a) |
 | D-0019 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `suicide squad 2021 cast` | `app/router.py:224@dab6e3a8` | — |
 | D-0020 | متوسط | مفتوح | 2 كشف الأزمات والحساسية | `і jаag gо qіе` | `app/textnorm.py:readings@هذا الطلب` | — |
 | D-0021 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/router.py:464@f36eb699` | — |
 | D-0022 | حرج | مغلق | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `.github/workflows/evidence-scan.yml:286@6c4b38a (All-hand-private)` | All-hand-private#18 |
-| D-0023 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `—` | `app/tool_contract.py:738@f36eb699` | هذا الطلب (audit19) |
-| D-0024 | عالٍ | مغلق | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:676@f36eb699` | هذا الطلب (audit19) |
+| D-0023 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `—` | `app/tool_contract.py:738@f36eb699` | #636 (4418cb0b) |
+| D-0024 | عالٍ | مغلق | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:676@f36eb699` | #636 (4418cb0b) |
 | D-0025 | عالٍ | مغلق | 10 العدّاء الخاص وseccomp | `—` | `runner/compose.runner.yml:12@6c4b38a (All-hand-private)` | All-hand-private#18 |
 | D-0026 | عالٍ | مغلق | 18 الإيصالات والأدلة | `—` | `.github/workflows/validate.yml:5@6c4b38a (All-hand-private)` | All-hand-private#18 |
-| D-0027 | عالٍ | مغلق | 29 النشر وDocker وسكربتات deploy | `—` | `app/main.py:380@f36eb699` | هذا الطلب (audit19) |
-| D-0028 | متوسط | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/router.py:3@f36eb699` | هذا الطلب (audit19) |
-| D-0029 | متوسط | مغلق | 2 كشف الأزمات والحساسية | `—` | `app/router.py:464@f36eb699` | هذا الطلب (audit19) |
-| D-0030 | متوسط | مغلق | 31 التوثيق مقابل الكود | `—` | `README.md:48@f36eb699` | هذا الطلب (audit19) |
-| D-0031 | متوسط | مغلق | 2 كشف الأزمات والحساسية | `—` | `tests/test_audit7.py:207@f36eb699` | هذا الطلب (audit19) |
+| D-0027 | عالٍ | مغلق | 29 النشر وDocker وسكربتات deploy | `—` | `app/main.py:380@f36eb699` | #636 (4418cb0b) |
+| D-0028 | متوسط | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/router.py:3@f36eb699` | #636 (4418cb0b) |
+| D-0029 | متوسط | مغلق | 2 كشف الأزمات والحساسية | `—` | `app/router.py:464@f36eb699` | #636 (4418cb0b) |
+| D-0030 | متوسط | مغلق | 31 التوثيق مقابل الكود | `—` | `README.md:48@f36eb699` | #636 (4418cb0b) |
+| D-0031 | متوسط | مغلق | 2 كشف الأزمات والحساسية | `—` | `tests/test_audit7.py:207@f36eb699` | #636 (4418cb0b) |
 | D-0032 | متوسط | مغلق | 31 التوثيق مقابل الكود | `—` | `runner/Dockerfile:1@6c4b38a (All-hand-private)` | All-hand-private#18 |
-| D-0033 | متوسط | مغلق | 31 التوثيق مقابل الكود | `—` | `docs/PRIVATE_RUNNER.md:37@f36eb699` | هذا الطلب (audit19) |
+| D-0033 | متوسط | مغلق | 31 التوثيق مقابل الكود | `—` | `docs/PRIVATE_RUNNER.md:37@f36eb699` | #636 (4418cb0b) |
 | D-0034 | متوسط | مفتوح | 20 المصادقة والجلسات | `—` | `app/main.py:196@f36eb699` | — |
 | D-0035 | متوسط | مفتوح | 15 llm.py والمزوّدات وحدود المعدّل | `—` | `app/main.py:222@f36eb699` | — |
-| D-0036 | منخفض | مغلق | 1 الموجّه (router) | `weather in jeddah tomorrow 🪢` | `app/router.py:822@f36eb699` | هذا الطلب (audit19) |
-| D-0037 | منخفض | مغلق | 2 كشف الأزمات والحساسية | `pentobarbital price` | `app/router.py:299@f36eb699` | هذا الطلب (audit19) |
-| D-0038 | منخفض | مغلق | 1 الموجّه (router) | `usd to sar` | `app/router.py:766@f36eb699` | هذا الطلب (audit19) |
+| D-0036 | منخفض | مغلق | 1 الموجّه (router) | `weather in jeddah tomorrow 🪢` | `app/router.py:822@f36eb699` | #636 (4418cb0b) |
+| D-0037 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `pentobarbital price` | `app/router.py:299@f36eb699` | — |
+| D-0038 | منخفض | مغلق | 1 الموجّه (router) | `usd to sar` | `app/router.py:766@f36eb699` | #636 (4418cb0b) |
 | D-0039 | منخفض | مغلق | 18 الإيصالات والأدلة | `—` | `README.md:22@6c4b38a (All-hand-private)` | All-hand-private#18 |
-| D-0040 | منخفض | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/whatsapp.py:504@f36eb699` | هذا الطلب (audit19) |
+| D-0040 | منخفض | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/whatsapp.py:504@f36eb699` | #636 (4418cb0b) |
 | D-0041 | منخفض | مفتوح | 10 العدّاء الخاص وseccomp | `—` | `runner/CONTRACT.md:104@6c4b38a (All-hand-private)` | — |
 | D-0042 | منخفض | مفتوح | 18 الإيصالات والأدلة | `—` | `scripts/verify_scans.py:18@6c4b38a (All-hand-private)` | — |
 | D-0043 | منخفض | مفتوح | 10 العدّاء الخاص وseccomp | `—` | `app/private_runner.py:143@f36eb699` | — |
 | D-0044 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `GitHub: repos/vxxxvy/All-hand-private/branches/*/protection` | — |
-| D-0045 | منخفض | مغلق | 15 llm.py والمزوّدات وحدود المعدّل | `—` | `app/llm.py:251@f36eb699` | هذا الطلب (audit19) |
-| D-0046 | منخفض | مغلق | 20 المصادقة والجلسات | `—` | `app/auth.py:234@f36eb699` | هذا الطلب (audit19) |
+| D-0045 | منخفض | مفتوح | 15 llm.py والمزوّدات وحدود المعدّل | `—` | `app/llm.py:251@f36eb699` | — |
+| D-0046 | منخفض | مغلق | 20 المصادقة والجلسات | `—` | `app/auth.py:234@f36eb699` | #636 (4418cb0b) |
 | D-0047 | متوسط | مغلق | 10 العدّاء الخاص وseccomp | `—` | `runner/runner.py:940@0e0f349 (All-hand-private)` | All-hand-private#18 |
-| D-0048 | منخفض | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/router.py:4@752756c3` | هذا الطلب (audit19) |
+| D-0048 | منخفض | مغلق | 28 الأداء وحجب حلقة الأحداث | `—` | `app/router.py:4@752756c3` | #636 (4418cb0b) |
 | D-0049 | متوسط | مغلق | 20 المصادقة والجلسات | `200 verify متزامنة أثناء التسليم` | `app/auth.py:363@19c6dc65` | #637 |
 | D-0050 | متوسط | مغلق | 28 الأداء وحجب حلقة الأحداث | `exponent_calculator(2, 0.5)` | `app/jellykit/calculators.py:671@19c6dc65` | #637 |
 | D-0051 | منخفض | مغلق | 7 كل أداة من الأدوات الـ233 | `add(0.0000001, 0)` | `app/jellykit/calculators.py:58@19c6dc65` | #637 |
@@ -98,16 +98,16 @@
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
 | D-0091 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
 | D-0092 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `https://en.wikipedia.org/wiki/Python_(programming_language)` | `app/textnorm.py:358@83950c3e` | — |
-| D-0094 | متوسط | مغلق | 5 بوابة الأدوات والسياسات | `calculate 1/0` | `app/toolbox.py:156@83950c3e` | #649 |
+| D-0094 | متوسط | مفتوح | 5 بوابة الأدوات والسياسات | `calculate 1/0` | `app/toolbox.py:156@83950c3e` | — |
 | D-0095 | متوسط | مفتوح | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
-| D-0125 | عالٍ | مغلق | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py@1d1adb21` | #659 |
+| D-0125 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py@1d1adb21` | — |
 
 ## العدد حسب الخطورة
 
 | الخطورة | مفتوح | مُصلح على فرع | مغلق |
 |---|---|---|---|
 | حرج | 1 | 0 | 4 |
-| عالٍ | 1 | 0 | 31 |
-| متوسط | 5 | 0 | 24 |
-| منخفض | 8 | 0 | 21 |
-| المجموع | 15 | 0 | 80 |
+| عالٍ | 2 | 0 | 30 |
+| متوسط | 6 | 0 | 23 |
+| منخفض | 10 | 0 | 19 |
+| المجموع | 19 | 0 | 76 |

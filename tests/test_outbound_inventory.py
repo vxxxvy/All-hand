@@ -120,6 +120,7 @@ PINNED = {
     "scripts/f4_staging_receipt.py::_git_head": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/ledger_pr_states.py::_gh": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/ledger_pr_states.py::_git": ("offline_cli", {"subprocess.run"}, set()),
+    "scripts/ledger_pr_states.py::_pytest": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/mutation_ledger_pr_states.py::run": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/rebuild_sha_map.py::git": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/f4_staging_receipt.py::_run_child": ("offline_cli", {"subprocess.run"}, set()),

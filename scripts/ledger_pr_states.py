@@ -2,31 +2,39 @@
 pull request (#N, or <repo>#N for another repository of vxxxvy), read its state with `gh` and fail when
   - the status is «مُصلح على فرع» and the PR is MERGED (it is closed on main: the ledger must say «مغلق»), or CLOSED
     without a merge (the fix is on no branch that will land);
-  - the status is «مغلق» and the PR is not MERGED, except on the branch of that same open PR (F-13, review 11 §1):
-    a fix PR writes its own record «مغلق» with closed_by "#<its number>", so the merge does not turn main red;
-  - the status is «مغلق» and the PR touches no path named in the record's location and adds no file carrying the
-    record id, nor a path of its test field (review 12 §2-3: a PR does not close a record by its number only).
+  - the status is «مغلق» and the PR is not MERGED, except on the branch of that same open PR (F-13, review 11 §1);
+  - the status is «مغلق» or «مُصلح على فرع» and the PR does not change a file of the record's location, where the
+    location is read from the main ref, not from the branch (review 13 §3/§4-3, G-H1): a PR cannot rewrite the
+    location it is judged against, and neither the ledger, nor the test file, nor a file that carries the record id
+    counts. Paths match exactly (a directory location ends with "/"); no suffix matching.
+A record whose status or closed_by differs from the main ref (it is being closed or fixed in this PR) must also have
+its registered test (field `test`, read from the main ref) go from failing to passing: the test file of the PR's
+head is run with --runxfail against the PR's base and against its head; it must not pass on the base and must pass
+on the head. --verify-tests all runs this for every record, not only the changed ones.
 A «مغلق» record whose PR is MERGED is closed only when its merge commit is reachable from the main ref (review 12
-§2-1, F-17: GitHub's mergeCommit is not trusted as given), directly or through ledger/sha_map.tsv (commits of the
-history before the rewrite); otherwise it is unverifiable, not closed. The commit is printed, not required in the
-record; older records that name it stay accepted.
+§2-1, F-17), directly or through ledger/sha_map.tsv (commits of the history before the rewrite).
 The PR the check runs on comes from the pull_request event (GITHUB_EVENT_PATH / GITHUB_REF), or from --pr outside
 CI; in CI --pr must name the event's PR (review 12 §2-4).
-A closed_by without a PR number (older records: «هذا الطلب») and a PR this token cannot read are listed as
-unverifiable and do not fail the check (they are not proved either way).
+Unverifiable records (closed_by without a PR number, a PR this token cannot read, a merge commit not on main) FAIL
+the check (review 13 §4-3, G-H2; K3 is «0 unverifiable»). Other repositories of vxxxvy are read with
+LEDGER_READ_TOKEN when it is set (read-only), else with GH_TOKEN.
 Usage: python scripts/ledger_pr_states.py [--jsonl ledger/defects.jsonl] [--pr N] [--main-ref origin/main]
-(needs gh and GH_TOKEN, and the history of the main ref: fetch-depth 0)"""
+       [--verify-tests changed|all|none]
+(needs gh and GH_TOKEN, the history of the main ref (fetch-depth 0), and the test dependencies to run tests)"""
 import argparse
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OWNER, DEFAULT_REPO = "vxxxvy", "All-hand"
 FIXED, CLOSED = "مُصلح على فرع", "مغلق"
+LEDGER = "ledger/defects.jsonl"
 REF = re.compile(r"(?:\b([A-Za-z0-9_.-]+)#|(?<![\w#])#)(\d+)\b")
 _PULL_REF = re.compile(r"^refs/pull/(\d+)/")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -39,19 +47,34 @@ def prs(closed_by) -> list[tuple[str, int]]:
     return out
 
 
-def _gh(args: list[str]) -> str | None:
-    """The only call to GitHub (read-only gh); None when this token cannot read it."""
-    r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+def _gh(args: list[str], repo: str = DEFAULT_REPO) -> str | None:
+    """The only call to GitHub through gh (read-only); None when this token cannot read it."""
+    env = dict(os.environ)
+    if repo != DEFAULT_REPO and env.get("LEDGER_READ_TOKEN"):
+        env["GH_TOKEN"] = env["LEDGER_READ_TOKEN"]
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120, env=env)
     return r.stdout if r.returncode == 0 else None
 
 
-def _git(args: list[str]) -> int:
-    """Local git, no network: the return code."""
-    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, timeout=60).returncode
+def _git(args: list[str], out: bool = False, cwd=None):
+    """Local git (fetch of pull/N/head is its only network use): the return code, or stdout (None on failure)."""
+    r = subprocess.run(["git", "-C", str(cwd or ROOT), *args], capture_output=True, text=True, timeout=600)
+    if out:
+        return r.stdout if r.returncode == 0 else None
+    return r.returncode
+
+
+def _pytest(tree: str, node: str, home: str) -> int:
+    """One registered test, run locally in a worktree (no network: GH_TOKEN and LEDGER_READ_TOKEN removed)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "LEDGER_READ_TOKEN", "GITHUB_TOKEN")}
+    env.update(HOME=home, AGOS_ENV="dev", PYTHONPATH=tree)
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--runxfail", "-o",
+                           "addopts=", node], cwd=tree, env=env, capture_output=True, text=True,
+                          timeout=900).returncode
 
 
 def _view(repo: str, number: int) -> dict:
-    out = _gh(["pr", "view", str(number), "-R", f"{OWNER}/{repo}", "--json", "state,mergeCommit"])
+    out = _gh(["pr", "view", str(number), "-R", f"{OWNER}/{repo}", "--json", "state,mergeCommit,headRefOid"], repo)
     try:
         return json.loads(out) if out else {}
     except ValueError:
@@ -68,7 +91,7 @@ def gh_merge_commit(repo: str, number: int) -> str | None:
 
 
 def gh_files(repo: str, number: int) -> list[str] | None:
-    out = _gh(["api", "--paginate", f"repos/{OWNER}/{repo}/pulls/{number}/files", "--jq", ".[].filename"])
+    out = _gh(["api", "--paginate", f"repos/{OWNER}/{repo}/pulls/{number}/files", "--jq", ".[].filename"], repo)
     return None if out is None else out.split()
 
 
@@ -101,6 +124,16 @@ def make_reach(main_ref: str = "origin/main", sha_map: dict[str, str] | None = N
     return reach
 
 
+def parse_rows(text: str) -> list[dict]:
+    return [json.loads(x) for x in str(text or "").splitlines() if x.strip()]
+
+
+def main_rows(main_ref: str = "origin/main", git=None) -> dict[str, dict] | None:
+    """id -> record as it is on the main ref (review 13 §4-3): the location and the test a PR is judged against."""
+    txt = (git or _git)(["show", f"{main_ref}:{LEDGER}"], True)
+    return None if txt is None else {r["id"]: r for r in parse_rows(txt)}
+
+
 def location_paths(location: str) -> list[str]:
     out = []
     for t in re.split(r"[\s،;,()]+", str(location or "")):
@@ -111,12 +144,80 @@ def location_paths(location: str) -> list[str]:
 
 
 def touches(record: dict, files: list[str]) -> bool:
-    """The PR changed a path of the record's location (or a file under it) or of its test field (the test that
-    proves the fix), or added a file carrying its id."""
-    ps = location_paths(record.get("location", "")) + location_paths(record.get("test", ""))
-    rid = str(record.get("id", "")).replace("-", "")
-    return (any(f == p or f.startswith(p.rstrip("/") + "/") or p.endswith("/" + f) for f in files for p in ps)
-            or bool(rid) and any(rid in f for f in files))
+    """The PR changed a file of the record's location: the same path, or a file under a location that is a directory
+    (ends with "/"). Nothing else counts: not the test field, not a file carrying the id (review 13 §4-3)."""
+    ps = location_paths(record.get("location", ""))
+    return any(f == p or (p.endswith("/") and f.startswith(p)) for f in files for p in ps)
+
+
+def test_node(test: str) -> str | None:
+    """The pytest node of the test field: its first token ("path.py" or "path.py::name"), else None."""
+    t = str(test or "").split()
+    return t[0] if t and t[0].split("::")[0].endswith(".py") else None
+
+
+def make_test_verifier(main_ref: str = "origin/main", git=None, pytest=None, merge_commit=None):
+    """(repo, n, state, test, mine) -> (True | False | None, how). True: the test fails on the PR's base and passes
+    on its head, both with the head's test file and --runxfail. None: it cannot be run here."""
+    git, pytest, merge_commit = git or _git, pytest or _pytest, merge_commit or gh_merge_commit
+
+    def commits(repo: str, n: int, state: str, mine: bool) -> tuple[str, str] | None:
+        if mine:
+            head = git(["rev-parse", "HEAD"], True)
+        elif state == "OPEN":
+            if git(["fetch", "-q", "origin", f"pull/{n}/head"]) != 0:
+                return None
+            head = git(["rev-parse", "FETCH_HEAD"], True)
+        else:
+            head = merge_commit(repo, n) or ""
+            if head and git(["cat-file", "-e", head + "^{commit}"]) != 0:
+                head = load_sha_map().get(head, "")
+        head = (head or "").strip()
+        if not head:
+            return None
+        if state == "MERGED" and not mine:
+            base = git(["rev-parse", head + "^1"], True)
+        else:
+            base = git(["merge-base", main_ref, head], True)
+        base = (base or "").strip()
+        return (base, head) if base else None
+
+    def run(commit: str, node: str, src: str) -> int:
+        with tempfile.TemporaryDirectory() as d:
+            tree = os.path.join(d, "t")
+            if git(["worktree", "add", "-q", "--detach", tree, commit]) != 0:
+                return -1
+            try:
+                p = pathlib.Path(tree) / node.split("::")[0]
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(src, encoding="utf-8")
+                os.makedirs(os.path.join(d, "home"), exist_ok=True)
+                return pytest(tree, node, os.path.join(d, "home"))
+            finally:
+                git(["worktree", "remove", "--force", tree])
+                shutil.rmtree(tree, ignore_errors=True)
+
+    def verify(repo: str, n: int, state: str, test: str, mine: bool) -> tuple[bool | None, str]:
+        node = test_node(test)
+        if not node:
+            return False, f"no registered test (field test {test!r})"
+        if repo != DEFAULT_REPO:
+            return None, f"the test of {repo}#{n} is not run from this repository"
+        c = commits(repo, n, state, mine)
+        if c is None:
+            return None, f"the base and head of {repo}#{n} are not readable here"
+        base, head = c
+        src = git(["show", f"{head}:{node.split('::')[0]}"], True)
+        if src is None:
+            return False, f"{node} is not in the head {head[:12]}"
+        rh, rb = run(head, node, src), run(base, node, src)
+        how = f"{node}: base {base[:12]} rc={rb}, head {head[:12]} rc={rh}"
+        if rh != 0:
+            return False, how + ": the test does not pass on the head"
+        if rb == 0:
+            return False, how + ": the test already passes on the base, so this PR did not fix it"
+        return True, how
+    return verify
 
 
 def current_pr(env=os.environ) -> int | None:
@@ -141,16 +242,29 @@ def own_pr(flag: int | None, env=os.environ) -> int | None:
     return flag
 
 
+def changed_ids(rows: list[dict], base: dict[str, dict]) -> set[str]:
+    """Records whose status or closed_by is not what the main ref says: the ones this branch closes or fixes."""
+    return {r["id"] for r in rows if r.get("id") not in base
+            or (base[r["id"]].get("status"), base[r["id"]].get("closed_by")) != (r.get("status"), r.get("closed_by"))}
+
+
 def check(rows: list[dict], state=gh_state, own_pr: int | None = None, merge_commit=None,
-          closed: list[str] | None = None, files=None, reach=None) -> tuple[list[str], list[str]]:
+          closed: list[str] | None = None, files=None, reach=None, base: dict[str, dict] | None = None,
+          verify=None, verify_ids: set[str] | None = None) -> tuple[list[str], list[str]]:
     """(contradictions, unverifiable). own_pr: the All-hand PR whose branch is checked. closed, when a list,
-    receives one line per «مغلق» record accepted, with its merge commit. files(repo, n) -> paths the PR changed
-    (None: unreadable); reach(oid) -> (reachable, how). Each check runs only when its reader is given."""
+    receives one line per «مغلق» record accepted. files(repo, n) -> paths the PR changed (None: unreadable);
+    reach(oid) -> (reachable, how); base: id -> record on the main ref (its location and test are used, not the
+    branch's); verify(repo, n, state, test, mine) -> (ok | None, how), run for the ids in verify_ids (all: None)."""
     bad, unknown, seen, shas, fls = [], [], {}, {}, {}
     for r in rows:
         st = r.get("status")
         if st not in (FIXED, CLOSED):
             continue
+        if base is not None and r.get("id") not in base:
+            bad.append(f"{r['id']}: {st} but the record is not on the main ref: a record is opened on main before a PR "
+                       f"closes or fixes it (its location is read from main)")
+            continue
+        judged = base[r["id"]] if base is not None else r
         refs = prs(r.get("closed_by"))
         if not refs:
             unknown.append(f"{r['id']}: {st} closed_by {r.get('closed_by')!r} names no pull request")
@@ -169,10 +283,8 @@ def check(rows: list[dict], state=gh_state, own_pr: int | None = None, merge_com
             if st == FIXED and s == "CLOSED":
                 bad.append(f"{where} was CLOSED without a merge: the fix is on no branch that will land")
                 continue
-            if st == FIXED:
-                continue
             mine = s == "OPEN" and repo == DEFAULT_REPO and n == own_pr
-            if s != "MERGED" and not mine:
+            if st == CLOSED and s != "MERGED" and not mine:
                 bad.append(f"{where} is {s}: «{CLOSED}» is written only after the merge, or in the PR itself")
                 continue
             if files is not None:
@@ -182,10 +294,20 @@ def check(rows: list[dict], state=gh_state, own_pr: int | None = None, merge_com
                 if f is None:
                     unknown.append(f"{where}: the PR's files are not readable with this token")
                     continue
-                if not touches(r, f):
-                    bad.append(f"{where} touches no path of the location {r.get('location')!r} and adds no file "
-                               f"named {r['id'].replace('-', '')}: a record is not closed by its number only")
+                if not touches(judged, f):
+                    bad.append(f"{where} changes no file of the location {judged.get('location')!r} (as on the main "
+                               f"ref): a record is not closed by its number, its ledger line or its test alone")
                     continue
+            if verify is not None and (verify_ids is None or r["id"] in verify_ids):
+                ok, how = verify(repo, n, s, judged.get("test", ""), mine)
+                if ok is None:
+                    unknown.append(f"{where}: registered test not verified: {how}")
+                    continue
+                if not ok:
+                    bad.append(f"{where}: registered test does not go from failing to passing: {how}")
+                    continue
+            if st == FIXED:
+                continue
             if mine:
                 if closed is not None:
                     closed.append(f"{where}: closed in this PR (OPEN), merged with it")
@@ -207,28 +329,37 @@ def check(rows: list[dict], state=gh_state, own_pr: int | None = None, merge_com
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--jsonl", default=str(ROOT / "ledger" / "defects.jsonl"))
+    ap.add_argument("--jsonl", default=str(ROOT / LEDGER))
     ap.add_argument("--pr", type=int, default=None, help="the All-hand PR whose branch this is (default: from the event)")
-    ap.add_argument("--main-ref", default="origin/main", help="merge commits must be reachable from it")
+    ap.add_argument("--main-ref", default="origin/main", help="locations and tests are read from it; merge commits "
+                                                              "must be reachable from it")
+    ap.add_argument("--verify-tests", choices=("changed", "all", "none"), default="changed")
     a = ap.parse_args(argv)
     try:
         own = own_pr(a.pr)
     except ValueError as e:
         print(f"::error::{e}")
         return 2
-    rows = [json.loads(x) for x in pathlib.Path(a.jsonl).read_text(encoding="utf-8").splitlines() if x.strip()]
+    rows = parse_rows(pathlib.Path(a.jsonl).read_text(encoding="utf-8"))
+    base = main_rows(a.main_ref)
+    if base is None:
+        print(f"::error::{LEDGER} is not readable at {a.main_ref}: fetch the main ref (fetch-depth 0)")
+        return 2
+    ids = None if a.verify_tests == "all" else changed_ids(rows, base)
+    verify = None if a.verify_tests == "none" else make_test_verifier(a.main_ref)
     closed: list[str] = []
     bad, unknown = check(rows, own_pr=own, merge_commit=gh_merge_commit, closed=closed, files=gh_files,
-                         reach=make_reach(a.main_ref))
-    print(f"checked on: {'All-hand#' + str(own) if own else 'no pull request (main or local)'}; main ref {a.main_ref}")
+                         reach=make_reach(a.main_ref), base=base, verify=verify, verify_ids=ids)
+    print(f"checked on: {'All-hand#' + str(own) if own else 'no pull request (main or local)'}; main ref {a.main_ref}; "
+          f"tests verified: {a.verify_tests} ({'all' if ids is None else len(ids)} records)")
     for c in closed:
         print(f"closed: {c}")
     for u in unknown:
-        print(f"unverifiable: {u}")
+        print(f"::error::unverifiable: {u}")
     for b in bad:
         print(f"::error::{b}")
     print(f"ledger PR states: {len(rows)} records, {len(bad)} contradictions, {len(unknown)} unverifiable")
-    return 1 if bad else 0
+    return 1 if bad or unknown else 0
 
 
 if __name__ == "__main__":
