@@ -146,26 +146,39 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Verify:** `tests/adversarial/test_D0044.py` pins `@all-us` on the `*` rule; `grep -c xuuux .github/CODEOWNERS`
   prints 0.
 
-## D10: the global login quotas count only real codes; the owner's ID stays visible to ten networks (2026-12-30)
+## D10: the global login quotas count only real codes; strangers' IDs get the same quotas (2026-12-30, option 4 since D-0085)
 
 - **Context:** review of #637 by `all-us` (D-0066), point 3: "if the global quota still tells the owner's ID to
-  anyone with 10 or more networks, write the trade-off down, do not leave it implicit."
-- **Measured (`tests/adversarial/test_D0066.py::test_documented_residual_d10`):** 20 requests for one candidate ID
-  from 10 /24 networks (`IP_LIVE` = 2 each), then one request for any other ID from an 11th network. If the
-  candidate is the owner's ID, 20 real codes fill `MAX_LIVE` and the probe gets 429. For any other ID it gets 200.
-  `DAY_MAX` behaves the same way with 100 requests.
+  anyone with 10 or more networks, write the trade-off down, do not leave it implicit." Then a second review
+  (approval of `a680c7f9`) proposed a fourth option, not studied in the first version of this entry.
+- **Measured on `a680c7f9` (first version, option 3):** 20 requests for one candidate ID from 10 /24 networks
+  (`IP_LIVE` = 2 each), then one request for any other ID from an 11th network. 429 if the candidate is the owner's
+  ID, 200 for any other. `DAY_MAX` behaved the same with 100 requests. Logged as D-0085.
 - **Options:**
-  1. Count decoys in `MAX_LIVE` / `DAY_MAX` (the D-0058 fix as first written). Random IDs from ten networks then kept
-     the owner at 429 for a day without knowing the ID (D-0066). Rejected: it turns an ID probe into a lockout
-     anyone can run.
+  1. Count decoys in the global `MAX_LIVE` / `DAY_MAX` (the D-0058 fix as first written). Random IDs from ten
+     networks kept the owner at 429 for a day without knowing the ID (D-0066). Rejected.
   2. Drop the global quotas. Rejected: they bound the guessing budget (`DAY_MAX` × `CODE_TRIES` against 10^8) and
-     the Telegram messages sent to the owner, whatever the number of networks.
-  3. Keep the global quotas for real codes only (chosen).
-- **Cost of the residual for whoever probes:** 10 /24 networks and 20 requests per candidate ID within 5 minutes.
-  Each probe of the owner's ID sends 20 login codes to the owner's Telegram, so the owner sees it. It also keeps the
-  owner at 429 for 5 minutes, but only for someone who already guessed the ID; that was already true on
-  `main@19c6dc65`. The owner's admin code passes both global quotas.
-- **Not covered:** a Telegram user ID is not a secret on Telegram itself (any bot the owner messaged can see it).
-  This decision only keeps AGOS from being the place that confirms it cheaply.
-- **Revisit if:** the login ever stops sending a real message for every real code, or `IP_LIVE` / `MAX_LIVE` change
-  (the probe cost is `MAX_LIVE / IP_LIVE` networks).
+     the Telegram messages sent to the owner.
+  3. Global quotas for real codes only, checked before the branch on the ID (`a680c7f9`). Superseded: it tells the
+     owner's ID to ten networks (D-0085).
+  4. option 4 (chosen, proposed by `all-us`): `MAX_LIVE` / `DAY_MAX` apply to the owner's ID only (real codes), and
+     every other ID has its own decoy counters with the same numbers (`_ID_SENT`, and live decoys tagged with the
+     hashed ID). Any ID answers 429 after the same 20 live / 100 daily requests, so the owner's does not stand out,
+     and nobody fills the owner's quota without the owner's ID. The guessing budget is unchanged: it is bound to
+     real codes, which only the owner's ID gets.
+- **Result of option 4 (D-0085, `8f0b0d76`):** the residual of option 3 is gone. The owner's ID answers like any
+  other ID (`tests/adversarial/test_D0085.py::test_d10_option_4_the_owners_id_answers_like_any_other`, and the
+  daily total, the burnt tries, another form of the same ID, a wrong admin code and the byte-identical 429). The
+  test that pinned the old residual (`test_D0066.py::test_documented_residual_d10`, `_probe(OWNER) == 429`) was
+  removed with all-us' approval (review of #639, round 2, item 4.3), because it asserted the defect.
+- **What is left (measured in `tests/adversarial/test_D0085.py` and `tests/adversarial/test_D0066.py`):**
+  - Evicting a stranger's daily counter from the bounded table (`ID_TABLE_MAX` = 16384, oldest dropped) brings the
+    `DAY_MAX` signal back for that ID. It needs 16384 other IDs within the day; at `IP_DAY` = 10 per /24 that is
+    about 1640 networks.
+  - Evicting a stranger's live decoys (`DECOY_MAX` = 2000 live, oldest dropped) brings the `MAX_LIVE` signal back.
+    It needs 2000 decoys within one code lifetime (5 minutes); at `IP_LIVE` = 2 per /24 that is 1000 networks.
+  - Someone who already knows the owner's ID can still keep the owner at 429 (20 codes the owner receives on
+    Telegram); that was already true on `main@19c6dc65`. The owner's admin code passes every quota.
+- **Not covered:** a Telegram user ID is not a secret on Telegram itself (any bot the owner messaged sees it).
+- **Revisit if:** `IP_LIVE`, `IP_DAY`, `MAX_LIVE`, `DAY_MAX`, `DECOY_MAX` or `ID_TABLE_MAX` change, or the login
+  stops sending a real message for every real code.

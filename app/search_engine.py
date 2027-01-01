@@ -386,7 +386,17 @@ SENSITIVE_NOTE = ("> تنبيه: هذه نتائج بحث بلا مراجعة و
 
 
 async def run(query: str, emit) -> dict:
-    """Run one search; `emit(event)` gets every step. Returns the stored result."""
+    """Run one search; `emit(event)` gets every step. Returns the stored result. The query is the search goal of
+    everything this search fetches (review of #639: the outbound-query gate had no goal here)."""
+    from . import tools  # noqa: PLC0415
+    tok = tools.SEARCH_GOAL.set(tools.SEARCH_GOAL.get() or query or "")
+    try:
+        return await _search(query, emit)
+    finally:
+        tools.SEARCH_GOAL.reset(tok)
+
+
+async def _search(query: str, emit) -> dict:
     from . import approvals, receipts, router  # noqa: PLC0415
     t0 = time.monotonic()
     sid = secrets.token_hex(6)
