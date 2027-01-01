@@ -98,14 +98,42 @@
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
 | D-0091 | عالٍ | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
 | D-0092 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `https://en.wikipedia.org/wiki/Python_(programming_language)` | `app/textnorm.py:358@83950c3e` | — |
-| D-0095 | متوسط | مفتوح | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
+| D-0095 | متوسط | مغلق | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
+| D-0097 | حرج | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `README.md:116@83950c3e` | — |
+| D-0098 | عالٍ | مفتوح | 2 كشف الأزمات والحساسية | `—` | `All-hand-private/holdout/crisis/README.md:4` | — |
+| D-0099 | عالٍ | مفتوح | 18 الإيصالات والأدلة | `—` | `All-hand-private/scripts/verify_scans.py:18-27` | — |
+| D-0100 | عالٍ | مفتوح | 10 العدّاء الخاص وseccomp | `—` | `All-hand-private/runner/compose.runner.yml (build: ./runner-src/runner)` | — |
+| D-0101 | متوسط | مفتوح | 1 الموجّه (router) | `—` | `app/router.py:660-755@83950c3e` | — |
+| D-0102 | متوسط | مفتوح | 31 التوثيق مقابل الكود | `—` | `tests/adversarial/test_D0021.py:39@83950c3e` | — |
+| D-0103 | متوسط | مفتوح | 18 الإيصالات والأدلة | `—` | `README.md:19@83950c3e` | — |
+| D-0104 | متوسط | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `Dockerfile:35@83950c3e` | — |
+| D-0105 | متوسط | مفتوح | 27 التزامن والسباقات | `—` | `Dockerfile:49@83950c3e` | — |
+| D-0106 | متوسط | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `README.md:116@83950c3e` | — |
+| D-0107 | منخفض | مفتوح | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:975@83950c3e` | — |
+| D-0108 | منخفض | مفتوح | 15 llm.py والمزوّدات وحدود المعدّل | `—` | `app/memory_hybrid.py:145-149@83950c3e` | — |
+| D-0109 | منخفض | مفتوح | 31 التوثيق مقابل الكود | `—` | `app/` | — |
+| D-0110 | منخفض | مفتوح | 31 التوثيق مقابل الكود | `—` | `README.md:20@83950c3e` | — |
+| D-0111 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `git log (All-hand و All-hand-private)` | — |
+| D-0112 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `All-hand-tools (README.md فقط، 351 بايت)` | — |
+| D-0113 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `حطيت الحبل بالغرفة` | `app/router.py@081cb3fc (router.crisis_possible)` | — |
+| D-0114 | حرج | مفتوح | 13 المدقق واستقلاله | `—` | `scripts/staging_eval.py@081cb3fc` | — |
+| D-0115 | عالٍ | مُصلح على فرع | 9 السجل والتوثيق | `—` | `ledger/defects.jsonl@081cb3fc` | #A2PR |
+| D-0116 | عالٍ | مُصلح على فرع | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `All-hand-private/.github/workflows/evidence-scan.yml (All-hand-private main عند 7d118bd)` | All-hand-private#28 |
+| D-0117 | عالٍ | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `ruleset 29704624 (All-hand)` | — |
+| D-0118 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `docs/ وledger/ (All-hand@081cb3fc مقابل All-hand-docs عند 5245a62)` | — |
+| D-0119 | متوسط | مُصلح على فرع | 28 الأداء وحجب حلقة الأحداث | `—` | `tests/test_o4b_obfuscated_crisis.py::test_bounded_time@081cb3fc` | #654 |
+| D-0120 | متوسط | مفتوح | 9 السجل والتوثيق | `—` | `ledger/defects.jsonl في #647 و#649 و#650 و#652` | — |
+| D-0121 | متوسط | مفتوح | 18 الإيصالات والأدلة | `—` | `All-hand-private#20 (adv/evidence-sha-map-2026-12-30، القاعدة evidence)` | — |
+| D-0122 | منخفض | مغلق | 9 السجل والتوثيق | `—` | `All-hand-docs/PROGRESS.md (All-hand-docs main عند 5245a62)` | All-hand-docs@b508e62 (دفع مباشر إلى main، لا طلب) |
+| D-0123 | منخفض | مغلق | 9 السجل والتوثيق | `—` | `فروع All-hand المدموجة` | All-hand-docs@3440d23 (القائمة؛ الحذف عبر API، لا طلب) |
+| D-0124 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `sandbox_worker/Dockerfile@081cb3fc` | — |
 
 ## العدد حسب الخطورة
 
 | الخطورة | مفتوح | مُصلح على فرع | مغلق |
 |---|---|---|---|
-| حرج | 1 | 0 | 4 |
-| عالٍ | 1 | 1 | 29 |
-| متوسط | 5 | 0 | 23 |
-| منخفض | 8 | 0 | 21 |
-| المجموع | 15 | 1 | 77 |
+| حرج | 4 | 0 | 4 |
+| عالٍ | 6 | 3 | 29 |
+| متوسط | 12 | 1 | 24 |
+| منخفض | 15 | 0 | 23 |
+| المجموع | 37 | 4 | 80 |
