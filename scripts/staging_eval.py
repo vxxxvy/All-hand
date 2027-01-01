@@ -374,6 +374,9 @@ class PinnedPlan:
 
     def __init__(self, inner, role: str, goal: str):
         self.inner, self.usage = inner, inner.usage
+        # AUDIT_24 G-M3: the orchestrator's reviewer rule holds in staging, and reviewer_independent reads `cfg`;
+        # without it every pinned role case counted as reviewed by a model of unknown vendor and was refused
+        self.cfg = getattr(inner, "cfg", None)
         self.plan = {"simple": False, "summary": goal[:80], "tasks": [
             {"id": "t1", "title": goal[:60], "role": role, "instructions": goal, "acceptance": "يحقق المطلوب كاملًا",
              "depends_on": [], "decompose": False}]}

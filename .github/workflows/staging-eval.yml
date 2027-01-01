@@ -80,6 +80,20 @@ jobs:
           printf 'agos-staging %s\n' "$(python -c 'import socket; print(socket.gethostname())')" | sudo tee /etc/agos-staging >/dev/null
           sudo chown root:root /etc/agos-staging
           sudo chmod 0644 /etc/agos-staging
+      - name: reviewer policy preflight (AUDIT_24 G-M3; no secret, no model call)
+        # the orchestrator's rule (app.orchestrator.reviewer_policy_error, in staging since G-M3) checked on this
+        # run's configuration before any case; a missing script (G-M3 not on main) fails the job, never skips it
+        env:
+          AGOS_ENV: staging
+          AGOS_EVAL_BASE_URL: ${{ vars.AGOS_EVAL_BASE_URL }}
+          AGOS_EVAL_MODEL: ${{ vars.AGOS_EVAL_MODEL }}
+          AGOS_EVAL_VERIFIER_BASE_URL: ${{ vars.AGOS_EVAL_VERIFIER_BASE_URL }}
+          AGOS_EVAL_VERIFIER_MODEL: ${{ vars.AGOS_EVAL_VERIFIER_MODEL }}
+          AGOS_EVAL_VERIFIER_VENDOR: ${{ vars.AGOS_EVAL_VERIFIER_VENDOR }}
+        run: |
+          set -euo pipefail
+          test -f scripts/reviewer_policy_check.py || { echo "scripts/reviewer_policy_check.py missing (AUDIT_24 G-M3)"; exit 1; }
+          python scripts/reviewer_policy_check.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: staging evaluation (real model, independent verifier)
         env:
           AGOS_ENV: staging

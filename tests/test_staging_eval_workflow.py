@@ -48,6 +48,28 @@ def test_the_two_jobs_and_their_gates():
     assert "--model real" in real and "--model scripted" not in real
 
 
+def test_the_real_job_checks_the_reviewer_policy_before_the_evaluation():
+    """AUDIT_24 G-M3 (REVIEW_13 §4-8): the orchestrator's reviewer rule is a condition of the real job."""
+    steps = _jobs()["real"].split("\n      - ")
+    pre = [i for i, st_ in enumerate(steps) if "python scripts/reviewer_policy_check.py" in st_]
+    run = [i for i, st_ in enumerate(steps) if "--model real" in st_]
+    assert len(pre) == 1 and len(run) == 1 and pre[0] < run[0], (pre, run)
+    p = steps[pre[0]]
+    assert "secrets." not in p and "AGOS_ENV: staging" in p and "continue-on-error" not in p and "|| true" not in p
+    assert "test -f scripts/reviewer_policy_check.py ||" in p and "set -euo pipefail" in p
+
+
+def test_a_pinned_role_case_shows_the_inner_model_to_the_reviewer_rule():
+    import importlib.util as iu
+    sp = iu.spec_from_file_location("staging_eval_gm3", ROOT / "scripts" / "staging_eval.py")
+    se = iu.module_from_spec(sp)
+    sp.loader.exec_module(se)
+
+    class Inner:
+        cfg, usage = object(), None
+    assert se.PinnedPlan(Inner(), "analyst", "g").cfg is Inner.cfg
+
+
 def test_no_secret_outside_the_approved_environment_job():
     jobs = _jobs()
     assert "secrets." not in jobs["scripted"]
