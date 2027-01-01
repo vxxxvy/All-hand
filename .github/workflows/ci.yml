@@ -259,6 +259,9 @@ jobs:
       pull-requests: read
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+        with:
+          # full history: a merge commit counts only when reachable from origin/main (review 12 §2-1, F-17)
+          fetch-depth: 0
       - name: every PR named in ledger/defects.jsonl agrees with its status
         env:
           GH_TOKEN: ${{ github.token }}

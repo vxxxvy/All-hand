@@ -507,10 +507,20 @@
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
     },
-    "scripts/ledger_pr_states.py::gh_state": {
+    "scripts/ledger_pr_states.py::_gh": {
       "class": "offline_cli",
-      "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state)",
-      "reason": "CI job ledger-pr-states and the operator (audit 22, M-2): reads the state of each PR the ledger names. Not imported by the server."
+      "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state,mergeCommit; gh api pulls/N/files)",
+      "reason": "CI job ledger-pr-states and the operator (audit 22, M-2; review 11 §1; review 12 §2): reads the state, merge commit and changed files of each PR the ledger names. Not imported by the server."
+    },
+    "scripts/mutation_ledger_pr_states.py::run": {
+      "class": "offline_cli",
+      "dest": "local pytest in a temp copy of the tree (no network; GH_TOKEN removed from its environment)",
+      "reason": "operator mutation check of scripts/ledger_pr_states.py (review 12 §2-5). Not imported by the server."
+    },
+    "scripts/ledger_pr_states.py::_git": {
+      "class": "offline_cli",
+      "dest": "local git (no network: git merge-base --is-ancestor)",
+      "reason": "CI job ledger-pr-states (review 12 §2-1, F-17): a merge commit counts only when reachable from the main ref. Not imported by the server."
     },
     "scripts/receipts_volume_check.py::check_app": {
       "class": "offline_cli",
