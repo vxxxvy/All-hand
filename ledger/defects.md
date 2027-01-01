@@ -98,7 +98,7 @@
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
 | D-0091 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
 | D-0092 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `https://en.wikipedia.org/wiki/Python_(programming_language)` | `app/textnorm.py:358@83950c3e` | — |
-| D-0094 | متوسط | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `calculate 1/0` | `app/toolbox.py:156@83950c3e` | #649 |
+| D-0094 | متوسط | مغلق | 5 بوابة الأدوات والسياسات | `calculate 1/0` | `app/toolbox.py:156@83950c3e` | #649 |
 | D-0095 | متوسط | مغلق | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
 | D-0097 | حرج | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `README.md:116@83950c3e` | — |
 | D-0098 | عالٍ | مفتوح | 2 كشف الأزمات والحساسية | `—` | `All-hand-private/holdout/crisis/README.md:4` | — |
@@ -135,6 +135,6 @@
 |---|---|---|---|
 | حرج | 4 | 0 | 4 |
 | عالٍ | 6 | 2 | 30 |
-| متوسط | 12 | 2 | 24 |
+| متوسط | 12 | 1 | 25 |
 | منخفض | 15 | 0 | 23 |
-| المجموع | 37 | 4 | 81 |
+| المجموع | 37 | 3 | 82 |
