@@ -96,8 +96,9 @@
 | D-0088 | عالٍ | مفتوح | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | — |
 | D-0089 | منخفض | مفتوح | 13 المدقق واستقلاله | `market size: 1,200 × 3 = 3,600 million` | `app/verification_chain.py:290@9a7701d1` | — |
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
-| D-0091 | عالٍ | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
+| D-0091 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
 | D-0092 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `https://en.wikipedia.org/wiki/Python_(programming_language)` | `app/textnorm.py:358@83950c3e` | — |
+| D-0094 | متوسط | مُصلح على فرع | 5 بوابة الأدوات والسياسات | `calculate 1/0` | `app/toolbox.py:156@83950c3e` | #649 |
 | D-0095 | متوسط | مفتوح | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
 
 ## العدد حسب الخطورة
@@ -105,7 +106,7 @@
 | الخطورة | مفتوح | مُصلح على فرع | مغلق |
 |---|---|---|---|
 | حرج | 1 | 0 | 4 |
-| عالٍ | 1 | 1 | 29 |
-| متوسط | 5 | 0 | 23 |
+| عالٍ | 1 | 0 | 30 |
+| متوسط | 5 | 1 | 23 |
 | منخفض | 8 | 0 | 21 |
-| المجموع | 15 | 1 | 77 |
+| المجموع | 15 | 1 | 78 |
