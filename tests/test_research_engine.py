@@ -118,8 +118,12 @@ def test_web_search_skips_a_provider_whose_breaker_is_open(monkeypatch):
         return [{"title": "t", "url": "https://shop.example/a", "snippet": "s"}]
     monkeypatch.setattr(tools, "_tavily", tavily)
     monkeypatch.setattr(tools, "_ddg", ddg)
-    for i in range(5):
-        out = run(tools.web_search(f"قهوة {i}"))
+    token = tools.SEARCH_GOAL.set("أسعار القهوة")  # a run's goal: outside a run the guard is fail-closed (G-M1)
+    try:
+        outs = [run(tools.web_search(f"قهوة {i}")) for i in range(5)]
+    finally:
+        tools.SEARCH_GOAL.reset(token)
+    for out in outs:
         assert out.startswith("المصدر: DuckDuckGo")
     assert len(tav) == registry.FAILS_TO_OPEN  # after three timeouts Tavily is no longer asked
     assert registry.REGISTRY["Tavily"].public()["state"] == "open"
