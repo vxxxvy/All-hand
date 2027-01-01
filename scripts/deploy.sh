@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Safe deploy of the AGOS app on the server (docs/DEPLOY.md). Run in /opt/agos-project as the deploy user:
 #
-#     bash app-src/scripts/deploy.sh --manifest M --manifest-sha256 H            # deploy the image M names
-#     bash app-src/scripts/deploy.sh --manifest M --manifest-sha256 H --check    # pre-checks only, changes nothing
-#     bash app-src/scripts/deploy.sh --check                                     # pre-checks without a manifest
+#     bash app-src/scripts/deploy.sh --evidence-commit E --manifest-path P            # deploy the image P names
+#     bash app-src/scripts/deploy.sh --evidence-commit E --manifest-path P --check    # checks only, changes nothing
+#     bash app-src/scripts/deploy.sh --check                                          # pre-checks without a manifest
 #
-# AUDIT_24 G-H3 (REVIEW_13 §4-5, option a): the server never builds the app image. It pulls the image ci.yml (job
-# app-image) built from a main commit and pushed to GHCR, by the digest that an archived evidence manifest names
-# (All-hand-evidence, branch evidence, scans/<commit>/rescan-<UTC>/manifest.json, key app_image), and only after
-# scripts/app_image_manifest.py accepted that file and the sha256 the evidence-scan run printed for it. The compose
+# AUDIT_24 G-H3 (REVIEW_13 §4-5 option a, REVIEW_14 §3-3): the server never builds the app image. It pulls the image
+# ci.yml (job app-image) built from a main commit and pushed to GHCR, by the digest an archived evidence manifest names.
+# The manifest is read by this script with git from the All-hand-evidence clone ($AGOS_EVIDENCE_DIR, default
+# evidence/ next to .env): P = scans/<commit>/rescan-<UTC>/manifest.json at the commit E, and E must be on
+# origin/evidence; an operator-supplied file is not accepted. Then, before any `docker pull`, the script verifies the
+# digest's build provenance itself: `gh attestation verify oci://<image>@<digest>` signed by this repository's ci.yml
+# for refs/heads/main and that very commit (--source-digest). The manifest's own `attestation`/`scanned` fields are
+# claims and are not trusted for that (docs/ops/IMAGE_BY_DIGEST.md). The compose
 # file must run `image: ${AGOS_APP_IMAGE:?...}` with no `build:` (template: All-hand-private,
 # deploy/docker-compose.production.yml); the pinned reference is kept in app-image.env (docs/ops/IMAGE_BY_DIGEST.md).
 #
@@ -22,8 +26,8 @@ if [ -z "${AGOS_DEPLOY_COPY:-}" ]; then
   cp "$0" "$copy"
   AGOS_DEPLOY_COPY="$copy" exec bash "$copy" "$@"
 fi
-img_env=""
-trap 'rm -f "$AGOS_DEPLOY_COPY" ${img_env:+"$img_env"}' EXIT
+img_env=""; mfile=""
+trap 'rm -f "$AGOS_DEPLOY_COPY" ${img_env:+"$img_env"} ${mfile:+"$mfile"}' EXIT
 
 DIR="${AGOS_DIR:-/opt/agos-project}"
 cd "$DIR"
@@ -37,12 +41,12 @@ umask 077
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { say "STOP: $*"; exit 1; }
 
-check_only=0; manifest=""; manifest_sha=""
+check_only=0; ev_commit=""; mpath=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --check) check_only=1 ;;
-    --manifest) [ "$#" -ge 2 ] || die "--manifest needs a path"; manifest="$2"; shift ;;
-    --manifest-sha256) [ "$#" -ge 2 ] || die "--manifest-sha256 needs a value"; manifest_sha="$2"; shift ;;
+    --evidence-commit) [ "$#" -ge 2 ] || die "--evidence-commit needs a sha"; ev_commit="$2"; shift ;;
+    --manifest-path) [ "$#" -ge 2 ] || die "--manifest-path needs a path"; mpath="$2"; shift ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
@@ -62,13 +66,35 @@ print(v)' "$1"
 # ---- 0a. the image: the one CI built, named by an archived evidence manifest (AUDIT_24 G-H3). First, so every
 # compose call below sees the pin. A deploy without a manifest is refused; --check without one skips this step only.
 new=""; ref=""
-if [ -n "$manifest" ] || [ "$check_only" = 0 ]; then
-  [ -n "$manifest" ] && [ -n "$manifest_sha" ] \
-    || die "a deploy needs --manifest <manifest.json> --manifest-sha256 <sha256> (docs/ops/IMAGE_BY_DIGEST.md): the server does not build the app image"
+if [ -n "$ev_commit$mpath" ] || [ "$check_only" = 0 ]; then
+  [ -n "$ev_commit" ] && [ -n "$mpath" ] \
+    || die "a deploy needs --evidence-commit <sha> --manifest-path scans/<commit>/rescan-<UTC>/manifest.json (docs/ops/IMAGE_BY_DIGEST.md): the server does not build the app image"
+  [[ "$ev_commit" =~ ^[0-9a-f]{40}$ ]] || die "--evidence-commit must be a full 40-character sha"
+  [[ "$mpath" =~ ^scans/[0-9a-f]{40}/rescan-[0-9]{8}T[0-9]{6}Z/manifest\.json$ ]] \
+    || die "--manifest-path must be scans/<commit>/rescan-<YYYYMMDDTHHMMSSZ>/manifest.json"
   command -v python3 > /dev/null || die "python3 is needed to read the manifest"
-  pin="$(python3 "$DIR/app-src/scripts/app_image_manifest.py" "$manifest" "$manifest_sha")" || die "the manifest is refused (reason above)"
+  command -v gh > /dev/null || die "gh is needed to verify the image provenance (gh attestation verify)"
+  EV="${AGOS_EVIDENCE_DIR:-$DIR/evidence}"
+  [ -d "$EV/.git" ] || die "$EV is not a git clone of All-hand-evidence (docs/ops/IMAGE_BY_DIGEST.md)"
+  url="$(git -C "$EV" remote get-url origin)" || die "$EV has no origin"
+  case "$url" in
+    *[:/]vxxxvy/All-hand-evidence|*[:/]vxxxvy/All-hand-evidence.git) ;;
+    *) die "$EV is a clone of $url, not vxxxvy/All-hand-evidence" ;;
+  esac
+  git -C "$EV" fetch -q origin evidence || die "cannot fetch the branch evidence of All-hand-evidence"
+  git -C "$EV" merge-base --is-ancestor "$ev_commit" origin/evidence \
+    || die "evidence commit $ev_commit is not on the branch evidence of All-hand-evidence"
+  mfile="$(mktemp -t agos-manifest-XXXXXX.json)"
+  git -C "$EV" show "$ev_commit:$mpath" > "$mfile" || die "$mpath is not in All-hand-evidence at $ev_commit"
+  pin="$(python3 "$DIR/app-src/scripts/app_image_manifest.py" "$mfile" "$mpath")" || die "the manifest is refused (reason above)"
   new="${pin%% *}"; ref="${pin#* }"
-  say "manifest: commit $new, image $ref"
+  say "manifest: All-hand-evidence@$ev_commit:$mpath: commit $new, image $ref"
+  # REVIEW_14 §3-3 item 1: the provenance of this digest, verified here (not the manifest's claim), before any pull
+  gh attestation verify "oci://$ref" --repo vxxxvy/All-hand \
+    --signer-workflow vxxxvy/All-hand/.github/workflows/ci.yml --source-ref refs/heads/main \
+    --source-digest "$new" --deny-self-hosted-runners > /dev/null \
+    || die "gh attestation verify refused $ref: not built and signed by ci.yml on main for $new"
+  say "provenance: $ref signed by vxxxvy/All-hand/.github/workflows/ci.yml, refs/heads/main, commit $new"
   img_env="$(mktemp -t agos-app-image-XXXXXX.env)"
   printf 'AGOS_APP_IMAGE=%s\n' "$ref" > "$img_env"
   P+=(--env-file "$img_env")

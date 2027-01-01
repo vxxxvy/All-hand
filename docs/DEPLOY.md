@@ -15,15 +15,25 @@
 
 ```bash
 cd /opt/agos-project
-bash app-src/scripts/deploy.sh --manifest <manifest.json> --manifest-sha256 <sha256> --check   # فحص فقط
-bash app-src/scripts/deploy.sh --manifest <manifest.json> --manifest-sha256 <sha256>           # النشر
+bash app-src/scripts/deploy.sh --evidence-commit <sha> --manifest-path scans/<commit>/rescan-<UTC>/manifest.json --check   # فحص فقط
+bash app-src/scripts/deploy.sh --evidence-commit <sha> --manifest-path scans/<commit>/rescan-<UTC>/manifest.json           # النشر
 ```
 
-`<manifest.json>` نسخة من `scans/<commit>/rescan-<UTC>/manifest.json` في فرع `evidence` من All-hand-evidence، و`<sha256>` هو ما طبعه تشغيل `evidence-scan` نفسه («manifest sha256: ...»).
+`<sha>` هو commit في All-hand-evidence على فرع `evidence` (الـcommit الذي أضاف فيه `evidence-scan` الملف)، و`--manifest-path` مسار الملف فيه. يقرأ السكربت الملف بنفسه بـgit من نسخة All-hand-evidence على الخادم (`evidence/` بجانب `.env`، أو `$AGOS_EVIDENCE_DIR`)، ولا يقبل ملفًا يقدمه المشغّل (REVIEW_14 §3-3). يحتاج الخادم لذلك إلى نسخة من All-hand-evidence بمفتاح قراءة فقط، وإلى `gh` مع رمز يقرأ attestations، ولم يُجهَّز أي منهما بعد (الإنتاج مجمّد، والقرار للمالك).
 
 ينفّذ `scripts/deploy.sh` الخطوات التالية بالترتيب، ويتوقف عند أول فشل:
 
-1. **الصورة:** يقبل `scripts/app_image_manifest.py` الملف فقط إن طابقت بصمته الـsha256 المعطاة، وكان لـ`vxxxvy/All-hand` من نوع `rescan`، وفيه `app_image` بالصورة `ghcr.io/vxxxvy/all-hand` وبصمة `sha256:` وتوقيع متحقق منه وفحص تم. ثم يرفض ملف Compose إن كان فيه `build:` للتطبيق، أو لم تكن صورته `${AGOS_APP_IMAGE}`.
+1. **الصورة:**
+   - يتأكد أن `origin` لنسخة الأدلة هو `vxxxvy/All-hand-evidence`، ويجلب فرع `evidence`، ويرفض commit ليس عليه.
+   - يقرأ الملف بـ`git show <sha>:<path>`. يقبله `scripts/app_image_manifest.py` إن كان لـ`vxxxvy/All-hand` من نوع `rescan`، وكان commit الملف هو commit مساره، وفيه `app_image` بالصورة `ghcr.io/vxxxvy/all-hand` وبصمة `sha256:`.
+   - ثم يتحقق بنفسه، قبل أي `docker pull`، من أصل البصمة:
+     ```bash
+     gh attestation verify oci://ghcr.io/vxxxvy/all-hand@<digest> --repo vxxxvy/All-hand \
+       --signer-workflow vxxxvy/All-hand/.github/workflows/ci.yml --source-ref refs/heads/main \
+       --source-digest <commit> --deny-self-hosted-runners
+     ```
+     ويتوقف إن فشل. الحقلان `attestation` و`scanned` في الملف ادعاءان، ولا يُعتمد عليهما في ذلك.
+   - ثم يرفض ملف Compose إن كان فيه `build:` للتطبيق، أو لم تكن صورته `${AGOS_APP_IMAGE}`.
 2. **فحص مسبق** بـ`sudo docker compose -p agos ps`. يسجل وقت إنشاء حاوية `db`، ويتوقف إن لم تكن تعمل.
 3. يتأكد أن `AGOS_ENV=production` صريح في `.env`، وأن `runs_live = 0` من `/api/admin/health` عبر طلب داخل حاوية التطبيق بمتغيرها `AGOS_ADMIN_CODE`. لا يُطبع الرمز ولا يُمرَّر في سطر أوامر.
 4. **نسخ احتياطية** بصلاحية 600 (`umask 077`):

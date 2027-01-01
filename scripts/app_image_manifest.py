@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Which image may production run? The one an archived evidence manifest names (AUDIT_24 G-H3, REVIEW_13 §4-5 (a)).
+"""Which image does an archived evidence manifest name (AUDIT_24 G-H3, REVIEW_13 §4-5 (a), REVIEW_14 §3-3)?
 
-    python3 app_image_manifest.py <manifest.json> <sha256 of manifest.json>
+    python3 app_image_manifest.py <manifest.json> <path of the manifest in All-hand-evidence>
 
 prints `<commit> <image>@<digest>` and exits 0, or prints the reason on stderr and exits 1. Nothing else.
 
-The manifest is `scans/<commit>/rescan-<UTC>/manifest.json` of the private evidence archive (All-hand-evidence,
-branch `evidence`), written by All-hand-private's evidence-scan after it resolved ghcr.io/vxxxvy/all-hand:sha-<commit>
-to a digest, verified that digest's build provenance (signed by this repository's ci.yml, job app-image-attest, for
-that commit on refs/heads/main) and scanned that exact digest. The sha256 is the one that run printed
-(«manifest sha256: ...»): it binds the file on the server to the archived one. Standard library only (it runs on the
-server with the system python3, before any container is touched).
+This only reads the file: it is not the proof of origin. scripts/deploy.sh gives it the bytes of
+`scans/<commit>/rescan-<UTC>/manifest.json` that it read itself with git from All-hand-evidence, at a commit that
+must be on the branch `evidence` (never a file an operator hands over), and then verifies the build provenance of the
+digest itself with `gh attestation verify` before any `docker pull`. The fields `attestation` and `scanned` are
+claims of the file and are checked only as a consistency check (REVIEW_14 §3-3: at 04829166 they were the whole
+check, so a hand-written manifest naming any digest passed). Standard library only (it runs on the server with the
+system python3, before any container is touched).
 """
-import hashlib
 import json
 import re
 import sys
@@ -20,6 +20,7 @@ import sys
 REPOSITORY = "vxxxvy/All-hand"
 IMAGE = "ghcr.io/vxxxvy/all-hand"
 SHA40 = re.compile(r"[0-9a-f]{40}")
+PATH = re.compile(r"scans/([0-9a-f]{40})/rescan-[0-9]{8}T[0-9]{6}Z/manifest\.json")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
@@ -27,13 +28,11 @@ class Refused(Exception):
     pass
 
 
-def check(raw: bytes, want_sha256: str) -> tuple[str, str]:
-    """(commit, image@digest) of a manifest whose bytes hash to want_sha256; Refused otherwise."""
-    if not re.fullmatch(r"[0-9a-f]{64}", want_sha256 or ""):
-        raise Refused("the manifest sha256 must be 64 lowercase hex characters")
-    got = hashlib.sha256(raw).hexdigest()
-    if got != want_sha256:
-        raise Refused(f"manifest sha256 is {got}, expected {want_sha256}: not the archived file")
+def check(raw: bytes, path: str) -> tuple[str, str]:
+    """(commit, image@digest) of the manifest read from `path` in All-hand-evidence; Refused otherwise."""
+    pm = PATH.fullmatch(path or "")
+    if not pm:
+        raise Refused(f"manifest path {path!r} is not scans/<commit>/rescan-<YYYYMMDDTHHMMSSZ>/manifest.json")
     try:
         m = json.loads(raw)
     except ValueError as e:
@@ -47,6 +46,8 @@ def check(raw: bytes, want_sha256: str) -> tuple[str, str]:
     commit = m.get("commit")
     if not isinstance(commit, str) or not SHA40.fullmatch(commit):
         raise Refused(f"manifest commit is not a full sha: {commit!r}")
+    if commit != pm.group(1):
+        raise Refused(f"manifest commit {commit} is not the commit of its path {path}")
     a = m.get("app_image")
     if not isinstance(a, dict):
         raise Refused("manifest has no app_image: it predates G-H3 or the scan did not resolve the CI image")
@@ -66,7 +67,7 @@ def check(raw: bytes, want_sha256: str) -> tuple[str, str]:
 
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
-        print("usage: app_image_manifest.py <manifest.json> <sha256>", file=sys.stderr)
+        print("usage: app_image_manifest.py <manifest.json> <path in All-hand-evidence>", file=sys.stderr)
         return 1
     try:
         raw = open(argv[0], "rb").read()
