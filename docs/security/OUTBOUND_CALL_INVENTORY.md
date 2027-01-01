@@ -138,6 +138,7 @@
 | `app/oss_bundle_backup.py::restore` | offline_cli | local tar/age/git binaries (no network) | Operator CLI for the OSS bundle restore drill (#544, Gate D). Runs local tools only; not imported by the server. |
 | `app/toolsmith.py::_docker_rm` | local_process | local docker CLI (docker rm -f of the tool container) | Toolsmith removes its own timed-out tool container; killing the docker client does not stop the container. |
 | `sandbox_worker/gawk_compat/run.py::run_case` | worker_service | local gawk binary in the image build stage (no network) | gawk compatibility corpus run in the agos-sandbox build stage and CI (#565); spawns the gawk under test only. |
+| `sandbox_worker/fetch_pinned.py::fetch` | build_fetch | the https release sources listed in sandbox_worker/Dockerfile (ftp.gnu.org, mirrors.ocf.berkeley.edu, ftpmirror.gnu.org), gawk build stage only | Directive 10, E3 (F-12): fetches the gawk release tarball in the image build stage from the first source whose bytes match the pinned SHA-256; never copied into a final image, never run by the app. |
 
 ## ما يحتاج قرار المراجع أو المالك
 

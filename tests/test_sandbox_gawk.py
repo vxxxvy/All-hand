@@ -24,7 +24,11 @@ def test_gawk_is_built_from_the_verified_release_in_a_separate_stage():
     assert build.startswith("python:") and "@sha256:" in build.split(" ", 1)[0] and " AS gawk\n" in build.split("\n", 1)[0] + "\n"
     assert build.split(" ", 1)[0] == final.split("\n", 1)[0]               # same base digest in both stages
     assert "ARG GAWK_VERSION=5.4.2\n" in build and f"ARG GAWK_SHA256={GAWK_SHA256}\n" in build
-    assert "https://ftp.gnu.org/gnu/gawk/gawk-{v}.tar.xz" in build and "if got != want" in build
+    # directive 10, E3: two fixed sources and GNU's redirector, the same pinned SHA-256 for all (fetch_pinned.py)
+    assert 'RUN fetch_pinned "$GAWK_SHA256" gawk.tar.xz \\\n' in build
+    for u in ("https://ftp.gnu.org/gnu/gawk/", "https://mirrors.ocf.berkeley.edu/gnu/gawk/", "https://ftpmirror.gnu.org/gawk/"):
+        assert f'"{u}gawk-${{GAWK_VERSION}}.tar.xz"' in build, u
+    assert "fetch_pinned" not in stages()[-1]                                # build stage only, not the shipped image
     assert "grep -qx 'ALL TESTS PASSED' /build/check.log" in build        # gawk's own suite must pass
     assert "SOURCE_DATE_EPOCH" in build
     # only the persistent-memory test is left out of the build (seccomp), and CI runs it on the shipped binary

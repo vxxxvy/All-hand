@@ -60,6 +60,9 @@ CLASS_KINDS = {
     # the owner's explicit import of an open-source project (POST /api/admin/tools/import, owner code): one shallow
     # `git clone` of a validated https URL, no hooks, no submodules, no file protocol, clean environment
     "owner_import": {"subprocess.run"},
+    # an image build stage only (directive 10, E3): the file is COPY'd into the gawk build stage, never into a final
+    # image; https sources only, and only bytes matching the pinned SHA-256 are kept (test_fetch_pinned.py)
+    "build_fetch": {"urllib.request.urlopen"},
 }
 
 SB = "f'{sb.URL}/rest/v1/{TABLE}'"
@@ -138,6 +141,7 @@ PINNED = {
     "app/oss_runner.py::reap_unit": ("offline_cli", {"subprocess.run"}, set()),
     "app/oss_runner.py::quota_mount": ("offline_cli", {"subprocess.run"}, set()),
     "app/oss_runner.py::quota_release": ("offline_cli", {"subprocess.run"}, set()),
+    "sandbox_worker/fetch_pinned.py::fetch": ("build_fetch", {"urllib.request.urlopen"}, set()),
     # worker_service: separate processes (their own containers), driven only by signed requests from the app
     "browser_worker/pinproxy.py::handle": ("worker_service", {"asyncio.open_connection"}, set()),
     "browser_worker/pinproxy.py::resolve_vetted": ("worker_service", {"socket.getaddrinfo"}, set()),

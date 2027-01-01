@@ -477,6 +477,11 @@
       "dest": "local gawk binary in the image build stage (no network)",
       "reason": "gawk compatibility corpus run in the agos-sandbox build stage and CI (#565); spawns the gawk under test only."
     },
+    "sandbox_worker/fetch_pinned.py::fetch": {
+      "class": "build_fetch",
+      "dest": "the https release sources listed in sandbox_worker/Dockerfile (ftp.gnu.org, mirrors.ocf.berkeley.edu, ftpmirror.gnu.org), gawk build stage only",
+      "reason": "Directive 10, E3 (F-12): fetches the gawk release tarball in the image build stage from the first source whose bytes match the pinned SHA-256; never copied into a final image, never run by the app."
+    },
     "sandbox_worker/mcp_stdio.py::run_session": {
       "class": "worker_service",
       "dest": "local MCP stdio server process inside the sandbox",
