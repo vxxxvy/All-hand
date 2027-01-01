@@ -512,6 +512,11 @@
       "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state)",
       "reason": "CI job ledger-pr-states and the operator (audit 22, M-2): reads the state of each PR the ledger names. Not imported by the server."
     },
+    "scripts/runner_deploy_gate.py::gh_api": {
+      "class": "offline_cli",
+      "dest": "the GitHub API through the gh CLI (read-only: commits/<sha>/pulls, pulls/<n>/reviews, commits/<sha>/check-runs)",
+      "reason": "Operator-run review gate of scripts/deploy_runner.sh (AUDIT_24 G-M6): checks an independent approval and the latest test run on a private runner commit. Not imported by the server."
+    },
     "scripts/receipts_volume_check.py::check_app": {
       "class": "offline_cli",
       "dest": "local child Python processes (no network)",

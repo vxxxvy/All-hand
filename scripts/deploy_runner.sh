@@ -22,15 +22,12 @@ git -C "$REPO" fetch -q origin
 commit="$(git -C "$REPO" rev-parse --verify "$REV^{commit}")"
 
 # The private repository has no branch protection (GitHub Free): a commit is deployed only if it came from a merged
-# pull request and the runner CI job passed on it (All-hand-private REPO_DECISIONS.md, "Branch protection").
+# pull request approved, on its final head, by an account other than its author, and the latest `test` CI run on it
+# passed (AUDIT_24 G-M6; the rules and their reasons: scripts/runner_deploy_gate.py).
 PRIV="${AGOS_RUNNER_REPO:-vxxxvy/All-hand-private}"
 if [ "${AGOS_DEPLOY_UNREVIEWED:-0}" != 1 ]; then
   command -v gh >/dev/null || { echo "gh is needed to check the commit (or AGOS_DEPLOY_UNREVIEWED=1, owner only)"; exit 1; }
-  merged="$(gh api "repos/$PRIV/commits/$commit/pulls" -q '[.[] | select(.merged_at != null)] | length')"
-  [ "${merged:-0}" -ge 1 ] || { echo "runner $commit is not part of a merged pull request: refusing to deploy"; exit 1; }
-  ci="$(gh api "repos/$PRIV/commits/$commit/check-runs?check_name=test" -q '[.check_runs[].conclusion] | first // ""')"
-  [ "$ci" = success ] || { echo "runner CI (test) on $commit is '${ci:-missing}', not success: refusing to deploy"; exit 1; }
-  echo "runner $commit: merged PR, CI test success"
+  python3 "$(dirname "$0")/runner_deploy_gate.py" "$PRIV" "$commit" || exit 1
 fi
 tar="$(mktemp -t agos-runner-XXXXXX.tar)"
 trap 'rm -f "$tar"' EXIT
