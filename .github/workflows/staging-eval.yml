@@ -46,8 +46,8 @@ jobs:
         run: |
           set -uo pipefail
           out="$RUNNER_TEMP/agos-eval"
-          python scripts/staging_eval.py --model scripted --out "$out" --timeout 120
-          rc=$?
+          # the step shell is `bash -e`: the harness's exit code is captured, never allowed to end the step early
+          rc=0; python scripts/staging_eval.py --model scripted --out "$out" --timeout 120 || rc=$?
           # the full scripted run is FAIL by design (exit 1): the negative control must fail. 0/2/3 are drift.
           test "$rc" = 1 || { echo "staging_eval exit $rc, the self-test's is 1 (FAIL by its negative control)"; exit 1; }
           python scripts/staging_eval_selftest.py "$out/staging_eval.json"
@@ -92,8 +92,8 @@ jobs:
         run: |
           set -uo pipefail
           out="$RUNNER_TEMP/agos-eval"
-          python scripts/staging_eval.py --model real --out "$out" --timeout 900
-          rc=$?
+          # the step shell is `bash -e`: the harness's exit code is captured, never allowed to end the step early
+          rc=0; python scripts/staging_eval.py --model real --out "$out" --timeout 900 || rc=$?
           if [ -f "$out/staging_eval.md" ]; then cat "$out/staging_eval.md" >> "$GITHUB_STEP_SUMMARY"; fi
           exit "$rc"
       - name: keep the report (the harness scrubs both keys from it)

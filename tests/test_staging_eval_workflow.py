@@ -61,6 +61,10 @@ def test_the_scripted_job_demands_the_known_outcome_not_pass():
     s = _jobs()["scripted"]
     assert "--model scripted" in s and "scripts/staging_eval_selftest.py" in s
     assert 'test "$rc" = 1' in s
+    # run 53094412558: the step shell is `bash -e`, so a bare `rc=$?` after the harness never ran (exit 1 ended it)
+    for job in _jobs().values():
+        assert "\n          rc=$?\n" not in job
+        assert job.count("|| rc=$?") == 1 and job.count("rc=0; python scripts/staging_eval.py") == 1
     assert "ALLOW_CODE_EXEC" not in s
 
 
