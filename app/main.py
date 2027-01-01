@@ -466,6 +466,9 @@ async def ready():
     Liveness stays /health. The minimum, like /health: the reasons are owner diagnostics (/api/admin/health)."""
     if not BOOT["ok"]:
         return JSONResponse({"status": "not_ready"}, status_code=503)
+    from . import crisis_model  # noqa: PLC0415
+    if crisis_model.ready_problem():  # C1 §4 test 3: the new crisis detector is on but its model is not loaded
+        return JSONResponse({"status": "not_ready"}, status_code=503)
     r = await store.readiness()
     return JSONResponse({"status": "ready" if r["ready"] else "not_ready"}, status_code=200 if r["ready"] else 503)
 
