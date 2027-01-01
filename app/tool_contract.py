@@ -152,8 +152,10 @@ def _code_objects(namespace: dict, filename: str) -> frozenset:
 # name rebound since then is detected: the gateway does not open, and call / call_data / execute_approved refuse
 # (tool_registry._tier_guard). Kept to the tier decision: `get`, `execute` and the rest stay replaceable (a replaced
 # one still cannot open the gateway, whose admission is by code object).
+# Review 13 §3 (AUDIT_24 G-C3, D-0088): the names that locate the policy (policy_path, _dir, _env_dir) are sealed too;
+# rebinding one, or the environment naming another tools directory, is reported as "policy_path".
 TIER_NAMES = ("effective", "overrides", "binding", "_tightened", "_side_ok", "_note_stale", "TIERS", "NEVER_AUTO",
-              "OWNER_ACTION_TOOLS", "SIDE_EFFECTS", "_tier_guard")
+              "OWNER_ACTION_TOOLS", "SIDE_EFFECTS", "_tier_guard", "policy_path", "_dir", "_env_dir")
 
 
 def _registry_gate():
@@ -180,7 +182,14 @@ def _registry_gate():
         mod = sys.modules.get("app.tool_registry")
         if mod is None or namespace is not getattr(mod, "__dict__", None):
             return ["app.tool_registry"]
-        return [k for k, v in names.items() if namespace.get(k) is not v]
+        out = [k for k, v in names.items() if namespace.get(k) is not v]
+        try:  # the sealed _env_dir, not the module's current name: the environment naming another tools directory
+            moved = tools_dir_moved(names["_env_dir"]())
+        except Exception:  # noqa: BLE001  # unreadable: fail closed
+            moved = True
+        if moved and "policy_path" not in out:
+            out.append("policy_path")
+        return out
 
     def may_open(frame) -> bool:
         if not sealed:

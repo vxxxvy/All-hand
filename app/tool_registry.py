@@ -1114,7 +1114,12 @@ def get(name: str) -> ToolSpec | None:
 
 
 def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
-    """The spec with the owner's override applied, and the hard rules re-checked."""
+    """The spec with the owner's override applied, and the hard rules re-checked. While the registry is tampered with
+    (tool_contract.registry_tampered: a sealed name rebound, or the policy's directory moved) no policy read now is
+    trusted: the tool is «forbidden» (review 13 §3, AUDIT_24 G-C3; fail closed)."""
+    from . import tool_contract
+    if tool_contract.registry_tampered():
+        return replace(spec, tier="forbidden")
     ov = overrides().get(spec.name) if ov is None else ov
     ov = ov if isinstance(ov, dict) else {}
     why = binding(spec, ov)
@@ -1145,9 +1150,7 @@ def _tier_guard(name: str, caller: str) -> str:
     tool the owner forbade through the tier check; now the call is refused, audited and logged, and the gateway does
     not open for it either (tool_contract._registry_gate)."""
     from . import tool_contract
-    bad = tool_contract.registry_tampered()
-    if tool_contract.tools_dir_moved(_env_dir()):  # F-14: the environment names another tools directory
-        bad = [*bad, "AGOS_TOOLS_DIR/AGOS_VAULT_PATH"]
+    bad = tool_contract.registry_tampered()  # F-14: includes "policy_path" when the environment names another dir
     if not bad:
         return ""
     audit("refused_registry_tampered", str(name)[:200], caller, ",".join(bad)[:200], None)
