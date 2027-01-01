@@ -302,3 +302,13 @@ def test_pool_refuses_a_factory_outside_the_allowed_modules(tmp_path, monkeypatc
     with pytest.raises(cm.LockError, match="not allowed"):
         monkeypatch.setattr(cm, "PINNED_LOCKS", frozenset({cm._sha256(lock)}))
         cm.Pool(lock, env={"AGOS_ENV": "dev"}, size=1)
+
+
+@pytest.mark.parametrize("value", ["prod", "", "  ", "PRODUCTION", "staging", "production"])
+def test_r14_tests_factories_only_in_dev_or_test(value):
+    # REVIEW_14 §3-6: at 06e53b8e «prod» and an empty AGOS_ENV (production for bootstrap.production()) let tests.* load
+    assert not cm.factory_allowed("tests.crisis_fakes:factory", {"AGOS_ENV": value})
+    assert not cm.factory_allowed("tests.crisis_fakes:factory", {})
+    assert cm.factory_allowed("app.crisis_backends.onnx:factory", {"AGOS_ENV": value})
+    for ok in ("dev", "test", " DEV "):
+        assert cm.factory_allowed("tests.crisis_fakes:factory", {"AGOS_ENV": ok})

@@ -74,16 +74,21 @@ class LockError(RuntimeError):
 BACKENDS: dict[str, str] = {}
 
 
+TEST_FACTORY_ENVS = frozenset({"dev", "test"})
+
+
 def factory_allowed(factory: str, env=os.environ) -> bool:
-    """The only modules a worker may import: app.crisis_backends.* (the pinned detectors), and tests.* outside
-    production (the fakes). Checked in the parent and again in the worker, so the dynamic import in _serve cannot
-    load anything else (outbound inventory VIOLATIONS)."""
+    """The only modules a worker may import: app.crisis_backends.* (the pinned detectors), and tests.* only when
+    AGOS_ENV is dev or test (the fakes). Checked in the parent and again in the worker, so the dynamic import in
+    _serve cannot load anything else (outbound inventory VIOLATIONS)."""
     mod, sep, attr = str(factory).partition(":")
     if not sep or not attr.isidentifier() or not all(p.isidentifier() for p in mod.split(".")):
         return False
     if mod.startswith("app.crisis_backends."):
         return True
-    return mod.startswith("tests.") and (env.get("AGOS_ENV") or "").strip().lower() != "production"
+    # REVIEW_14 §3-6: an allowlist, not «!= production»: bootstrap.production() counts "prod" and an unset or empty
+    # AGOS_ENV as production, and both let tests.* fakes load at 06e53b8e
+    return mod.startswith("tests.") and (env.get("AGOS_ENV") or "").strip().lower() in TEST_FACTORY_ENVS
 
 _STATE: dict = {"pool": None, "error": "", "lock": None}
 _LOCK = threading.Lock()

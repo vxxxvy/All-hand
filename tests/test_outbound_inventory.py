@@ -170,7 +170,7 @@ PINNED = {
 VIOLATIONS = {
     # POLICIES refs are ("app.<module>", "<function>") constants (test_policy_loader_loads_only_app_constants)
     "app/tool_contract.py::policy_check": {"import:importlib", "importlib.import_module"},
-    # BACKENDS factories pass crisis_model.factory_allowed (app.crisis_backends.* / tests.* outside production),
+    # BACKENDS factories pass crisis_model.factory_allowed (app.crisis_backends.* / tests.* only in dev or test),
     # in the parent and again in the worker (test_factory_allowed_only_names_crisis_backends_or_test_fakes)
     "app/crisis_model.py::<module>": {"import:importlib"},
     "app/crisis_model.py::_serve": {"importlib.import_module"},
