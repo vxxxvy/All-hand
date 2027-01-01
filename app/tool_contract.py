@@ -189,6 +189,8 @@ def _registry_gate():
             moved = True
         if moved and "policy_path" not in out:
             out.append("policy_path")
+        if agos_env_changed():  # REVIEW_14 §3-1: the environment decision is the one made at import
+            out.append("AGOS_ENV")
         return out
 
     def may_open(frame) -> bool:
@@ -211,6 +213,9 @@ seal_registry, _from_registry, registry_tampered = _registry_gate()
 # at its built-in tier. The directory is now fixed in this closure at its first read (start-up) and kept for the
 # life of the process; the environment pointing elsewhere later is reported as tampering (tool_registry._tier_guard
 # refuses every call with registry_tampered) and never followed.
+# REVIEW_14 §3-1: app/ has no function that unpins it. The one it had was guarded by `"pytest" in sys.modules` and a
+# live `production()`, both writable by code in the process (a fake pytest module and AGOS_ENV=dev let the auditor's
+# script unpin it in production). Tests reset the closure themselves (tests/conftest.py).
 def _dir_gate():
     pinned: list = []  # [realpath], set once
 
@@ -222,17 +227,24 @@ def _dir_gate():
     def moved(path: str) -> bool:
         return bool(pinned) and os.path.realpath(path) != pinned[0]
 
-    def unpin_for_tests() -> None:
-        """Each test names its own data directory. Only under pytest and never in production (fail-closed)."""
-        from .bootstrap import production  # noqa: PLC0415
-        if "pytest" not in sys.modules or production():
-            raise PermissionError("the tools directory is fixed for the life of the process")
-        pinned.clear()
-
-    return pin, moved, unpin_for_tests
+    return pin, moved
 
 
-pin_tools_dir, tools_dir_moved, _unpin_tools_dir_for_tests = _dir_gate()
+pin_tools_dir, tools_dir_moved = _dir_gate()
+
+
+# REVIEW_14 §3-1: AGOS_ENV is read once, at import, for the tier gate; a later change (to any value) is tampering
+# (registry_tampered() names "AGOS_ENV" and every tool call is refused), never a new decision.
+def _env_gate():
+    start = (os.environ.get("AGOS_ENV", ""),)  # a tuple: fixed at import
+
+    def changed() -> bool:
+        return os.environ.get("AGOS_ENV", "") != start[0]
+
+    return changed
+
+
+agos_env_changed = _env_gate()
 
 
 def _from_here(frame) -> bool:

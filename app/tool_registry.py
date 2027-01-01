@@ -1156,8 +1156,11 @@ def _tier_guard(name: str, caller: str) -> str:
     audit("refused_registry_tampered", str(name)[:200], caller, ",".join(bad)[:200], None)
     tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
                              "detail": "registry_tampered", "caller": caller[:64], "attempts": 0})
-    return (f"خطأ: قرار مستوى الأداة '{name}' لا يُوثق به الآن (أُعيد ربط {', '.join(bad)} في سجل الأدوات بعد ختمه)؛ "
-            "لم يُنفَّذ شيء.")
+    names = [b for b in bad if b != "AGOS_ENV"]
+    why = [f"أُعيد ربط {', '.join(names)} في سجل الأدوات بعد ختمه"] if names else []
+    if "AGOS_ENV" in bad:  # REVIEW_14 §3-1: the environment changed after start
+        why.append("تغيّر AGOS_ENV بعد بدء العملية")
+    return f"خطأ: قرار مستوى الأداة '{name}' لا يُوثق به الآن ({'؛ '.join(why)})؛ لم يُنفَّذ شيء."
 
 
 def tier_of(name: str) -> str | None:
