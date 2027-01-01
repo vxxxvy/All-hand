@@ -34,6 +34,13 @@ def _fresh_search_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_tools_dir():
+    """F-14: the tools directory is fixed at its first read; each test names its own (AGOS_VAULT_PATH in tmp_path)."""
+    from app import tool_contract
+    tool_contract._unpin_tools_dir_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_admin_failures():
     """The global wrong-admin-code window (report 9, H-4) is process-wide; tests must not see each other's."""
     from app import admin

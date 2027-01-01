@@ -196,6 +196,36 @@ def _registry_gate():
 seal_registry, _from_registry, registry_tampered = _registry_gate()
 
 
+# F-14 (audit 23 A-H1, review 12 §8-5): the tool policy, its seal key, the audit and the usage log live in one
+# directory, named by AGOS_TOOLS_DIR or the vault's directory. It used to be read from the environment at every call:
+# pointing both variables at a fresh directory found no policy and no seal, and a tool the owner set «forbidden» ran
+# at its built-in tier. The directory is now fixed in this closure at its first read (start-up) and kept for the
+# life of the process; the environment pointing elsewhere later is reported as tampering (tool_registry._tier_guard
+# refuses every call with registry_tampered) and never followed.
+def _dir_gate():
+    pinned: list = []  # [realpath], set once
+
+    def pin(path: str) -> str:
+        if not pinned:
+            pinned.append(os.path.realpath(path))
+        return pinned[0]
+
+    def moved(path: str) -> bool:
+        return bool(pinned) and os.path.realpath(path) != pinned[0]
+
+    def unpin_for_tests() -> None:
+        """Each test names its own data directory. Only under pytest and never in production (fail-closed)."""
+        from .bootstrap import production  # noqa: PLC0415
+        if "pytest" not in sys.modules or production():
+            raise PermissionError("the tools directory is fixed for the life of the process")
+        pinned.clear()
+
+    return pin, moved, unpin_for_tests
+
+
+pin_tools_dir, tools_dir_moved, _unpin_tools_dir_for_tests = _dir_gate()
+
+
 def _from_here(frame) -> bool:
     return frame.f_globals is _THIS_MODULE
 

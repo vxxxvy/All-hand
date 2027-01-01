@@ -328,6 +328,7 @@ def test_usage_lines_are_durable_through_the_gateway(on, tmp_path):  # noqa: F81
     _setup(on)
     on.setattr(tool_registry, "writable", lambda: True)
     on.setenv("AGOS_TOOLS_DIR", str(tmp_path))  # writable for real: the central receipt goes to the system ledger here
+    tool_contract._unpin_tools_dir_for_tests()  # F-14: the directory is fixed at its first read; this test names its own
     p = tmp_path / "u.jsonl"
     on.setattr(tool_contract, "usage_path", lambda: str(p))
     text, data, st = run(tool_registry.call_data("web_search", "cold coffee", tool_registry.MANAGER_TOOLS,

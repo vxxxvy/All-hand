@@ -512,8 +512,15 @@ def builtins() -> dict[str, ToolSpec]:
 
 
 # ------------------------------------------------------------------ storage (files next to the vault)
-def _dir() -> str:
+def _env_dir() -> str:
     return os.environ.get("AGOS_TOOLS_DIR") or os.path.dirname(os.environ.get("AGOS_VAULT_PATH", "/data/vault/vault.json"))
+
+
+def _dir() -> str:
+    """The tools directory fixed at its first read (F-14: tool_contract.pin_tools_dir); never the environment's later
+    value."""
+    from . import tool_contract
+    return tool_contract.pin_tools_dir(_env_dir())
 
 
 def policy_path() -> str:
@@ -1139,6 +1146,8 @@ def _tier_guard(name: str, caller: str) -> str:
     not open for it either (tool_contract._registry_gate)."""
     from . import tool_contract
     bad = tool_contract.registry_tampered()
+    if tool_contract.tools_dir_moved(_env_dir()):  # F-14: the environment names another tools directory
+        bad = [*bad, "AGOS_TOOLS_DIR/AGOS_VAULT_PATH"]
     if not bad:
         return ""
     audit("refused_registry_tampered", str(name)[:200], caller, ",".join(bad)[:200], None)
