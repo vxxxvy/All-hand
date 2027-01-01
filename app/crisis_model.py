@@ -13,11 +13,12 @@ Isolation (review 12 §3-3): the model runs in separate worker processes (multip
 passes its deadline kills its worker (SIGKILL) and a replacement is started in the background, so hung evaluations
 cannot pile up: a thread could not be stopped and four of them blocked a ThreadPoolExecutor(max_workers=4) for good.
 
-Off by default: the detector is on only when AGOS_CRISIS_MODEL_LOCK names a lock file (JSON) and
-AGOS_CRISIS_MODEL_LOCK_SHA256 is its sha256 (review 12 §3-1: the lock is pinned, so a changed lock file, with other
-weights or a lower threshold, is refused):
+Off by default: the detector is on only when AGOS_CRISIS_MODEL_LOCK names a lock file (JSON) whose sha256 is one of
+PINNED_LOCKS, a constant of this module (review 12 §3-1, REVIEW_13 #660 / AUDIT_24 G-H5: the pin is in the reviewed
+code, not in the environment; an environment that names the lock file and its sha256 could change both together, with
+other weights or a higher threshold). A changed lock file is refused:
     {"kind": "<backend>", "dir": "<weights dir>", "files": {"<relative path>": "<sha256>", ...},
-     "threshold": <0 < float <= 1>, "max_chars": <int > 0>, "timeout_s": <float > 0>}
+     "threshold": <0 < float < THRESHOLD_MAX>, "max_chars": <int > 0>, "timeout_s": <float > 0>}
 Until C4 the old detector stays in front: this module never clears a text the old one flags (flags() is added to the
 outbound gates beside router.crisis(), not in its place: C1 §4 test 6, §6). No model kind is registered here yet;
 the backends (C1 options A and B) are added in C3 with their lock files, measured on the development set only.
@@ -38,7 +39,13 @@ from dataclasses import dataclass
 from typing import Protocol
 
 LOCK_ENV = "AGOS_CRISIS_MODEL_LOCK"
-LOCK_SHA_ENV = "AGOS_CRISIS_MODEL_LOCK_SHA256"
+# The sha256 of every accepted lock file (REVIEW_13 #660). Empty until C3 pins a measured model: a lock is added here by
+# a reviewed pull request that archives its measurement. The environment no longer supplies it (AGOS_CRISIS_MODEL_LOCK_SHA256
+# is not read).
+PINNED_LOCKS: frozenset[str] = frozenset()
+# AUDIT_24 G-H5: the classifier's scores almost never reach 1.0, so threshold=1.0 (or 0.999) turns detection off while
+# /ready stays healthy. A threshold at or above this bound is refused.
+THRESHOLD_MAX = 0.99
 WORKERS_ENV = "AGOS_CRISIS_MODEL_WORKERS"
 OVERLAP = 400
 LOAD_TIMEOUT_S = 300.0  # a worker that has not loaded the model by then is killed; the detector stays unavailable
@@ -104,8 +111,8 @@ def settings(lock: dict) -> tuple[float, int, float]:
             raise LockError(f"{key} is not finite")
         return kind(v)
     threshold, max_chars, timeout_s = num("threshold", float), num("max_chars", int), num("timeout_s", float)
-    if not 0.0 < threshold <= 1.0:
-        raise LockError("threshold outside (0, 1]")
+    if not 0.0 < threshold < THRESHOLD_MAX:
+        raise LockError(f"threshold outside (0, {THRESHOLD_MAX}): a threshold this high turns detection off")
     if max_chars <= 0:
         raise LockError("max_chars not positive")
     if timeout_s <= 0:
@@ -113,19 +120,20 @@ def settings(lock: dict) -> tuple[float, int, float]:
     return threshold, max_chars, timeout_s
 
 
-def read_lock(lock_path: str | os.PathLike, expect_sha256: str | None) -> dict:
-    """The lock file, after its own sha256 matched the pinned one, its settings were checked and every weights file
-    matched its sha256. LockError otherwise: the model is then not loaded at all (C1 §4 test 4)."""
+def read_lock(lock_path: str | os.PathLike, pinned=None) -> dict:
+    """The lock file, after its own sha256 was one of the pinned ones (PINNED_LOCKS unless given), its settings were
+    checked and every weights file matched its sha256. LockError otherwise: the model is then not loaded at all (C1 §4
+    test 4). A worker passes the one sha256 its parent checked against PINNED_LOCKS."""
     p = pathlib.Path(lock_path)
     try:
         raw = p.read_bytes()
     except OSError as e:
         raise LockError(f"lock file unreadable: {type(e).__name__}") from None
-    want = (expect_sha256 or "").strip().lower()
+    want = {str(x).strip().lower() for x in (PINNED_LOCKS if pinned is None else pinned) if str(x).strip()}
     if not want:
-        raise LockError(f"lock file not pinned: {LOCK_SHA_ENV} is not set")
-    if hashlib.sha256(raw).hexdigest() != want:
-        raise LockError("lock file sha256 mismatch")
+        raise LockError("lock file not pinned: PINNED_LOCKS in app/crisis_model.py is empty")
+    if hashlib.sha256(raw).hexdigest() not in want:
+        raise LockError("lock file sha256 mismatch: not one of PINNED_LOCKS")
     try:
         lock = json.loads(raw.decode("utf-8"))
     except ValueError as e:
@@ -154,7 +162,7 @@ def _serve(conn, lock_path: str, expect_sha256: str, factory: str, backends: dic
     """Worker process: check the lock again (the weights are read here), build the backend, answer scores."""
     try:
         BACKENDS.update(backends)
-        lock = read_lock(lock_path, expect_sha256)
+        lock = read_lock(lock_path, {expect_sha256})
         if not factory_allowed(factory):
             raise LockError(f"backend factory not allowed: {factory!r}")
         mod, _, attr = factory.partition(":")
@@ -206,8 +214,8 @@ class Pool:
     """Worker processes, each with the model loaded. score() takes a free worker and kills it when it overruns."""
 
     def __init__(self, lock_path: str, env=os.environ, size: int | None = None, load_timeout: float = LOAD_TIMEOUT_S):
-        expect = (env.get(LOCK_SHA_ENV) or "").strip().lower()
-        lock = read_lock(lock_path, expect)  # in the parent first: a bad lock starts no process
+        lock = read_lock(lock_path)  # in the parent first, against PINNED_LOCKS: a bad lock starts no process
+        expect = _sha256(pathlib.Path(lock_path))  # the worker checks the same bytes again
         self.threshold, self.max_chars, self.timeout_s = settings(lock)
         if not factory_allowed(BACKENDS[str(lock["kind"])], env):
             raise LockError(f"backend factory not allowed: {BACKENDS[str(lock['kind'])]!r}")

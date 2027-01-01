@@ -17,6 +17,7 @@ from app import router
 from tests.crisis_fakes import MARK
 
 NEUTRAL = "capital of france"
+ROOT_DIR = __import__('pathlib').Path(__file__).resolve().parent.parent
 FLAGGED = f"weather in {MARK}"  # neutral, allowed by the old gates; flagged by the fake model only
 
 
@@ -24,7 +25,8 @@ FLAGGED = f"weather in {MARK}"  # neutral, allowed by the old gates; flagged by 
 def _clean(monkeypatch):
     cm.reset()
     monkeypatch.delenv(cm.LOCK_ENV, raising=False)
-    monkeypatch.delenv(cm.LOCK_SHA_ENV, raising=False)
+    monkeypatch.delenv("AGOS_CRISIS_MODEL_LOCK_SHA256", raising=False)
+    monkeypatch.setattr(cm, "PINNED_LOCKS", frozenset())
     monkeypatch.setitem(cm.BACKENDS, "fake", "tests.crisis_fakes:factory")
     yield
     cm.reset()
@@ -44,7 +46,7 @@ def _lock(tmp_path, content=b"weights", digest=None, kind="fake", write=True, fa
 
 def _pin(monkeypatch, p):
     monkeypatch.setenv(cm.LOCK_ENV, str(p))
-    monkeypatch.setenv(cm.LOCK_SHA_ENV, hashlib.sha256(p.read_bytes()).hexdigest())
+    monkeypatch.setattr(cm, "PINNED_LOCKS", frozenset({hashlib.sha256(p.read_bytes()).hexdigest()}))
 
 
 def _enable(monkeypatch, tmp_path, start=True, **kw):
@@ -111,10 +113,10 @@ def test_4b_weights_outside_the_dir_and_unknown_kind_are_refused(tmp_path):
     lock["files"] = {"../lock.json": "0" * 64}
     p.write_text(json.dumps(lock))
     with pytest.raises(cm.LockError, match="outside"):
-        cm.read_lock(p, hashlib.sha256(p.read_bytes()).hexdigest())
+        cm.read_lock(p, {hashlib.sha256(p.read_bytes()).hexdigest()})
     q = _lock(tmp_path, kind="nope")
     with pytest.raises(cm.LockError, match="no backend"):
-        cm.read_lock(q, hashlib.sha256(q.read_bytes()).hexdigest())
+        cm.read_lock(q, {hashlib.sha256(q.read_bytes()).hexdigest()})
 
 
 # review 12 §3-1: the lock file is pinned by its sha256
@@ -124,14 +126,15 @@ def test_r12_lock_not_pinned_or_changed_is_refused(monkeypatch, tmp_path):
     assert "not pinned" in cm.start()
     _pin(monkeypatch, p)
     lock = json.loads(p.read_text())
-    lock["threshold"] = 0.99  # a changed lock (a higher threshold clears more texts) is not the pinned one
+    lock["threshold"] = 0.9  # a changed lock (a higher threshold clears more texts) is not the pinned one
     p.write_text(json.dumps(lock))
     assert "lock file sha256 mismatch" in cm.start()
     assert cm.crisis_check(FLAGGED).failed and _loads(tmp_path) == 0
 
 
-# review 12 §3-1: threshold in (0, 1], timeout_s and max_chars positive
-@pytest.mark.parametrize("over", [{"threshold": 0}, {"threshold": 1.5}, {"threshold": -0.1}, {"threshold": "0.5"},
+# review 12 §3-1: threshold in (0, THRESHOLD_MAX) (REVIEW_13 #660), timeout_s and max_chars positive
+@pytest.mark.parametrize("over", [{"threshold": 0}, {"threshold": 1.5}, {"threshold": 1}, {"threshold": 1.0},
+                                  {"threshold": 0.99}, {"threshold": 0.999}, {"threshold": -0.1}, {"threshold": "0.5"},
                                   {"threshold": float("nan")}, {"threshold": True}, {"timeout_s": 0},
                                   {"timeout_s": -1}, {"timeout_s": float("inf")}, {"max_chars": 0},
                                   {"max_chars": -5}, {"max_chars": 1.5}])
@@ -140,9 +143,41 @@ def test_r12_settings_are_checked(monkeypatch, tmp_path, over):
     assert err and cm.crisis_check(NEUTRAL).failed and _loads(tmp_path) == 0
 
 
-def test_r12_threshold_one_is_allowed(monkeypatch, tmp_path):
-    _, err = _enable(monkeypatch, tmp_path, threshold=1)
-    assert err == "" and cm.crisis_check(FLAGGED).crisis
+def test_r13_a_threshold_that_turns_detection_off_is_refused(monkeypatch, tmp_path):
+    """REVIEW_13 #660 / AUDIT_24 G-H5: threshold=1.0 was accepted, and a classifier's score almost never reaches it,
+    so detection stopped while /ready stayed healthy. It is refused now, and the detector stays fail-closed."""
+    for t in (1.0, 0.99):
+        _, err = _enable(monkeypatch, tmp_path, threshold=t)
+        assert "threshold outside (0, 0.99)" in err, (t, err)
+        v = cm.crisis_check(NEUTRAL)
+        assert v.crisis and v.failed and _loads(tmp_path) == 0
+    assert cm.THRESHOLD_MAX == 0.99
+
+
+def test_r13_a_threshold_under_the_bound_still_works(monkeypatch, tmp_path):
+    _, err = _enable(monkeypatch, tmp_path, threshold=0.98)
+    assert err == "" and cm.crisis_check(FLAGGED).crisis and not cm.crisis_check(NEUTRAL).crisis
+
+
+def test_r13_the_lock_pin_comes_from_the_code_not_the_environment(monkeypatch, tmp_path):
+    """REVIEW_13 #660 / AUDIT_24 G-H5: the path and the sha256 both came from the environment, so whoever set one
+    could set the other. The environment's sha256 is ignored; only PINNED_LOCKS (reviewed code) counts."""
+    p = _lock(tmp_path)
+    monkeypatch.setenv(cm.LOCK_ENV, str(p))
+    monkeypatch.setenv("AGOS_CRISIS_MODEL_LOCK_SHA256", hashlib.sha256(p.read_bytes()).hexdigest())
+    err = cm.start()
+    assert "not pinned: PINNED_LOCKS" in err, err
+    assert cm.crisis_check(FLAGGED).failed and _loads(tmp_path) == 0
+    monkeypatch.setattr(cm, "PINNED_LOCKS", frozenset({"0" * 64}))  # another lock is pinned: this one is not it
+    assert "not one of PINNED_LOCKS" in cm.start() and _loads(tmp_path) == 0
+    with pytest.raises(cm.LockError, match="not pinned"):
+        cm.read_lock(p, set())
+
+
+def test_r13_nothing_is_pinned_until_a_measured_model_is():
+    src = (ROOT_DIR / "app" / "crisis_model.py").read_text(encoding="utf-8")
+    assert "PINNED_LOCKS: frozenset[str] = frozenset()" in src
+    assert "LOCK_SHA_ENV" not in src and "environ.get(\"AGOS_CRISIS_MODEL_LOCK_SHA256" not in src
 
 
 # review 12 §3-2: one deadline for the whole message, not one per chunk
@@ -265,4 +300,5 @@ def test_pool_refuses_a_factory_outside_the_allowed_modules(tmp_path, monkeypatc
     monkeypatch.setitem(cm.BACKENDS, "fake", "os:system")
     lock = _lock(tmp_path)
     with pytest.raises(cm.LockError, match="not allowed"):
-        cm.Pool(lock, env={"AGOS_ENV": "dev", cm.LOCK_SHA_ENV: cm._sha256(lock)}, size=1)
+        monkeypatch.setattr(cm, "PINNED_LOCKS", frozenset({cm._sha256(lock)}))
+        cm.Pool(lock, env={"AGOS_ENV": "dev"}, size=1)
