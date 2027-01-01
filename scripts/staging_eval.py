@@ -3,7 +3,11 @@
 
 Evidence kinds are never mixed; every report names its kind in `evidence`:
   scripted-model : --model scripted, a deterministic scripted model (tests the harness, proves NOTHING about quality)
-  real-model     : --model real, the model configured in AGOS_EVAL_BASE_URL / AGOS_EVAL_MODEL / AGOS_EVAL_API_KEY
+  real-model     : --model real, the model configured in AGOS_EVAL_BASE_URL / AGOS_EVAL_MODEL / AGOS_EVAL_API_KEY,
+                   reviewed by a verifier of ANOTHER vendor configured in AGOS_EVAL_VERIFIER_BASE_URL (https) /
+                   AGOS_EVAL_VERIFIER_MODEL / AGOS_EVAL_VERIFIER_API_KEY (optional AGOS_EVAL_VERIFIER_VENDOR). The run is
+                   refused before any case when the verifier is missing or is not independent of the agents' model
+                   (app.orchestrator.reviewer_independent): a review by the same model is a second reading, not a check.
 
 Isolation (docs/STAGING_EVAL.md): runs in this process only, against a fresh temporary state directory; every
 database/production variable (SUPABASE_*, DATABASE_URL, TELEGRAM_*, GOOGLE_*, WHATSAPP_*, OPENROUTER_API_KEY, ...)
@@ -12,7 +16,8 @@ Telegram, mail or WhatsApp credential exists in that vault, so no message can le
 AGOS_ENV=production, on a host with production markers (/opt/agos-project, /data/vault), or when the output directory
 is inside /data. The real model additionally needs a positive staging identity (guard): AGOS_ENV=staging,
 AGOS_EVAL_STAGING=1, the root-owned marker /etc/agos-staging (fixed path) for this host name, and no production credential
-in the environment (refused, not silently stripped).
+in the environment (refused, not silently stripped). AGOS_VERIFIER_* set directly is refused for a real-model run: the
+verifier comes from AGOS_EVAL_VERIFIER_* only, so the report names exactly the reviewer that was used.
 
 Verdict (exit code): PASS (0) only when at least one case ran and every case finished `done` with all its tasks
 `done`, no error, no failure event, an intact receipt chain and every check passing (the verifier check needs a
@@ -25,6 +30,7 @@ the tool calls, failures, timings, and the deterministic checks. A check that ca
 
   python scripts/staging_eval.py --model scripted --out /tmp/agos-eval            # harness self-test
   AGOS_EVAL_STAGING=1 AGOS_EVAL_MODEL=... AGOS_EVAL_API_KEY=... \\
+      AGOS_EVAL_VERIFIER_BASE_URL=https://... AGOS_EVAL_VERIFIER_MODEL=... AGOS_EVAL_VERIFIER_API_KEY=... \\
       python scripts/staging_eval.py --model real --out /tmp/agos-eval              # staging, real model
 """
 from __future__ import annotations
@@ -45,8 +51,13 @@ STRIP = ("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "SUPABASE_KEY", "DATABASE_URL",
          "TELEGRAM_BOT_TOKEN", "OWNER_TELEGRAM_ID", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN",
          "WHATSAPP_TOKEN", "WHATSAPP_PHONE_ID", "OPENROUTER_API_KEY", "TAVILY_API_KEY", "APP_ACCESS_CODE",
          "AGOS_API_KEY", "AGOS_ADMIN_CODE", "AGOS_VAULT_PATH", "AGOS_TOOLS_DIR", "AGOS_EFFECTS_PATH",
-         "AGOS_REQUESTS_PATH", "MEMORY_TABLE")
-SECRET_ENV = ("AGOS_EVAL_API_KEY",)
+         "AGOS_REQUESTS_PATH", "MEMORY_TABLE", "AGOS_VERIFIER_BASE_URL", "AGOS_VERIFIER_MODEL", "AGOS_VERIFIER_KEY",
+         "AGOS_VERIFIER_VENDOR")
+SECRET_ENV = ("AGOS_EVAL_API_KEY", "AGOS_EVAL_VERIFIER_API_KEY")
+# the reviewer of a real-model run (directive 10, D1): its own variables, mapped onto AGOS_VERIFIER_* by isolate()
+VERIFIER_ENV = {"AGOS_EVAL_VERIFIER_BASE_URL": "AGOS_VERIFIER_BASE_URL", "AGOS_EVAL_VERIFIER_MODEL": "AGOS_VERIFIER_MODEL",
+                "AGOS_EVAL_VERIFIER_API_KEY": "AGOS_VERIFIER_KEY", "AGOS_EVAL_VERIFIER_VENDOR": "AGOS_VERIFIER_VENDOR"}
+DIRECT_VERIFIER = ("AGOS_VERIFIER_BASE_URL", "AGOS_VERIFIER_MODEL", "AGOS_VERIFIER_KEY", "AGOS_VERIFIER_VENDOR")
 
 
 class Refused(SystemExit):
@@ -138,6 +149,15 @@ def guard(model: str, out: Path, env=os.environ, exists=os.path.exists, read=Non
         want = f"agos-staging {hostname()}"
         if content != want:
             raise Refused(f"refused: the staging marker at {MARKER_PATH} is not for this host (want `{want}`)")
+        direct = [k for k in DIRECT_VERIFIER if k in env]
+        if direct:
+            raise Refused(f"refused: {', '.join(direct)} set; the verifier of an evaluation is configured in "
+                          "AGOS_EVAL_VERIFIER_* only")
+        for k in ("AGOS_EVAL_VERIFIER_BASE_URL", "AGOS_EVAL_VERIFIER_MODEL", "AGOS_EVAL_VERIFIER_API_KEY"):
+            if not (env.get(k) or "").strip():
+                raise Refused(f"refused: {k} is required for --model real (a verifier of another vendor)")
+        if not env["AGOS_EVAL_VERIFIER_BASE_URL"].strip().startswith("https://"):
+            raise Refused("refused: AGOS_EVAL_VERIFIER_BASE_URL must be https")
     o = str(out.resolve())
     if o == "/data" or o.startswith("/data/") or o.startswith("/opt/agos-project"):
         raise Refused("refused: the output directory is inside a production data path")
@@ -157,9 +177,14 @@ def select(only: str) -> tuple[list[dict], bool]:
     return roles, multi
 
 
-def isolate(state: Path) -> None:
+def isolate(state: Path, model: str = "scripted") -> None:
     for k in STRIP:
         os.environ.pop(k, None)
+    if model == "real":  # the reviewer, from its evaluation variables only (guard refused AGOS_VERIFIER_* set directly)
+        for src, dst in VERIFIER_ENV.items():
+            v = (os.environ.get(src) or "").strip()
+            if v:
+                os.environ[dst] = v
     os.environ["AGOS_VAULT_PATH"] = str(state / "vault" / "vault.json")
     os.environ["AGOS_EFFECTS_PATH"] = str(state / "effects" / "run_effects.sqlite3")
     os.environ.setdefault("AGOS_BYOK_KEK", os.urandom(24).hex())
@@ -378,6 +403,27 @@ def real_model():
     return m
 
 
+async def reviewer(model: str, make) -> dict:
+    """The verifier a run is reviewed by. A real-model run needs one of another vendor than the agents' model; a
+    missing or same-vendor verifier is refused before any case runs (exit 3), never reported as a passing review."""
+    if model != "real":
+        return {"config": None, "independent": False,
+                "note": "scripted self-test: the verifier is the scripted model itself (plumbing only)"}
+    from app.orchestrator import reviewer_independent, verifier_llm
+    vl = verifier_llm()
+    if vl is None:
+        raise Refused("refused: no verifier configured (AGOS_EVAL_VERIFIER_BASE_URL / _MODEL)")
+    llm = make(None)
+    try:
+        independent = reviewer_independent(llm, vl)
+    finally:
+        await llm.close()
+    if not independent:
+        raise Refused(f"refused: the verifier `{vl.cfg.model}` is not independent of the agents' model "
+                      f"`{llm.cfg.model}` (same vendor or family, a model router, or an unknown vendor)")
+    return {"config": vl.cfg.public(), "independent": True}
+
+
 async def run_case(make, goal: str, role: str | None, spec: dict, can_exec: bool, timeout: float) -> dict:
     from app.orchestrator import Orchestrator, Run
     inner = make(role)
@@ -436,7 +482,7 @@ async def main(argv=None) -> int:
     roles, multi = select(a.only)
     secrets = [os.environ.get(k, "") for k in SECRET_ENV]
     state = Path(tempfile.mkdtemp(prefix="agos-eval-state-"))
-    isolate(state)
+    isolate(state, a.model)
     sys.path.insert(0, str(ROOT))
     from app import store, tools  # noqa: F401  (imported after isolation: no database URL can be picked up)
     assert not store.URL, "isolation failed: a database URL is still configured"
@@ -452,6 +498,7 @@ async def main(argv=None) -> int:
         tools._tavily = _none
         tools.search_results = _offline_search
     make = (lambda role: scripted_model(role)) if a.model == "scripted" else (lambda role: real_model())
+    review = await reviewer(a.model, make)
     cases = []
     for c in roles:
         cases.append(await run_case(make, c["goal"], c["role"], c["checks"], can_exec, a.timeout))
@@ -461,7 +508,7 @@ async def main(argv=None) -> int:
         c["verdict"] = case_verdict(c)
     probe = make(None)
     report = {"evidence": "scripted-model" if a.model == "scripted" else "real-model",
-              "model": probe.cfg_public, "can_exec": can_exec,
+              "model": probe.cfg_public, "reviewer": review, "can_exec": can_exec,
               "network": "off (scripted self-test)" if offline else "live", "research_manager": manager.ENABLED, "state_dir": str(state),
               "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cases": cases,
               "totals": {k: sum(1 for c in cases for v in c["checks"].values() if v["result"] == k)
@@ -474,6 +521,7 @@ async def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     (out / "staging_eval.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     lines = [f"# AGOS staging evaluation ({report['evidence']})", "", f"model: `{report['model']}` · can_exec: {can_exec}", "",
+             f"reviewer: `{review['config']}` · independent: {review['independent']}", "",
              f"**verdict: {report['verdict']}** · cases {report['cases_by_verdict']}", "",
              "| case | plan | status | verdict | checks (pass/fail/not_run) | receipts (chain ok) | seconds | why |",
              "|---|---|---|---|---|---|---|---|"]
