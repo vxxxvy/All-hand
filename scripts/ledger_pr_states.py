@@ -198,11 +198,11 @@ def make_test_verifier(main_ref: str = "origin/main", git=None, pytest=None, mer
                 shutil.rmtree(tree, ignore_errors=True)
 
     def verify(repo: str, n: int, state: str, test: str, mine: bool) -> tuple[bool | None, str]:
+        if repo != DEFAULT_REPO:
+            return None, f"the test of {repo}#{n} is not run from this repository"
         node = test_node(test)
         if not node:
             return False, f"no registered test (field test {test!r})"
-        if repo != DEFAULT_REPO:
-            return None, f"the test of {repo}#{n} is not run from this repository"
         c = commits(repo, n, state, mine)
         if c is None:
             return None, f"the base and head of {repo}#{n} are not readable here"
