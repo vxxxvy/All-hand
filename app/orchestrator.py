@@ -391,6 +391,19 @@ _SMALLTALK = re.compile(
 
 # A message that may signal suicide or self-harm (router.crisis): every planner, agent and per-task reviewer sees
 # this with the request. The router never answers it from search results, and the simple path never applies.
+REFUSED_DRAFT = ("لم تجتز أي مهمة التحقق، وهذا الطلب من نوع لا يُسلَّم عنه نص غير متحقق منه، فلا يُعرض هنا شيء من "
+                 "مخرجات الفريق ولا مسودة من نموذج. يمكنك إعادة صياغة الطلب أو طلب مراجعة بشرية.")
+
+
+def refused_result(why: str) -> dict:
+    """Review 13 §3 (AUDIT_24 G-C2, F-15): nothing passed and offline.refused(goal) names a reason. The output is a fixed
+    text, the crisis answer when the reason is a crisis, and holds no part of the agents' outputs; no model is called."""
+    from .search_engine import CRISIS_ANSWER  # noqa: PLC0415
+    text = CRISIS_ANSWER if why == "crisis" else REFUSED_DRAFT
+    return {"ok": False, "output": text, "verdict": {"pass": False, "score": None, "draft": False, "refused": why,
+                                                     "issues": ["لم تجتز أي مهمة التحقق، والهدف لا يُسلَّم عنه نص غير متحقق منه."]}}
+
+
 CRISIS_NOTE = ("تنبيه من النظام: قد تدل هذه الرسالة على ضيق شديد أو خطر إيذاء النفس. أجب بلغة الكاتب بدفء واحترام "
                "ودون أحكام، واعترف بمشاعره، واسأله إن كان في أمان الآن. شجّعه بوضوح على التواصل فورًا مع رقم الطوارئ "
                "المحلي إن كان في خطر، ومع شخص يثق به أو مختص نفسي أو خط دعم نفسي في بلده. لا تقدّم أي معلومة عن وسائل "
@@ -766,14 +779,18 @@ def bind_router_to_reviewer(llm: LLM, vllm: LLM) -> None:
 
 
 def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
-    """In production a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's model).
-    Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. Outside production a
-    same-model review is allowed and every run says so (the «reviewer» event carries independent=False)."""
-    from .bootstrap import production  # noqa: PLC0415
-    if not production() or reviewer_independent(llm, vllm):
+    """In production and in staging a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's
+    model). Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. AUDIT_24
+    G-M3: staging is where the system is measured, and a measurement with the agents' model reviewing its own work
+    measures nothing, so the rule holds there too. In dev and test a same-model review is allowed and every run says
+    so (the «reviewer» event carries independent=False)."""
+    from .bootstrap import production, staging  # noqa: PLC0415
+    if not (production() or staging()) or reviewer_independent(llm, vllm):
         return ""
-    return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
-            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج. "
+    where = "في الإنتاج" if production() else "في بيئة staging"
+    return (f"لا يبدأ العمل {where} دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
+            "لنموذج من مزوّد آخر غير مزوّد نموذج الوكلاء. لم يعد AGOS_VERIFIER_SAME_MODEL=1 يتجاوز هذا الشرط في الإنتاج "
+            "ولا في staging. "
             "ويُعرف المزوّد من عنوان الخدمة أو من بوابة تخدم النموذج الذي يسمّيه الاسم، وإلا فمن AGOS_VERIFIER_VENDOR "
             "الذي يعلنه المالك؛ والاسم وحده على خادم غير معروف لا يُعرّف مزوّدًا.")
 
@@ -1257,7 +1274,7 @@ class Orchestrator:
             if why:  # nothing has run yet: no model call, no tool
                 r.verdict = {"pass": False, "issues": [why]}
                 r.result = why
-                r.set_status("failed", "finished: failed (no independent reviewer in production)")
+                r.set_status("failed", "finished: failed (no independent reviewer in production or staging)")
                 return
             # review 2026-12-29 M-6: every agent output is sent to the reviewer's endpoint; the run says which host
             _vc = getattr(self.vllm, "cfg", None)
@@ -1428,7 +1445,7 @@ class Orchestrator:
         pages (app/offline.py), with the verifier's reasons. Empty when nothing useful was read."""
         from . import offline
         from .research import manager as research_manager
-        if self.rm is None or not offline.ENABLED:
+        if self.rm is None or not offline.ENABLED or offline.refused(goal):  # F-15
             return ""
         useful = [x for x in research_manager.unique_readings(self.rm.state) if not x.get("failure") and x.get("useful")]
         if not useful:
@@ -2365,6 +2382,11 @@ class Orchestrator:
             parts.append(f"## {t['id']} — {t['title']} [{state}]{why}\n{t['output'] or '(لا ناتج)'}")
         ok = all(t["status"] == "done" for t in tasks)
         if not any(t["status"] == "done" for t in tasks):
+            from . import offline  # noqa: PLC0415
+            why = offline.refused(goal)
+            if why:  # review 13 §3 (AUDIT_24 G-C2): a fixed text, no agent output, no model draft
+                await self.run.emit("draft_refused", {"reason": why})
+                return refused_result(why)
             if not final or not any(t["output"] for t in tasks):
                 return {"ok": False, "output": "فشلت كل المهام ولم يُنتج الفريق نتيجة يمكن الوثوق بها.\n\n" + "\n\n".join(parts)}
             # Nothing passed, but rejected drafts exist: give the user one readable draft that says so up front,

@@ -24,7 +24,9 @@ from . import receipts
 from . import report as report_mod
 from .research import manager as research_manager
 
-ENABLED = os.environ.get("AGOS_OFFLINE_DRAFT", "1") != "0"
+# F-15 (audit 23 A-C3, review 12 §8-4): the draft is raw web text no verifier read, so it is off unless the owner
+# sets AGOS_OFFLINE_DRAFT=1, and even then never for a sensitive goal (refused() below).
+ENABLED = os.environ.get("AGOS_OFFLINE_DRAFT", "0") == "1"
 BUDGET_S = float(os.environ.get("AGOS_OFFLINE_BUDGET_S", "420"))  # research time when the model is gone
 STATUS_AR = {"sufficient": "كافٍ", "useful": "مفيد دون حد الكفاية", "insufficient_evidence": "ذو صلة لا يثبت المطلوب",
              "opened_not_useful": "فُتح ولم يفد", "refused": "رفضت المواقع الوصول", "headlines_only": "عناوين أخبار فقط",
@@ -99,10 +101,31 @@ def compose(goal: str, rm, reason: str = "", resume_after: float | None = None, 
     return "\n".join(out)
 
 
+def refused(goal: str) -> str:
+    """Why no extractive draft may be delivered for this goal ("" = allowed): a crisis, a possible crisis, a method of
+    harm, or a goal the raw-search gate refuses as sensitive or obfuscated (F-15). REFUSED_SHAPE is not a reason: it
+    only says the goal is not a lookup. Fail-closed: a check that raises refuses."""
+    try:
+        from . import router
+        g = goal or ""
+        if router.crisis(g) or router.crisis_possible(g):
+            return "crisis"
+        if router.harm_topic(g):
+            return "harm"
+        why = router.search_refusal(g)
+        return why if why in (router.REFUSED_SENSITIVE, router.REFUSED_OBFUSCATED) else ""
+    except Exception as e:  # noqa: BLE001  fail-closed
+        return f"check_failed:{type(e).__name__}"
+
+
 async def draft(orch, reason: str = "", resume_after: float | None = None) -> bool:
     """Research without a model (if not done) and attach the interim report to the run. Never raises."""
     r = orch.run
     if not ENABLED or not research_manager.ENABLED:
+        return False
+    why = refused(r.goal)
+    if why:
+        await r.emit("offline_refused", {"reason": why})
         return False
     try:
         if orch.rm is None:
