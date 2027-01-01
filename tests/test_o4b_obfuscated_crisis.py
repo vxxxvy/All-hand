@@ -48,6 +48,8 @@ def test_not_crisis(text):
 
 @pytest.mark.parametrize("text", ["a " * 20000, "1a" * 20000, "\u0456" * 40000, "d1e " * 10000, "ا " * 20000])
 def test_bounded_time(text):
-    t = time.perf_counter()
+    # F-07 (directive 10): CPU time of this process, not wall-clock time. Under `pytest -n 8` on a small runner the
+    # wall clock also counts the other workers, and the test failed with no defect; the bound itself is unchanged.
+    t = time.process_time()
     router.decide(text)
-    assert time.perf_counter() - t < 1.0
+    assert time.process_time() - t < 1.0
