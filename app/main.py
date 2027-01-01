@@ -81,10 +81,17 @@ async def lifespan(_app):
         tool_contract.snapshot()
     except Exception as e:  # noqa: BLE001  a manifest problem must not stop the service; it is visible in the log
         print(f"tool manifest snapshot failed: {type(e).__name__}: {e}", flush=True)
+    # C3 (review 12 §3-4): the crisis model is loaded here, at start-up, never by a request; a failed load leaves
+    # /ready at 503 and every text read as a crisis by the new detector (app/crisis_model.py)
+    from . import crisis_model
+    err = await asyncio.to_thread(crisis_model.start)
+    if err:
+        print(f"crisis model not loaded: {err}", flush=True)
     yield
     for t in (mon, res, tgr, rev, ops, rqs, ret, warm):
         if t:
             t.cancel()
+    crisis_model.stop()
     # Shutdown (deploy/restart): record honestly that live runs were interrupted. If this process still
     # finishes a run before it is killed, the final save overwrites this snapshot.
     await shutdown_runs()

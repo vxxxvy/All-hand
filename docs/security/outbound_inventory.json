@@ -247,6 +247,16 @@
       "dest": "the browser worker rendering a public URL",
       "reason": "BrowserClient is built only in tools.fetch_raw (gated by _net_gate) and browser_sessions._render_with_session (reached only from browser_sessions.use, which asserts GATEWAY in SESSION_USE_TOOLS)."
     },
+    "app/crisis_model.py::Pool.__init__": {
+      "class": "local_process",
+      "dest": "local multiprocessing spawn workers of the crisis model",
+      "reason": "Review 12 §3-3: each evaluation runs in a killable local process; the worker imports only a factory that crisis_model.factory_allowed accepts and opens no network."
+    },
+    "app/crisis_model.py::_serve": {
+      "class": "local_process",
+      "dest": "the same worker process (entry point)",
+      "reason": "Worker entry: reads the pinned lock, builds the backend from an allowed factory, answers scores over the pipe; no network."
+    },
     "app/research/documents.py::_run_worker": {
       "class": "local_process",
       "dest": "local python -I parser worker",
@@ -506,6 +516,11 @@
       "class": "offline_cli",
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
+    },
+    "scripts/mutation_crisis_model.py::run": {
+      "class": "offline_cli",
+      "dest": "local pytest in a temp copy of the tree (no network; GH_TOKEN removed from its environment)",
+      "reason": "CI job crisis-model-mutation and the operator: mutation check of app/crisis_model.py (review 12 §3-5). Not imported by the server."
     },
     "scripts/ledger_pr_states.py::gh_state": {
       "class": "offline_cli",
