@@ -17,7 +17,9 @@ def test_named_steps_and_thousands():
 def test_rejects_anything_but_arithmetic():
     out = run('__import__("os").system("id")\nopen("/etc/passwd")\nx.y\n2**10000\n1/0\nundefined + 1')
     lines = out.splitlines()
-    assert len(lines) == 6 and all("خطأ" in ln for ln in lines)
+    # audit 22, M-1: a failed program starts with the error mark on its own line, then one line per expression
+    assert lines[0].startswith("خطأ: فشل 6 من 6 سطر")
+    assert len(lines) == 7 and all("→ خطأ" in ln for ln in lines[1:])
 
 
 def test_available_without_code_execution():
