@@ -66,7 +66,10 @@ AUDIT_KEEP = 10
 _AUDIT_LOCK = threading.Lock()
 
 
-class VaultError(Exception):
+from . import ports as _ports  # noqa: E402  the orchestrator reaches the vault only through ports.vault()
+
+
+class VaultError(_ports.VaultError):
     pass
 
 
@@ -711,7 +714,7 @@ def accept_restore(actor: str, reason: str) -> dict:
     """The owner's explicit decision to keep the vault file as it is now (after a restore from a backup that the
     anchor refuses as a rollback). Audited first; the anchor is advanced by CAS to a new seq that chains this
     content (app/anchor.accept_restore); the file is re-sealed. Returns the signed receipt (no value in it).
-    CLI: python -m app.anchor --accept-restore vault --actor owner --reason "...". Never automatic."""
+    CLI: python -m app.anchor_cli --accept-restore vault --actor owner --reason "...". Never automatic."""
     if not str(reason or "").strip() or not str(actor or "").strip():
         raise ValueError("an actor and a reason are required")
     with _locked():
@@ -738,7 +741,7 @@ def accept_restore(actor: str, reason: str) -> dict:
 def anchor_init() -> dict:
     """Seals the existing vault now (AGOS_ANCHOR=vault-kv), so that an older copy is refused from this point on
     (otherwise the first change seals it). Idempotent: an already sealed vault is left as it is. Returns the anchor's
-    {seq, head} only. CLI: python -m app.anchor --init vault."""
+    {seq, head} only. CLI: python -m app.anchor_cli --init vault."""
     if not anchor.enforced():
         raise VaultError("vault_anchor_not_configured")
     with _locked():
@@ -746,3 +749,19 @@ def anchor_init() -> dict:
         if d.get("anchor") is None:
             _save(d)
     return {"stream": ANCHOR_STREAM, "anchor": anchor.current(ANCHOR_STREAM)}
+
+
+# ---- injected into the orchestrator (app/ports.py) -------------------------------------------------------------
+# The module is the interface: attributes are read at call time, so a monkeypatched function is the one run.
+class _Interface:
+    """This module as the interface: every attribute is read from the module globals at call time."""
+    __slots__ = ()
+
+    def __getattr__(self, attr):
+        try:
+            return globals()[attr]
+        except KeyError:
+            raise AttributeError(attr) from None
+
+
+_ports.install_vault(_Interface())

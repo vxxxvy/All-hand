@@ -8,7 +8,27 @@ from typing import Awaitable, Callable
 
 from . import gates, receipts
 from .llm import LLM, LLMError, ModelPaused, looks_truncated
-from .tools import READ_MARK, TOOLS, call_tool, exec_allowed, fetch_meta, search_meta
+from . import ports
+from .ports import READ_MARK
+
+
+# The builtin tools are injected (app/ports.py, BuiltinTools); each name below is looked up at call time.
+async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
+    """Every agent tool call goes through the tool registry (name, role, tier) before anything runs."""
+    from . import tool_registry  # noqa: PLC0415
+    return await tool_registry.call(name, args, allowed)
+
+
+def exec_allowed(tool: str, can_exec: bool) -> bool:
+    return ports.builtin_tools().exec_allowed(tool, can_exec)
+
+
+def fetch_meta(result: str, asked: str = "") -> dict:
+    return ports.builtin_tools().fetch_meta(result, asked)
+
+
+def search_meta(result: str) -> dict:
+    return ports.builtin_tools().search_meta(result)
 
 
 @dataclass(frozen=True)
@@ -169,14 +189,15 @@ def _tool_help(tools: tuple[str, ...]) -> str:
     if not tools:
         return "لا توجد أدوات لهذا الدور؛ أجب من معرفتك وحدد ما لست متأكدًا منه."
     from . import tool_registry
-    return "\n".join(f"- {t}: {TOOLS[t]['desc']}" if t in TOOLS else tool_registry.help_line(t) for t in tools)
+    builtin = ports.builtin_tools().TOOLS
+    return "\n".join(f"- {t}: {builtin[t]['desc']}" if t in builtin else tool_registry.help_line(t) for t in tools)
 
 
 def role_tools(role: Role, can_exec: bool, task: str = "") -> tuple[str, ...]:
     """The role's tools as the tool registry allows them now (owner tiers/roles, registered MCP tools), plus the
     discovered tools that fit this task (app/tool_select.py: auto read/compute tools only)."""
-    from . import telegram, tool_registry, tool_select
-    owner_reachable = telegram.enabled() and bool(telegram.link())  # no channel: the tool is not offered at all
+    from . import ports, tool_registry, tool_select
+    owner_reachable = ports.owner_reachable()  # no channel installed or not linked: the tool is not offered at all
     base = tuple(t for t in role.tools if exec_allowed(t, can_exec) and (t != "ask_owner" or owner_reachable))
     out = tool_registry.tools_for_role(role.id, base)
     if task:

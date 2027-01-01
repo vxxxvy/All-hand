@@ -460,15 +460,30 @@ BUILTIN: dict[str, tuple[dict, Contract]] = {
                  output={"type": "text", "verifier": "request_filed",
                          "note": "tests run in isolation; promotion is the owner's decision (tool.promote)"})),
 }
-from .jellykit.contracts import BUILTIN as _JK_BUILTIN  # noqa: E402
-BUILTIN.update({n: (s, c) for n, (s, c) in _JK_BUILTIN.items()})  # jellykit calculators
 OBJECT_INPUT = {n for n, (s, _) in BUILTIN.items() if s.get("type") == "object"}
+
+
+def register_builtin_contracts(entries: dict) -> None:
+    """A tool package outside the orchestrator set (app/jellykit, All-hand-apps) adds the contracts of its builtins at
+    import; this module never imports it. Only new names: an existing contract is never replaced or loosened. Not
+    registered: its tools get the strictest contract (contract_of, "missing") and a string-only input schema, so an
+    object call is refused at validation (fail closed)."""
+    for n, (schema_, c) in entries.items():
+        if not isinstance(n, str) or not n.isidentifier() or not isinstance(schema_, dict) or not isinstance(c, Contract):
+            raise TypeError(f"bad builtin contract entry: {n!r}")
+        if n in BUILTIN and BUILTIN[n] != (schema_, c):
+            raise ValueError(f"builtin contract already registered: {n}")
+    for n, (schema_, c) in entries.items():
+        BUILTIN[n] = (schema_, c)
+        if schema_.get("type") == "object":
+            OBJECT_INPUT.add(n)
 
 
 def mcp_contract(spec) -> Contract:
     """MCP tools: idempotency is unknown, so never retried; the server's own timeout plus a margin."""
-    from . import mcp_client  # noqa: PLC0415
-    return Contract("server", timeout_s=float(mcp_client.TIMEOUT_S) + 15, idempotent=False,
+    from . import ports  # noqa: PLC0415  app/mcp_client.py installs its timeout (ports.ToolSource "mcp")
+    t = (ports.tool_source("mcp") or {}).get("timeout_s")
+    return Contract("server", timeout_s=(float(t()) if t else 0.0) + 15, idempotent=False,
                     limits=Limits(100_000, 20_000, 20),
                     auth={"kind": "mcp_server", "names": [f"server {spec.server} (credentials in the vault)"]},
                     output={"type": "text", "verifier": "text_not_error", "trust": "untrusted external text"})
@@ -695,9 +710,9 @@ def ephemeral_log_allowed() -> bool:
     operating mode. All three must hold, so no production setting can turn it on: the explicit flag, the process
     is a pytest run (the app server never imports pytest), and AGOS_ENV is not a production name."""
     import sys  # noqa: PLC0415
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
     return (os.environ.get(EPHEMERAL_ENV) == "1" and "_pytest" in sys.modules
-            and key_authority.env_name().lower() not in PROD_ENVS)
+            and ports.env_name().lower() not in PROD_ENVS)
 
 
 def audit_ready() -> str:
@@ -785,30 +800,35 @@ def backoff_scale() -> float:
 
 # ------------------------------------------------------------------ security policy (F3)
 # A tool's own security rule, decided by the contract before anything runs (after the schema, before the limit and
-# the runner): "" admits, any other answer is the refusal code (never a value of the input). The table is fixed here;
-# each rule lives next to the state it reads. A rule that fails is a refusal (fail closed).
-POLICIES: dict[str, tuple[str, str]] = {
-    "owner_browser_input": ("app.browser_sessions", "input_policy"),
-    "owner_browser_fill": ("app.browser_sessions", "fill_policy"),
-    "telegram_owner_send": ("app.telegram", "send_policy"),
-    "telegram_owner_chat": ("app.telegram", "chat_policy"),
-    "telegram_bot_admin": ("app.telegram", "bot_admin_policy"),
-    "google_account_admin": ("app.admin", "google_account_policy"),
-    "owner_mailbox_read": ("app.admin", "mailbox_policy"),
-    "credential_probe_read": ("app.accounts", "probe_policy"),
-    "mcp_server_admin": ("app.mcp_client", "admin_policy"),
-    "owner_browser_login": ("app.browser_sessions", "login_policy"),
-}
+# the runner): "" admits, any other answer is the refusal code (never a value of the input). The table of names is
+# fixed here; each rule lives next to the state it reads and registers itself through ports.register_policy when its
+# module is imported (browser_sessions, telegram, admin, accounts, mcp_client). A rule that fails, or that nobody
+# registered, is a refusal (fail closed).
+POLICIES: frozenset[str] = frozenset({
+    "owner_browser_input",    # browser_sessions.input_policy
+    "owner_browser_fill",     # browser_sessions.fill_policy
+    "telegram_owner_send",    # telegram.send_policy
+    "telegram_owner_chat",    # telegram.chat_policy
+    "telegram_bot_admin",     # telegram.bot_admin_policy
+    "google_account_admin",   # admin.google_account_policy
+    "owner_mailbox_read",     # admin.mailbox_policy
+    "credential_probe_read",  # accounts.probe_policy
+    "mcp_server_admin",       # mcp_client.admin_policy
+    "owner_browser_login",    # browser_sessions.login_policy
+})
 POLICY_CODE = re.compile(r"^[a-z][a-z0-9_:]{0,79}$")
 
 
 def policy_check(spec, args) -> str:
-    ref = POLICIES.get(getattr(spec, "name", ""))
-    if ref is None or getattr(spec, "source", "builtin") != "builtin":
+    name = getattr(spec, "name", "")
+    if name not in POLICIES or getattr(spec, "source", "builtin") != "builtin":
         return ""
-    import importlib  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
+    rule = ports.policy(name)
+    if rule is None:  # the module that owns the rule was not loaded: refuse, never admit
+        return "policy_refused"
     try:
-        why = getattr(importlib.import_module(ref[0]), ref[1])(args if isinstance(args, dict) else {})
+        why = rule(args if isinstance(args, dict) else {})
     except Exception as e:  # noqa: BLE001  a rule that cannot decide refuses
         return f"policy_error:{type(e).__name__.lower()}"[:80]
     why = str(why or "")
@@ -891,8 +911,8 @@ async def run(spec, args, runner) -> str:
         return None
 
     def done(status, text, **kw):
-        from . import vault  # noqa: PLC0415  what reaches the model never carries a vault value
-        text = vault.redact(text)
+        from . import ports  # noqa: PLC0415  what reaches the model never carries a vault value
+        text = ports.vault().redact(text)
         why = receipt_end(status, text)
         if why is not None and status in ("ok", "replayed", "pending"):  # no receipt, no claim
             unknown = state["started"] and effect_possible

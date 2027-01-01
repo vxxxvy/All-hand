@@ -58,8 +58,8 @@ def is_free_model(model: str) -> bool:
 
 def _secret(name: str) -> str | None:
     try:
-        from . import vault
-        v = vault.read(name, "server:providers", "model provider")
+        from . import ports
+        v = ports.vault().read(name, "server:providers", "model provider")
     except Exception:  # noqa: BLE001 - vault off, refused or unreadable: that provider is simply not configured
         v = None
     return v or os.environ.get(name) or None
@@ -68,8 +68,8 @@ def _secret(name: str) -> str | None:
 def _has(name: str) -> bool:
     """Presence only (names(), no decryption)."""
     try:
-        from . import vault
-        if vault.exists(name):
+        from . import ports
+        if ports.vault().exists(name):
             return True
     except Exception:  # noqa: BLE001
         pass

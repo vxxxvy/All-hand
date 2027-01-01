@@ -54,9 +54,9 @@ def _canon(x) -> str:
 
 def _mask(text: str) -> str:
     from .sensitive import mask
-    from .vault import redact
+    from . import ports
     try:
-        text = redact(text)  # exact values the vault handled, then patterns (keys, passwords, codes)
+        text = ports.vault().redact(text)  # exact values the vault handled, then patterns (keys, passwords, codes)
         return mask(text)
     except Exception:  # noqa: BLE001  redaction must never lose the receipt itself
         return text
@@ -121,7 +121,7 @@ class Ledger:
         mac(msg) -> str and verify(msg, tag) -> bool (app/key_authority.py: the external integrity authority)."""
         self.run_id = run_id
         if isinstance(mac_key, (bytes, bytearray)):
-            from .key_authority import LocalIntegrity  # noqa: PLC0415
+            from .ports import LocalIntegrity  # noqa: PLC0415
             mac_key = LocalIntegrity(bytes(mac_key))
         self._mac_key = mac_key
         self._sink = sink  # None: kept in memory and stored with the run (runs.data.receipts); else sink(rec) persists
@@ -387,10 +387,10 @@ TEST_KEY_ENV = "AGOS_RECEIPTS_TEST_KEY"
 def signer():
     """The integrity signer of durable receipts. ReceiptUnavailable when the authority is not configured or refuses:
     a durable receipt is never written or accepted unsigned."""
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415  the key authority is injected (app/key_authority.py installs it)
     try:
-        return key_authority.integrity(RECEIPTS_KEY_INFO)
-    except key_authority.KeyAuthorityError as e:
+        return ports.key_authority().integrity(RECEIPTS_KEY_INFO)
+    except ports.KeyAuthorityError as e:
         test = _test_signer()
         if test is not None:
             return test
@@ -402,10 +402,10 @@ def _test_signer():
     tool_contract.ephemeral_log_allowed() (explicit flag, inside a pytest process, AGOS_ENV not production), so no
     production setting can reach it; a configured KEK or external authority always wins (above)."""
     import os  # noqa: PLC0415
-    from . import key_authority, tool_contract  # noqa: PLC0415
+    from . import ports, tool_contract  # noqa: PLC0415
     if os.environ.get(TEST_KEY_ENV) != "1" or not tool_contract.ephemeral_log_allowed():
         return None
-    return key_authority.LocalIntegrity(hashlib.sha256(b"agos-receipts-test-key").digest())
+    return ports.LocalIntegrity(hashlib.sha256(b"agos-receipts-test-key").digest())
 
 
 def run_stream(run_id: str) -> str:
@@ -460,13 +460,13 @@ def _head_seal_ok(stream: str, seal, dg: str) -> bool:
 
 
 def _head_msg(seal: dict) -> bytes:
-    from . import key_authority  # noqa: PLC0415
-    return b"agos-receipts-head|" + key_authority.canon({k: v for k, v in seal.items() if k != "mac"})
+    from . import ports  # noqa: PLC0415
+    return b"agos-receipts-head|" + ports.canon({k: v for k, v in seal.items() if k != "mac"})
 
 
 def _env() -> str:
-    from . import key_authority  # noqa: PLC0415
-    return key_authority.env_name()
+    from . import ports  # noqa: PLC0415
+    return ports.env_name()
 
 
 def read_head(stream: str, hp: str) -> dict | None:
@@ -554,7 +554,7 @@ def _quarantine_torn(path: str, fd: int, sg) -> dict | None:
     import base64  # noqa: PLC0415
     import hashlib as _h  # noqa: PLC0415
     import os  # noqa: PLC0415
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
     size = os.fstat(fd).st_size
     if not size:
         return None
@@ -568,7 +568,7 @@ def _quarantine_torn(path: str, fd: int, sg) -> dict | None:
             "sha256": _h.sha256(tail).hexdigest()}
     body = {"schema": TORN_SCHEMA, **info, "at": round(time.time(), 3),
             "bytes_b64": base64.b64encode(tail[:TORN_KEEP_BYTES]).decode(), "kept_bytes": min(len(tail), TORN_KEEP_BYTES)}
-    body["mac"] = sg.mac(b"agos-receipts-torn|" + key_authority.canon(body))
+    body["mac"] = sg.mac(b"agos-receipts-torn|" + ports.canon(body))
     q = f"{path}.torn.{time.time_ns()}.json"
     _write_atomic(q, json.dumps(body).encode("utf-8"))  # the incident record exists before anything is cut
     os.ftruncate(fd, cut)

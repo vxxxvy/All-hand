@@ -1998,3 +1998,33 @@ async def recover_loop(tries: int = 10, wait: float = 30) -> None:
             STATS["state_errors"] += 1
         except Exception as e:  # noqa: BLE001
             LOG.warning("telegram state loop: %s", type(e).__name__)
+
+
+# Phase 0 of the split (tests/test_import_contract.py): the orchestrator reaches the owner through app/ports.py.
+# The adapter looks enabled/link up at call time, so a monkeypatch of telegram.enabled/link still applies.
+class _OwnerChannel:
+    def enabled(self) -> bool:
+        return enabled()
+
+    def link(self) -> dict | None:
+        return link()
+
+
+def _install_owner_channel() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.install_owner_channel(_OwnerChannel())
+
+
+_install_owner_channel()
+
+
+# ---- contract policies (tool_contract.POLICIES), registered at import (app/ports.py) ---------------------------
+# Each rule is looked up by name at call time, so a monkeypatched module attribute is the rule that runs.
+def _register_policies() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_policy("telegram_owner_send", lambda args: send_policy(args))
+    ports.register_policy("telegram_owner_chat", lambda args: chat_policy(args))
+    ports.register_policy("telegram_bot_admin", lambda args: bot_admin_policy(args))
+
+
+_register_policies()

@@ -232,6 +232,7 @@ def test_an_orchestrator_on_a_tampered_journal_runs_no_tool(data):
 # ------------------------------------------------------------------ crash / restart: kill -9, then a fresh process
 CHILD = r"""
 import asyncio, json, os, signal, sys
+import app.boot  # the services' start-up (app/ports.py), as in the deployed process
 from app import approvals, effects, receipts, tool_contract as tc, tool_registry as reg
 mode, run_id, chain = sys.argv[1], sys.argv[2], sys.argv[3]
 spec = reg.ToolSpec("mcp:mail.send", "send", {"type": "object", "required": ["to"], "properties": {

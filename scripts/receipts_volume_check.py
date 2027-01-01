@@ -243,6 +243,7 @@ def check_timestamps(d: str) -> tuple[str, str, dict]:
 APP = r"""
 import os, sys
 sys.path.insert(0, sys.argv[3])
+from app import boot  # noqa: F401  the services' start-up: installs the interfaces of app/ports.py
 from app import receipts
 led = receipts.SystemLedger(sys.argv[1])
 for i in range(int(sys.argv[2])):
@@ -264,6 +265,7 @@ def check_app(d: str, procs: int, each: int) -> tuple[str, str, dict]:
     sys.path.insert(0, root)
     os.environ["AGOS_RECEIPTS_SEGMENT_RECORDS"] = "7"
     os.environ.update(probe_env)
+    from app import boot  # noqa: F401,PLC0415  the services' start-up (app/ports.py)
     from app import receipts  # noqa: PLC0415
     led = receipts.SystemLedger(p)
     ok_chain, at = led.verify()

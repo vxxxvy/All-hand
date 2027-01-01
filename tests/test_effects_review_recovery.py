@@ -34,6 +34,7 @@ Z = {"payee": "IBAN-9", "amount": 50}    # a call of slot 2 of the same tool and
 
 CHILD = r"""
 import asyncio, json, os, signal, sys
+import app.boot  # the services' start-up (app/ports.py), as in the deployed process
 from app import approvals, effects, receipts, tool_contract as tc, tool_registry as reg
 chain, task, skip, args, world, mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), json.loads(sys.argv[4]), sys.argv[5], sys.argv[6]
 spec = reg.ToolSpec("mcp:pay.transfer", "pay", {"type": "object", "properties": {
@@ -276,6 +277,7 @@ def test_a_full_queue_then_room_files_the_review_later(w, by):
 
 CREATE = r"""
 import json, sys
+import app.boot  # the services' start-up (app/ports.py), as in the deployed process
 from app import approvals
 r = approvals.create("effect.review", "x", {"tool": "mcp:pay.transfer", "kind": "replay_conflict",
                                             "ledger": sys.argv[1]}, run_id="r")

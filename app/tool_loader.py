@@ -642,3 +642,15 @@ def import_git(url: str, project: str = "", ref: str = "") -> dict:
     reg.audit("tool_imported", f"oss:{project}", "owner", json.dumps({"url": url, "commit": commit[:40]}), run_id="")
     return {"project": project, "path": dest, "commit": commit,
             "has_declaration": os.path.isfile(os.path.join(dest, "agos_tools.json"))}
+
+
+# ---- tool source (app/ports.py, ToolSource), registered at import ----------------------------------------------
+# tool_registry never imports this module; each hook is looked up by name at call time, so a monkeypatched module
+# attribute is the one that runs.
+def _register_tool_source() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_tool_source("discovered", registered_tools=lambda: registered_tools(),
+                               execute=lambda spec, a: execute(spec, a), listed=lambda spec: listed(spec))
+
+
+_register_tool_source()

@@ -62,6 +62,7 @@ class Service:
 
 CHILD = r"""
 import asyncio, json, os, sys, httpx
+import app.boot  # the services' start-up (app/ports.py), as in the deployed process
 from app import approvals, effects, receipts, tool_contract as tc, tool_registry as reg
 url, chain, run_id, path, to = sys.argv[1:6]
 spec = reg.ToolSpec("mcp:mail.send", "send", {"type": "object", "properties": {"to": {"type": "string"}}},

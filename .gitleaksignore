@@ -19,6 +19,9 @@
 
 # ---- git history (gitleaks git) ----
 
+# why: a made-up 24-char test value ("vq7-Zr4m…") the vault test remembers and checks is never sent to a model;
+# never a credential of any service. Built at runtime in the file since 2026-12-31 (review of #647, round 2).
+d2bfb4e9c14f49ffb5941e79d2e8a0148dd6054d:tests/test_llm_vault_redaction.py:generic-api-key:14
 # why: browser-worker mock page text "token=abcd…", a fake 12-char marker inside a test fixture.
 bfad56cd2e6e55abc68e752564717f33dab5a524:tests/test_research_manager.py:generic-api-key:511
 # why: monkeypatched Tavily key, a literal "SECRET123" placeholder in a /health test.

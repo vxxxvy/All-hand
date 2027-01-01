@@ -162,6 +162,7 @@ def inventory(allow_default_store: bool = False) -> dict:
 
 
 def main() -> int:
+    from app import boot  # noqa: F401,PLC0415  the services' start-up (app/ports.py)
     from app import tool_registry as reg  # noqa: PLC0415
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)

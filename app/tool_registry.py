@@ -36,7 +36,6 @@ TIER_RANK = {"auto": 0, "approval": 1, "forbidden": 2}
 TIER_AR = {"auto": "تلقائي", "approval": "بموافقة المالك", "forbidden": "محظور"}
 SIDE_EFFECTS = ("read", "compute", "write_external", "money", "message")
 SIDE_AR = {"read": "قراءة", "compute": "حساب", "write_external": "كتابة خارجية", "money": "مال", "message": "مراسلة"}
-from . import jellykit  # noqa: E402  (pure-compute tools, object input)
 NEVER_AUTO = ("money", "message")
 MCP_PREFIX = "mcp:"
 GEN_PREFIX = "gen:"
@@ -500,10 +499,10 @@ def _builtin_schema(name: str, arg: str) -> dict:
 
 
 def builtins() -> dict[str, ToolSpec]:
-    from . import tools
+    from . import ports  # noqa: PLC0415  app/tools.py installs the builtins (BuiltinTools); none installed: none
     from .agents import ROLES
     out = {}
-    for name, t in tools.TOOLS.items():
+    for name, t in ports.builtin_tools().TOOLS.items():
         side, tier = BUILTIN_POLICY.get(name, ("write_external", "approval"))  # a new builtin without policy: not auto
         roles = frozenset(r.id for r in ROLES.values() if name in r.tools)
         out[name] = ToolSpec(name, t["desc"], _builtin_schema(name, t["arg"]), "builtin", tier, side, roles,
@@ -628,21 +627,21 @@ def local_key_may_grant() -> bool:
     """A signed policy may loosen a tool only when no untrusted code runs as the app's uid. With AGOS_LOCAL_EXEC=1
     (code runs as this uid and can read any key the app holds: the local key, dev_kek, a KEK in the environment) only
     tightenings are honoured, whichever key signed (report 7, H-4 with M-1; re-audit 2, N-7)."""
-    from . import tools  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415  not installed: local code is assumed to run, so only tightenings count
     try:
-        return not tools.local_exec_enabled()
+        return not ports.builtin_tools().local_exec_enabled()
     except Exception:  # noqa: BLE001
         return False
 
 
 def _policy_signer():
-    from . import key_authority
+    from . import ports  # noqa: PLC0415
     try:
-        return key_authority.integrity(POLICY_INFO)
+        return ports.key_authority().integrity(POLICY_INFO)
     except Exception:  # noqa: BLE001  (no KEK / authority)
         import hmac as _hmac
 
-        from .bootstrap import production  # noqa: PLC0415
+        from .ports import production  # noqa: PLC0415
         if production():
             class _Closed:  # production without a key: nothing verifies, nothing can be signed (fail closed)
                 def mac(self, msg: bytes) -> str:
@@ -669,8 +668,8 @@ def _seal_put(ov: dict) -> None:
     tool_policy.json still cannot lift a tightening the owner made (the vault, unlike the policy file, is
     authenticated with the KEK)."""
     try:
-        from . import vault  # noqa: PLC0415
-        vault.put(SEAL_NAME, json.dumps(ov or {"_": "empty"}, sort_keys=True, ensure_ascii=False, default=str), "tool_policy",
+        from . import ports  # noqa: PLC0415
+        ports.vault().put(SEAL_NAME, json.dumps(ov or {"_": "empty"}, sort_keys=True, ensure_ascii=False, default=str), "tool_policy",
                   readers=["server:tool_policy"])
     except Exception as e:  # noqa: BLE001  no vault key: the file MAC alone
         # report 7 re-audit 2, N-7: this failed silently, so with no vault a restart lost the owner's tightenings
@@ -693,8 +692,8 @@ def policy_seal_ok() -> bool:
 
 def _seal_get() -> dict | None:
     try:
-        from . import vault  # noqa: PLC0415
-        raw = vault.read(SEAL_NAME, "server:tool_policy", "policy seal")
+        from . import ports  # noqa: PLC0415
+        raw = ports.vault().read(SEAL_NAME, "server:tool_policy", "policy seal")
         d = json.loads(raw) if raw else None
         if isinstance(d, dict):
             d.pop("_", None)
@@ -961,8 +960,13 @@ def all_tools() -> dict[str, ToolSpec]:
 
 def _live_tools() -> dict[str, ToolSpec]:
     out = admitted(builtins())
-    from . import mcp_client, tool_loader, toolsmith
-    for spec in [*mcp_client.registered_tools(), *toolsmith.registered_tools(), *tool_loader.registered_tools()]:
+    from . import ports  # noqa: PLC0415  the sources install themselves at start-up (app/boot.py)
+    extra = []
+    for kind in ports.TOOL_SOURCES:
+        src = ports.tool_source(kind)
+        if src is not None:  # fail closed: a source nobody installed adds no tool
+            extra.extend(src["registered_tools"]())
+    for spec in extra:
         try:
             _check_new(out, spec)
         except ToolPolicyError:
@@ -1022,11 +1026,14 @@ def listed(spec: ToolSpec) -> dict | None:
     Discovered tools are admitted by the runtime admission list (tool_discovery.json) of the tools directory (app/tool_loader.py), pinned to
     their spec_sha; an MCP tool the repository manifest does not list may be admitted there too, once discovery has
     seen it. Builtins only ever by the repository manifest."""
-    from . import tool_loader
+    from . import ports  # noqa: PLC0415
+    runtime = (ports.tool_source("discovered") or {}).get("listed")  # the runtime admission list (app/tool_loader.py)
     if spec.is_discovered:
-        return tool_loader.listed(spec)
+        if runtime is None:  # fail closed: nothing can admit a discovered tool
+            return {"reason": "runtime_admission_not_installed", "current_sha": spec_sha(spec)}
+        return runtime(spec)
     why = _listed_repo(spec)
-    if why is not None and spec.is_mcp and tool_loader.listed(spec) is None:
+    if why is not None and spec.is_mcp and runtime is not None and runtime(spec) is None:
         return None
     return why
 
@@ -1367,8 +1374,11 @@ def _as_args(spec: ToolSpec, args) -> dict:
     return {}
 
 
+_CALL_EVENT = {"discovered": "discovered_call", "generated": "generated_call", "mcp": "mcp_call"}
+
+
 def file_request(spec: ToolSpec, args) -> str:
-    from . import approvals, sandbox
+    from . import approvals, ports
     a = _as_args(spec, args)
     if not approvals.enabled():
         audit("approval_unavailable", spec.name, "agent", "", a)
@@ -1376,7 +1386,7 @@ def file_request(spec: ToolSpec, args) -> str:
                 "لم يُنفَّذ شيء. أكمل دونها.")
     try:
         r = approvals.create("tool.call", f"تشغيل {spec.name}", {"tool": spec.name, "args": a,
-                                                                  "workspace": sandbox.WORKSPACE.get(),
+                                                                  "workspace": ports.WORKSPACE.get(),
                                                                   "source": spec.source,
                                                                   "side_effect": spec.side_effect,
                                                                   # the registered spec, not the owner-tiered view:
@@ -1401,29 +1411,21 @@ async def execute(spec: ToolSpec, args) -> str:
         audit("refused_direct_execute", spec.name, "agent", "", None)
         return (f"{tool_contract.ERROR_MARK}: تنفيذ مباشر للأداة '{spec.name}' خارج سجل الأدوات وعقدها مرفوض؛ "
                 "لم يُنفَّذ شيء.")
-    if spec.is_discovered:
-        from . import tool_loader
-        out = await tool_loader.execute(spec, _as_args(spec, args))
-        audit("discovered_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", _as_args(spec, args))
-        return out
-    if spec.is_generated:
-        from . import toolsmith
-        out = await toolsmith.execute(spec, _as_args(spec, args))
-        audit("generated_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", _as_args(spec, args))
-        return out
-    if spec.is_mcp:
-        from . import mcp_client
+    kind = "discovered" if spec.is_discovered else "generated" if spec.is_generated else "mcp" if spec.is_mcp else ""
+    if kind:
+        from . import ports  # noqa: PLC0415
+        src = ports.tool_source(kind)
         a = _as_args(spec, args)
-        try:
-            out = await mcp_client.call_tool(spec.server, spec.remote_name, a, spec.schema)
-        except mcp_client.McpError as e:
-            out = f"خطأ: خادم MCP «{spec.server}»: {e}"
-        audit("mcp_call", spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
+        if src is None:  # fail closed: the source of this tool is not installed
+            out = f"خطأ: مصدر الأداة '{spec.name}' ({kind}) غير مثبّت؛ لم يُنفَّذ شيء."
+        else:
+            out = await src["execute"](spec, a)
+        audit(_CALL_EVENT[kind], spec.name, "agent", "error" if out.startswith("خطأ") else "ok", a)
         return out
-    from . import tool_contract, tools
+    from . import ports, tool_contract  # noqa: PLC0415  app/tools.py, injected (BuiltinTools)
     tok = tool_contract.GATEWAY.set(spec.name)  # admitted by the registry: the builtin may run (tools._gate)
     try:
-        return await tools.call_builtin(spec.name, args)
+        return await ports.builtin_tools().call_builtin(spec.name, args)
     finally:
         tool_contract.GATEWAY.reset(tok)
 
@@ -1450,10 +1452,10 @@ def run_owner_action(eff: ToolSpec, args):
     forbidden. The tier is read again from the registry, never taken from the caller's spec. The owner's authenticated
     admin request is the approval for these three tools (their default tier is `approval`, and the admin request is
     that approval); no other tool ever reaches this path, whatever its tier."""
-    from . import tool_contract
-    admin = sys.modules.get("app.admin")
+    from . import ports, tool_contract
+    caller = ports.owner_action_caller()  # app/admin.py's globals, installed at its import; None: refuse
     name = getattr(eff, "name", "")
-    if (admin is None or sys._getframe(1).f_globals is not getattr(admin, "__dict__", None)  # noqa: SLF001
+    if (caller is None or sys._getframe(1).f_globals is not caller  # noqa: SLF001
             or not isinstance(name, str) or name not in OWNER_ACTION_TOOLS or get(name) is None):
         audit("refused_owner_action", str(name)[:200], "agent", "", None)
         return _refuse_text(f"{tool_contract.ERROR_MARK}: تشغيل الأداة '{name}' كإجراء مالك مرفوض؛ "
@@ -1571,9 +1573,9 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
     filed on the caller's behalf, and a forbidden one never runs); then tool_contract.run: input schema, per-run limit
     (counted per caller), usage-log check, timeout, retry, output verification and the usage line. The data is that of
     the attempt the contract accepted; None when nothing ran. Only builtin tools with a structured form (tools.DATA)."""
-    from . import tool_contract, tools
+    from . import ports, tool_contract  # noqa: PLC0415  app/tools.py, injected (BuiltinTools)
     spec = get(name) if isinstance(name, str) else None
-    fn = tools.DATA.get(name) if spec is not None and spec.source == "builtin" else None
+    fn = ports.builtin_tools().DATA.get(name) if spec is not None and spec.source == "builtin" else None
     if spec is None or name not in allowed or fn is None:
         tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
                                  "detail": "unknown" if spec is None else ("role" if name not in allowed else "no data form"),
@@ -1619,7 +1621,7 @@ async def call_data(name: str, args, allowed, *, caller: str = "agent", mode: st
 
 async def execute_approved(req: dict) -> tuple[bool, dict]:
     """The owner approved `req` (already claimed, so this runs at most once): run its stored arguments."""
-    from . import approvals, sandbox
+    from . import approvals, ports
     p = req.get("payload") or {}
     name, args = p.get("tool", ""), p.get("args")
     spec = get(name)
@@ -1648,7 +1650,7 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
     # (message / money / write_external) records its intent before acting, a restored or re-approved request is
     # replayed or held, never executed twice; read/compute tools are not guarded and run as before.
     chain = approved_call_chain(req.get("id", ""))
-    toks = (sandbox.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
+    toks = (ports.WORKSPACE.set(p.get("workspace") or "adhoc"), approvals.RUN_ID.set(req.get("run_id", "")),
             effects.CHAIN.set(chain), effects.SLOTS.set({}), receipts.TASK.set(APPROVED_CALL_TASK),
             tool_contract.LAST_STATUS.set(""), tool_contract.DECISION.set("owner_approved"),
             receipts.SCOPE.set("approved_call"))  # out of the run: its receipt goes to the system ledger
@@ -1658,7 +1660,7 @@ async def execute_approved(req: dict) -> tuple[bool, dict]:
         status = tool_contract.LAST_STATUS.get()
     finally:
         tool_contract.ENTRY.reset(etok)
-        for var, t in zip((sandbox.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
+        for var, t in zip((ports.WORKSPACE, approvals.RUN_ID, effects.CHAIN, effects.SLOTS, receipts.TASK,
                            tool_contract.LAST_STATUS, tool_contract.DECISION, receipts.SCOPE), toks):
             var.reset(t)
     ok = status in ("ok", "replayed", "pending") and not out.startswith("خطأ")

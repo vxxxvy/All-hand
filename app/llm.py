@@ -400,8 +400,8 @@ class LLM:
         budget = FREE_PROMPT_CHARS if self.cfg.provider == "free" else LOCAL_PROMPT_CHARS if self.cfg.provider == "local" else 0
         if budget:
             messages = fit_messages(messages, budget)
-        from . import vault  # noqa: PLC0415  a vault value is never sent to a model provider
-        messages = [{**m, "content": vault.redact(m["content"])} if isinstance(m.get("content"), str) else m
+        from . import ports  # noqa: PLC0415  a vault value is never sent to a model provider
+        messages = [{**m, "content": ports.vault().redact(m["content"])} if isinstance(m.get("content"), str) else m
                     for m in messages]
         messages = scrub_messages(messages)  # D9: no credential reaches any model provider (Pollinations included)
         body = {"model": self.cfg.model, "messages": messages,
@@ -455,8 +455,8 @@ class LLM:
                         self.usage.prompt_tokens += int(u.get("prompt_tokens") or 0)
                         self.usage.completion_tokens += int(u.get("completion_tokens") or 0)
                         if text.strip():
-                            from . import vault  # noqa: PLC0415  model output never carries a vault value
-                            return vault.redact(text)
+                            from . import ports  # noqa: PLC0415  model output never carries a vault value
+                            return ports.vault().redact(text)
                         last, kind = "empty response", "invalid_response"
                 else:
                     self.usage.count("failed")

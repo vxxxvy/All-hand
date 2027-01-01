@@ -24,7 +24,7 @@ from . import assumptions, export, final_review, finmodel, intake, memory, quali
 from . import verification_chain as chain
 from . import report as report_mod
 from .agents import ROLES, SAFETY_RULE, run_agent
-from .tools import EXEC_TOOLS
+from .ports import EXEC_TOOLS
 from .llm import FREE_PROMPT_CHARS, LLM, LLMError, ModelPaused, _clip, extract_objects, looks_truncated
 from .llm import phase as llm_phase
 from .receipts import LedgerBroken, ReceiptNotPersisted, ReceiptUnavailable
@@ -769,7 +769,7 @@ def reviewer_policy_error(llm: LLM, vllm: LLM) -> str:
     """In production a run starts only with an independent reviewer (AGOS_VERIFIER_*: another vendor's model).
     Report 9, H-3: AGOS_VERIFIER_SAME_MODEL=1 used to waive this in production; it no longer does. Outside production a
     same-model review is allowed and every run says so (the «reviewer» event carries independent=False)."""
-    from .bootstrap import production  # noqa: PLC0415
+    from .ports import production  # noqa: PLC0415
     if not production() or reviewer_independent(llm, vllm):
         return ""
     return ("لا يبدأ العمل في الإنتاج دون مدقق مستقل: اضبط AGOS_VERIFIER_BASE_URL وAGOS_VERIFIER_MODEL وAGOS_VERIFIER_KEY "
@@ -844,7 +844,8 @@ def _num(x) -> float | None:
 def _exact(expr: str) -> float | None:
     """Evaluate a plain arithmetic expression with the calculator's whitelist (no code runs)."""
     import ast
-    from .tools import _calc_eval
+    from . import ports  # noqa: PLC0415
+    _calc_eval = ports.builtin_tools()._calc_eval
     e = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", str(expr or "")).replace("×", "*").replace("÷", "/")
     if not e or len(e) > 200 or not re.fullmatch(r"[\d\s.+\-*/()]+", e):
         return None
@@ -1228,8 +1229,8 @@ class Orchestrator:
         # cancellation, a failed save or emit), so a later run in the same context never inherits this run's
         # receipt ledger or frozen tool set.
         ledger_tok = receipts.LEDGER.set(self.ledger)  # tasks created from here on record into this run's ledger
-        from . import tools as _tools  # noqa: PLC0415
-        goal_tok = _tools.SEARCH_GOAL.set(r.goal or "")  # report 7 re-audit 2, N-1b: searches are checked against it
+        from . import ports  # noqa: PLC0415
+        goal_tok = ports.SEARCH_GOAL.set(r.goal or "")  # report 7 re-audit 2, N-1b: searches are checked against it
         try:
             tools_tok = tool_registry.freeze()  # this run's agents see the registry as it is now, never a later one
             try:
@@ -1238,7 +1239,7 @@ class Orchestrator:
                 tool_registry.RUN_TOOLS.reset(tools_tok)
         finally:
             receipts.LEDGER.reset(ledger_tok)
-            _tools.SEARCH_GOAL.reset(goal_tok)
+            ports.SEARCH_GOAL.reset(goal_tok)
 
     async def _execute(self, r: "Run"):
         try:

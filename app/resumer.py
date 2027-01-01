@@ -111,9 +111,13 @@ def _auto_running(main) -> bool:
 
 
 async def check_once(now: float | None = None) -> list[str]:
-    from . import main, store
+    from . import ports, store
     now = now or time.time()
     STATE["checks"] += 1
+    main = ports.run_table()  # app/main.py installs itself at import (app/ports.py, RunTable)
+    if main is None:  # fail closed: no run table, nothing is resumed
+        STATE["last_error"] = "run_table_not_installed"
+        return []
     rows = await (store.list_paused(interrupted=True) if interrupted_enabled() else store.list_paused())
     if rows is None:
         STATE["last_error"] = "history_unavailable"

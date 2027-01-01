@@ -589,3 +589,14 @@ async def wa_request(body: SendIn, request: Request, x_admin_code: str | None = 
     except approvals.ApprovalError as e:
         raise HTTPException(400, approvals.ERR_AR.get(str(e), str(e))) from e
     return {"request": r}
+
+
+# ---- approval kind (approvals.KINDS), registered at import (app/ports.py) -------------------------------------
+# approvals.create / recovery never import this module; each hook is looked up by name at call time, so a
+# monkeypatched module attribute is the one that runs.
+def _register_approval_kind() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.register_approval_kind("whatsapp.send", validate=lambda payload: validate_request(payload),
+                                 title=lambda payload: request_title(payload))
+
+_register_approval_kind()

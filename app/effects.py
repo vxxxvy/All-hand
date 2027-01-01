@@ -119,27 +119,27 @@ def mac_key_path() -> str:
 
 
 def _mac_key() -> tuple[bytes, str]:
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415  the key authority is injected; absent: KeyAuthorityError (no ledger)
     kek = os.environ.get("AGOS_BYOK_KEK", "")
-    if key_authority.external():
+    if ports.key_authority().external():
         # The effects domain key from the keyring (data authority); the KEK is not used. It is fetched on every call,
         # never kept here: key_authority.domain_key applies the closure gate, reads the keyring entry, and caches the
         # unwrap for at most DOMAIN_CACHE_S, bound to the wrapped value. A process-lifetime copy here bypassed all
         # three (independent review of PR #504, F2).
-        from . import vault  # noqa: PLC0415
+        from . import ports  # noqa: PLC0415  the vault is injected (app/vault.py installs it)
         try:
-            k = vault.subkey(MAC_INFO)
-        except vault.VaultError as e:  # authority unreachable or gate closed: no ledger rather than an unkeyed one
+            k = ports.vault().subkey(MAC_INFO)
+        except ports.VaultError as e:  # authority unreachable or gate closed: no ledger rather than an unkeyed one
             raise LedgerUnavailable("effects hmac key unavailable") from e
         return k, hashlib.sha256(b"agos-effects-key-id|" + k).hexdigest()[:12]
     else:
         src = "kek:" + hashlib.sha256(kek.encode()).hexdigest()[:12] if len(kek) >= 32 else "file:" + mac_key_path()
     if _MAC.get("src") != src:
         if src.startswith("kek:"):
-            from . import vault  # noqa: PLC0415
+            from . import ports  # noqa: PLC0415
             try:
-                k = vault.subkey(MAC_INFO)
-            except vault.VaultError as e:  # authority unreachable: no ledger rather than an unkeyed one
+                k = ports.vault().subkey(MAC_INFO)
+            except ports.VaultError as e:  # authority unreachable: no ledger rather than an unkeyed one
                 raise LedgerUnavailable("effects hmac key unavailable") from e
         else:
             k = _key_file(mac_key_path())
@@ -598,9 +598,10 @@ def _row_key(row: dict) -> str | None:
 
 
 def classify_rows(rows: list[dict]) -> dict:
-    from . import key_authority  # noqa: PLC0415
-    cur = _key_id(key_authority.domain_key(MAC_INFO, create=False)) if key_authority.external() else None
-    old = _key_id(key_authority.legacy_subkey(MAC_INFO))
+    from . import ports  # noqa: PLC0415
+    ka = ports.key_authority()
+    cur = _key_id(ka.domain_key(MAC_INFO, create=False)) if ka.external() else None
+    old = _key_id(ka.legacy_subkey(MAC_INFO))
     out = {"rows": 0, "current": 0, "legacy_failed": 0, "legacy_done_replay_conflict": [],
            "legacy_needs_settlement": [], "other_key": 0, "no_key": 0}
     for r in rows:
@@ -630,7 +631,8 @@ async def key_inventory() -> dict:
     completeness (key_authority.pgrest_scan: keyset pages, Content-Range counts; anything short of proven is
     "incomplete", a blocker), and an in-memory image of the SQLite ledger file when it exists. No DDL, no file, no
     row is written."""
-    from . import key_authority  # noqa: PLC0415
+    from . import ports  # noqa: PLC0415
+    key_authority = ports.key_authority()  # injected (app/key_authority.py); absent: KeyAuthorityError
     rows, out = [], {}
     if sb.enabled():
         async def req(params, prefer):

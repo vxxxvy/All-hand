@@ -36,20 +36,11 @@ import secrets
 import sys
 import time
 
-PROD_ENVS = ("production", "prod")
+from .ports import PROD_ENVS, production  # noqa: F401,E402  (phase 0: moved to the orchestrator set; re-exported)
 DEV_KEK_FILE = "dev_kek"
 DEFAULT_VAULT = "/data/vault/vault.json"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUBDIRS = ("local", "oss")
-
-
-def production() -> bool:
-    """Fail-safe (independent review 2026-12-29, high): an UNSET or empty AGOS_ENV is production. Every production
-    guarantee (independent verifier, no ephemeral stores, no generated keys, secure cookies ...) used to hang on a
-    variable whose default was "dev" and that no deploy file set, so a server started without it ran unprotected.
-    Only an explicit non-production name (dev, test, staging, ...) turns the guarantees off."""
-    v = os.environ.get("AGOS_ENV", "").strip().lower()
-    return not v or v in PROD_ENVS
 
 
 def env_explicit() -> bool:
@@ -160,6 +151,7 @@ def ensure() -> dict:
     _ensure_data_dir(report)
     ensure_dev_key(report)
     ensure_tools_dir(report)
+    from . import boot  # noqa: F401,PLC0415  installs the interfaces of app/ports.py (vault, key authority, ...)
     return report
 
 

@@ -7,7 +7,6 @@ written in one step can be read in the next.
 """
 from __future__ import annotations
 
-import contextvars
 import hashlib
 import hmac
 import json
@@ -15,7 +14,7 @@ import os
 import re
 import time
 
-WORKSPACE: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_workspace", default="adhoc")
+from .ports import WORKSPACE  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
 MAX_TIMEOUT_S = 120
 _SAFE = re.compile(r"[^a-zA-Z0-9_-]")
 

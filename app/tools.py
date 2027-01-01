@@ -99,7 +99,7 @@ def check_destination(url: str) -> tuple[str | None, str | None]:
 
 MAX_REDIRECTS = 5
 MAX_BYTES = 2_000_000
-PAGE_MARK = "[الصفحة: "
+from .ports import PAGE_MARK  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
 TABLES_BUDGET = 2000
 
 
@@ -680,7 +680,7 @@ _register_general()
 
 
 AUTO_READ = int(os.environ.get("SEARCH_AUTO_READ", "2"))  # pages opened per search, so results are read, not just listed
-READ_MARK = "[قُرئت: "
+from .ports import READ_MARK  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
 _STOP = set("في من على إلى عن مع the and for of in to a an سعر".split())
 
 
@@ -773,7 +773,7 @@ def search_meta(result: str) -> dict:
 
 # report 7 re-audit 2, N-1b: the goal of the run this search belongs to (set by the orchestrator), so a query that is
 # only the words of a goal the allowlist does not accept never leaves the server
-SEARCH_GOAL: contextvars.ContextVar[str] = contextvars.ContextVar("agos_search_goal", default="")
+from .ports import SEARCH_GOAL  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
 OUTBOUND_REFUSED = ("لم يُرسل هذا الاستعلام إلى محرك البحث: صياغته مأخوذة من نص الطلب أو تمس إيذاء النفس. "
                     "أعد صياغته موضوعًا محايدًا بكلماتك، أو أجب دون بحث.")
 
@@ -1078,7 +1078,7 @@ async def read_with_session(spec) -> str:
     return await browser_sessions.read_with_session(spec)
 
 
-EXEC_TOOLS = ("run_python", "run_shell", "write_file", "read_file")
+from .ports import EXEC_TOOLS  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
 from . import jellykit  # noqa: E402  (pure-compute tools)
 SANDBOX_ONLY = ("run_shell", "write_file", "read_file")
 
@@ -1742,7 +1742,7 @@ async def call_tool(name: str, args: dict, allowed: set[str]) -> str:
 # F3 (#579): agent-facing egress (search providers, page reads, World Bank) runs only inside one of the four read
 # builtins the registry admitted (tool_registry.call / call_data open GATEWAY with that name). Each network leaf asserts
 # it itself (tests/test_outbound_inventory.py), so no other module can reach a provider around the registry.
-NET_TOOLS = ("web_search", "fetch_url", "research_sources", "world_bank")
+from .ports import NET_TOOLS  # noqa: E402,F401  moved to app/ports.py (same object), re-exported
 
 
 def _net_gate(fn: str) -> None:
@@ -1751,8 +1751,7 @@ def _net_gate(fn: str) -> None:
         raise NotThroughGateway(fn)
 
 
-class NotThroughGateway(RuntimeError):
-    """A builtin tool was asked to run outside the tool registry's gateway (tool_registry.execute / call_data)."""
+from .ports import NotThroughGateway  # noqa: E402,F401  moved to app/ports.py (same class), re-exported
 
 
 def _gate(name: str) -> None:
@@ -1859,3 +1858,31 @@ async def _data_fetch_url(url: str, mode: str):
 
 DATA = {"web_search": _data_web_search, "research_sources": _data_research_sources,
         "world_bank": _data_world_bank, "fetch_url": _data_fetch_url}
+
+
+# ---- the orchestrator reaches this module only through ports.builtin_tools() ------------------------------------
+# Exactly the names of ports.BUILTIN_TOOLS_ATTRS, each read from this module at call time (a monkeypatched attribute
+# of this module is what the orchestrator sees). Nothing else of this module is reachable through it.
+class _BuiltinTools:
+    __slots__ = ()
+    TOOLS = property(lambda self: TOOLS)
+    DATA = property(lambda self: DATA)
+    BROWSER_STATS = property(lambda self: BROWSER_STATS)
+    call_builtin = property(lambda self: call_builtin)
+    local_exec_enabled = property(lambda self: local_exec_enabled)
+    exec_allowed = property(lambda self: exec_allowed)
+    fetch_meta = property(lambda self: fetch_meta)
+    search_meta = property(lambda self: search_meta)
+    _resolve_public = property(lambda self: _resolve_public)
+    _result_line = property(lambda self: _result_line)
+    _clip = property(lambda self: _clip)
+    excerpt = property(lambda self: excerpt)
+    _calc_eval = property(lambda self: _calc_eval)
+
+
+def _install_builtin_tools() -> None:
+    from . import ports  # noqa: PLC0415
+    ports.install_builtin_tools(_BuiltinTools())
+
+
+_install_builtin_tools()

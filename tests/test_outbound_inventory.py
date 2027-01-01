@@ -161,8 +161,6 @@ PINNED = {
 }
 
 VIOLATIONS = {
-    # POLICIES refs are ("app.<module>", "<function>") constants (test_policy_loader_loads_only_app_constants)
-    "app/tool_contract.py::policy_check": {"import:importlib", "importlib.import_module"},
     # prctl(PR_SET_DUMPABLE, 0): no core dumps / ptrace of the server process
     "app/main.py::<module>": {"import:ctypes"},
     # prctl and the seccomp BPF of the opt-in local run_python (no network for the job, a subreaper around it)
@@ -211,9 +209,19 @@ def test_no_construct_hides_a_primitive(ix):
 
 
 def test_policy_loader_loads_only_app_constants():
-    from app import tool_contract
-    for name, ref in tool_contract.POLICIES.items():
-        assert isinstance(ref, tuple) and len(ref) == 2 and ref[0].startswith("app.") and ref[1].isidentifier(), name
+    """policy_check no longer imports anything (the importlib site is gone from HIDERS above): each rule is a function
+    of an app module, registered by that module through ports.register_policy (review of #647, round 2, item 5.2)."""
+    import importlib
+    import inspect
+
+    from app import ports, tool_contract
+    for m in ("browser_sessions", "telegram", "admin", "accounts", "mcp_client"):
+        importlib.import_module(f"app.{m}")
+    assert isinstance(tool_contract.POLICIES, frozenset)
+    for name in tool_contract.POLICIES:
+        rule = ports.policy(name)
+        assert name.isidentifier() and rule is not None, name
+        assert inspect.isfunction(rule) and rule.__module__.startswith("app."), name
 
 
 def test_guard_functions_compare_then_refuse(ix):

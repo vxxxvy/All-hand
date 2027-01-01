@@ -65,7 +65,10 @@ _MAINT: contextvars.ContextVar[bool] = contextvars.ContextVar("agos_key_maintena
 _CLOSURE_OK: dict = {}
 
 
-class KeyAuthorityError(Exception):
+from . import ports as _ports  # noqa: E402  the orchestrator reaches this module only through ports
+
+
+class KeyAuthorityError(_ports.KeyAuthorityError):
     """kms_not_configured, kms_unavailable, kms_denied, kms_rejected, kms_bad_response, legacy_read_closed,
     keyring_corrupt, bad_mode."""
 
@@ -81,11 +84,7 @@ def external() -> bool:
     return mode() != LEGACY
 
 
-def env_name() -> str:
-    """The environment name bound into every AAD. AGOS_KEY_AAD_ENV pins it on its own: a server that ran with AGOS_ENV
-    unset wrote AAD "dev"; when it now sets AGOS_ENV=production (review 2026-12-29: production must be explicit) it
-    keeps AGOS_KEY_AAD_ENV=dev so existing ciphertexts still open (scripts/deploy.sh says so before it changes anything)."""
-    return (os.environ.get("AGOS_KEY_AAD_ENV", "").strip() or os.environ.get("AGOS_ENV", "dev").strip() or "dev")
+env_name = _ports.env_name  # moved to app/ports.py unchanged
 
 
 def legacy_kek() -> str | None:
@@ -118,8 +117,7 @@ def legacy_subkey(info: bytes) -> bytes | None:
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=b"agos-vault", info=info).derive(kek.encode())
 
 
-def canon(obj) -> bytes:
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()
+canon = _ports.canon  # moved to app/ports.py unchanged (the orchestrator needs it without this module)
 
 
 def aad(purpose: str, **fields) -> bytes:
@@ -236,21 +234,7 @@ class TransitIntegrity(_Transit):
         return f"{TRANSIT}:{self.mount}/{self.key}"
 
 
-class LocalIntegrity:
-    """Legacy: HMAC-SHA256 under a key derived from the KEK. Same tags as before this module (hex)."""
-    name = LEGACY
-
-    def __init__(self, key: bytes):
-        self._k = key
-
-    def mac(self, msg: bytes) -> str:
-        return hmac.new(self._k, msg, hashlib.sha256).hexdigest()
-
-    def verify(self, msg: bytes, tag: str) -> bool:
-        return hmac.compare_digest(str(tag or ""), self.mac(msg))
-
-    def key_id(self) -> str:
-        return LEGACY
+LocalIntegrity = _ports.LocalIntegrity  # moved to app/ports.py unchanged (name == LEGACY)
 
 
 @contextlib.contextmanager
@@ -847,3 +831,42 @@ def status() -> dict:
     else:
         out.update(configured=configured(), note="legacy: the KEK is the single root of trust (gap open)")
     return out
+
+
+# ---- injected into the orchestrator (app/ports.py) -------------------------------------------------------------
+# The module is the interface: attributes are read at call time, so a monkeypatched function is the one run.
+assert LocalIntegrity.name == LEGACY
+class _Interface:
+    """What the orchestrator uses of this module, and nothing else. Each call looks the function up by name in this
+    module at call time, so a monkeypatched function is the one run."""
+    __slots__ = ()
+    CLOSURE_STREAM = CLOSURE_STREAM
+    IncompleteRead = IncompleteRead
+    KeyAuthorityError = KeyAuthorityError
+
+    def integrity(self, *a, **kw):
+        return integrity(*a, **kw)
+
+    def external(self):
+        return external()
+
+    def domain_key(self, *a, **kw):
+        return domain_key(*a, **kw)
+
+    def legacy_subkey(self, *a, **kw):
+        return legacy_subkey(*a, **kw)
+
+    def TransitIntegrity(self, *a, **kw):  # noqa: N802  the class, constructed
+        return TransitIntegrity(*a, **kw)
+
+    def pgrest_scan(self, *a, **kw):
+        return pgrest_scan(*a, **kw)
+
+    def sqlite_image(self, *a, **kw):
+        return sqlite_image(*a, **kw)
+
+    def fp_timeout(self):
+        return fp_timeout()
+
+
+_ports.install_key_authority(_Interface())
