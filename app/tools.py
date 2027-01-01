@@ -82,6 +82,21 @@ def _is_public_host(host: str) -> bool:
     return _resolve_public(host) is not None
 
 
+BAD_URL = "خطأ: رابط غير صالح (http/https فقط)."
+INTERNAL_URL = "خطأ: العناوين الداخلية/الخاصة ممنوعة."
+
+
+def check_destination(url: str) -> tuple[str | None, str | None]:
+    """The network guard of every fetch, for one hop: -> (address to connect to, None), or (None, the refusal).
+    http/https only, a host, no credentials in the URL, and every address the host resolves to public. Blocking
+    (one DNS lookup): call it in a thread from async code."""
+    p = urlparse(url or "")
+    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+        return None, BAD_URL
+    ip = _resolve_public(p.hostname)
+    return (ip, None) if ip else (None, INTERNAL_URL)
+
+
 MAX_REDIRECTS = 5
 MAX_BYTES = 2_000_000
 PAGE_MARK = "[الصفحة: "
@@ -173,12 +188,9 @@ async def fetch_raw_httpx(url: str, timeout: float = 20.0) -> dict:
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as c:
             for _ in range(MAX_REDIRECTS + 1):
-                p = urlparse(url or "")
-                if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
-                    return {**out, "error": "خطأ: رابط غير صالح (http/https فقط)."}
-                ip = await asyncio.to_thread(_resolve_public, p.hostname)
-                if not ip:
-                    return {**out, "error": "خطأ: العناوين الداخلية/الخاصة ممنوعة."}
+                ip, refused = await asyncio.to_thread(check_destination, url)
+                if refused:
+                    return {**out, "error": refused}
                 target = httpx.URL(url)
                 host_header = target.host if target.port is None else f"{target.host}:{target.port}"
                 req = c.build_request("GET", target.copy_with(host=ip),

@@ -114,8 +114,11 @@ def test_sources_and_figures():
     a = chain.audit("السوق 40 مليار (المصدر: https://never-read.com/x)", led.all())
     assert not a["pass"] and a["unsupported"][0]["kind"] == "source"
     assert chain.audit("انظر https://never-read.com/x", led.all())["warnings"]  # a bare link is only a warning
-    # read by the research manager (not an agent fetch): known link, figures left to the evidence ledger
-    assert chain.audit("السوق 40 مليار (المصدر: https://rm.com/a)", [], run_read=["https://rm.com/a"])["pass"]
+    # read by the research manager (not an agent fetch): D-0078, its figures are checked against the saved text the
+    # manager passes in `pages`; with no saved text at all they are not supported (no ledger checked them)
+    assert chain.audit("السوق 40 مليار (المصدر: https://rm.com/a)", [], run_read=["https://rm.com/a"],
+                       pages={"https://rm.com/a": "حجم السوق 40 مليار ريال"})["pass"]
+    assert not chain.audit("السوق 40 مليار (المصدر: https://rm.com/a)", [], run_read=["https://rm.com/a"])["pass"]
 
 
 def test_exec_and_search_claims_need_receipts():
