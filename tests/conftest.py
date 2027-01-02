@@ -5,7 +5,17 @@ import pytest
 # explicitly; tests of production behaviour set AGOS_ENV=production themselves.
 os.environ.setdefault("AGOS_ENV", "dev")
 
-from app import tools
+# REVIEW_19 R19-3 (D-0180): the suite does not read the state or the key of whoever runs it. Before app/ is imported,
+# every process (each xdist worker is one) gets its own data directory, whatever AGOS_VAULT_PATH the caller set, and
+# AGOS_BYOK_KEK is dropped. A test that needs another directory or a KEK sets it itself (monkeypatch), as before;
+# tests/test_suite_env_isolation.py checks this with all-us's command (a directory as AGOS_VAULT_PATH, a 48-char KEK).
+import tempfile as _tempfile  # noqa: E402
+
+_WORKER_DATA = _tempfile.mkdtemp(prefix=f"agos-test-{os.environ.get('PYTEST_XDIST_WORKER', 'main')}-")
+os.environ["AGOS_VAULT_PATH"] = os.path.join(_WORKER_DATA, "vault.json")
+os.environ.pop("AGOS_BYOK_KEK", None)
+
+from app import tools  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
