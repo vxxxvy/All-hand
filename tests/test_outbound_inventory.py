@@ -43,7 +43,10 @@ INFRA = "factory:app/egress.py::infra_client"
 CLASS_KINDS = {
     "dns_validation": {"socket.getaddrinfo", "socket.gethostbyname"},
     # os.fork / os.execv: the subreaper of the opt-in local run_python (app/local_seccomp.py::reap_main)
-    "local_process": {"subprocess.run", "asyncio.create_subprocess_exec", "os.fork", "os.execv"},
+    "local_process": {"subprocess.run", "asyncio.create_subprocess_exec", "os.fork", "os.execv",
+                      # C3 crisis model (review 12 §3-3): spawn workers and the worker's Pipe end; only at the two
+                      # pinned app/crisis_model.py sites
+                      "multiprocessing.get_context", "param.send"},
     "offline_cli": {"subprocess.run", "socket.getaddrinfo", "subprocess.Popen",  # Popen: #581 volume check
                     "socket.create_connection"},  # the OSS runner probing its own task-scoped proxy
     # the factory (app/egress.py) and the two sync Vault calls, whose URL is wrapped in egress.check_infra(...)
@@ -121,12 +124,16 @@ PINNED = {
     "scripts/receipts_volume_check.py::check_appenders": ("offline_cli", {"subprocess.Popen"}, set()),
     "scripts/receipts_volume_check.py::check_flock": ("offline_cli", {"subprocess.Popen"}, set()),
     "scripts/f4_staging_receipt.py::_git_head": ("offline_cli", {"subprocess.run"}, set()),
+    "scripts/mutation_crisis_model.py::run": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/ledger_pr_states.py::_gh": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/ledger_pr_states.py::_git": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/ledger_pr_states.py::_pytest": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/mutation_ledger_pr_states.py::run": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/rebuild_sha_map.py::git": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/f4_staging_receipt.py::_run_child": ("offline_cli", {"subprocess.run"}, set()),
+    # C3 crisis model: spawn workers; conn is the multiprocessing Pipe end the parent passed (Pool._spawn)
+    "app/crisis_model.py::Pool.__init__": ("local_process", {"multiprocessing.get_context"}, set()),
+    "app/crisis_model.py::_serve": ("local_process", {"param.send"}, set()),
     "app/research/documents.py::_run_worker": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
     "app/sandbox.py::mock_sandbox.handler": ("local_process", {"subprocess.run"}, set()),
     "app/tools.py::_run_local": ("local_process", {"asyncio.create_subprocess_exec"}, set()),
@@ -170,6 +177,10 @@ PINNED = {
 VIOLATIONS = {
     # POLICIES refs are ("app.<module>", "<function>") constants (test_policy_loader_loads_only_app_constants)
     "app/tool_contract.py::policy_check": {"import:importlib", "importlib.import_module"},
+    # BACKENDS factories pass crisis_model.factory_allowed (app.crisis_backends.* / tests.* only in dev or test),
+    # in the parent and again in the worker (test_factory_allowed_only_names_crisis_backends_or_test_fakes)
+    "app/crisis_model.py::<module>": {"import:importlib"},
+    "app/crisis_model.py::_serve": {"importlib.import_module"},
     # prctl(PR_SET_DUMPABLE, 0): no core dumps / ptrace of the server process
     "app/main.py::<module>": {"import:ctypes"},
     # prctl and the seccomp BPF of the opt-in local run_python (no network for the job, a subreaper around it)

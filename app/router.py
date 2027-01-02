@@ -517,6 +517,7 @@ def _self_harm(norm: str) -> bool:
 # of shapes of app/textnorm.py and any reading that matches is a crisis (detection only widens, except the
 # «die-hard» compound: decision 0002).
 from app import textnorm as _tn  # noqa: E402
+from app import crisis_model as _cm  # noqa: E402  # C3: beside the old detector on the outbound gates until C4
 import functools as _functools  # noqa: E402
 
 
@@ -1056,6 +1057,7 @@ def search_refusal(text: str) -> str:
     words = _URL_WORDS(text or "")  # report 7 re-audit, N-3: the words of a link's path are read too
     n = normalize(_URL.sub(" ", text or ""))
     if (sig.get("sensitive") or sig.get("crisis") or crisis(words) or sensitive(words) or harm_topic(text)
+            or _cm.flags(text or "")  # C1 §4 test 6: the new detector beside the old one until C4
             or _FIRST_PERSON.search(n) or (_ar_first(n) and not (sig.get("urls") and _LINK_COMMAND.match(n)))):
         # D-0072 (audit report 3, H-3): «افتح <link>» matched _AR_FIRST (an imperative read as the asker speaking),
         # so search_allowed refused what tools mode ran raw and auto sent «open <link>» raw but «افتح» to agents.
@@ -1404,7 +1406,7 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     if not q:
         return False
     # review 13 §4-4 (audit 24 G-M1): refused whatever the run's goal, or when there is none
-    if crisis(q) or crisis_possible(q) or harm_topic(q) or crisis(_URL_WORDS(q)):
+    if crisis(q) or crisis_possible(q) or harm_topic(q) or crisis(_URL_WORDS(q)) or _cm.flags(q):  # C3: old or new (C1 §4 test 6)
         return False
     # REVIEW_14 §3-5: a query with a sign of crisis or harm (goal_risk(): «حطيت الحبل بالغرفة», «هذي آخر ليلة لي»,
     # which crisis() misses, G-C1) never leaves, whatever the run's goal: at 20571304 an ordinary goal («ساعدني في
