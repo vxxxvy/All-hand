@@ -259,10 +259,27 @@ jobs:
       pull-requests: read
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+        with:
+          # full history: a merge commit counts only when reachable from origin/main (review 12 §2-1, F-17)
+          fetch-depth: 0
+      # review 13 §4-3: the registered test of each record this PR closes or fixes is run on the PR's base and head,
+      # so the test dependencies come before the check
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0 (node24)
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
       - name: every PR named in ledger/defects.jsonl agrees with its status
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+          # optional, read-only: the state and files of All-hand-private PRs (D-0022 ... D-0079). Without it those
+          # records are unverifiable and the check fails (review 13 §4-3, G-H2: no exception list).
+          LEDGER_READ_TOKEN: ${{ secrets.LEDGER_READ_TOKEN }}
+        run: python scripts/ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+        shell: bash
+      # review 12 §2-5: the mutation result is this job's log, not a number in a report
+      - name: mutations of ledger_pr_states are all caught by its tests
+        if: ${{ !cancelled() }}
+        run: python3 scripts/mutation_ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
         shell: bash
 
   # R15-1 (REVIEW_15 §3): only the owner holds admin; red while the executor or a second account holds it.
@@ -614,3 +631,80 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/ev/*
+
+  # AUDIT_24 G-H3 (REVIEW_13 §4-5, option a): production runs the image CI built, not one built on the server.
+  # On a push to main only, after `test` and `supply-chain` passed for this commit: build the app image from this
+  # commit (AGOS_BUILD_COMMIT = this commit, AGOS_BUILD_TIME = its commit time), push it to GHCR under
+  # sha-<commit>, and publish its registry digest as app-image.json in an artifact. This job holds `packages: write`
+  # and runs the Dockerfile (repository code that passed review and CI on main); it gets no OIDC token. The provenance
+  # is signed by app-image-attest, which runs no repository code. The private evidence-scan resolves the digest,
+  # verifies that signature, scans that exact digest and records it in its manifest.json; scripts/deploy.sh pulls only
+  # a digest whose manifest.json names this commit (docs/ops/IMAGE_BY_DIGEST.md).
+  app-image:
+    needs: [test, supply-chain]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/vxxxvy/all-hand
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+      - name: build from this commit, push, record the registry digest
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          t="$(git log -1 --format=%cI "$GITHUB_SHA")"
+          docker build --progress=plain --build-arg "AGOS_BUILD_COMMIT=$GITHUB_SHA" --build-arg "AGOS_BUILD_TIME=$t" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "$IMAGE:sha-$GITHUB_SHA" . > app-image.build.log 2>&1 || { tail -n 150 app-image.build.log; exit 1; }
+          got="$(docker run --rm --entrypoint python "$IMAGE:sha-$GITHUB_SHA" -c 'import os; print(os.environ["AGOS_BUILD_COMMIT"])')"
+          [ "$got" = "$GITHUB_SHA" ] || { echo "AGOS_BUILD_COMMIT in the image is $got" >&2; exit 1; }
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push -q "$IMAGE:sha-$GITHUB_SHA"
+          docker logout ghcr.io
+          ref="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:sha-$GITHUB_SHA" | grep -m1 "^$IMAGE@sha256:")"
+          digest="${ref#*@}"
+          echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/app-image"
+          python3 - "$digest" > "$RUNNER_TEMP/app-image/app-image.json" <<'PY'
+          import json, os, sys
+          print(json.dumps({"schema": "agos.app-image/v1", "repository": os.environ["GITHUB_REPOSITORY"],
+                            "commit": os.environ["GITHUB_SHA"], "image": os.environ["IMAGE"], "digest": sys.argv[1],
+                            "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]},
+                           indent=2, sort_keys=True))
+          PY
+          cp app-image.build.log "$RUNNER_TEMP/app-image/"
+          echo "app image: \`$IMAGE@$digest\` (commit $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+      - name: keep app-image.json (downloadable artifact)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (node24)
+        with:
+          name: app-image-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/app-image/
+          if-no-files-found: error
+          retention-days: 90
+
+  # Signs build provenance for the pushed digest (Sigstore, GitHub OIDC), stored by GitHub's attestation API: runs no
+  # repository code (no checkout). `gh attestation verify oci://ghcr.io/vxxxvy/all-hand@<digest> --repo vxxxvy/All-hand
+  # --source-digest <commit> --source-ref refs/heads/main` then proves which workflow run and commit produced it.
+  app-image-attest:
+    needs: app-image
+    if: needs.app-image.outputs.digest != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: sign build provenance for the app image digest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/vxxxvy/all-hand
+          subject-digest: ${{ needs.app-image.outputs.digest }}
+          push-to-registry: false
