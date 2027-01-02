@@ -255,6 +255,7 @@ with the 2026-12-19 session, so no decision here covered this suspension until t
 - **What this does not fix:** the executor account can still do it. It holds `admin` on all four repositories and
   is an owner of the organization `vxxxvy` (`gh api orgs/vxxxvy/memberships/reeveero-tech -q .role` prints
   `admin`). Organization owners get admin on every repository, so lowering the repository role alone is not enough.
+  - R16-1 (REVIEW_16 §3): the organization base permission is `admin` (`gh api orgs/vxxxvy -q .default_repository_permission`), so every member, `xuuux-voox` included (role `member`), is admin on every repository, and permissions add up: the owner changes it to Read first (REVIEW_16 §4, which replaces REVIEW_15 §5-1).
   - The CI job `admin-roles` (`scripts/admin_roles_check.py`) fails while the executor or more than one account holds admin.
   - The ledger record for R15-1 stays open until the owner changes the roles (REVIEW_15 §5-1).
 - **Verify:**
