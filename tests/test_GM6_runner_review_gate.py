@@ -33,8 +33,10 @@ def pr(n=7, author="dev", head=C, merged=True, merge=None):
             "merge_commit_sha": merge, "merged_at": "2027-01-01T00:00:00Z" if merged else None}
 
 
-def rv(login, state, commit=C, at="2027-01-01T01:00:00Z"):
-    return {"user": {"login": login}, "state": state, "commit_id": commit, "submitted_at": at}
+def rv(login, state, commit=C, at="2027-01-01T01:00:00Z", body=None):
+    """A review. Its text names its commit the way all-us writes it («موافقة على <sha>») unless `body` is given."""
+    text = f"موافقة على {commit[:8]}." if body is None else body
+    return {"user": {"login": login}, "state": state, "commit_id": commit, "submitted_at": at, "body": text}
 
 
 def run(name="test", conclusion="success", at="2027-01-01T02:00:00Z", rid=1, status="completed"):
@@ -105,6 +107,34 @@ def test_an_independent_approval_on_the_final_head_passes():
 
 def test_the_merge_commit_of_an_approved_pull_request_passes():
     assert "PR #7" in ok([pr(head=HEAD, merge=C)], {7: [rv("all-us", "APPROVED", commit=HEAD)]}, [run()])
+
+
+# --- REVIEW_15 §2, #667 item 2: the approval's text names the head -----------------------------------------------
+
+def test_r15_an_approval_whose_commit_id_is_the_head_but_whose_text_names_another_sha_is_refused():
+    """The #668 case: written as «موافقة على 595b35de», later shown by the API on d7cc40a1."""
+    moved = rv("all-us", "APPROVED", commit=C, body=f"موافقة على {HEAD[:8]}.")
+    assert "no APPROVED review on the final head, naming it" in refused([pr()], {7: [moved]}, [run()])
+
+
+@pytest.mark.parametrize("body", [None, "", "LGTM", "موافقة.", f"موافقة على {C[:7]}", f"موافقة على x{C[:8]}0"])
+def test_r15_an_approval_that_does_not_name_at_least_8_characters_of_the_head_is_refused(body):
+    r = {"user": {"login": "all-us"}, "state": "APPROVED", "commit_id": C, "submitted_at": "2027-01-01T01:00:00Z",
+         "body": body}
+    if body is None:
+        del r["body"]
+    assert "no APPROVED review" in refused([pr()], {7: [r]}, [run()])
+
+
+@pytest.mark.parametrize("body", [f"موافقة على {C[:8]}.", f"Approved {C.upper()}", f"موافقة على `{C[:12]}` (جانب All-hand)"])
+def test_r15_an_approval_naming_the_head_passes(body):
+    assert "approved by all-us" in ok([pr()], {7: [rv("all-us", "APPROVED", body=body)]}, [run()])
+
+
+def test_r15_the_merge_commit_case_needs_the_pull_requests_head_in_the_text_not_the_merge_commit():
+    assert "PR #7" in ok([pr(head=HEAD, merge=C)], {7: [rv("all-us", "APPROVED", commit=HEAD)]}, [run()])
+    wrong = rv("all-us", "APPROVED", commit=HEAD, body=f"موافقة على {C[:8]}")
+    assert "no APPROVED review" in refused([pr(head=HEAD, merge=C)], {7: [wrong]}, [run()])
 
 
 def test_an_unmerged_pull_request_or_one_that_only_contains_the_commit_is_refused():

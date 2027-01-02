@@ -86,3 +86,11 @@
 /deploy/                        @all-us @reeveero-tech
 /migrations/                    @all-us @reeveero-tech
 /manifests/                     @all-us @reeveero-tech
+
+# REVIEW_15 §2 (#667 item 1): the reviewer list, the runner's review gate and this file are owned by @all-us
+# alone, so an approval by @reeveero-tech as code owner is not enough to change them. These lines stay LAST
+# (GitHub applies the last matching pattern); tests/test_codeowners_guard.py fails if a later line matches them.
+/REVIEWERS                      @all-us
+/scripts/runner_deploy_gate.py  @all-us
+/scripts/deploy_runner.sh       @all-us
+/.github/CODEOWNERS             @all-us
