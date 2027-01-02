@@ -7,7 +7,11 @@
 #   2. patched strftime.awk + racing date   -> match                                       expected: PASS
 #   3. patched strftime.awk + date one day ahead on every call (a strftime that is really wrong) expected: FAIL
 set -eu
-GAWK=$1; ORIG=$2; PATCHED=$3
+# absolute paths: run() works in a temporary directory, and the build passes ./gawk and test/strftime.awk
+fileabs() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")" ;; esac; }
+case "$1" in */*) GAWK=$(fileabs "$1") ;; *) GAWK=$(command -v "$1") || { echo "strftime guard check: $1 not found" >&2; exit 2; } ;; esac
+ORIG=$(fileabs "$2"); PATCHED=$(fileabs "$3")
+for f in "$GAWK" "$ORIG" "$PATCHED"; do [ -r "$f" ] || { echo "strftime guard check: $f not readable" >&2; exit 2; }; done
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 cat > "$work/racing_date" <<'EOS'
 #!/bin/sh
@@ -21,7 +25,11 @@ EOS
 chmod +x "$work/racing_date" "$work/wrong_date"
 run() {  # run AWKFILE DATECMD -> 0 when strftime.ok equals the output, as gawk's checkmany.sh compares them
     rm -f "$work/count" "$work/strftime.ok" "$work/out"
-    (cd "$work" && TZ=GMT0 "$GAWK" -v OUTPUT="$work/out" -v DATECMD="$2" -f "$1" 2>/dev/null)
+    (cd "$work" && TZ=GMT0 "$GAWK" -v OUTPUT="$work/out" -v DATECMD="$2" -f "$1" 2>"$work/err") || { cat "$work/err" >&2; }
+    # both files must exist: a gawk that did not run is an error of this check, never a "mismatch"
+    for f in "$work/strftime.ok" "$work/out"; do
+        [ -s "$f" ] || { echo "strftime guard check: $(basename "$f") not written by $1" >&2; exit 2; }
+    done
     cmp -s "$work/strftime.ok" "$work/out"
 }
 # A real second boundary during a run would flip case 1 to a false "match"; wait until early in a second.

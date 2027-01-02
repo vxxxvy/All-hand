@@ -178,12 +178,33 @@ def test_strftime_guard_check_reproduces_the_race_and_still_fails_a_wrong_strfti
     shutil.copytree(tmp_path / "a", patched_dir)
     subprocess.run(["patch", "-p1", "--forward", "-i", str(STRFTIME_PATCH)], cwd=patched_dir, check=True,
                    capture_output=True)
-    r = subprocess.run(["sh", str(GUARD_CHECK), awk, str(orig), str(patched_dir / "test/strftime.awk")],
-                       capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "case 1 original+racing: FAIL (expected)" in r.stdout
-    assert "case 2 patched+racing: PASS (expected)" in r.stdout
-    assert "case 3 patched+wrong: FAIL (expected)" in r.stdout
+    # relative paths from another directory, as the Docker build calls it (./gawk, test/strftime.awk): run
+    # 53274721824 failed all three cases because the check ran them from its temporary directory
+    build = tmp_path / "build"
+    (build / "test").mkdir(parents=True)
+    shutil.copy(patched_dir / "test/strftime.awk", build / "test/strftime.awk")
+    shutil.copy(orig, build / "strftime.orig.awk")
+    (build / "gawk").symlink_to(awk)
+    for argv, cwd in (([awk, str(orig), str(patched_dir / "test/strftime.awk")], None),
+                      (["./gawk", "strftime.orig.awk", "test/strftime.awk"], build)):
+        r = subprocess.run(["sh", str(GUARD_CHECK), *argv], capture_output=True, text=True, timeout=60, cwd=cwd)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "case 1 original+racing: FAIL (expected)" in r.stdout
+        assert "case 2 patched+racing: PASS (expected)" in r.stdout
+        assert "case 3 patched+wrong: FAIL (expected)" in r.stdout
+
+
+def test_strftime_guard_check_errors_when_awk_does_not_run(tmp_path):
+    """A control that 'fails as expected' because nothing ran is vacuous: a missing or broken awk is exit 2."""
+    import subprocess
+    t = tmp_path / "t.awk"
+    t.write_text("BEGIN { }", encoding="utf-8")
+    missing = subprocess.run(["sh", str(GUARD_CHECK), str(tmp_path / "no-gawk"), str(t), str(t)],
+                             capture_output=True, text=True, timeout=60)
+    assert missing.returncode == 2 and "not" in missing.stderr
+    silent = subprocess.run(["sh", str(GUARD_CHECK), "/bin/true", str(t), str(t)],
+                            capture_output=True, text=True, timeout=60)
+    assert silent.returncode == 2 and "not written" in silent.stderr
 
 
 # test/strftime.awk from gawk-5.4.2.tar.xz (sha256 above), verbatim, so the control runs without the tarball
