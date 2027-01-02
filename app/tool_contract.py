@@ -152,8 +152,10 @@ def _code_objects(namespace: dict, filename: str) -> frozenset:
 # name rebound since then is detected: the gateway does not open, and call / call_data / execute_approved refuse
 # (tool_registry._tier_guard). Kept to the tier decision: `get`, `execute` and the rest stay replaceable (a replaced
 # one still cannot open the gateway, whose admission is by code object).
+# Review 13 §3 (AUDIT_24 G-C3, D-0088): the names that locate the policy (policy_path, _dir, _env_dir) are sealed too;
+# rebinding one, or the environment naming another tools directory, is reported as "policy_path".
 TIER_NAMES = ("effective", "overrides", "binding", "_tightened", "_side_ok", "_note_stale", "TIERS", "NEVER_AUTO",
-              "OWNER_ACTION_TOOLS", "SIDE_EFFECTS", "_tier_guard")
+              "OWNER_ACTION_TOOLS", "SIDE_EFFECTS", "_tier_guard", "policy_path", "_dir", "_env_dir")
 
 
 def _registry_gate():
@@ -180,7 +182,16 @@ def _registry_gate():
         mod = sys.modules.get("app.tool_registry")
         if mod is None or namespace is not getattr(mod, "__dict__", None):
             return ["app.tool_registry"]
-        return [k for k, v in names.items() if namespace.get(k) is not v]
+        out = [k for k, v in names.items() if namespace.get(k) is not v]
+        try:  # the sealed _env_dir, not the module's current name: the environment naming another tools directory
+            moved = tools_dir_moved(names["_env_dir"]())
+        except Exception:  # noqa: BLE001  # unreadable: fail closed
+            moved = True
+        if moved and "policy_path" not in out:
+            out.append("policy_path")
+        if agos_env_changed():  # REVIEW_14 §3-1: the environment decision is the one made at import
+            out.append("AGOS_ENV")
+        return out
 
     def may_open(frame) -> bool:
         if not sealed:
@@ -194,6 +205,46 @@ def _registry_gate():
 
 
 seal_registry, _from_registry, registry_tampered = _registry_gate()
+
+
+# F-14 (audit 23 A-H1, review 12 §8-5): the tool policy, its seal key, the audit and the usage log live in one
+# directory, named by AGOS_TOOLS_DIR or the vault's directory. It used to be read from the environment at every call:
+# pointing both variables at a fresh directory found no policy and no seal, and a tool the owner set «forbidden» ran
+# at its built-in tier. The directory is now fixed in this closure at its first read (start-up) and kept for the
+# life of the process; the environment pointing elsewhere later is reported as tampering (tool_registry._tier_guard
+# refuses every call with registry_tampered) and never followed.
+# REVIEW_14 §3-1: app/ has no function that unpins it. The one it had was guarded by `"pytest" in sys.modules` and a
+# live `production()`, both writable by code in the process (a fake pytest module and AGOS_ENV=dev let the auditor's
+# script unpin it in production). Tests reset the closure themselves (tests/conftest.py).
+def _dir_gate():
+    pinned: list = []  # [realpath], set once
+
+    def pin(path: str) -> str:
+        if not pinned:
+            pinned.append(os.path.realpath(path))
+        return pinned[0]
+
+    def moved(path: str) -> bool:
+        return bool(pinned) and os.path.realpath(path) != pinned[0]
+
+    return pin, moved
+
+
+pin_tools_dir, tools_dir_moved = _dir_gate()
+
+
+# REVIEW_14 §3-1: AGOS_ENV is read once, at import, for the tier gate; a later change (to any value) is tampering
+# (registry_tampered() names "AGOS_ENV" and every tool call is refused), never a new decision.
+def _env_gate():
+    start = (os.environ.get("AGOS_ENV", ""),)  # a tuple: fixed at import
+
+    def changed() -> bool:
+        return os.environ.get("AGOS_ENV", "") != start[0]
+
+    return changed
+
+
+agos_env_changed = _env_gate()
 
 
 def _from_here(frame) -> bool:

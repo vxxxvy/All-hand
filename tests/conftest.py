@@ -33,6 +33,32 @@ def _fresh_search_state(monkeypatch):
     tools._cache.clear()
 
 
+def reset_tool_pins() -> None:
+    """F-14 / REVIEW_14 §3-1: app/ fixes the tools directory at its first read and AGOS_ENV at import, for the life of
+    the process, and has no function to undo either. Each test names its own data directory and environment, so the
+    tests reset the two closures here, and only here (tests/adversarial/test_F14.py checks app/ has no such function)."""
+    import os
+    from app import tool_contract
+    for cell in tool_contract.pin_tools_dir.__closure__ or ():
+        if isinstance(cell.cell_contents, list):
+            cell.cell_contents.clear()
+    for cell in tool_contract.agos_env_changed.__closure__ or ():
+        if isinstance(cell.cell_contents, tuple):
+            cell.cell_contents = (os.environ.get("AGOS_ENV", ""),)
+
+
+@pytest.fixture
+def tool_pins_reset():
+    """For a test that names another tools directory or AGOS_ENV after it started: call it after the change."""
+    return reset_tool_pins
+
+
+@pytest.fixture(autouse=True)
+def _fresh_tools_dir():
+    """F-14: the tools directory is fixed at its first read; each test names its own (AGOS_VAULT_PATH in tmp_path)."""
+    reset_tool_pins()
+
+
 @pytest.fixture(autouse=True)
 def _fresh_admin_failures():
     """The global wrong-admin-code window (report 9, H-4) is process-wide; tests must not see each other's."""
