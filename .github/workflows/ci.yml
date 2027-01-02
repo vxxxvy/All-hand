@@ -166,6 +166,7 @@ jobs:
       # Directive 11 B3: no .env or other secret file can reach an image through COPY/ADD. The static check covers every
       # Dockerfile and its context; the probe uses the real builder on the app image's COPY lines.
       - name: no secret file can reach an image (COPY/ADD and .dockerignore)
+        if: ${{ !cancelled() && (success() || steps.scan_history.outcome == 'failure' || steps.scan_files.outcome == 'failure') }}
         run: |
           python scripts/dockerfile_secret_copy_check.py
           bash scripts/docker_secret_probe.sh
