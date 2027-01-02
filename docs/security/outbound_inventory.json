@@ -527,6 +527,11 @@
       "dest": "local git (merge-base, show, rev-parse, worktree); its one network use is git fetch origin pull/N/head from GitHub (read-only)",
       "reason": "CI job ledger-pr-states (review 12 §2-1, F-17; review 13 §4-3): merge commit reachable from main, the record as on main, and the base and head of a PR whose registered test is run. Not imported by the server."
     },
+    "scripts/runner_deploy_gate.py::gh_api": {
+      "class": "offline_cli",
+      "dest": "the GitHub API through the gh CLI (read-only: commits/<sha>/pulls, pulls/<n>/reviews, commits/<sha>/check-runs, All-hand contents/REVIEWERS?ref=main)",
+      "reason": "Operator-run review gate of scripts/deploy_runner.sh (AUDIT_24 G-M6): checks an independent approval and the latest test run on a private runner commit. Not imported by the server."
+    },
     "scripts/receipts_volume_check.py::check_app": {
       "class": "offline_cli",
       "dest": "local child Python processes (no network)",

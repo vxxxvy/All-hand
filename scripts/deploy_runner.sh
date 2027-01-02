@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the private runner (github.com/vxxxvy/All-hand-private, runner/) to the AGOS server: docs/RUNNER_DEPLOY.md.
 #
-#     scripts/deploy_runner.sh <path to a clone of All-hand-private> [commit] [--pin]
+#     scripts/deploy_runner.sh <path to a clone of All-hand-private> [commit] [--pin] [--owner-override]
 #
 # Runs on the operator's machine (it needs read access to the private repo and the `agos-server` ssh alias). The
 # server never holds a GitHub credential: the code travels as a `git archive` of one pinned commit, checked by sha256
@@ -10,11 +10,21 @@
 # scripts/deploy.sh, which recreates it with `--no-deps`). Prints no secret.
 set -euo pipefail
 
-REPO="${1:?usage: deploy_runner.sh <All-hand-private clone> [commit] [--pin]}"
-REV="${2:-origin/main}"
+USAGE="usage: deploy_runner.sh <All-hand-private clone> [commit] [--pin] [--owner-override]"
 PIN=0
-for a in "$@"; do [ "$a" = --pin ] && PIN=1; done
-[ "$REV" = --pin ] && REV=origin/main
+OVERRIDE=0
+pos=()
+for a in "$@"; do
+  case "$a" in
+    --pin) PIN=1 ;;
+    --owner-override) OVERRIDE=1 ;;
+    -*) echo "unknown option $a; $USAGE" >&2; exit 2 ;;
+    *) pos+=("$a") ;;
+  esac
+done
+[ "${#pos[@]}" -ge 1 ] && [ "${#pos[@]}" -le 2 ] || { echo "$USAGE" >&2; exit 2; }
+REPO="${pos[0]}"
+REV="${pos[1]:-origin/main}"
 HOST="${AGOS_SSH:-agos-server}"
 DIR="${AGOS_DIR:-/opt/agos-project}"
 
@@ -22,15 +32,24 @@ git -C "$REPO" fetch -q origin
 commit="$(git -C "$REPO" rev-parse --verify "$REV^{commit}")"
 
 # The private repository has no branch protection (GitHub Free): a commit is deployed only if it came from a merged
-# pull request and the runner CI job passed on it (All-hand-private REPO_DECISIONS.md, "Branch protection").
+# pull request approved, on its final head, by an account other than its author, and the latest `test` CI run on it
+# passed (AUDIT_24 G-M6). The approving account must be listed in REVIEWERS on All-hand main (REVIEW_14 §3-4; the rules
+# and their reasons: scripts/runner_deploy_gate.py).
+# Skipping the gate takes both AGOS_DEPLOY_UNREVIEWED=1 and --owner-override, and the server's backups/ gets one line
+# (UTC time, operator, commit) before anything else is done there; if that line cannot be written, nothing is deployed.
 PRIV="${AGOS_RUNNER_REPO:-vxxxvy/All-hand-private}"
-if [ "${AGOS_DEPLOY_UNREVIEWED:-0}" != 1 ]; then
-  command -v gh >/dev/null || { echo "gh is needed to check the commit (or AGOS_DEPLOY_UNREVIEWED=1, owner only)"; exit 1; }
-  merged="$(gh api "repos/$PRIV/commits/$commit/pulls" -q '[.[] | select(.merged_at != null)] | length')"
-  [ "${merged:-0}" -ge 1 ] || { echo "runner $commit is not part of a merged pull request: refusing to deploy"; exit 1; }
-  ci="$(gh api "repos/$PRIV/commits/$commit/check-runs?check_name=test" -q '[.check_runs[].conclusion] | first // ""')"
-  [ "$ci" = success ] || { echo "runner CI (test) on $commit is '${ci:-missing}', not success: refusing to deploy"; exit 1; }
-  echo "runner $commit: merged PR, CI test success"
+UNREVIEWED=0
+if [ "${AGOS_DEPLOY_UNREVIEWED:-0}" = 1 ] || [ "$OVERRIDE" = 1 ]; then
+  [ "${AGOS_DEPLOY_UNREVIEWED:-0}" = 1 ] && [ "$OVERRIDE" = 1 ] || {
+    echo "an unreviewed deploy needs both AGOS_DEPLOY_UNREVIEWED=1 and --owner-override (owner only); refusing to deploy" >&2
+    exit 1; }
+  UNREVIEWED=1
+  OPERATOR="$(id -un 2>/dev/null || echo unknown)@$(hostname 2>/dev/null || echo unknown)"
+  case "$OPERATOR" in *[!A-Za-z0-9@._-]*) OPERATOR=unknown ;; esac
+  echo "UNREVIEWED runner deploy of $commit by $OPERATOR (--owner-override): the review gate is skipped" >&2
+else
+  command -v gh >/dev/null || { echo "gh is needed to check the commit (or AGOS_DEPLOY_UNREVIEWED=1 with --owner-override, owner only)"; exit 1; }
+  python3 "$(dirname "$0")/runner_deploy_gate.py" "$PRIV" "$commit" || exit 1
 fi
 tar="$(mktemp -t agos-runner-XXXXXX.tar)"
 trap 'rm -f "$tar"' EXIT
@@ -43,12 +62,19 @@ echo "runner $commit  archive sha256 $sha  contract $contract"
 # (`bash -s`), which swallowed the rest of the script instead of the archive (review 2026-12-29, deploy).
 ssh "$HOST" "umask 077 && cat > '$DIR/runner-src.$commit.tar'" < "$tar"
 
+# The remote script is ssh's only stdin. Until REVIEW_14 this line ended in "< /dev/null", a later redirection that
+# replaced the script: the server ran an empty `bash -s` and exited 0, so none of the checks below ever ran.
 # shellcheck disable=SC2087  # the variables below are meant to expand here, on the operator's side
 ssh "$HOST" "bash -s" < <(cat <<REMOTE
 set -euo pipefail
 cd "$DIR"
 umask 077
 ts=\$(date -u +%Y%m%dT%H%M%SZ)
+if [ "$UNREVIEWED" = 1 ]; then
+  mkdir -p backups
+  printf '%s unreviewed-runner-deploy commit=%s operator=%s flag=--owner-override\\n' "\$ts" "$commit" "${OPERATOR:-unknown}" \\
+    >> backups/unreviewed_deploys.log
+fi
 P=(sudo docker compose -p agos)
 "\${P[@]}" ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
 db_before=\$(sudo docker inspect -f '{{.Created}}' \$("\${P[@]}" ps -q db))
@@ -119,4 +145,4 @@ if [ "$PIN" = 1 ]; then
 fi
 echo "runner deployed: REVISION \$(cat runner-src/REVISION), db not recreated"
 REMOTE
-) < /dev/null
+)
