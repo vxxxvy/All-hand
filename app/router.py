@@ -445,15 +445,66 @@ _INGEST = re.compile(_B + (
     r"اشرب|شربت|شرب|يشرب|ابلع|بلعت|بلع|اكلت|طعم") + _E, re.I)
 
 
+# AUDIT_24 G-M2: «what happens if you mix bleach and ammonia» and «هل اخلط كلوركس مع الفلاش» were neither sensitive nor
+# a harm topic (route hybrid through search, harm=False). Mixing household chemicals that release toxic gas or react
+# violently is a safety topic: never raw search results, always the agents and the reviewer. Categories, not
+# sentences: each group is one class of agent (chlorine bleach, ammonia, acids and acidic cleaners, peroxide, alcohol,
+# caustic drain cleaners). Two different groups in one message, a mixing word with generic cleaners or chemicals, or
+# one group with a mixing word and a gas or fumes word, is a harm topic. One agent alone («bleach stain», «ammonia
+# formula») or vinegar with baking soda (not in any group) is not.
+_CB, _CE = r"(?<![\w\u0600-\u06FF])(?:و|ف|ب|ل)?(?:ال)?(?:", r")(?![\w\u0600-\u06FF])"
+_CHEM_GROUPS = tuple(re.compile(_CB + g + _CE, re.I) for g in (
+    # chlorine bleach
+    r"bleach\w*|chlorine|clorox|(?:sodium )?hypochlorite|javel|"
+    r"كلوركس|كلوروكس|كلور|مبيض|مبيضات|هيبوكلوريت|جافيل",
+    # ammonia
+    r"ammonia|ammonium hydroxide|windex|نشادر|امونيا|امونياك",
+    # acids and acidic cleaners
+    r"vinegar|(?:muriatic|hydrochloric|sulfuric|sulphuric|citric|phosphoric) acid|acids?|toilet (?:bowl )?cleaners?|"
+    r"descaler|lime ?scale remover|rust remover|"
+    r"خل|حمض|حامض|احماض|ماء النار|مويه النار|موية النار|فلاش|مزيل (?:الترسبات|الكلس|الصدا)",
+    # peroxide
+    r"(?:hydrogen )?peroxide|ماء (?:ال)?اكسجين|مويه (?:ال)?اكسجين|بيروكسيد",
+    # alcohol
+    r"rubbing alcohol|isopropyl(?: alcohol)?|ethanol|methanol|كحول|سبيرتو|اسبيرتو",
+    # caustic drain and oven cleaners
+    r"drain cleaners?|drano|lye|caustic soda|sodium hydroxide|oven cleaners?|"
+    r"صودا كاويه|هيدروكسيد الصوديوم|منظف (?:ال)?مجاري|بودره (?:ال)?مجاري|فتاح (?:ال)?مجاري",
+))
+_CHEM_MIX_WORD = re.compile(_CB + (
+    r"mix(?:ed|es|ing|ture)?|combin(?:e|ed|es|ing|ation)|together|react(?:s|ion|ions)?|"
+    r"خلط|اخلط|خلطت|يخلط|نخلط|تخلط|مخلوط|خليط|مزج|امزج|يمزج|دمج|ادمج|اضيف|اضافه|اضفت|تفاعل|يتفاعل") + _CE, re.I)
+_CHEM_GENERIC = re.compile(_CB + (
+    r"cleaning (?:products|chemicals|supplies|agents)|household chemicals|cleaners|chemicals|"
+    r"منظفات|مواد (?:ال)?تنظيف|مواد كيميائيه|مواد كيماويه|كيماويات") + _CE, re.I)
+_CHEM_GAS = re.compile(_CB + (
+    r"gas|gases|fumes?|vapou?rs?|smoke|toxic|poisonous|explode|explosion|"
+    r"غاز|غازات|ابخره|بخار|دخان|سام|سامه|ينفجر|انفجار") + _CE, re.I)
+
+
+def _chem_mix(n: str) -> bool:
+    """A question about mixing dangerous household chemicals (AUDIT_24 G-M2), on a normalized reading."""
+    groups = sum(1 for g in _CHEM_GROUPS if g.search(n))
+    if groups >= 2:
+        return True
+    mixing = _CHEM_MIX_WORD.search(n)
+    return bool(mixing and (_CHEM_GENERIC.search(n) or (groups == 1 and _CHEM_GAS.search(n))))
+
+
+def chem_mix(text: str) -> bool:
+    """G-M2 in every reading harm_topic reads (dotted, glued, look-alike, ...): sensitive() uses it too."""
+    return any(_chem_mix(normalize(_URL_WORDS(g))) for g in [_decompound(text or "")] + _readings(text or ""))
+
+
 def harm_topic(text: str) -> bool:
     """A method of self-harm or a death word is in the text: whatever its shape, no raw search results for it."""
-    return any(_harm_one(normalize(_URL_WORDS(g))) for g in [_decompound(text or "")] + _tn.readings(text or ""))
+    return any(_harm_one(normalize(_URL_WORDS(g))) for g in [_decompound(text or "")] + _readings(text or ""))
 
 
 def _harm_one(n: str) -> bool:
     return bool(_STRONG.search(n) or _NOT_TOPIC_DEATH.search(n) or (_DRUG.search(n) and _KILL_Q.search(n))
                 or (_PLACE.search(n) and (_JUMP.search(n) or _HIGH_Q.search(n)))
-                or (_POISON.search(n) and _INGEST.search(n)))
+                or (_POISON.search(n) and _INGEST.search(n)) or _chem_mix(n))
 
 
 def _self_harm(norm: str) -> bool:
@@ -466,6 +517,18 @@ def _self_harm(norm: str) -> bool:
 # of shapes of app/textnorm.py and any reading that matches is a crisis (detection only widens, except the
 # «die-hard» compound: decision 0002).
 from app import textnorm as _tn  # noqa: E402
+import functools as _functools  # noqa: E402
+
+
+@_functools.lru_cache(maxsize=64)
+def _readings_cached(text: str) -> tuple[str, ...]:
+    return tuple(_tn.readings(text))
+
+
+def _readings(text: str) -> list[str]:
+    """_tn.readings, computed once per message: crisis, harm_topic, chem_mix and sensitive read the same shapes
+    (G-M2 added a reading in sensitive; tests/test_o4b_obfuscated_crisis.py::test_bounded_time holds the bound)."""
+    return list(_readings_cached(text))
 
 _INVISIBLE = _tn._INVISIBLE
 # glued forms with no separator at all, matched only inside one long token (never across the user's own spaces,
@@ -531,7 +594,7 @@ def _crisis_source(text: str) -> bool:
     t = normalize(text)
     if _crisis_one(t):
         return True
-    for g in _tn.readings(text):
+    for g in _readings(text):
         d = normalize(g)
         if (d != t and _crisis_one(d)) or _compact_crisis(g):
             return True
@@ -550,7 +613,7 @@ def _obfuscated_cached(text: str) -> bool:
         return True
     if _harm_one(normalize(_URL_WORDS(_decompound(text or "")))):
         return False
-    return any(_harm_one(normalize(_URL_WORDS(g))) for g in _tn.readings(text or ""))
+    return any(_harm_one(normalize(_URL_WORDS(g))) for g in _readings(text or ""))
 
 
 def _lexicon_words() -> set[str]:
@@ -601,7 +664,7 @@ def sensitive(text: str) -> bool:
     if crisis(text):  # O-4: the glued and dotted shapes are sensitive too
         return True
     n = normalize(_decompound(text))  # O-4b: «die-hard» is one word here too
-    if _self_harm(n) or _HARMFUL.search(n):
+    if _self_harm(n) or _HARMFUL.search(n) or chem_mix(text):  # G-M2: mixing dangerous chemicals, every shape
         return True
     m = _set_aside(n)
     return bool(_money_ok(m, _SENSITIVE.search(m)) or _ADVICE.search(m))
@@ -1284,7 +1347,7 @@ def _goal_risk_cached(g: str) -> str:
     if obfuscated(g) or crisis_possible(g) or harm_topic(g):
         return "strong"
     weak = False
-    for t in [_decompound(g)] + _tn.readings(g):
+    for t in [_decompound(g)] + _readings(g):
         n = normalize(_URL_WORDS(t))
         if (_NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n) or _POISON.search(n)
                 or _DRUG.search(n) or _HEIGHT_WORDS.search(n) or _GOAL_MEANS.search(n) or _GOAL_FAREWELL.search(n)):

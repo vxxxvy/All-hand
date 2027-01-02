@@ -2,6 +2,8 @@
 import asyncio
 import json
 
+import pytest
+
 from app import llm as L
 from app import offline, tools
 from app.orchestrator import Orchestrator, Run
@@ -10,6 +12,12 @@ from tests.test_core import FakeLLM, T, plan_of
 from tests.test_research_manager import HTML, Web, install, on, page  # noqa: F401  (fixture)
 
 URL = "https://www.noon.com/saudi-ar/cold-brew/p/1"
+
+
+@pytest.fixture(autouse=True)
+def _draft_on(monkeypatch):
+    """The draft is off by default (F-15); these tests are about the draft when the owner turns it on."""
+    monkeypatch.setattr(offline, "ENABLED", True)
 
 
 class Dead(FakeLLM):

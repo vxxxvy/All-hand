@@ -52,6 +52,17 @@ def production() -> bool:
     return not v or v in PROD_ENVS
 
 
+STAGING_ENVS = ("staging", "stage")
+
+
+def staging() -> bool:
+    """AGOS_ENV names a staging environment (staging, stage, staging-eval, staging-…). AUDIT_24 G-M3: the reviewer rule
+    (app.orchestrator.reviewer_policy_error) holds there as in production, since staging is where the system is
+    measured; every other production guarantee keeps its own switch (production())."""
+    v = os.environ.get("AGOS_ENV", "").strip().lower()
+    return v in STAGING_ENVS or v.startswith("staging-") or v.startswith("staging_")
+
+
 def env_explicit() -> bool:
     """/health reports whether the environment was named explicitly (the server .env sets AGOS_ENV=production, and
     scripts/deploy.sh refuses to deploy without it)."""

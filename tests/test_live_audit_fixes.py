@@ -166,7 +166,8 @@ def test_recent_tasks_only_for_follow_up():
 
 def test_all_rejected_with_readings_returns_sources(monkeypatch):
     import asyncio
-    from app import orchestrator as o
+    from app import offline, orchestrator as o
+    monkeypatch.setattr(offline, "ENABLED", True)  # off by default (F-15); this test is about the draft when on
 
     class RM:
         state = {"facets": {}, "readings": {}}
