@@ -10,6 +10,9 @@ ARG GAWK_SHA256=b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a
 # One local patch, pinned by SHA-256 (docs/security/SANDBOX_GAWK.md, "PMA fails closed"): when ASLR cannot be
 # disabled, gawk refuses GAWK_PERSIST_FILE with a clear error instead of exec'ing anyway and crashing later.
 ARG GAWK_PMA_PATCH_SHA256=e131305015d2d4c9624ecdc45b2200d20d0a3ac427c76e43039e0e6867194cae
+# A second local patch, test suite only (docs/security/SANDBOX_GAWK.md, "strftime test race", R17-2): the strftime
+# test's race guard also compares date's own line. The original test stays in /build for the negative control below.
+ARG GAWK_STRFTIME_PATCH_SHA256=13686a1a097e6ee1f20770e6758a6edb6d90e4d593305074add3966bdd4274e0
 COPY --chmod=0755 deb_pin.sh /usr/local/sbin/deb_pin
 RUN deb_pin sources trixie 20261215T210359Z \
     && apt-get update \
@@ -21,17 +24,25 @@ RUN deb_pin sources trixie 20261215T210359Z \
     && localedef -i el_GR -f ISO-8859-7 el_GR.iso88597 && localedef -i fr_FR -f UTF-8 fr_FR.UTF-8 \
     && localedef -i ja_JP -f UTF-8 ja_JP.UTF-8 && localedef -i ru_RU -f UTF-8 ru_RU.UTF-8
 WORKDIR /build
-RUN python3 -c "import hashlib, sys, urllib.request; v, want = sys.argv[1:]; \
-data = urllib.request.urlopen(f'https://ftp.gnu.org/gnu/gawk/gawk-{v}.tar.xz', timeout=300).read(); \
-got = hashlib.sha256(data).hexdigest(); \
-sys.exit(f'gawk-{v}.tar.xz sha256 {got} != {want}') if got != want else open('gawk.tar.xz', 'wb').write(data)" \
-        "$GAWK_VERSION" "$GAWK_SHA256" \
+# Two fixed sources of the same release (directive 10, E3, F-12: the build once failed on ftp.gnu.org alone), then
+# GNU's mirror redirector. Only bytes whose SHA-256 is GAWK_SHA256 are kept (fetch_pinned.py): a mirror changes
+# whether the build can fetch, never what it builds.
+COPY --chmod=0755 fetch_pinned.py /usr/local/sbin/fetch_pinned
+RUN fetch_pinned "$GAWK_SHA256" gawk.tar.xz \
+        "https://ftp.gnu.org/gnu/gawk/gawk-${GAWK_VERSION}.tar.xz" \
+        "https://mirrors.ocf.berkeley.edu/gnu/gawk/gawk-${GAWK_VERSION}.tar.xz" \
+        "https://ftpmirror.gnu.org/gawk/gawk-${GAWK_VERSION}.tar.xz" \
     && tar -xJf gawk.tar.xz && rm gawk.tar.xz
 WORKDIR /build/gawk-${GAWK_VERSION}
 COPY gawk_patches/0001-pma-fail-closed.patch /build/
 RUN echo "${GAWK_PMA_PATCH_SHA256}  /build/0001-pma-fail-closed.patch" | sha256sum -c - \
     && patch -p1 --forward --no-backup-if-mismatch < /build/0001-pma-fail-closed.patch \
     && grep -q 'is not available here' posix/gawkmisc.c
+COPY gawk_patches/0002-strftime-race-guard.patch gawk_compat/strftime_guard_check.sh /build/
+RUN cp test/strftime.awk /build/strftime.orig.awk \
+    && echo "${GAWK_STRFTIME_PATCH_SHA256}  /build/0002-strftime-race-guard.patch" | sha256sum -c - \
+    && patch -p1 --forward --no-backup-if-mismatch < /build/0002-strftime-race-guard.patch \
+    && grep -q 'before == after && sd == after' test/strftime.awk
 # SOURCE_DATE_EPOCH: the mtime of the release's own configure script, so nothing depends on when the build ran
 RUN export SOURCE_DATE_EPOCH="$(stat -c %Y configure)" \
     && { ./configure --prefix=/usr/local --with-mpfr --with-readline > /build/configure.log 2>&1 \
@@ -41,11 +52,18 @@ RUN export SOURCE_DATE_EPOCH="$(stat -c %Y configure)" \
 # "pma" cannot run here: gawk calls personality(ADDR_NO_RANDOMIZE), which Docker's default seccomp profile denies
 # ("personality: Operation not permitted", then SIGSEGV). NEED_PMA= leaves it out of this run only; CI runs the same
 # test on the shipped binary (gawk_compat/pma_check.sh, "agos-sandbox: gawk persistent memory" step). Every other
-# test must pass.
+# test must pass. First the strftime guard: original test fails on the replayed race, patched passes, patched still
+# fails when strftime is really wrong (gawk_compat/strftime_guard_check.sh). On a suite failure the names of the
+# failing tests and every diff are printed, not only the log tail (R17-2).
+RUN sh /build/strftime_guard_check.sh ./gawk /build/strftime.orig.awk test/strftime.awk
 RUN chown -R nobody:nogroup . \
     && (setpriv --reuid=nobody --regid=nogroup --clear-groups make check NEED_PMA= > /build/check.log 2>&1 || true) \
     && grep -qx 'ALL TESTS PASSED' /build/check.log \
-    || { tail -80 /build/check.log; echo "gawk test suite failed" >&2; exit 1; }
+    || { tail -80 /build/check.log; \
+         echo "gawk failing tests:" $(cd test && ls -d _* 2>/dev/null | sed 's/^_//'); \
+         for f in test/_*; do [ -e "$f" ] || continue; b=test/$(basename "$f" | sed 's/^_//'); \
+             echo "====== $f"; if [ -r "$b.ok" ]; then diff -u "$b.ok" "$f"; else cat "$f"; fi; done; \
+         echo "gawk test suite failed" >&2; exit 1; }
 # installed stripped, without the duplicate gawk-X.Y.Z hard link, man and info pages (Debian slim drops those too)
 RUN make install-strip DESTDIR=/out > /build/install.log 2>&1 \
     && rm -f "/out/usr/local/bin/gawk-${GAWK_VERSION}" && rm -rf /out/usr/local/share/man /out/usr/local/share/info \
