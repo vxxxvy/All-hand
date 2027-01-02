@@ -4,7 +4,7 @@
 GitHub lets any admin edit or disable the rulesets and branch protection that require a reviewer's approval
 (GitHub Docs, "Repository roles for an organization"). On 2026-12-30 the executor account disabled ruleset 29704624
 three times (docs/security/DECISIONS.md, G7). This check reads `GET /repos/<repo>/collaborators` (which includes
-organization owners, and whose `role_name` is the highest role from every source) and fails when:
+organization owners) and `GET /repos/<repo>/collaborators/<login>/permission` for each account, and fails when:
 
 1. the executor account or the replaced reviewer account holds `admin` (NOT_ADMIN), or
 2. more than one account holds `admin` (the owner alone keeps it, REVIEW_15 §5-1).
@@ -30,10 +30,16 @@ class Refused(Exception):
     pass
 
 
+class NotFound(Refused):
+    pass
+
+
 def gh_api(path: str):
     r = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github+json", path],
                        capture_output=True, text=True)
     if r.returncode != 0:
+        if "HTTP 404" in (r.stderr or ""):
+            raise NotFound(f"gh api {path.split('?')[0]}: 404")
         raise Refused(f"gh api {path.split('?')[0]} failed ({r.returncode}: {(r.stderr or '').strip()[:200]})")
     try:
         return json.loads(r.stdout)
@@ -41,7 +47,16 @@ def gh_api(path: str):
         raise Refused(f"gh api {path.split('?')[0]}: not JSON") from None
 
 
+def _is_admin(row: dict) -> bool:
+    return ((row.get("role_name") or "").lower() == "admin" or (row.get("permission") or "").lower() == "admin"
+            or bool((row.get("permissions") or {}).get("admin")))
+
+
 def admins(repo: str, api=gh_api) -> list[str]:
+    """An account is admin when either source says so: the collaborators list, or
+    `GET /repos/<repo>/collaborators/<login>/permission` for every listed account and for every NOT_ADMIN account.
+    The second source exists because the list read with the CI token (run 53248084240) did not mark xuuux-voox as
+    admin while the same list read by an admin did (role_name admin on all four repositories, 2027-01-02)."""
     if not _REPO.match(repo or ""):
         raise Refused(f"bad repository {repo!r}")
     data = api(f"repos/{repo}/collaborators?affiliation=all&per_page={PAGE}")
@@ -49,13 +64,26 @@ def admins(repo: str, api=gh_api) -> list[str]:
         raise Refused(f"{repo}: collaborators is not a list")
     if len(data) >= PAGE:
         raise Refused(f"{repo}: {len(data)} collaborators on one page, the list may be truncated")
-    out = []
+    out, logins = set(), {}
     for c in data:
         login = (c or {}).get("login")
         if not login:
             raise Refused(f"{repo}: a collaborator without a login")
-        if (c.get("role_name") or "").lower() == "admin" or (c.get("permissions") or {}).get("admin"):
-            out.append(login)
+        logins[login.lower()] = login
+        if _is_admin(c):
+            out.add(login)
+    for key in sorted(set(logins) | NOT_ADMIN):
+        login = logins.get(key, key)
+        try:
+            perm = api(f"repos/{repo}/collaborators/{login}/permission")
+        except NotFound:
+            if key in logins:   # listed but unreadable: fail closed
+                raise Refused(f"{repo}: permission of {login} not found although it is a collaborator") from None
+            continue            # not a collaborator (removed): not admin
+        if not isinstance(perm, dict):
+            raise Refused(f"{repo}: permission of {login} is not an object")
+        if _is_admin(perm) or _is_admin(perm.get("user") or {}):
+            out.add(login)
     return sorted(out, key=str.lower)
 
 

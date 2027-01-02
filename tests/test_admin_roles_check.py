@@ -19,16 +19,35 @@ def c(login, role):
     return {"login": login, "role_name": role, "permissions": {"admin": role == "admin"}}
 
 
-def api_of(rows):
+def api_of(rows, perms=None):
+    """`perms` overrides the per-account permission endpoint; by default it agrees with the list, and an account
+    that is not in the list is not a collaborator (404)."""
     def api(path):
-        assert path.startswith(f"repos/{REPO}/collaborators?"), path
-        return rows
+        if path.startswith(f"repos/{REPO}/collaborators?"):
+            return rows
+        assert path.startswith(f"repos/{REPO}/collaborators/") and path.endswith("/permission"), path
+        login = path.split("/")[-2]
+        if perms is not None and login in perms:
+            if perms[login] is None:
+                raise arc.NotFound("404")
+            return {"permission": perms[login], "role_name": perms[login], "user": {"login": login}}
+        for r in rows if isinstance(rows, list) else []:
+            if (r or {}).get("login") == login:
+                role = "admin" if arc._is_admin(r) else (r.get("role_name") or "read")
+                return {"permission": role, "role_name": role, "user": {"login": login}}
+        raise arc.NotFound("404")
     return api
 
 
 def refused(rows) -> str:
     with pytest.raises(arc.Refused) as e:
         arc.check(REPO, api_of(rows))
+    return str(e.value)
+
+
+def refused_with(rows, perms) -> str:
+    with pytest.raises(arc.Refused) as e:
+        arc.check(REPO, api_of(rows, perms))
     return str(e.value)
 
 
@@ -51,6 +70,22 @@ def test_two_other_admins_are_refused():
 def test_admin_through_the_permissions_hash_counts_too():
     assert "reeveero-tech" in refused([c("owner", "admin"), {"login": "reeveero-tech", "role_name": "custom",
                                                              "permissions": {"admin": True}}])
+
+
+def test_r15_ci_token_list_without_admin_is_caught_by_the_permission_endpoint():
+    """Run 53248084240: the list read with the CI token named only all-us and reeveero-tech as admins, while
+    xuuux-voox was admin (REVIEW_15 R15-2). With reeveero-tech demoted, the list alone would have passed."""
+    rows = [c("owner", "admin"), c("reeveero-tech", "write"), c("xuuux-voox", "write")]
+    assert "xuuux-voox" in refused_with(rows, {"xuuux-voox": "admin"})
+
+
+def test_a_removed_account_is_not_admin():
+    rows = [c("owner", "admin"), c("reeveero-tech", "write")]
+    assert arc.check(REPO, api_of(rows)) == f"{REPO}: admin role held only by owner"
+
+
+def test_a_listed_account_whose_permission_is_unreadable_fails_closed():
+    assert "not found although" in refused_with([c("owner", "admin"), c("all-us", "read")], {"all-us": None})
 
 
 def test_the_owner_alone_as_admin_passes():

@@ -509,7 +509,7 @@
     },
     "scripts/admin_roles_check.py::gh_api": {
       "class": "offline_cli",
-      "dest": "the GitHub API through the gh CLI (read-only: GET /repos/<repo>/collaborators)",
+      "dest": "the GitHub API through the gh CLI (read-only: GET /repos/<repo>/collaborators and /collaborators/<login>/permission)",
       "reason": "CI job admin-roles and the owner (REVIEW_15 R15-1): lists who holds the admin role. Not imported by the server."
     },
     "scripts/ledger_pr_states.py::gh_state": {
