@@ -497,9 +497,9 @@ def test_working_days_matches_brute_force_on_random_ranges():
 
 
 def test_working_days_full_century_is_fast_and_right():
-    start = time.time()
+    start = cpu_seconds()
     out = direct('working_days', {'from': '0001-01-01', 'to': '9999-12-31'})
-    assert time.time() - start < 1.0
+    assert cpu_seconds() - start < 1.0
     total = (date(9999, 12, 31) - date(1, 1, 1)).days + 1
     full, rem = divmod(total, 7)
     assert int(out.rsplit('= ', 1)[1]) == full * 5 + sum(1 for i in range(rem) if (date(1, 1, 1) + timedelta(days=i)).weekday() < 5)
@@ -562,11 +562,11 @@ def test_schema_rejects_wrong_type_missing_empty_and_oversized(name):
 
 
 def test_extreme_number_forms_do_not_hang_or_crash():
-    start = time.time()
+    start = cpu_seconds()
     for a in ('1e999999999', '-1e999999999', '9' * 40, '0.' + '0' * 37 + '1', '1' + '0' * 39):
         out = direct('multiply', {'a': a, 'b': a})
         assert isinstance(out, str)
-    assert time.time() - start < 5
+    assert cpu_seconds() - start < 5
 
 
 # ------------------------------------------------------------------ roles
@@ -1065,6 +1065,7 @@ def test_call_data_still_reaches_its_tool_through_the_entry_and_the_contract(mon
 
 
 from app import admin as _admin_module  # noqa: E402,F401  loaded, so the caller check (not 'admin not imported') decides
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 OWNER_REFUSAL = 'لوحة الإدارة'  # the phrase of run_owner_action's own refusal, so a test cannot pass on some other error
 

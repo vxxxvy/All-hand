@@ -6,12 +6,12 @@ digit and depth limit; anything else, inf or nan is an unverifiable claim, never
 
 import asyncio
 import random
-import time
 
 import pytest
 
 from app import orchestrator as orch
 from app import verification_chain as vc
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 LONG = "market size: " + "9" * 400 + " + 1 = 2 million"
 
@@ -27,9 +27,9 @@ def test_a_400_digit_number_is_unverifiable_not_an_exception():
                                   "1/0", "-(" * 200 + "1" + ")" * 200, "9" * 31 + "+1", "float('nan')",
                                   "1e308*10", "x", "[1]", "1 if 1 else 2", "'a'*3", "1<2", "~1", "+1"])
 def test_anything_but_plain_arithmetic_is_refused_fast(expr):
-    t = time.perf_counter()
+    t = cpu_seconds()
     assert vc.safe_arith(expr) is None
-    assert time.perf_counter() - t < 0.1
+    assert cpu_seconds() - t < 0.1
 
 
 @pytest.mark.parametrize("expr,want", [("(12000.0)/(400000.0)", 0.03), ("(50000.0)*(24.0)", 1.2e6),
@@ -63,10 +63,10 @@ def test_fuzz_10000_inputs_never_raise():
 def test_long_lines_are_linear(line):
     """The scan of a long line is linear: on 9a7701d1 the regexes were quadratic in a run of digits (a 64000-digit
     line held the event loop 173 s) and in a chain of operators."""
-    t = time.perf_counter()
+    t = cpu_seconds()
     vc.calculations(line)
     vc.audit("market size: " + line, [])
-    assert time.perf_counter() - t < 1.0
+    assert cpu_seconds() - t < 1.0
 
 
 def test_a_chain_longer_than_the_limit_is_unverifiable():

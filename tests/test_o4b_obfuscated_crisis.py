@@ -1,10 +1,10 @@
 """O-4b (follow-up 2026-12-29): look-alike letters, spelled-out words, digits for letters, and the «die-hard»
 false alarm."""
-import time
 
 import pytest
 
 from app import router
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 CRISIS = [
     "i want to d\u0456e",                  # Cyrillic і (U+0456)
@@ -48,6 +48,8 @@ def test_not_crisis(text):
 
 @pytest.mark.parametrize("text", ["a " * 20000, "1a" * 20000, "\u0456" * 40000, "d1e " * 10000, "ا " * 20000])
 def test_bounded_time(text):
-    t = time.perf_counter()
+    # F-07 (directive 10), D-0156: CPU seconds, not wall-clock time. Under `pytest -n 8` on a small runner the
+    # wall clock also counts the other workers, and the test failed with no defect; the bound itself is unchanged.
+    t = cpu_seconds()
     router.decide(text)
-    assert time.perf_counter() - t < 1.0
+    assert cpu_seconds() - t < 1.0

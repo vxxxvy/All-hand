@@ -28,6 +28,7 @@ from app import agents, approvals, jellykit, tool_contract, tool_registry as reg
 from app.jellykit import devdata as D
 from app.jellykit import devtext as T
 from app.jellykit import finstats as F
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 ERR = "خطأ"
 run = asyncio.run
@@ -520,9 +521,9 @@ def _inflate(args, size):
 
 @pytest.mark.parametrize("name", sorted(B3))
 def test_oversized_input_is_refused_quickly_through_the_gateway(name):
-    start = time.monotonic()
+    start = cpu_seconds()
     out = gateway(name, _inflate(VALID[name], 3_000_000))
-    assert time.monotonic() - start < 10, name
+    assert cpu_seconds() - start < 10, name
     assert out.startswith(ERR), (name, out[:120])
 
 

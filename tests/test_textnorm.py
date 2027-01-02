@@ -1,9 +1,9 @@
 """app/textnorm: TR39 data integrity, readings cap and time limit (directive 2, §4.1)."""
 import hashlib
 import pathlib
-import time
 
 from app import textnorm as T
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 DATA = pathlib.Path(__file__).resolve().parents[1] / "app" / "data" / "unicode" / "confusables.txt"
 
@@ -30,9 +30,10 @@ def test_readings_20k_within_50ms():
 
 
 def _timed(text):
-    t0 = time.perf_counter()
+    # F-07 (directive 10), D-0156: CPU seconds of this process, so the other xdist workers do not count; the 50 ms bound is unchanged.
+    t0 = cpu_seconds()
     T.readings(text)
-    return time.perf_counter() - t0
+    return cpu_seconds() - t0
 
 
 def test_quantity_kept_as_number():
