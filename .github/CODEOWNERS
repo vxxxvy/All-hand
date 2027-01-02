@@ -14,7 +14,10 @@
 #     - dismiss_stale_reviews_on_push: any new commit voids earlier approvals.
 #   Both accounts approving the same PR is NOT required.
 #
-# Enforcement comes from ruleset 29704624 (owner-controlled, unchanged by this file).
+# Enforcement comes from ruleset 29704624 (unchanged by this file). It is NOT owner-controlled today: every account
+# with admin on this repository can edit or disable it, and that includes the executor account reeveero-tech, which
+# disabled it three times on 2026-12-30 (docs/security/DECISIONS.md, G7; REVIEW_15 R15-1). It becomes owner-controlled
+# only once the owner alone holds admin (CI job admin-roles, REVIEW_15 §5-1).
 # GitHub applies the LAST matching pattern; every rule lists the same two owners, and the explicit
 # paths are kept so coverage of critical areas stays auditable and survives a future split.
 

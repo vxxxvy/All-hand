@@ -145,6 +145,10 @@ changed, and how to verify it. No secrets or personal data in this public reposi
   needs approval from `xuuux-voox`.
 - **Verify:** `tests/adversarial/test_D0044.py` pins `@all-us` on the `*` rule; `grep -c xuuux .github/CODEOWNERS`
   prints 0.
+- **Not done (R15-2, REVIEW_15 §3, 2027-01-02):** the role of `xuuux-voox` was not changed. It still holds
+  `admin` on All-hand, All-hand-private, All-hand-evidence and All-hand-docs
+  (`gh api repos/vxxxvy/<repo>/collaborators`), so it can still author a PR that a single code-owner approval
+  from `reeveero-tech` would satisfy. Only the owner changes roles; the executor does not (owner task, §5-1).
 
 ## D10: the global login quotas count only real codes; strangers' IDs get the same quotas (2026-12-30, option 4 since D-0085)
 
@@ -182,3 +186,82 @@ changed, and how to verify it. No secrets or personal data in this public reposi
 - **Not covered:** a Telegram user ID is not a secret on Telegram itself (any bot the owner messaged sees it).
 - **Revisit if:** `IP_LIVE`, `IP_DAY`, `MAX_LIVE`, `DAY_MAX`, `DECOY_MAX` or `ID_TABLE_MAX` change, or the login
   stops sending a real message for every real code.
+
+## G7: the history rewrite of 2026-12-30, and the rule suspensions it used (recorded 2027-01-02)
+
+Recorded after the fact, at all-us's request (REVIEW_15 §3, R15-1). The rewrite was written down on the day only in
+`ledger/progress.md` («إعادة كتابة التاريخ», commit `74d3bda7`) and `ledger/owner_tasks.md` (OT-16). G5 had ended
+with the 2026-12-19 session, so no decision here covered this suspension until this entry.
+
+- **Decided by:** the repository owner, 2026-12-30, in the executor session of that day. The owner's words, as the
+  executor recorded them on the day (`ledger/progress.md`): «احذف تاريخ المستودع», then «احذفه بأي طريقة، لديك صلاحية
+  كاملة». The executor read this as lifting the red line for this one operation.
+- **Done by:** account `reeveero-tech` (the executor; actor id 282669851 in the ruleset history).
+- **Why, and what was removed:** the history carried (D-0075, first found in `docs/ops/SERVER_ACCESS.md`) the shared server's SSH
+  host, SSH user, key file name, and the access guide's directory name and path, plus `/home/<user>`.
+  - `git filter-repo --replace-text` ran three times over every branch and tag. It replaced those strings; it
+    deleted no file.
+  - 2043 of 2115 commits changed. The map old → new is `ledger/sha_map.tsv` (2043 rows, rebuilt and checked in D-0082).
+- **Secrets and rotation (`SECRET_SCANNING.md` §2):**
+  - No secret was rewritten. The private key and the codes `APP_ACCESS_CODE` and `AGOS_ADMIN_CODE` were found 0
+    times in the old and new public history (OT-16, D-0083).
+  - The removed strings are access details, not credentials (RD-10 in All-hand-docs: the owner accepted their
+    remaining exposure through `refs/pull/*` on 2026-12-31).
+  - Rotation is still an owner task: OT-16 (1) asks for the SSH key and the access-guide codes to be rotated,
+    because the guide was pasted into an agent chat. Nothing in the repositories records it as done.
+- **Rule suspensions.** Ruleset 29704624, from `gh api repos/vxxxvy/All-hand/rulesets/29704624/history`, all by actor 282669851:
+  | window | disabled | active again | force pushes inside it |
+  |---|---|---|---|
+  | 1 | 06:49:08Z | 06:49:19Z | 17 branches at 06:49:17Z |
+  | 2 | 06:49:29Z | 06:49:33Z | `main` at 06:49:32Z |
+  | 3 | 06:51:12Z | 06:51:19Z | 18 refs, `main` included, at 06:51:17Z |
+
+  - Version `65216702` (06:51:19Z) is identical to version `63677247` (2026-12-19), the last before the window,
+    field by field (`gh api …/rulesets/29704624/history/<id> -q .state`, compared with `jq -S`; checked 2027-01-02).
+  - Classic protection of `main` today has `allow_force_pushes: false` and `enforce_admins: true`, yet the force
+    pushes went through, so it was relaxed too. `ledger/progress.md` says it was suspended and restored, with a
+    JSON comparison. GitHub has no public API for its history, so that comparison is the executor's claim alone.
+- **The 36 force pushes** (`gh api "repos/vxxxvy/All-hand/activity?time_period=month" --paginate`,
+  `activity_type == force_push`, 2026-12-30T06:4x–06:5x; 18 refs, two each):
+
+  | ref | pushes | before → after → after | times (UTC) |
+  |---|---|---|---|
+  | `adv/auth-ssrf-2026-12-30` | 2 | `f73cbc91` → `185be9dc` → `d13b319c` | 06:49:17 / 06:51:17 |
+  | `adv/codeowners-all-us-2026-12-30` | 2 | `95cd1d92` → `c960045b` → `feb61cb6` | 06:49:17 / 06:51:17 |
+  | `adv/verify-audit3-2026-12-30` | 2 | `9de89e1d` → `0bd232eb` → `62241d9c` | 06:49:17 / 06:51:17 |
+  | `audit10-2026-12-28` | 2 | `db0b164d` → `a6eacea2` → `a117ef01` | 06:49:17 / 06:51:17 |
+  | `audit11-2026-12-29` | 2 | `3a2c7eb8` → `c6d70d8f` → `b0fb5ecc` | 06:49:17 / 06:51:17 |
+  | `audit19-fixes` | 2 | `1f772613` → `ccc77437` → `32795491` | 06:49:17 / 06:51:17 |
+  | `audit7-2026-12-27` | 2 | `c9efcf5f` → `226c402d` → `47452ca1` | 06:49:17 / 06:51:17 |
+  | `audit9-2026-12-28` | 2 | `d246dacd` → `23042c3a` → `ea9f78aa` | 06:49:17 / 06:51:17 |
+  | `base-image-refresh-2026-12-27` | 2 | `45fb8aa7` → `ea6ff337` → `c7e71319` | 06:49:17 / 06:51:17 |
+  | `fix/h3-decode-leet` | 2 | `114b6282` → `e3795b08` → `102146e6` | 06:49:17 / 06:51:17 |
+  | `fix/h3-h4-category` | 2 | `d620e388` → `086aa82a` → `d26c0146` | 06:49:17 / 06:51:17 |
+  | `ledger-o4c` | 2 | `c6ca35c3` → `d4371d95` → `2e7abdcb` | 06:49:17 / 06:51:17 |
+  | `main` | 2 | `2352d9e4` → `03142b28` → `7af4686d` | 06:49:32 / 06:51:17 |
+  | `o4-glued-crisis` | 2 | `d3badc69` → `d43afc1f` → `e39f012c` | 06:49:17 / 06:51:17 |
+  | `o4b-obfuscated-crisis` | 2 | `74e3847f` → `c1ad452d` → `517c1bc6` | 06:49:17 / 06:51:17 |
+  | `review7-2026-12-29` | 2 | `868da4b8` → `fad1bd72` → `5b25d87d` | 06:49:17 / 06:51:17 |
+  | `review8-router-reviewer` | 2 | `b781a48c` → `cd635852` → `31f4413c` | 06:49:17 / 06:51:17 |
+  | `router-short-url-gap` | 2 | `5a10b1b4` → `cb8a208c` → `c55cdf00` | 06:49:17 / 06:51:17 |
+
+  - The activity list shows branches only. The tags that `filter-repo` also rewrote are not in it, so it does not
+    say how many tags were moved.
+  - Protected archive tags came later (RD-11, ruleset `30960245`).
+  - Outside this window, one more force push: `fix/h2-outbound-gate`, 2026-12-31T01:23:09Z, `f2b754c7` → `cf512308`.
+    It is not `main`, and no ruleset was changed for it.
+- **Since then:** no ruleset version after 06:51:19Z. `main` moved only by `pr_merge`.
+  Directive 10 (2027-01-01) forbids any further rewrite or force push.
+- **What this does not fix:** the executor account can still do it. It holds `admin` on all four repositories and
+  is an owner of the organization `vxxxvy` (`gh api orgs/vxxxvy/memberships/reeveero-tech -q .role` prints
+  `admin`). Organization owners get admin on every repository, so lowering the repository role alone is not enough.
+  - R16-1 (REVIEW_16 §3): the organization base permission is `admin` (`gh api orgs/vxxxvy -q .default_repository_permission`), so every member, `xuuux-voox` included (role `member`), is admin on every repository, and permissions add up: the owner changes it to Read first (REVIEW_16 §4, which replaces REVIEW_15 §5-1).
+  - The CI job `admin-roles` (`scripts/admin_roles_check.py`) fails while the executor or more than one account holds admin.
+  - The ledger record for R15-1 stays open until the owner changes the roles (REVIEW_15 §5-1).
+- **Verify:**
+  ```
+  gh api repos/vxxxvy/All-hand/rulesets/29704624/history -q '.[]|"\(.version_id) \(.actor.id) \(.updated_at)"'
+  gh api "repos/vxxxvy/All-hand/activity?per_page=100&time_period=month" --paginate \
+    -q '.[]|select(.activity_type=="force_push")|"\(.timestamp) \(.ref) \(.before[0:8])->\(.after[0:8])"'
+  python3 scripts/admin_roles_check.py vxxxvy/All-hand vxxxvy/All-hand-private vxxxvy/All-hand-evidence vxxxvy/All-hand-docs
+  ```

@@ -282,6 +282,20 @@ jobs:
         run: python3 scripts/mutation_ledger_pr_states.py | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
         shell: bash
 
+  # R15-1 (REVIEW_15 §3): only the owner holds admin; red while the executor or a second account holds it.
+  # Not in the required checks. The ledger record stays «مفتوح» until the owner changes the roles (§5-1).
+  admin-roles:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+      - name: only the owner holds the admin role (collaborators, including organization owners)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/admin_roles_check.py vxxxvy/All-hand | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+        shell: bash
+
   # Supply chain (docs/security/VULN_POLICY.md): CycloneDX SBOM + deterministic Critical/High gate, no model.
   # Separate job so the existing required check `test` is unchanged until the owner adds this one to the rules.
   # Only the REDACTED summary leaves this job (job summary). Detailed SBOMs and scanner reports are never uploaded
