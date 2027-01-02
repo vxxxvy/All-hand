@@ -1,15 +1,18 @@
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 # Debian packages come from snapshot.debian.org at one fixed instant (deb_pin.sh sources), so a rebuild of this
-# commit installs the same versions. That snapshot carries the trixie-security fixes the python:3.12-slim digest
-# lacks (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs, shadow CVE-2026-150246). deb_pin.sh require fails the
-# build unless every listed package is installed at exactly that version. The python:3.12-slim base target stays in
-# the scan on its own (VULN_POLICY section 3). To move the snapshot: change the timestamp and the versions together.
+# commit installs the same versions. deb_pin.sh require fails the build unless every listed package is installed at
+# exactly that version (glibc CVE-2026-136270/-84243, OpenSSL 3.5.9 CVEs, shadow CVE-2026-150246 are fixed at these
+# versions). AUDIT_24 G-H3: there is no APT upgrade step. At this base digest and this snapshot it upgraded none of
+# the 87 installed packages (computed against the snapshot's Packages indexes: docs/ops/IMAGE_BY_DIGEST.md,
+# All-hand-evidence#4), so it was only a way for an unlisted version to change; the one package added is installed
+# at an explicit version. The python:3.12-slim base target stays in the scan on its own (VULN_POLICY section 3).
+# To move the snapshot: change the timestamp and the versions together.
 COPY --chmod=0755 sandbox_worker/deb_pin.sh /usr/local/sbin/deb_pin
 # fonts-hosny-amiri: an Arabic font for PDF reports (app/formats.py); Amiri is SIL OFL
 RUN deb_pin sources trixie 20261215T210359Z \
-    && apt-get update && apt-get -y --no-install-recommends upgrade \
-    && apt-get install -y --no-install-recommends fonts-hosny-amiri \
-    && deb_pin require libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 libssl3t64=3.5.10-1~deb13u1 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends fonts-hosny-amiri=1.001-1 \
+    && deb_pin require fonts-hosny-amiri=1.001-1 libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 libssl3t64=3.5.10-1~deb13u1 \
         openssl=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1 \
         passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*

@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 # images this repository builds itself and runs locally in CI (docker build -t <name>): not pulled from a registry
 LOCAL = {"all-hand", "agos-browser", "agos-sandbox"}
+# AUDIT_24 G-H3: the app image ci.yml (job app-image) builds and PUSHES; CI never pulls or runs it by this name. A
+# `docker pull` of it is still checked by the first rule below (it must carry a digest).
+PUBLISHED = {"ghcr.io/vxxxvy/all-hand"}
 
 
 def _dockerfiles():
@@ -51,7 +54,7 @@ def _loose_in_workflow_line(line: str):
         out.append(m.group(1))
     for tok in re.findall(r"(?<![\w/=.-])([a-z0-9][a-z0-9.-]*(?:/[a-z0-9._-]+)+(?::[\w.-]+)?(?:@sha256:[0-9a-f]{64})?)(?=\s|$)",
                           line):
-        if tok in LOCAL or tok.startswith(("http", "./")) or "/" not in tok:
+        if tok in LOCAL or tok in PUBLISHED or tok.startswith(("http", "./")) or "/" not in tok:
             continue
         if re.match(r"^(?:[\w.-]+\.\w+/|hashicorp/|library/|mcr\.|ghcr\.|docker\.io/|quay\.io/)", tok) \
                 and not DIGEST.search(tok) and tok not in out:
@@ -65,6 +68,8 @@ def test_the_workflow_check_is_not_vacuous():
     assert _loose_in_workflow_line("  docker run --rm ghcr.io/org/tool:v1 x") == ["ghcr.io/org/tool:v1"]
     assert _loose_in_workflow_line("            hashicorp/vault@sha256:" + "a" * 64 + " server -dev") == []
     assert _loose_in_workflow_line("        run: docker run --rm all-hand python -c x") == []
+    assert _loose_in_workflow_line("      IMAGE: ghcr.io/vxxxvy/all-hand") == []  # published, not pulled
+    assert _loose_in_workflow_line("  docker pull ghcr.io/vxxxvy/all-hand") == ["ghcr.io/vxxxvy/all-hand"]
 
 
 def test_every_image_ci_pulls_or_runs_is_pinned_by_digest():

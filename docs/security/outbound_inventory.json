@@ -477,6 +477,11 @@
       "dest": "local gawk binary in the image build stage (no network)",
       "reason": "gawk compatibility corpus run in the agos-sandbox build stage and CI (#565); spawns the gawk under test only."
     },
+    "sandbox_worker/fetch_pinned.py::fetch": {
+      "class": "build_fetch",
+      "dest": "the https release sources listed in sandbox_worker/Dockerfile (ftp.gnu.org, mirrors.ocf.berkeley.edu, ftpmirror.gnu.org), gawk build stage only",
+      "reason": "Directive 10, E3 (F-12): fetches the gawk release tarball in the image build stage from the first source whose bytes match the pinned SHA-256; never copied into a final image, never run by the app."
+    },
     "sandbox_worker/mcp_stdio.py::run_session": {
       "class": "worker_service",
       "dest": "local MCP stdio server process inside the sandbox",
@@ -507,10 +512,20 @@
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
     },
-    "scripts/ledger_pr_states.py::gh_state": {
+    "scripts/ledger_pr_states.py::_gh": {
       "class": "offline_cli",
-      "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state)",
-      "reason": "CI job ledger-pr-states and the operator (audit 22, M-2): reads the state of each PR the ledger names. Not imported by the server."
+      "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state,mergeCommit,headRefOid; gh api pulls/N/files); LEDGER_READ_TOKEN for other vxxxvy repositories when set",
+      "reason": "CI job ledger-pr-states and the operator (audit 22, M-2; review 11 §1; review 12 §2): reads the state, merge commit and changed files of each PR the ledger names. Not imported by the server."
+    },
+    "scripts/mutation_ledger_pr_states.py::run": {
+      "class": "offline_cli",
+      "dest": "local pytest in a temp copy of the tree (no network; GH_TOKEN removed from its environment)",
+      "reason": "operator mutation check of scripts/ledger_pr_states.py (review 12 §2-5). Not imported by the server."
+    },
+    "scripts/ledger_pr_states.py::_git": {
+      "class": "offline_cli",
+      "dest": "local git (merge-base, show, rev-parse, worktree); its one network use is git fetch origin pull/N/head from GitHub (read-only)",
+      "reason": "CI job ledger-pr-states (review 12 §2-1, F-17; review 13 §4-3): merge commit reachable from main, the record as on main, and the base and head of a PR whose registered test is run. Not imported by the server."
     },
     "scripts/receipts_volume_check.py::check_app": {
       "class": "offline_cli",
@@ -551,6 +566,11 @@
       "class": "local_process",
       "dest": "the job's own Python (os.execv of sys.executable)",
       "reason": "Subreaper of the opt-in local run_python (AGOS_LOCAL_EXEC=1): execs the job under a seccomp filter that refuses every IP socket; no network contact of its own."
+    },
+    "scripts/ledger_pr_states.py::_pytest": {
+      "class": "offline_cli",
+      "dest": "local pytest in a git worktree (no network; GH_TOKEN, LEDGER_READ_TOKEN and GITHUB_TOKEN removed from its environment)",
+      "reason": "CI job ledger-pr-states (review 13 §4-3, G-H1): the registered test of a record must fail on the PR's base and pass on its head. Not imported by the server."
     }
   },
   "reach": {
