@@ -1,0 +1,25 @@
+--- a/test/strftime.awk
++++ b/test/strftime.awk
+@@ -14,6 +14,13 @@
+ 	# loop until before equals after, thereby protecting
+ 	# against a race condition where the seconds field might have
+ 	# incremented between running date and strftime
++	# AGOS 0002: also require date's own line to equal after.
++	# strftime() reads time(), which glibc serves from the coarse
++	# clock; date reads clock_gettime(CLOCK_REALTIME). Just after a
++	# second boundary time() can still return the previous second
++	# while date already prints the new one. A strftime that is
++	# really wrong never matches date, so after maxtries the test
++	# still fails on the printed mismatch.
+ 	i = 0
+ 	while (1) {
+ 		if (++i > maxtries) {
+@@ -24,7 +31,7 @@
+ 		datecmd | getline sd
+ 		after = strftime(fmt)
+ 		close(datecmd)
+-		if (before == after) {
++		if (before == after && sd == after) {
+ 			if (i > 1)
+ 				printf "Notice: it took %d loops to get the before and after strftime values to match\n", i > "/dev/stderr"
+ 			break

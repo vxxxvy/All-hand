@@ -123,3 +123,64 @@ def test_pma_refusal_check_covers_every_way_a_job_can_set_the_variable():
         else:
             assert label in sh, label
     assert 'want_rc' in sh and "expect " in sh and 'exit 1' in sh
+
+
+STRFTIME_PATCH = ROOT / "sandbox_worker/gawk_patches/0002-strftime-race-guard.patch"
+GUARD_CHECK = COMPAT / "strftime_guard_check.sh"
+
+
+def test_strftime_race_guard_patch_is_pinned_test_only_and_keeps_the_assertion():
+    """R17-2 (run 53263183563): gawk's strftime test failed with date one second ahead of strftime(). strftime() reads
+    time() (glibc coarse clock), date reads clock_gettime(CLOCK_REALTIME); the upstream guard compares two time()
+    reads only. The patch adds date's line to the guard, changes nothing in gawk itself and drops no test."""
+    import hashlib
+    data = STRFTIME_PATCH.read_bytes()
+    build = stages()[0]
+    want = re.search(r"^ARG GAWK_STRFTIME_PATCH_SHA256=([0-9a-f]{64})$", build, re.M).group(1)
+    assert hashlib.sha256(data).hexdigest() == want
+    assert "COPY gawk_patches/0002-strftime-race-guard.patch gawk_compat/strftime_guard_check.sh /build/" in build
+    assert "cp test/strftime.awk /build/strftime.orig.awk" in build            # original kept for the control
+    assert "grep -q 'before == after && sd == after' test/strftime.awk" in build
+    text = data.decode()
+    assert re.findall(r"^\+\+\+ b/(\S+)", text, re.M) == ["test/strftime.awk"]   # test suite only
+    code = lambda sign: [l[1:].strip() for l in text.splitlines()
+                         if l.startswith(sign) and not l.startswith(sign * 3) and not l[1:].strip().startswith("#")]
+    assert code("-") == ["if (before == after) {"] and code("+") == ["if (before == after && sd == after) {"]
+    # the guard runs before the suite, and the suite condition is unchanged
+    assert build.index("strftime_guard_check.sh ./gawk /build/strftime.orig.awk test/strftime.awk") \
+        < build.index("make check NEED_PMA=")
+    assert "grep -qx 'ALL TESTS PASSED' /build/check.log" in build and "continue-on-error" not in build
+
+
+def test_gawk_suite_failure_names_the_failing_tests_and_prints_their_diffs():
+    build = stages()[0]
+    assert 'echo "gawk failing tests:"' in build and 'diff -u "$b.ok" "$f"' in build
+    assert 'echo "gawk test suite failed" >&2; exit 1; }' in build
+
+
+def test_strftime_guard_check_reproduces_the_race_and_still_fails_a_wrong_strftime(tmp_path):
+    """Runs the guard check with any awk that has strftime() against the release's original test and the patched one.
+    Case 1 reproduces the CI failure, case 2 is the fix, case 3 shows the patched test still fails a wrong clock."""
+    import shutil
+    import subprocess
+    import pytest
+    awk = shutil.which("gawk") or shutil.which("awk")
+    if not awk or subprocess.run([awk, "BEGIN{exit strftime(\"%Y\")>0?0:1}"], capture_output=True).returncode:
+        pytest.skip("no awk with strftime(); the Docker build runs this check with the built gawk")
+    orig = tmp_path / "a/test/strftime.awk"
+    orig.parent.mkdir(parents=True)
+    orig.write_text(ORIG_STRFTIME_AWK, encoding="utf-8")
+    patched_dir = tmp_path / "b"
+    shutil.copytree(tmp_path / "a", patched_dir)
+    subprocess.run(["patch", "-p1", "--forward", "-i", str(STRFTIME_PATCH)], cwd=patched_dir, check=True,
+                   capture_output=True)
+    r = subprocess.run(["sh", str(GUARD_CHECK), awk, str(orig), str(patched_dir / "test/strftime.awk")],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "case 1 original+racing: FAIL (expected)" in r.stdout
+    assert "case 2 patched+racing: PASS (expected)" in r.stdout
+    assert "case 3 patched+wrong: FAIL (expected)" in r.stdout
+
+
+# test/strftime.awk from gawk-5.4.2.tar.xz (sha256 above), verbatim, so the control runs without the tarball
+ORIG_STRFTIME_AWK = '# strftime.awk ; test the strftime code\n#\n# input is the output of `date\', see Makefile.in\n\nBEGIN {\n\tmaxtries = 10\n\t# On DOS/Windows, DATECMD is set by the Makefile to point to\n\t# Unix-like \'date\' command.\n\tdatecmd = DATECMD\n\tif (datecmd == "")\n\t    datecmd = "date"\n\tfmt = "%a %b %e %H:%M:%S %Z %Y"\n\n\t# loop until before equals after, thereby protecting\n\t# against a race condition where the seconds field might have\n\t# incremented between running date and strftime\n\ti = 0\n\twhile (1) {\n\t\tif (++i > maxtries) {\n\t\t\tprintf "Warning: this system is so slow that after %d attempts, we could never get two sequential invocations of strftime to give the same result!\\n", maxtries > "/dev/stderr"\n\t\t\tbreak\n\t\t}\n\t\tbefore = strftime(fmt)\n\t\tdatecmd | getline sd\n\t\tafter = strftime(fmt)\n\t\tclose(datecmd)\n\t\tif (before == after) {\n\t\t\tif (i > 1)\n\t\t\t\tprintf "Notice: it took %d loops to get the before and after strftime values to match\\n", i > "/dev/stderr"\n\t\t\tbreak\n\t\t}\n\t}\n\tprint sd > "strftime.ok"\n\tprint after > OUTPUT\n}\n'

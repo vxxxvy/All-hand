@@ -151,6 +151,24 @@ job; widening seccomp; removing PMA; mawk.
 The runtime seccomp profile of the production sandbox container is defined on the server, not in this repository:
 it is UNVERIFIED here and assumed to be Docker's default. With any other profile the patch still fails closed.
 
+## strftime test race: `sandbox_worker/gawk_patches/0002-strftime-race-guard.patch` (R17-2, 2027-01-02)
+
+Observed: CI run 53263183563 (`main@fa1e90ca`, job `test`, image build) printed `1 TESTS FAILED`. The diff in the
+same log: `strftime.ok` (from `date`) `Sat Jan  2 07:33:35 GMT 2027`, `_strftime` (from gawk) `07:33:34`. The same
+build passed on `bb34177d` (run 53254223437).
+
+Cause, from source: `do_strftime()` with no timestamp calls `time()` (`builtin.c:857` in gawk-5.4.2), which glibc
+serves from the coarse realtime clock; `date` reads `clock_gettime(CLOCK_REALTIME)`. Measured on glibc 2.43:
+`time()` called after `clock_gettime()` returned the previous second at `.003464304` past the boundary (3 of
+3,032,902 iterations). The upstream guard in `test/strftime.awk` loops until two `strftime()` reads agree, so it cannot
+see `time()` lagging `date`.
+
+Fix: the guard also requires `sd == after` (date's line equals strftime's). Only `test/strftime.awk` changes; no
+gawk source, no test removed, `ALL TESTS PASSED` still required. A strftime that is really wrong never matches date,
+so after `maxtries` the test still fails. `gawk_compat/strftime_guard_check.sh` runs in the build before the suite
+with the built gawk: original test + replayed race FAIL, patched + replayed race PASS, patched + date one day ahead
+FAIL. On a suite failure the build now prints the failing test names and every diff.
+
 ## Closure evidence (to be filled from CI of the final SHA)
 
 | Condition | Evidence |
