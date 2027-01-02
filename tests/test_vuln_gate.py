@@ -303,7 +303,7 @@ def test_evidence_provenance_is_signed_by_a_separate_job_that_runs_no_repository
     artifact digest and every file against run-manifest.json and the run, then signs; it never checks out the repo."""
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     sc = ci.split("\n  supply-chain:")[1].split("\n  evidence-attest:")[0]
-    att = ci.split("\n  evidence-attest:")[1]
+    att = ci.split("\n  evidence-attest:")[1].split("\n  # AUDIT_24 G-H3")[0]  # the jobs after it are G-H3's
     assert _job_permissions(sc) == {"contents": "read"}
     assert _job_permissions(att) == {"actions": "read", "id-token": "write", "attestations": "write"}
     assert "id-token" not in ci.split("\n  supply-chain:")[0], "no other job may get an OIDC token"

@@ -98,10 +98,10 @@ def test_D0088_untampered_runs(env):
     assert not out.startswith("خطأ"), out
 
 
-# Review of #644 (all-us, 2026-12-31): closure rejected. Path (b): the in-process gate is a convention, not a security
-# boundary (README «حد معلن»). Only the names in tool_contract.TIER_NAMES are detected; replacing a name outside it
-# still loosens the tier. This test holds that known bypass open as a declared limit (D-0088).
-@pytest.mark.xfail(strict=True, reason="D-0088: declared limit — rebinding an unsealed name (policy_path) is not detected")
+# Review of #644 (all-us, 2026-12-31) held this bypass open as a declared limit. Review 13 §3 (AUDIT_24 G-C3): the names
+# that locate the policy are sealed too (tool_contract.TIER_NAMES), so rebinding policy_path is detected, the tier is
+# «forbidden» while it lasts, and the call is refused. The gate stays in-process (README «حد معلن»): a name outside
+# TIER_NAMES is not watched.
 def test_D0088_policy_path_bypass(tmp_path, monkeypatch):
     # the reviewer's environment: AGOS_TOOLS_DIR set, no vault key, so there is no vault seal of the policy either
     monkeypatch.setenv("AGOS_TOOLS_DIR", str(tmp_path / "t"))
@@ -113,3 +113,6 @@ def test_D0088_policy_path_bypass(tmp_path, monkeypatch):
     assert tr.effective(tr.get("calculate")).tier == "forbidden"
     monkeypatch.setattr(tr, "policy_path", lambda: str(tmp_path / "x" / "none.json"))
     assert tr.effective(tr.get("calculate")).tier == "forbidden"
+    assert tool_contract.registry_tampered() == ["policy_path"]
+    out = asyncio.run(tr.call("calculate", {"program": "1+1"}, {"calculate"}))
+    assert out.startswith("خطأ") and "= 2" not in out, out
