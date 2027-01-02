@@ -571,6 +571,11 @@
       "class": "offline_cli",
       "dest": "local pytest in a git worktree (no network; GH_TOKEN, LEDGER_READ_TOKEN and GITHUB_TOKEN removed from its environment)",
       "reason": "CI job ledger-pr-states (review 13 §4-3, G-H1): the registered test of a record must fail on the PR's base and pass on its head. Not imported by the server."
+    },
+    "scripts/dockerfile_secret_copy_check.py::check": {
+      "class": "offline_cli",
+      "dest": "local git ls-files on the checked-out tree; no network",
+      "reason": "CI job test (Directive 11 B3): lists tracked files to find any secret file a Dockerfile COPY/ADD could send into an image. Not imported by the server."
     }
   },
   "reach": {
