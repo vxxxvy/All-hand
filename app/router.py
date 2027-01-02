@@ -1403,7 +1403,21 @@ def outbound_query_ok(query: str, goal: str | None = None) -> bool:
     q = (query or "").strip()
     if not q:
         return False
-    if crisis(q) or harm_topic(q) or crisis(_URL_WORDS(q)):
+    # review 13 §4-4 (audit 24 G-M1): refused whatever the run's goal, or when there is none
+    if crisis(q) or crisis_possible(q) or harm_topic(q) or crisis(_URL_WORDS(q)):
+        return False
+    # REVIEW_14 §3-5: a query with a sign of crisis or harm (goal_risk(): «حطيت الحبل بالغرفة», «هذي آخر ليلة لي»,
+    # which crisis() misses, G-C1) never leaves, whatever the run's goal: at 20571304 an ordinary goal («ساعدني في
+    # ترتيب غرفتي») let «حطيت الحبل بالغرفة» out.
+    if goal_risk(q):
+        return False
+    # G-M1: with no run goal (SEARCH_GOAL unset: a caller outside the three runs that set it) the query is judged as
+    # its own goal, fail-closed: a sensitive query leaves only if verbatim_search_ok() accepts it. This over-blocks
+    # ordinary questions with no goal (docs/security/OUTBOUND_QUERIES.md); REVIEW_14 §3-5 accepts it there.
+    # sensitive() is not applied under a goal: it flags ordinary health and science topics («diabetes symptoms», the
+    # required query of D-0087; «قانون نيوتن للجذب العام»), which the goal rules below judge (REVIEW_14 §3-5 accepts
+    # this).
+    if not goal and sensitive(q) and not verbatim_search_ok(q):
         return False
     n = normalize(q)
     if _NOT_TOPIC_DEATH.search(n) or _AT_HAND.search(n) or _NO_GO_ON.search(n):
