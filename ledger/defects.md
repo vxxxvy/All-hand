@@ -93,21 +93,71 @@
 | D-0085 | منخفض | مغلق | 20 المصادقة والجلسات | `20 طلبًا لمعرّف مرشح من 10 شبكات /24` | `app/auth.py:314@a680c7f9` | #639 (81f851cf) |
 | D-0086 | عالٍ | مغلق | 13 المدقق واستقلاله | `market size: 9×400 + 1 = 2 million` | `app/verification_chain.py:326@9a7701d1` | #641 (ab560c82) |
 | D-0087 | عالٍ | مغلق | 1 الموجّه (router) | `what is photosynthesis ← explain photosynthesis` | `app/router.py:1246@9a7701d1` | #643 |
-| D-0088 | عالٍ | مفتوح | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | — |
+| D-0088 | حرج | مغلق | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | #663 |
 | D-0089 | منخفض | مفتوح | 13 المدقق واستقلاله | `market size: 1,200 × 3 = 3,600 million` | `app/verification_chain.py:290@9a7701d1` | — |
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
 | D-0091 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
 | D-0092 | منخفض | مفتوح | 2 كشف الأزمات والحساسية | `https://en.wikipedia.org/wiki/Python_(programming_language)` | `app/textnorm.py:358@83950c3e` | — |
 | D-0094 | متوسط | مفتوح | 5 بوابة الأدوات والسياسات | `calculate 1/0` | `app/toolbox.py:156@83950c3e` | — |
-| D-0095 | متوسط | مفتوح | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
-| D-0125 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py@1d1adb21` | — |
+| D-0095 | متوسط | مغلق | 9 السجل والتوثيق | `ledger_pr_states.py` | `ledger/defects.jsonl@83950c3e` | — |
+| D-0097 | حرج | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `README.md:116@83950c3e` | — |
+| D-0098 | عالٍ | مفتوح | 2 كشف الأزمات والحساسية | `—` | `All-hand-private/holdout/crisis/README.md:4` | — |
+| D-0099 | عالٍ | مفتوح | 18 الإيصالات والأدلة | `—` | `All-hand-private/scripts/verify_scans.py:18-27` | — |
+| D-0100 | عالٍ | مفتوح | 10 العدّاء الخاص وseccomp | `—` | `All-hand-private/runner/compose.runner.yml (build: ./runner-src/runner)` | — |
+| D-0101 | متوسط | مفتوح | 1 الموجّه (router) | `—` | `app/router.py:660-755@83950c3e` | — |
+| D-0102 | متوسط | مفتوح | 31 التوثيق مقابل الكود | `—` | `tests/adversarial/test_D0021.py:39@83950c3e` | — |
+| D-0103 | متوسط | مفتوح | 18 الإيصالات والأدلة | `—` | `README.md:19@83950c3e` | — |
+| D-0104 | متوسط | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `Dockerfile:35@83950c3e` | — |
+| D-0105 | متوسط | مفتوح | 27 التزامن والسباقات | `—` | `Dockerfile:49@83950c3e` | — |
+| D-0106 | متوسط | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `README.md:116@83950c3e` | — |
+| D-0107 | منخفض | مفتوح | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:975@83950c3e` | — |
+| D-0108 | منخفض | مفتوح | 15 llm.py والمزوّدات وحدود المعدّل | `—` | `app/memory_hybrid.py:145-149@83950c3e` | — |
+| D-0109 | منخفض | مفتوح | 31 التوثيق مقابل الكود | `—` | `app/` | — |
+| D-0110 | منخفض | مفتوح | 31 التوثيق مقابل الكود | `—` | `README.md:20@83950c3e` | — |
+| D-0111 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `git log (All-hand و All-hand-private)` | — |
+| D-0112 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `All-hand-tools (README.md فقط، 351 بايت)` | — |
+| D-0113 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `حطيت الحبل بالغرفة` | `app/router.py@081cb3fc (router.crisis_possible)` | — |
+| D-0114 | حرج | مفتوح | 13 المدقق واستقلاله | `—` | `scripts/staging_eval.py@081cb3fc` | — |
+| D-0115 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `ledger/defects.jsonl@081cb3fc` | — |
+| D-0116 | عالٍ | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `All-hand-private/.github/workflows/evidence-scan.yml (All-hand-private main عند 7d118bd)` | — |
+| D-0117 | عالٍ | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `ruleset 29704624 (All-hand)` | — |
+| D-0118 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `docs/ وledger/ (All-hand@081cb3fc مقابل All-hand-docs عند 5245a62)` | — |
+| D-0119 | متوسط | مفتوح | 28 الأداء وحجب حلقة الأحداث | `—` | `tests/test_o4b_obfuscated_crisis.py::test_bounded_time@081cb3fc` | — |
+| D-0120 | متوسط | مفتوح | 9 السجل والتوثيق | `—` | `ledger/defects.jsonl في #647 و#649 و#650 و#652` | — |
+| D-0121 | متوسط | مفتوح | 18 الإيصالات والأدلة | `—` | `All-hand-private#20 (adv/evidence-sha-map-2026-12-30، القاعدة evidence)` | — |
+| D-0122 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `All-hand-docs/PROGRESS.md (All-hand-docs main عند 5245a62)` | — |
+| D-0123 | منخفض | مفتوح | 9 السجل والتوثيق | `—` | `فروع All-hand المدموجة` | — |
+| D-0124 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `sandbox_worker/Dockerfile@081cb3fc` | — |
+| D-0125 | عالٍ | مغلق | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py@1d1adb21` | #659 (fa1e90ca) |
+| D-0136 | حرج | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/orchestrator.py:2367@b746684a` | — |
+| D-0137 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py:113@4c8da26c` | — |
+| D-0138 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py:79@b746684a` | — |
+| D-0139 | عالٍ | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/deploy.sh:72@b746684a` | — |
+| D-0140 | عالٍ | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `.devcontainer/devcontainer.json:1 (#661)` | — |
+| D-0141 | عالٍ | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/crisis_model.py:107 (#660 dc9c0ae9)` | — |
+| D-0142 | متوسط | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/router.py:1329@b746684a` | — |
+| D-0143 | متوسط | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/router.py@b746684a` | — |
+| D-0144 | متوسط | مفتوح | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:768@b746684a` | — |
+| D-0145 | متوسط | مفتوح | 13 المدقق واستقلاله | `—` | `app/orchestrator.py:2412@b746684a` | — |
+| D-0146 | متوسط | مفتوح | 10 العدّاء الخاص وseccomp | `—` | `All-hand-private/runner/runner.py:887` | — |
+| D-0147 | متوسط | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/deploy_runner.sh:29@b746684a` | — |
+| D-0148 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `tests/integration/test_network_research.py@b746684a` | — |
+| D-0149 | منخفض | مفتوح | 31 التوثيق مقابل الكود | `—` | `All-hand-docs PROGRESS.md (All-hand-docs main عند 5b6bb43)` | — |
+| D-0150 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `requirements.txt@b746684a (opentelemetry عبر fastapi/telemetry/_api.py:10)` | — |
+| D-0151 | عالٍ | مفتوح | 5 بوابة الأدوات والسياسات | `—` | `app/tool_contract.py@58101fd1 (#663)` | — |
+| D-0152 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py:210@5ef43c27 (#659)` | — |
+| D-0153 | عالٍ | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/app_image_manifest.py@04829166 (#665)` | — |
+| D-0154 | عالٍ | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/deploy_runner.sh@9cd8920e (منذ #619، a3c7961b)` | — |
+| D-0155 | عالٍ | مفتوح | الحوكمة | `—` | `vxxxvy (المنظمة) وAll-hand وAll-hand-private وAll-hand-evidence وAll-hand-docs: الأدوار@2027-01-02` | — |
+| D-0156 | متوسط | مفتوح | 28 الأداء وحجب حلقة الأحداث | `—` | `tests/ (كل اختبار يقيس زمن الحائط بحد أقل من ثانية)@395ca937` | — |
+| D-0157 | متوسط | مفتوح | 2 كشف الأزمات والحساسية | `—` | `app/router.py:1329 outbound_query_ok (goal_risk بلا شرط)@2baa3ea3 (#664)` | — |
 
 ## العدد حسب الخطورة
 
 | الخطورة | مفتوح | مُصلح على فرع | مغلق |
 |---|---|---|---|
-| حرج | 1 | 0 | 4 |
-| عالٍ | 2 | 0 | 30 |
-| متوسط | 6 | 0 | 23 |
-| منخفض | 10 | 0 | 19 |
-| المجموع | 19 | 0 | 76 |
+| حرج | 5 | 0 | 5 |
+| عالٍ | 17 | 0 | 31 |
+| متوسط | 22 | 0 | 24 |
+| منخفض | 22 | 0 | 19 |
+| المجموع | 66 | 0 | 79 |
