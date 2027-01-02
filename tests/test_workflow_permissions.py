@@ -18,6 +18,11 @@ WRITE_EXCEPTIONS: dict[tuple[str, str, str], str] = {
     # code (tests/test_vuln_gate.py::test_evidence_provenance_is_signed_by_a_separate_job_that_runs_no_repository_code)
     ("ci.yml", "evidence-attest", "id-token"): "OIDC token for actions/attest-build-provenance (#568)",
     ("ci.yml", "evidence-attest", "attestations"): "writes the build-provenance attestation (#568)",
+    # AUDIT_24 G-H3: production pulls the image CI built. Push to main only, after test and supply-chain; no OIDC here
+    ("ci.yml", "app-image", "packages"): "pushes ghcr.io/vxxxvy/all-hand:sha-<commit> (G-H3)",
+    # the digest's provenance, signed by a job that checks out and runs no repository code
+    ("ci.yml", "app-image-attest", "id-token"): "OIDC token for attest-build-provenance of the app image (G-H3)",
+    ("ci.yml", "app-image-attest", "attestations"): "writes the app image attestation (G-H3)",
 }
 # Triggers that run with a privileged token or on untrusted input in a trusted context.
 FORBIDDEN_TRIGGERS = ("pull_request_target", "workflow_run", "repository_dispatch")
