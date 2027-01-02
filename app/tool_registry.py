@@ -512,8 +512,15 @@ def builtins() -> dict[str, ToolSpec]:
 
 
 # ------------------------------------------------------------------ storage (files next to the vault)
-def _dir() -> str:
+def _env_dir() -> str:
     return os.environ.get("AGOS_TOOLS_DIR") or os.path.dirname(os.environ.get("AGOS_VAULT_PATH", "/data/vault/vault.json"))
+
+
+def _dir() -> str:
+    """The tools directory fixed at its first read (F-14: tool_contract.pin_tools_dir); never the environment's later
+    value."""
+    from . import tool_contract
+    return tool_contract.pin_tools_dir(_env_dir())
 
 
 def policy_path() -> str:
@@ -1107,7 +1114,12 @@ def get(name: str) -> ToolSpec | None:
 
 
 def effective(spec: ToolSpec, ov: dict | None = None) -> ToolSpec:
-    """The spec with the owner's override applied, and the hard rules re-checked."""
+    """The spec with the owner's override applied, and the hard rules re-checked. While the registry is tampered with
+    (tool_contract.registry_tampered: a sealed name rebound, or the policy's directory moved) no policy read now is
+    trusted: the tool is «forbidden» (review 13 §3, AUDIT_24 G-C3; fail closed)."""
+    from . import tool_contract
+    if tool_contract.registry_tampered():
+        return replace(spec, tier="forbidden")
     ov = overrides().get(spec.name) if ov is None else ov
     ov = ov if isinstance(ov, dict) else {}
     why = binding(spec, ov)
@@ -1138,14 +1150,17 @@ def _tier_guard(name: str, caller: str) -> str:
     tool the owner forbade through the tier check; now the call is refused, audited and logged, and the gateway does
     not open for it either (tool_contract._registry_gate)."""
     from . import tool_contract
-    bad = tool_contract.registry_tampered()
+    bad = tool_contract.registry_tampered()  # F-14: includes "policy_path" when the environment names another dir
     if not bad:
         return ""
     audit("refused_registry_tampered", str(name)[:200], caller, ",".join(bad)[:200], None)
     tool_contract.log_usage({"at": round(time.time(), 3), "tool": str(name)[:200], "status": "refused",
                              "detail": "registry_tampered", "caller": caller[:64], "attempts": 0})
-    return (f"خطأ: قرار مستوى الأداة '{name}' لا يُوثق به الآن (أُعيد ربط {', '.join(bad)} في سجل الأدوات بعد ختمه)؛ "
-            "لم يُنفَّذ شيء.")
+    names = [b for b in bad if b != "AGOS_ENV"]
+    why = [f"أُعيد ربط {', '.join(names)} في سجل الأدوات بعد ختمه"] if names else []
+    if "AGOS_ENV" in bad:  # REVIEW_14 §3-1: the environment changed after start
+        why.append("تغيّر AGOS_ENV بعد بدء العملية")
+    return f"خطأ: قرار مستوى الأداة '{name}' لا يُوثق به الآن ({'؛ '.join(why)})؛ لم يُنفَّذ شيء."
 
 
 def tier_of(name: str) -> str | None:

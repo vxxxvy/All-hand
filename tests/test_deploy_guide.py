@@ -41,12 +41,16 @@ def test_deploy_script_is_app_only_backs_up_and_verifies():
     s = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
     code = "\n".join(x for x in s.splitlines() if not x.lstrip().startswith("#"))
     assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / "deploy.sh")]).returncode == 0
-    assert 'up -d --no-deps app' in code and "set -euo pipefail" in code
+    assert 'up -d --no-deps --pull never app' in code and "set -euo pipefail" in code
     ups = re.findall(r"\bup\b[^\n]*", code)
     assert ups and all("--no-deps" in u for u in ups), ups
     for bad in ("down", "prune", "restart", " rm ", "volume", "system "):
         assert bad not in code.replace("--no-deps", ""), bad
-    assert code.index("pg_dump") < code.index("pull --ff-only") < code.index(" build ") < code.index("up -d")
+    # AUDIT_24 G-H3: backup, then the manifest's commit, then the CI image by digest, then up; never a server build
+    assert code.index("pg_dump") < code.index("checkout -q --detach") < code.index('docker pull -q "$ref"') \
+        < code.index("up -d")
+    assert not re.search(r'\$\{P\[@\]\}"\s+build\b|compose\s[^\n]*\bbuild\b', code)
+    assert "up -d --no-deps --pull never app" in code
     assert 'db_before="$(created db)"' in code and '[ "$db_after" = "$db_before" ]' in code  # db not recreated
     assert "AGOS_BUILD_COMMIT=$new" in code and "unknown" in code and '[ "$got" = "$new" ]' in code
     assert "runs_live" in code and "--check" in code
@@ -98,9 +102,9 @@ def test_runner_contract_pin_is_the_current_contract_everywhere():
     assert new in (ROOT / "docs" / "PRIVATE_RUNNER.md").read_text(encoding="utf-8")
 
 
-def test_deploy_script_runs_from_a_copy_because_git_pull_rewrites_it():
+def test_deploy_script_runs_from_a_copy_because_git_checkout_rewrites_it():
     s = (ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
-    assert s.index("AGOS_DEPLOY_COPY") < s.index("pull --ff-only") and 'exec bash "$copy"' in s
+    assert s.index("AGOS_DEPLOY_COPY") < s.index("checkout -q --detach") and 'exec bash "$copy"' in s
 
 
 def test_readme_never_calls_the_registry_the_only_gate():
