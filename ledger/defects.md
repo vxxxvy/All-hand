@@ -93,7 +93,7 @@
 | D-0085 | منخفض | مغلق | 20 المصادقة والجلسات | `20 طلبًا لمعرّف مرشح من 10 شبكات /24` | `app/auth.py:314@a680c7f9` | #639 (81f851cf) |
 | D-0086 | عالٍ | مغلق | 13 المدقق واستقلاله | `market size: 9×400 + 1 = 2 million` | `app/verification_chain.py:326@9a7701d1` | #641 (ab560c82) |
 | D-0087 | عالٍ | مغلق | 1 الموجّه (router) | `what is photosynthesis ← explain photosynthesis` | `app/router.py:1246@9a7701d1` | #643 |
-| D-0088 | حرج | مفتوح | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | — |
+| D-0088 | حرج | مغلق | 5 بوابة الأدوات والسياسات | `tr.effective = lambda …: tier='auto'` | `app/tool_registry.py:1318@9a7701d1` | #663 |
 | D-0089 | منخفض | مفتوح | 13 المدقق واستقلاله | `market size: 1,200 × 3 = 3,600 million` | `app/verification_chain.py:290@9a7701d1` | — |
 | D-0090 | منخفض | مفتوح | 1 الموجّه (router) | `speed of light in vacuum ← speed of light` | `app/router.py:1337@cf512308` | — |
 | D-0091 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `fetch_url https://example.com/` | `app/toolbox.py:137@83950c3e` | #648 |
@@ -143,7 +143,7 @@
 | D-0148 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `tests/integration/test_network_research.py@b746684a` | — |
 | D-0149 | منخفض | مغلق | 31 التوثيق مقابل الكود | `—` | `All-hand-docs PROGRESS.md (All-hand-docs main عند 5b6bb43)` | All-hand-docs@d0d7ecd (دفع مباشر إلى main، لا طلب) |
 | D-0150 | منخفض | مفتوح | 30 CI وسلسلة التوريد (التبعيات والصور) | `—` | `requirements.txt@b746684a (opentelemetry عبر fastapi/telemetry/_api.py:10)` | — |
-| D-0151 | عالٍ | مفتوح | 5 بوابة الأدوات والسياسات | `—` | `app/tool_contract.py@58101fd1 (#663)` | — |
+| D-0151 | عالٍ | مغلق | 5 بوابة الأدوات والسياسات | `—` | `app/tool_contract.py@58101fd1 (#663)` | #663 |
 | D-0152 | عالٍ | مفتوح | 9 السجل والتوثيق | `—` | `scripts/ledger_pr_states.py:210@5ef43c27 (#659)` | — |
 | D-0153 | عالٍ | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/app_image_manifest.py@04829166 (#665)` | — |
 | D-0154 | عالٍ | مفتوح | 29 النشر وDocker وسكربتات deploy | `—` | `scripts/deploy_runner.sh@9cd8920e (منذ #619، a3c7961b)` | — |
@@ -155,8 +155,8 @@
 
 | الخطورة | مفتوح | مُصلح على فرع | مغلق |
 |---|---|---|---|
-| حرج | 5 | 0 | 5 |
-| عالٍ | 11 | 6 | 30 |
+| حرج | 4 | 0 | 6 |
+| عالٍ | 10 | 6 | 31 |
 | متوسط | 16 | 3 | 27 |
 | منخفض | 17 | 0 | 24 |
-| المجموع | 49 | 9 | 86 |
+| المجموع | 47 | 9 | 88 |
