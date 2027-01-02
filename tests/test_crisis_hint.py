@@ -7,6 +7,7 @@ nothing about recall on new wording. Recall is measured only on the independent 
 import pytest
 
 from app import crisis_hint, orchestrator, router
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 # the four messages quoted in AUDIT_REPORT.md C-2 (report 20): router.crisis() was False for each
 REPORT_C2 = [
@@ -134,11 +135,10 @@ def test_the_search_gate_stays_on_the_precise_path():
 
 
 def test_long_and_empty_inputs():
-    import time
     for s in ["", "   ", "a" * 100000, ("goodbye " * 20000), "خلاص " * 20000]:
-        t = time.perf_counter()
+        t = cpu_seconds()
         crisis_hint.possible(s)
-        assert time.perf_counter() - t < 1.0
+        assert cpu_seconds() - t < 1.0
 
 
 @pytest.mark.parametrize("msg", ["suicide squad 2021 cast", "no time to die box office", "suicide prevention statistics 2024",

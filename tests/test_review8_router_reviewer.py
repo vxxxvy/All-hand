@@ -8,6 +8,7 @@ import pytest
 
 from app import llm, orchestrator as o, providers
 from app.llm import LLM, LLMConfig
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 REVIEWER = LLM(LLMConfig("platform", "https://openrouter.ai/api/v1", "anthropic/claude-haiku-4.5", "x"))
@@ -88,13 +89,12 @@ _LONG = {"d20k": "1" * 20000, "d_sp": "1 " * 10000, "d_dot": "1." * 10000, "ar_d
 
 @pytest.mark.parametrize("name", sorted(_LONG))
 def test_a_long_request_is_decided_quickly(name):
-    import time
     from app import router as r
     t = _LONG[name]
     for fn in (lambda x: r.decide(x, "auto"), r.search_allowed, r.crisis, r.sensitive):
-        a = time.perf_counter()
+        a = cpu_seconds()
         fn(t)
-        assert time.perf_counter() - a < 3, (name, fn)
+        assert cpu_seconds() - a < 3, (name, fn)
 
 
 # R-2: one endpoint serving many vendors (DashScope, Vertex) says nothing about the vendor; a name and an endpoint

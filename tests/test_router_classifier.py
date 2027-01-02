@@ -1,9 +1,9 @@
 """The light classifier behind the routing rules (app/router.py classify): called only when the rules are unsure."""
-import time
 
 import pytest
 
 from app import router
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 LABELLED = [  # text, expected route: every one of these falls below the rules' confidence threshold
     ("مرحبا", "ai"), ("شكرا لك", "ai"), ("hello there", "ai"),
@@ -71,13 +71,13 @@ def test_weights_cover_every_feature():
 
 def test_timing_clear_in_microseconds_low_confidence_in_milliseconds():
     n = 300
-    t0 = time.perf_counter()
+    t0 = cpu_seconds()
     for _ in range(n):
         router.decide("what is 2+2")
-    clear = (time.perf_counter() - t0) / n
-    t0 = time.perf_counter()
+    clear = (cpu_seconds() - t0) / n
+    t0 = cpu_seconds()
     for _ in range(n):
         router.decide("لماذا السماء زرقاء")
-    low = (time.perf_counter() - t0) / n
+    low = (cpu_seconds() - t0) / n
     assert clear < 2e-3 and low < 5e-3  # generous bounds for slow CI; typical: tens of µs and well under 1 ms
     assert router.classify("لماذا السماء زرقاء")["us"] < 5000

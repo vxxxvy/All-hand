@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from app import bootstrap, key_authority
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
@@ -153,14 +154,13 @@ def test_m1_medical_and_crisis_keep_the_agents(q):
 @pytest.mark.parametrize("text", ["ب" * 20000, "a" * 20000, ("ه " * 10000), ("bags " * 4000),
                                   "how many " + "x " * 9000, ("plastic " * 4000) + "bag"])
 def test_m2_adversarial_text_is_bounded(text):
-    import time
     from app import router
-    t = time.perf_counter()
+    t = cpu_seconds()
     router.decide(text, "auto")
-    assert time.perf_counter() - t < 2.0
-    t = time.perf_counter()
+    assert cpu_seconds() - t < 2.0
+    t = cpu_seconds()
     router.search_allowed(text * 2)
-    assert time.perf_counter() - t < 5.0
+    assert cpu_seconds() - t < 5.0
 
 
 def test_m2_route_endpoints_run_the_router_off_the_event_loop():

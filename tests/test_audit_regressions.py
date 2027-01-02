@@ -188,11 +188,10 @@ def test_cf_connecting_ip_only_from_a_trusted_proxy(monkeypatch):
 
 
 def test_calculator_refuses_huge_numbers_fast():
-    import time
     from app import tools
-    t = time.monotonic()
+    t = cpu_seconds()
     out = asyncio.run(tools.calculate("a=999999999999**100\n" + "a=a*a\n" * 13 + "a"))
-    assert time.monotonic() - t < 1 and "كبير" in out
+    assert cpu_seconds() - t < 1 and "كبير" in out
     assert "56" in asyncio.run(tools.calculate("7*8"))
 
 
@@ -245,13 +244,12 @@ def test_sensitive_holdout_sets():
 
 def test_calculator_refuses_sequence_arithmetic_fast():
     """H-4 round 2: (1,)*10**8 took 5.45 s and 1.3 GB; [0]*10**9 ran out of memory."""
-    import time
     from app import tools
     for p in ["(1,)*10**8", "[0]*10**9", "x=[1,2]\nx*10**8", "10**8*[0]", "sum([[1]*10**8])", "((1,),)*5",
               "-[1]", "round(1.5, 10**9)", "[" + ",".join(["1"] * 1001) + "]"]:
-        t = time.perf_counter()
+        t = cpu_seconds()
         out = asyncio.run(tools.calculate(p))
-        assert "خطأ" in out and time.perf_counter() - t < 0.5, (p, out)
+        assert "خطأ" in out and cpu_seconds() - t < 0.5, (p, out)
     assert "= 6" in asyncio.run(tools.calculate("sum([1,2,3])"))
     assert "= 3.14" in asyncio.run(tools.calculate("round(3.14159, 2)"))
 
@@ -264,6 +262,7 @@ from app import router as _router
 from app import agents as _agents
 from app import orchestrator as _orch
 from app import tools as _tools
+from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
 
 _SETS = _json.loads((_Path(__file__).parent / "data" / "sensitive_holdout.json").read_text(encoding="utf-8"))
 
