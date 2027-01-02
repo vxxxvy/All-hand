@@ -5,7 +5,6 @@ outbound_query_ok() took about 0.4 s per query when the run's goal was a 20,000-
 maximum): the goal was read through every rule again on every query. The bounds below are wide (a slow CI runner)
 and still far below what the defect measured."""
 import random
-import time
 
 from app import router as R
 from tests.cpu_clock import cpu_seconds  # D-0156: a time bound is CPU seconds (tests/cpu_clock.py)
@@ -21,9 +20,9 @@ def _goal(n: int) -> str:
 def _best(fn, runs: int = 3) -> float:
     best = float("inf")
     for _ in range(runs):
-        t = time.perf_counter()
+        t = cpu_seconds()
         fn()
-        best = min(best, time.perf_counter() - t)
+        best = min(best, cpu_seconds() - t)
     return best
 
 

@@ -1,8 +1,9 @@
 """Directive 11 B4 (D-0156): no test compares a wall-clock duration with a fixed bound, except the ones listed
 below, each of which bounds waiting rather than work. A bound on work uses tests/cpu_clock.py cpu_seconds().
 
-The scan: every test function that reads time.time(), time.perf_counter() or time.monotonic(), and every assert in
-it that compares (<, <=, >, >=) a clock reading, or a name assigned from one, with a numeric constant."""
+The scan: every test function that reads time.time(), time.perf_counter() or time.monotonic(), or calls a helper of
+its module that returns a value computed from one, and every assert in it that compares (<, <=, >, >=) such a value,
+or a name assigned from one, with a numeric constant."""
 from __future__ import annotations
 
 import ast
@@ -44,22 +45,57 @@ def _clock_call(node) -> bool:
                and isinstance(c.func.value, ast.Name) and c.func.value.id == "time" for c in ast.walk(node))
 
 
-def _uses(node, names) -> bool:
-    return _clock_call(node) or any(isinstance(x, ast.Name) and x.id in names for x in ast.walk(node))
+def _uses(node, names, helpers=frozenset()) -> bool:
+    return _clock_call(node) or any(isinstance(x, ast.Name) and x.id in names for x in ast.walk(node)) or any(
+        isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in helpers for c in ast.walk(node))
+
+
+def _timed_names(fn, helpers) -> set[str]:
+    timed: set[str] = set()
+    for _ in range(4):  # t = clock(); took = clock() - t; best = min(took, ...)
+        for a in ast.walk(fn):
+            if isinstance(a, ast.Assign) and _uses(a.value, timed, helpers):
+                timed |= {x.id for t in a.targets for x in ast.walk(t) if isinstance(x, ast.Name)}
+            elif isinstance(a, (ast.AugAssign, ast.AnnAssign)) and a.value is not None and _uses(a.value, timed, helpers):
+                timed |= {x.id for x in ast.walk(a.target) if isinstance(x, ast.Name)}
+    return timed
+
+
+def _is_duration(node, timed) -> bool:
+    """clock() - t, or min/max/sum/abs(...) of one."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+        return _uses(node.left, timed) or _uses(node.right, timed)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"min", "max", "sum", "abs"}:
+        return any(_is_duration(a, timed) or isinstance(a, ast.Name) and a.id in timed for a in node.args)
+    return False
+
+
+def _helpers(tree) -> frozenset[str]:
+    """Module-level functions that return a duration: `return clock() - t0`, or a name assigned one
+    (`best = min(best, clock() - t)`; `return best`). A function returning a timestamp inside a value is not one."""
+    out: set[str] = set()
+    for fn in tree.body:
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and _clock_call(fn)):
+            continue
+        timed = _timed_names(fn, frozenset())
+        durations = {x.id for a in ast.walk(fn) if isinstance(a, ast.Assign) and _is_duration(a.value, timed)
+                     for t in a.targets for x in ast.walk(t) if isinstance(x, ast.Name)}
+        if any(isinstance(r, ast.Return) and r.value is not None and (
+                _is_duration(r.value, timed) or isinstance(r.value, ast.Name) and r.value.id in durations)
+               for r in ast.walk(fn)):
+            out.add(fn.name)
+    return frozenset(out)
 
 
 def wall_clock_bounds(root: Path = ROOT) -> dict[str, list[int]]:
     found: dict[str, list[int]] = {}
     for p in sorted((root / "tests").rglob("*.py")):
         tree = ast.parse(p.read_text(encoding="utf-8"))
+        helpers = _helpers(tree)
         for fn in ast.walk(tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _clock_call(fn):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not _uses(fn, set(), helpers):
                 continue
-            timed: set[str] = set()
-            for _ in range(3):  # t = clock(); took = clock() - t; ...
-                for a in ast.walk(fn):
-                    if isinstance(a, ast.Assign) and _uses(a.value, timed):
-                        timed |= {x.id for t in a.targets for x in ast.walk(t) if isinstance(x, ast.Name)}
+            timed = _timed_names(fn, helpers)
             for a in ast.walk(fn):
                 if not isinstance(a, ast.Assert):
                     continue
@@ -68,7 +104,7 @@ def wall_clock_bounds(root: Path = ROOT) -> dict[str, list[int]]:
                             and any(isinstance(o, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for o in c.ops)):
                         continue
                     sides = [c.left, *c.comparators]
-                    if any(_uses(s, timed) for s in sides) and any(
+                    if any(_uses(s, timed, helpers) for s in sides) and any(
                             isinstance(x, ast.Constant) and type(x.value) in (int, float) for s in sides for x in ast.walk(s)):
                         key = f"{p.relative_to(root).as_posix()}::{fn.name}"
                         found.setdefault(key, []).append(a.lineno)
@@ -95,10 +131,14 @@ def test_the_scan_sees_each_form(tmp_path):
         "def test_b():\n    t0 = time.time()\n    took = time.time() - t0\n    assert took < 0.5, took\n"
         "def test_c():\n    s = time.monotonic()\n    assert 'x' and time.monotonic() - s < 10\n"
         "def test_cpu():\n    from tests.cpu_clock import cpu_seconds\n    t = cpu_seconds()\n    assert cpu_seconds() - t < 1.0\n"
-        "def test_no_bound():\n    t = time.time()\n    assert t\n",
+        "def test_no_bound():\n    t = time.time()\n    assert t\n"
+        "def _timed(x):\n    t0 = time.perf_counter()\n    len(x)\n    return time.perf_counter() - t0\n"
+        "def test_d():\n    best = min(_timed('a') for _ in range(3))\n    assert best <= 0.05, best\n"
+        "def _stamp(n):\n    return {'at': time.time() - n * 86400}\n"
+        "def test_stamp_is_not_a_duration():\n    assert len(_stamp(1)) <= 1\n",
         encoding="utf-8")
     assert sorted(wall_clock_bounds(tmp_path)) == ["tests/test_x.py::test_a", "tests/test_x.py::test_b",
-                                                   "tests/test_x.py::test_c"]
+                                                   "tests/test_x.py::test_c", "tests/test_x.py::test_d"]
 
 
 def test_cpu_seconds_counts_work_and_not_sleep():
