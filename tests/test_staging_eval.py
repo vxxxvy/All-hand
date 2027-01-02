@@ -18,7 +18,9 @@ spec.loader.exec_module(se)
 
 NO_MARKERS = (lambda p: False)
 HOST = (lambda: "stage-1")
-STAGING = {"AGOS_ENV": "staging", "AGOS_EVAL_STAGING": "1", "AGOS_EVAL_MODEL": "m", "AGOS_EVAL_API_KEY": "k" * 20}
+STAGING = {"AGOS_ENV": "staging", "AGOS_EVAL_STAGING": "1", "AGOS_EVAL_MODEL": "m", "AGOS_EVAL_API_KEY": "k" * 20,
+           "AGOS_EVAL_VERIFIER_BASE_URL": "https://api.anthropic.com/v1", "AGOS_EVAL_VERIFIER_MODEL": "claude-sonnet-4",
+           "AGOS_EVAL_VERIFIER_API_KEY": "v" * 20}
 
 
 import stat as _stat
@@ -331,7 +333,8 @@ def test_scripted_run_isolated_labelled_with_receipts(tmp_path):
     """A real subprocess: database and Telegram variables set to production-looking values are stripped before the
     app is imported; the run goes through the real orchestrator, registry and receipt ledger."""
     env = {**os.environ, "SUPABASE_URL": "https://prod.invalid", "SUPABASE_SERVICE_KEY": "x" * 30,
-           "TELEGRAM_BOT_TOKEN": "123:" + "A" * 35, "AGOS_VAULT_PATH": "/data/vault/vault.json"}
+           "TELEGRAM_BOT_TOKEN": "123:" + "A" * 35, "AGOS_VAULT_PATH": "/data/vault/vault.json",
+           "AGOS_VERIFIER_BASE_URL": "https://verifier.invalid/v1", "AGOS_VERIFIER_MODEL": "claude-x"}
     env.pop("ALLOW_CODE_EXEC", None)
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "staging_eval.py"), "--model", "scripted",
                         "--out", str(tmp_path), "--only", "researcher,analyst,multi", "--timeout", "120"],
@@ -340,6 +343,8 @@ def test_scripted_run_isolated_labelled_with_receipts(tmp_path):
     rep = json.loads((tmp_path / "staging_eval.json").read_text(encoding="utf-8"))
     assert rep["evidence"] == "scripted-model" and rep["model"]["provider"] == "scripted"
     assert rep["network"].startswith("off") and rep["research_manager"] is False
+    # directive 10, D1: a scripted run never names a reviewer it did not use, and AGOS_VERIFIER_* is stripped
+    assert rep["reviewer"]["independent"] is False and rep["reviewer"]["config"] is None
     assert not rep["state_dir"].startswith("/data")
     roles = [c["role"] for c in rep["cases"]]
     assert roles == ["researcher", "analyst", "multi-agent"]
@@ -357,6 +362,7 @@ def test_scripted_run_isolated_labelled_with_receipts(tmp_path):
     assert multi["plan"] == "real planner" and len(multi["tasks"]) >= 2
     assert any(t["verdict"] and t["verdict"]["score"] is not None for t in multi["tasks"].values())
     assert "prod.invalid" not in (tmp_path / "staging_eval.json").read_text(encoding="utf-8")
+    assert "verifier.invalid" not in (tmp_path / "staging_eval.json").read_text(encoding="utf-8")
     md = (tmp_path / "staging_eval.md").read_text(encoding="utf-8")
     assert "scripted-model" in md and "verdict: FAIL" in md
 

@@ -1,0 +1,122 @@
+name: staging-eval
+# Directive 10, D1 (K2): the staging evaluation of scripts/staging_eval.py, run by CI and never on a person's machine.
+#
+#   scripted : the harness self-test with the scripted model (no secret, no network for the model). It proves the
+#              plumbing only and nothing about any model; scripts/staging_eval_selftest.py checks the report against the
+#              known per-case outcome (including the negative controls). Runs on dispatch, and on pull requests that
+#              touch the harness, so a change to it is exercised before merge.
+#   real     : the real model, reviewed by a verifier of another vendor. Dispatch only, inputs.model == real, in the
+#              GitHub environment `staging-eval` (created 2027-01-01 on the owner's decision, review 12 §5: required
+#              reviewer all-us, prevent self-review on, `main` only), whose reviewer approves each run before any
+#              secret is released (owner request O2). The runner is an ephemeral GitHub-hosted VM, not the production server:
+#              the job writes the root-owned staging marker for this runner's host name, as the harness's guard demands;
+#              the guard still refuses production markers, production credentials and AGOS_ENV=production.
+#
+# Every run is evidence of its own kind (the report's `evidence` field); the artifact keeps the JSON and the table.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "scripted (harness self-test, no secret) or real (needs the staging-eval environment approval)"
+        required: true
+        default: scripted
+        type: choice
+        options: [scripted, real]
+  pull_request:
+    paths:
+      - scripts/staging_eval.py
+      - scripts/staging_eval_selftest.py
+      - .github/workflows/staging-eval.yml
+# Least privilege (docs/security/DECISIONS.md, G2; tests/test_workflow_permissions.py).
+permissions:
+  contents: read
+jobs:
+  scripted:
+    if: ${{ github.event_name == 'pull_request' || inputs.model == 'scripted' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0 (node24)
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: harness self-test (scripted model)
+        env:
+          AGOS_ENV: dev
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/agos-eval"
+          # the step shell is `bash -e`: the harness's exit code is captured, never allowed to end the step early
+          rc=0; python scripts/staging_eval.py --model scripted --out "$out" --timeout 120 || rc=$?
+          # the full scripted run is FAIL by design (exit 1): the negative control must fail. 0/2/3 are drift.
+          test "$rc" = 1 || { echo "staging_eval exit $rc, the self-test's is 1 (FAIL by its negative control)"; exit 1; }
+          python scripts/staging_eval_selftest.py "$out/staging_eval.json"
+          cat "$out/staging_eval.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: keep the report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (node24)
+        with:
+          name: staging-eval-scripted-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agos-eval/
+          if-no-files-found: error
+          retention-days: 90
+
+  real:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.model == 'real' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # owner decision (review 12 §5); docs/STAGING_EVAL.md
+    environment: staging-eval
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1 (node24)
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0 (node24)
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: staging identity for this ephemeral runner (root-owned marker, the guard's fixed path)
+        run: |
+          set -euo pipefail
+          printf 'agos-staging %s\n' "$(python -c 'import socket; print(socket.gethostname())')" | sudo tee /etc/agos-staging >/dev/null
+          sudo chown root:root /etc/agos-staging
+          sudo chmod 0644 /etc/agos-staging
+      - name: reviewer policy preflight (AUDIT_24 G-M3; no secret, no model call)
+        # the orchestrator's rule (app.orchestrator.reviewer_policy_error, in staging since G-M3) checked on this
+        # run's configuration before any case; a missing script (G-M3 not on main) fails the job, never skips it
+        env:
+          AGOS_ENV: staging
+          AGOS_EVAL_BASE_URL: ${{ vars.AGOS_EVAL_BASE_URL }}
+          AGOS_EVAL_MODEL: ${{ vars.AGOS_EVAL_MODEL }}
+          AGOS_EVAL_VERIFIER_BASE_URL: ${{ vars.AGOS_EVAL_VERIFIER_BASE_URL }}
+          AGOS_EVAL_VERIFIER_MODEL: ${{ vars.AGOS_EVAL_VERIFIER_MODEL }}
+          AGOS_EVAL_VERIFIER_VENDOR: ${{ vars.AGOS_EVAL_VERIFIER_VENDOR }}
+        run: |
+          set -euo pipefail
+          test -f scripts/reviewer_policy_check.py || { echo "scripts/reviewer_policy_check.py missing (AUDIT_24 G-M3)"; exit 1; }
+          python scripts/reviewer_policy_check.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: staging evaluation (real model, independent verifier)
+        env:
+          AGOS_ENV: staging
+          AGOS_EVAL_STAGING: "1"
+          AGOS_EVAL_BASE_URL: ${{ vars.AGOS_EVAL_BASE_URL }}
+          AGOS_EVAL_MODEL: ${{ vars.AGOS_EVAL_MODEL }}
+          AGOS_EVAL_API_KEY: ${{ secrets.AGOS_EVAL_API_KEY }}
+          AGOS_EVAL_VERIFIER_BASE_URL: ${{ vars.AGOS_EVAL_VERIFIER_BASE_URL }}
+          AGOS_EVAL_VERIFIER_MODEL: ${{ vars.AGOS_EVAL_VERIFIER_MODEL }}
+          AGOS_EVAL_VERIFIER_VENDOR: ${{ vars.AGOS_EVAL_VERIFIER_VENDOR }}
+          AGOS_EVAL_VERIFIER_API_KEY: ${{ secrets.AGOS_EVAL_VERIFIER_API_KEY }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/agos-eval"
+          # the step shell is `bash -e`: the harness's exit code is captured, never allowed to end the step early
+          rc=0; python scripts/staging_eval.py --model real --out "$out" --timeout 900 || rc=$?
+          if [ -f "$out/staging_eval.md" ]; then cat "$out/staging_eval.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+      - name: keep the report (the harness scrubs both keys from it)
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (node24)
+        with:
+          name: staging-eval-real-${{ github.sha }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agos-eval/
+          if-no-files-found: warn
+          retention-days: 90

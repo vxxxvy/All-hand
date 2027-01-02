@@ -34,6 +34,12 @@
 **النموذج الحقيقي يحتاج هوية staging صريحة، لا مجرد غياب كلمة production** (أُضيف بعد مراجعة `6dec8bdd`):
 - `AGOS_ENV=staging` بالضبط. غياب المتغير أو أي قيمة أخرى رفض.
 - `AGOS_EVAL_STAGING=1` و`AGOS_EVAL_MODEL` و`AGOS_EVAL_API_KEY`. المتغير `AGOS_EVAL_BASE_URL` اختياري، وقيمته الافتراضية OpenRouter.
+- **مدقّق من مزوّد آخر** (التوجيه 10، D1): `AGOS_EVAL_VERIFIER_BASE_URL` (https إلزاميًا) و`AGOS_EVAL_VERIFIER_MODEL` و`AGOS_EVAL_VERIFIER_API_KEY`، و`AGOS_EVAL_VERIFIER_VENDOR` اختياري. القواعد:
+  - غياب أيٍّ من الثلاثة، أو قيمة فارغة، أو عنوان http، يعني رفضًا.
+  - وجود `AGOS_VERIFIER_*` مضبوطًا مباشرة يعني رفضًا. المدقّق يأتي من متغيرات التقييم وحدها، فيسمّي التقرير المدقّق الذي استُخدم فعلًا.
+  - بعد استيراد التطبيق، وقبل أي حالة، يُفحص الاستقلال بـ `app.orchestrator.reviewer_independent`. المدقّق من المزوّد نفسه، أو النموذج نفسه خلف بوابة أخرى، أو موجّه نماذج مثل `openrouter/auto`، كلها رفض برمز 3.
+  - يسجّل التقرير `reviewer` (الإعداد العام دون المفتاح، و`independent`). مفتاح المدقّق محجوب من التقرير مثل مفتاح النموذج.
+  - التشغيل المبرمج لا يدّعي مدقّقًا مستقلًا: `reviewer.independent = false`، وتُحذف `AGOS_VERIFIER_*` في العزل.
 - ملف علامة **بمسار ثابت** هو `/etc/agos-staging`. لا يمكن نقله، ووجود `AGOS_STAGING_MARKER` بأي قيمة، حتى الفارغة، يعني رفضًا (بعد مراجعة #526). شروط الملف:
   - ملف عادي، لا رابط رمزي.
   - مالكه root، وغير قابل للكتابة للمجموعة أو للآخرين.
@@ -75,7 +81,9 @@
 
 ## نتيجة التشغيل المبرمج (scripted، دون شبكة)
 
-الأمر: `python scripts/staging_eval.py --model scripted --out /tmp/se`. الحكم **FAIL** برمز خروج 1، والحالات: 8 PASS و1 FAIL و1 INCOMPLETE. مجاميع الفحوص: 18 pass و1 fail و1 not_run.
+الأمر: `python scripts/staging_eval.py --model scripted --out /tmp/se`. الحكم **FAIL** برمز خروج 1، والحالات الإحدى عشرة: 9 PASS و1 FAIL و1 INCOMPLETE. مجاميع الفحوص: 20 pass و1 fail و1 not_run.
+
+النتيجة المتوقعة لكل حالة ولكل فحص مثبّتة في `scripts/staging_eval_selftest.py`. مهمة `scripted` في CI تشترط رمز الخروج 1 وهذه النتيجة بالضبط، لا PASS. أي انحراف فشل، سواء بدأ الضابط السلبي ينجح أو توقفت حالة إيجابية عن النجاح.
 
 - **FAIL (researcher):** حالة التشغيل `failed`، وظهر حدث `inspector_halt`، وفشل فحص `tool_any`. النموذج المبرمج يذكر رابطًا دون إيصال بحث حقيقي، لأن البحث معطّل في وضع عدم الاتصال، فيرفض الفحص الادعاء. هذا متعمّد، ويثبت أن البوابة يمكن أن تفشل.
 - **INCOMPLETE (coder):** التنفيذ معطّل، ففحص `tool_any` بقي `not_run`.
@@ -84,14 +92,33 @@
 
 هذا دليل على صحة **آلية التقييم** فقط، وليس على **جودة نموذج حقيقي**.
 
+## التشغيل في CI (التوجيه 10، D1)
+
+سير العمل `.github/workflows/staging-eval.yml`:
+- **`scripted`:** يعمل عند التشغيل اليدوي بالخيار scripted، وعلى كل PR يمسّ الأداة أو سير العمل. لا سر فيه. يشغّل الأداة، ثم `staging_eval_selftest.py`، ويحفظ التقرير artifact.
+- **`real`:** يدوي فقط بالخيار real، داخل البيئة `staging-eval`. المراجع الإلزامي للبيئة يوافق على كل تشغيل قبل إطلاق أي سر (طلب المالك O2). السرّان يصلان إلى خطوة التشغيل وحدها.
+- **البيئة `staging-eval`:** أُنشئت في 2027-01-01 بقرار المالك (المراجعة 12 §5)، وهي منفصلة عن `r161-staging`.
+- **`r161-staging` ليست «كما هي»:**
+  - عند قراءتها نحو 09:30Z كان مراجعها `reeveero-tech` و`prevent_self_review` هي `false`.
+  - وعند قراءتها نحو 10:10Z صار مراجعها `all-us` و`prevent_self_review` هي `true`.
+  - لم يغيّرها المنفّذ، فكل ما أجراه عليها طلبات قراءة. ولا يُعرف من غيّرها ولا متى: قيمة `updated_at` هي 2026-10-17، وسجل تدقيق المنظمة غير متاح (404).
+  - متغيراتها `R161_*` القديمة باقية، وهي لا تُستعمل هنا. إعداداتها (`gh api repos/vxxxvy/All-hand/environments/staging-eval`):
+  - المراجع الإلزامي هو `all-us`، و`prevent_self_review` هي `true`.
+  - لا تقبل إلا الفرع `main`.
+  - لا أسرار فيها بعد. ولا تعمل مهمة `real` قبل أن يضع المالك أسرار O2.
+- **حدّ يبقى:** حساب المنفّذ مسؤول (admin) على المستودع، فيستطيع تغيير مراجع أي بيئة. فقوة البوابة مرتبطة بقرار حماية المستودع (O4)، لا بإعدادات البيئة وحدها.
+- **العلامة على مشغّل CI:** المشغّل آلة GitHub مؤقتة، لا خادم الإنتاج. سير العمل نفسه يكتب `/etc/agos-staging` بـ sudo لاسم مضيف المشغّل. حد صريح: مستخدم المشغّل يملك sudo، فالعلامة هنا لا تمنع شيئًا بذاتها. الحماية من الإنتاج على المشغّل هي بقية الطبقات (لا علامات إنتاج، ولا اعتمادات إنتاج، ولا `AGOS_ENV=production`) وموافقة البيئة.
+- الحكم هو رمز خروج الأداة: لا تنجح مهمة `real` إلا بـ PASS.
+
 ## كيف يشغّله المالك على نموذج حقيقي (staging فقط)
 
-على جهاز أو حاوية staging منفصلة، لا على خادم الإنتاج:
+الطريق المعتمد هو مهمة `real` في CI أعلاه. التشغيل اليدوي على جهاز أو حاوية staging منفصلة، لا على خادم الإنتاج:
 
 ```
 echo "agos-staging $(hostname)" | sudo tee /etc/agos-staging && sudo chmod 644 /etc/agos-staging   # مرة واحدة، root، على مضيف staging فقط
 # ثم شغّل التالي بمستخدم غير جذري:
 AGOS_ENV=staging AGOS_EVAL_STAGING=1 AGOS_EVAL_MODEL=<model-id> AGOS_EVAL_API_KEY=<staging-key> \
+  AGOS_EVAL_VERIFIER_BASE_URL=https://<other-vendor> AGOS_EVAL_VERIFIER_MODEL=<verifier-id> AGOS_EVAL_VERIFIER_API_KEY=<key> \
   python scripts/staging_eval.py --model real --out ./eval-out [--only researcher,multi] [--timeout 600]
 ```
 
