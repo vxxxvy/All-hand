@@ -163,6 +163,12 @@ jobs:
           AGOS_REQUIRE_DOCKER_IT: "1"  # tests/test_operational_toolsmith.py must run the real container here
           AGOS_REQUIRE_BROWSER: "1"    # tests/browser must drive the real Chromium here
           AGOS_EMBED_CACHE: ${{ runner.temp }}/models
+      # Directive 11 B3: no .env or other secret file can reach an image through COPY/ADD. The static check covers every
+      # Dockerfile and its context; the probe uses the real builder on the app image's COPY lines.
+      - name: no secret file can reach an image (COPY/ADD and .dockerignore)
+        run: |
+          python scripts/dockerfile_secret_copy_check.py
+          bash scripts/docker_secret_probe.sh
       - run: docker build --build-arg AGOS_BUILD_COMMIT=${{ github.sha }} -t all-hand .
         if: ${{ !cancelled() && (success() || steps.scan_history.outcome == 'failure' || steps.scan_files.outcome == 'failure') }}
       - name: the image knows the commit it was built from (owner diagnostics, /api/admin/health build.commit)

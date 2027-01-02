@@ -3,3 +3,28 @@ tests
 __pycache__
 *.pyc
 .env
+# Secret files anywhere in the context, not only at its root (directive 11 B3; scripts/dockerfile_secret_copy_check.py).
+# `.env` above matches the root only: `COPY app ./app` would have copied an app/.env.
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
+**/id_rsa*
+**/id_dsa*
+**/id_ecdsa*
+**/id_ed25519*
+**/secret
+**/secrets
+**/.git-credentials
+**/.npmrc
+**/.pypirc
+**/.netrc
+**/.htpasswd
+**/credentials*.json
+**/service-account*.json
+**/service_account*.json
