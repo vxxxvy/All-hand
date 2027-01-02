@@ -24,11 +24,14 @@ RUN deb_pin sources trixie 20261215T210359Z \
     && localedef -i el_GR -f ISO-8859-7 el_GR.iso88597 && localedef -i fr_FR -f UTF-8 fr_FR.UTF-8 \
     && localedef -i ja_JP -f UTF-8 ja_JP.UTF-8 && localedef -i ru_RU -f UTF-8 ru_RU.UTF-8
 WORKDIR /build
-RUN python3 -c "import hashlib, sys, urllib.request; v, want = sys.argv[1:]; \
-data = urllib.request.urlopen(f'https://ftp.gnu.org/gnu/gawk/gawk-{v}.tar.xz', timeout=300).read(); \
-got = hashlib.sha256(data).hexdigest(); \
-sys.exit(f'gawk-{v}.tar.xz sha256 {got} != {want}') if got != want else open('gawk.tar.xz', 'wb').write(data)" \
-        "$GAWK_VERSION" "$GAWK_SHA256" \
+# Two fixed sources of the same release (directive 10, E3, F-12: the build once failed on ftp.gnu.org alone), then
+# GNU's mirror redirector. Only bytes whose SHA-256 is GAWK_SHA256 are kept (fetch_pinned.py): a mirror changes
+# whether the build can fetch, never what it builds.
+COPY --chmod=0755 fetch_pinned.py /usr/local/sbin/fetch_pinned
+RUN fetch_pinned "$GAWK_SHA256" gawk.tar.xz \
+        "https://ftp.gnu.org/gnu/gawk/gawk-${GAWK_VERSION}.tar.xz" \
+        "https://mirrors.ocf.berkeley.edu/gnu/gawk/gawk-${GAWK_VERSION}.tar.xz" \
+        "https://ftpmirror.gnu.org/gawk/gawk-${GAWK_VERSION}.tar.xz" \
     && tar -xJf gawk.tar.xz && rm gawk.tar.xz
 WORKDIR /build/gawk-${GAWK_VERSION}
 COPY gawk_patches/0001-pma-fail-closed.patch /build/
