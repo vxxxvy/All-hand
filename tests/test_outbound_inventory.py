@@ -118,6 +118,7 @@ PINNED = {
     "scripts/receipts_volume_check.py::check_appenders": ("offline_cli", {"subprocess.Popen"}, set()),
     "scripts/receipts_volume_check.py::check_flock": ("offline_cli", {"subprocess.Popen"}, set()),
     "scripts/f4_staging_receipt.py::_git_head": ("offline_cli", {"subprocess.run"}, set()),
+    "scripts/admin_roles_check.py::gh_api": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/ledger_pr_states.py::gh_state": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/rebuild_sha_map.py::git": ("offline_cli", {"subprocess.run"}, set()),
     "scripts/f4_staging_receipt.py::_run_child": ("offline_cli", {"subprocess.run"}, set()),

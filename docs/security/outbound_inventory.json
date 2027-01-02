@@ -507,6 +507,11 @@
       "dest": "local process (no network)",
       "reason": "Owner-run staging receipt (#580 E1): the script's own steps as local child Python processes. Not imported by the server."
     },
+    "scripts/admin_roles_check.py::gh_api": {
+      "class": "offline_cli",
+      "dest": "the GitHub API through the gh CLI (read-only: GET /repos/<repo>/collaborators)",
+      "reason": "CI job admin-roles and the owner (REVIEW_15 R15-1): lists who holds the admin role. Not imported by the server."
+    },
     "scripts/ledger_pr_states.py::gh_state": {
       "class": "offline_cli",
       "dest": "the GitHub API through the gh CLI (read-only: gh pr view --json state)",
