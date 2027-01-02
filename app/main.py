@@ -48,7 +48,8 @@ MAX_RUNS_PER_OWNER = max(1, min(int(os.environ.get("MAX_RUNS_PER_OWNER", "2")), 
 
 @asynccontextmanager
 async def lifespan(_app):
-    from . import monitor, resumer
+    from . import monitor, resumer, tool_registry
+    tool_registry._dir()  # F-14: fix the tools directory now, before any request can run with another environment
     mon = asyncio.create_task(monitor.loop()) if os.environ.get("AGOS_MONITOR") == "1" else None
     res = asyncio.create_task(resumer.loop()) if resumer.enabled() else None
     # Telegram state is durable (app/tg_state.py): deliver what an earlier process left unsent, expire old rows

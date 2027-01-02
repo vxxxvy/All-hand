@@ -157,13 +157,15 @@ def select(only: str) -> tuple[list[dict], bool]:
     return roles, multi
 
 
-def isolate(state: Path) -> None:
+def isolate(state: Path, model: str = "real") -> None:
     for k in STRIP:
         os.environ.pop(k, None)
     os.environ["AGOS_VAULT_PATH"] = str(state / "vault" / "vault.json")
     os.environ["AGOS_EFFECTS_PATH"] = str(state / "effects" / "run_effects.sqlite3")
     os.environ.setdefault("AGOS_BYOK_KEK", os.urandom(24).hex())
-    os.environ["AGOS_ENV"] = "staging-eval"
+    # AUDIT_24 G-M3: a staging name makes the orchestrator refuse a reviewer that is not independent. The real model
+    # runs under it; the scripted self-test (the scripted model reviews itself by design, plumbing only) does not.
+    os.environ["AGOS_ENV"] = "staging-eval" if model == "real" else "eval-selftest"
     (state / "vault").mkdir(parents=True, exist_ok=True)
 
 
@@ -436,7 +438,7 @@ async def main(argv=None) -> int:
     roles, multi = select(a.only)
     secrets = [os.environ.get(k, "") for k in SECRET_ENV]
     state = Path(tempfile.mkdtemp(prefix="agos-eval-state-"))
-    isolate(state)
+    isolate(state, a.model)
     sys.path.insert(0, str(ROOT))
     from app import store, tools  # noqa: F401  (imported after isolation: no database URL can be picked up)
     assert not store.URL, "isolation failed: a database URL is still configured"

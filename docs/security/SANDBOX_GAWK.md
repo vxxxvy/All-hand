@@ -11,7 +11,7 @@ Nothing here is an exception or a suppression. The image stays blocking until a 
 |---|---|
 | Debian's gawk | trixie `gawk 1:5.2.1-2+b1`. CVE-2026-40468 (integer overflow in `builtin.c`, heap metadata overwrite) and CVE-2026-40469 (`do_sub()`, documented for 32-bit builds) affect gawk ≤ 5.4.0; Debian marks both `<no-dsa>` and no suite has a fix ([Debian tracker](https://security-tracker.debian.org/tracker/CVE-2026-40468), [CVE-2026-40469](https://security-tracker.debian.org/tracker/CVE-2026-40469)). |
 | Upstream fix | gawk 5.4.1 and later (`ChangeLog` 2026-04-04/06). Release used: **5.4.2**. |
-| Source | `https://ftp.gnu.org/gnu/gawk/gawk-5.4.2.tar.xz`, sha256 `b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a`. Its detached signature `gawk-5.4.2.tar.xz.sig` verifies with the GNU keyring against Arnold Robbins, `D1967C63788713177D861ED7DF597815937EC0D2`. The Dockerfile checks the sha256 and refuses anything else. |
+| Source | `https://ftp.gnu.org/gnu/gawk/gawk-5.4.2.tar.xz`, then `https://mirrors.ocf.berkeley.edu/gnu/gawk/gawk-5.4.2.tar.xz`, then GNU's redirector `https://ftpmirror.gnu.org/gawk/gawk-5.4.2.tar.xz` (directive 10, E3: `sandbox_worker/fetch_pinned.py` keeps only bytes matching the pin), sha256 `b95e4909533b5f988c6b5e5539b3b3ddf76e7d7df02ca2e5b5b7d6f62db78e6a`. Its detached signature `gawk-5.4.2.tar.xz.sig` verifies with the GNU keyring against Arnold Robbins, `D1967C63788713177D861ED7DF597815937EC0D2`. The Dockerfile checks the sha256 and refuses anything else. |
 | Who can run it | User code: a bash job in the sandbox (no network, per-run uid, rlimits) can call `awk`/`gawk`. No AGOS code calls gawk. |
 | Correction | The previous version of this document listed `--csv` as a gawk 5.2.1 feature. It was added in **5.3.0**: Debian's 5.2.1 rejects it (case `csv-mode` in the corpus). |
 
@@ -150,6 +150,24 @@ job; widening seccomp; removing PMA; mawk.
 
 The runtime seccomp profile of the production sandbox container is defined on the server, not in this repository:
 it is UNVERIFIED here and assumed to be Docker's default. With any other profile the patch still fails closed.
+
+## strftime test race: `sandbox_worker/gawk_patches/0002-strftime-race-guard.patch` (R17-2, 2027-01-02)
+
+Observed: CI run 53263183563 (`main@fa1e90ca`, job `test`, image build) printed `1 TESTS FAILED`. The diff in the
+same log: `strftime.ok` (from `date`) `Sat Jan  2 07:33:35 GMT 2027`, `_strftime` (from gawk) `07:33:34`. The same
+build passed on `bb34177d` (run 53254223437).
+
+Cause, from source: `do_strftime()` with no timestamp calls `time()` (`builtin.c:857` in gawk-5.4.2), which glibc
+serves from the coarse realtime clock; `date` reads `clock_gettime(CLOCK_REALTIME)`. Measured on glibc 2.43:
+`time()` called after `clock_gettime()` returned the previous second at `.003464304` past the boundary (3 of
+3,032,902 iterations). The upstream guard in `test/strftime.awk` loops until two `strftime()` reads agree, so it cannot
+see `time()` lagging `date`.
+
+Fix: the guard also requires `sd == after` (date's line equals strftime's). Only `test/strftime.awk` changes; no
+gawk source, no test removed, `ALL TESTS PASSED` still required. A strftime that is really wrong never matches date,
+so after `maxtries` the test still fails. `gawk_compat/strftime_guard_check.sh` runs in the build before the suite
+with the built gawk: original test + replayed race FAIL, patched + replayed race PASS, patched + date one day ahead
+FAIL. On a suite failure the build now prints the failing test names and every diff.
 
 ## Closure evidence (to be filled from CI of the final SHA)
 

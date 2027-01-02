@@ -9,59 +9,64 @@
 >
 > **ما حدث فعلًا في 2026-12-24:** الأمر `up -d app runner` (بدون `--no-deps`) أعاد إنشاء حاوية `db`. البيانات سليمة لأنها في bind mount (`data/pgdata`)، وتحققتُ من الجداول الـ23، لكن الخطر حقيقي.
 
-## الطريقة المعتمدة: سكربت واحد
+## الطريقة المعتمدة: سكربت واحد، وصورة بنتها CI
+
+منذ AUDIT_24 G-H3 لا يبني الخادم صورة التطبيق. تبني CI (المهمة `app-image` في `ci.yml`) الصورة من commit على `main` بعد نجاح `test` و`supply-chain`، وترفعها إلى `ghcr.io/vxxxvy/all-hand:sha-<commit>`، وتوقّع المهمة `app-image-attest` بصمتها. يتحقق `evidence-scan` في المستودع الخاص من التوقيع، ويفحص تلك البصمة نفسها، ويسجلها في `manifest.json` تحت المفتاح `app_image`. التفاصيل في [`docs/ops/IMAGE_BY_DIGEST.md`](ops/IMAGE_BY_DIGEST.md).
 
 ```bash
 cd /opt/agos-project
-bash app-src/scripts/deploy.sh --check   # فحص مسبق فقط، لا يغيّر شيئًا
-bash app-src/scripts/deploy.sh           # النشر
+bash app-src/scripts/deploy.sh --evidence-commit <sha> --manifest-path scans/<commit>/rescan-<UTC>/manifest.json --check   # فحص فقط
+bash app-src/scripts/deploy.sh --evidence-commit <sha> --manifest-path scans/<commit>/rescan-<UTC>/manifest.json           # النشر
 ```
+
+`<sha>` هو commit في All-hand-evidence على فرع `evidence` (الـcommit الذي أضاف فيه `evidence-scan` الملف)، و`--manifest-path` مسار الملف فيه. يقرأ السكربت الملف بنفسه بـgit من نسخة All-hand-evidence على الخادم (`evidence/` بجانب `.env`، أو `$AGOS_EVIDENCE_DIR`)، ولا يقبل ملفًا يقدمه المشغّل (REVIEW_14 §3-3). يحتاج الخادم لذلك إلى نسخة من All-hand-evidence بمفتاح قراءة فقط، وإلى `gh` مع رمز يقرأ attestations، ولم يُجهَّز أي منهما بعد (الإنتاج مجمّد، والقرار للمالك).
 
 ينفّذ `scripts/deploy.sh` الخطوات التالية بالترتيب، ويتوقف عند أول فشل:
 
-1. **فحص مسبق** بـ`sudo docker compose -p agos ps`. يسجل وقت إنشاء حاوية `db`، ويتوقف إن لم تكن تعمل.
-2. يتأكد أن `runs_live = 0` من `/api/admin/health`، عبر طلب داخل حاوية التطبيق بمتغيرها `AGOS_ADMIN_CODE`. لا يُطبع الرمز ولا يُمرَّر في سطر أوامر.
-3. **نسخ احتياطية** بصلاحية 600 (`umask 077`):
+1. **الصورة:**
+   - يتأكد أن `origin` لنسخة الأدلة هو `vxxxvy/All-hand-evidence`، ويجلب فرع `evidence`، ويرفض commit ليس عليه.
+   - يقرأ الملف بـ`git show <sha>:<path>`. يقبله `scripts/app_image_manifest.py` إن كان لـ`vxxxvy/All-hand` من نوع `rescan`، وكان commit الملف هو commit مساره، وفيه `app_image` بالصورة `ghcr.io/vxxxvy/all-hand` وبصمة `sha256:`.
+   - ثم يتحقق بنفسه، قبل أي `docker pull`، من أصل البصمة:
+     ```bash
+     gh attestation verify oci://ghcr.io/vxxxvy/all-hand@<digest> --repo vxxxvy/All-hand \
+       --signer-workflow vxxxvy/All-hand/.github/workflows/ci.yml --source-ref refs/heads/main \
+       --source-digest <commit> --deny-self-hosted-runners
+     ```
+     ويتوقف إن فشل. الحقلان `attestation` و`scanned` في الملف ادعاءان، ولا يُعتمد عليهما في ذلك.
+   - ثم يرفض ملف Compose إن كان فيه `build:` للتطبيق، أو لم تكن صورته `${AGOS_APP_IMAGE}`.
+2. **فحص مسبق** بـ`sudo docker compose -p agos ps`. يسجل وقت إنشاء حاوية `db`، ويتوقف إن لم تكن تعمل.
+3. يتأكد أن `AGOS_ENV=production` صريح في `.env`، وأن `runs_live = 0` من `/api/admin/health` عبر طلب داخل حاوية التطبيق بمتغيرها `AGOS_ADMIN_CODE`. لا يُطبع الرمز ولا يُمرَّر في سطر أوامر.
+4. **نسخ احتياطية** بصلاحية 600 (`umask 077`):
    - `backups/agos_predeploy_<ts>.sql` من `pg_dump`، ويُرفض الملف الفارغ.
    - `env_predeploy_<ts>`.
    - `compose_predeploy_<ts>.yml`.
+   - `app-image_predeploy_<ts>.env` إن وُجد.
    - `prev_commit_<ts>`.
-4. يحدّث الكود بـ`git -C app-src pull --ff-only origin main`.
-5. يبني الصورة ويمرر الـcommit:
+5. يجلب `main`، ويتحقق أن commit الـmanifest عليه، ثم `git -C app-src checkout --detach <commit>`.
+6. `sudo docker pull <image>@<digest>`، ثم يتحقق أن وسم `org.opencontainers.image.revision` وأن `AGOS_BUILD_COMMIT` في الصورة يساويان الـcommit.
+7. يكتب `app-image.env` (`AGOS_APP_IMAGE=<image>@<digest>`)، ثم يستبدل حاوية التطبيق وحدها:
    ```bash
-   sudo docker compose -p agos build --build-arg AGOS_BUILD_COMMIT=<HEAD> --build-arg AGOS_BUILD_TIME=<now> app
+   sudo docker compose -p agos --env-file .env --env-file app-image.env up -d --no-deps --pull never app
    ```
-6. يستبدل حاوية التطبيق وحدها:
-   ```bash
-   sudo docker compose -p agos up -d --no-deps app
-   ```
-7. **تحقق بعد النشر:**
+8. **تحقق بعد النشر:**
    - `/health` يعيد ok.
    - وقت إنشاء `db` لم يتغير، وإلا يتوقف ويطلب التحقيق.
-   - `build.commit` في `/api/admin/health` يساوي الـcommit المنشور وليس `unknown`.
+   - `build.commit` يساوي الـcommit المنشور وليس `unknown`.
+   - الحاوية تشغّل الصورة المثبتة نفسها.
 
-## الطريقة اليدوية (الخطوات نفسها)
+**قالب Compose:** في المستودع الخاص `deploy/docker-compose.production.yml`، بلا أسرار. خدمة `app` فيه بلا `build:` وصورتها `${AGOS_APP_IMAGE:?}`. كل أمر `docker compose` يدوي يحتاج إذن `--env-file .env --env-file app-image.env`.
 
-```bash
-cd /opt/agos-project && ts=$(date -u +%Y%m%dT%H%M%SZ) && umask 077
-sudo docker compose -p agos ps                                  # فحص مسبق: سجّل حالة db
-sudo docker inspect -f '{{.Created}}' $(sudo docker compose -p agos ps -q db)
-sudo docker compose -p agos exec -T db pg_dump -U agos_admin -d agos -n public -n agos > backups/agos_predeploy_$ts.sql
-install -m 600 .env backups/env_predeploy_$ts
-git -C app-src rev-parse HEAD > backups/prev_commit_$ts && git -C app-src pull --ff-only origin main
-sudo docker compose -p agos build --build-arg AGOS_BUILD_COMMIT=$(git -C app-src rev-parse HEAD) \
-     --build-arg AGOS_BUILD_TIME=$(date -u +%FT%TZ) app
-sudo docker compose -p agos up -d --no-deps app
-sudo docker inspect -f '{{.Created}}' $(sudo docker compose -p agos ps -q db)   # يجب أن يطابق ما قبله
-```
+**أول نشر بهذه الطريقة:** السكربت القديم على الخادم يبني محليًا. لذا يُجلب السكربت الجديد أولًا بـ`git -C app-src fetch origin main && git -C app-src checkout --detach <commit>`، ويُستبدل `docker-compose.yml` بالقالب (تبقى نسخته في `backups/`)، ثم يُشغَّل الأمر أعلاه. هذا قرار المالك؛ الإنتاج مجمّد بالتوجيه 10.
 
 ## التراجع
 
 ```bash
-git -C app-src checkout $(cat backups/prev_commit_<ts>)
-sudo docker compose -p agos build --build-arg AGOS_BUILD_COMMIT=$(git -C app-src rev-parse HEAD) app
-sudo docker compose -p agos up -d --no-deps app
+install -m 644 backups/app-image_predeploy_<ts>.env app-image.env
+git -C app-src checkout --detach $(cat backups/prev_commit_<ts>)
+sudo docker compose -p agos --env-file .env --env-file app-image.env up -d --no-deps --pull never app
 ```
+
+لا يُبنى شيء عند التراجع. الصورة السابقة موجودة محليًا، وما زالت في GHCR بالبصمة نفسها.
 
 ## المشغّل الخاص
 
